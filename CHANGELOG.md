@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.1.7...v0.1.8) (2026-12-02)
+
+
+### Bug Fixes
+
+* derive staged build-context names from sha256, not salted hash() ([#29](https://github.com/AZX-PBC-OSS/containerspec/issues/29)) ([8a8e0cf](https://github.com/AZX-PBC-OSS/containerspec/commit/8a8e0cf3f775b717baa22824721dcdf015e3cb74))
+
 ## [0.1.7](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.1.6...v0.1.7) (2026-07-22)
 
 

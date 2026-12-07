@@ -133,18 +133,110 @@ class TestWriteSidecar:
         assert data["artifact_sha256"] == hashlib.sha256(payload).hexdigest()
         assert data["target_params"] == {"size_mb": 512}
 
-    def test_omits_artifact_fields_when_artifact_missing(self, tmp_path: Path) -> None:
+    def test_missing_artifact_raises_and_writes_no_sidecar(self, tmp_path: Path) -> None:
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        with pytest.raises(FileNotFoundError):
+            write_sidecar(
+                str(sidecar_path),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                artifact_path=str(tmp_path / "missing.ext4"),
+            )
+        assert not sidecar_path.exists()
+
+    def test_empty_artifact_raises_and_leaves_existing_sidecar_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        artifact = tmp_path / "rootfs.ext4"
+        artifact.write_bytes(b"")
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        sidecar_path.write_text('{"hash": "previously-published"}')
+
+        with pytest.raises(ValueError, match="empty"):
+            write_sidecar(
+                str(sidecar_path),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                artifact_path=str(artifact),
+            )
+
+        assert sidecar_path.read_text() == '{"hash": "previously-published"}'
+        assert list(tmp_path.glob(".containerspec-*.tmp")) == []
+
+    def test_directory_artifact_raises(self, tmp_path: Path) -> None:
+        artifact = tmp_path / "rootfs.ext4"
+        artifact.mkdir()
+        with pytest.raises(ValueError, match="not a regular file"):
+            write_sidecar(
+                str(tmp_path / "rootfs.ext4.containerspec.json"),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                artifact_path=str(artifact),
+            )
+
+    def test_symlink_artifact_raises(self, tmp_path: Path) -> None:
+        linked = tmp_path / "real.ext4"
+        linked.write_bytes(b"payload")
+        link = tmp_path / "rootfs.ext4"
+        link.symlink_to(linked)
+        with pytest.raises(ValueError, match="not a regular file"):
+            write_sidecar(
+                str(tmp_path / "rootfs.ext4.containerspec.json"),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                artifact_path=str(link),
+            )
+
+    def test_records_precomputed_artifact_integrity_fields(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        digest = hashlib.sha256(b"staged bytes").hexdigest()
+
         write_sidecar(
             str(sidecar_path),
             hash_16="0123456789abcdef",
             spec_json="{}",
-            artifact_path=str(tmp_path / "missing.ext4"),
+            artifact_size=12,
+            artifact_sha256=digest,
         )
+
         data = json.loads(sidecar_path.read_text())
-        assert "artifact_size" not in data
-        assert "artifact_sha256" not in data
-        assert "target_params" not in data
+        assert data["artifact_size"] == 12
+        assert data["artifact_sha256"] == digest
+
+    @pytest.mark.parametrize(
+        ("fields", "match"),
+        [
+            pytest.param({"artifact_size": 12}, "together", id="size-only"),
+            pytest.param({"artifact_sha256": "ab" * 32}, "together", id="digest-only"),
+            pytest.param(
+                {"artifact_size": 0, "artifact_sha256": "ab" * 32}, "positive", id="zero-size"
+            ),
+            pytest.param({"artifact_size": 12, "artifact_sha256": ""}, "non-empty", id="no-digest"),
+        ],
+    )
+    def test_rejects_incomplete_or_invalid_precomputed_integrity_fields(
+        self, tmp_path: Path, fields: dict[str, object], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            write_sidecar(
+                str(tmp_path / "rootfs.ext4.containerspec.json"),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                **fields,
+            )
+
+    def test_rejects_artifact_path_with_precomputed_integrity_fields(self, tmp_path: Path) -> None:
+        artifact = tmp_path / "rootfs.ext4"
+        artifact.write_bytes(b"payload")
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            write_sidecar(
+                str(tmp_path / "rootfs.ext4.containerspec.json"),
+                hash_16="0123456789abcdef",
+                spec_json="{}",
+                artifact_path=str(artifact),
+                artifact_size=7,
+                artifact_sha256="ab" * 32,
+            )
 
     def test_cleans_up_temp_file_on_replace_failure(self, tmp_path: Path) -> None:
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"

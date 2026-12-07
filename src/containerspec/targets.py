@@ -6,12 +6,20 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
 from containerspec.rootfs import (
     _file_sha256,  # pyright: ignore[reportPrivateUsage]  # internal package helper
+    _validate_and_hash_artifact,  # pyright: ignore[reportPrivateUsage]  # internal package helper
+    check_mke2fs,
+    convert_oci_to_rootfs,
+    create_ext4,
+    write_sidecar,
 )
 
 logger = logging.getLogger("containerspec")
@@ -75,6 +83,77 @@ def _sidecar_path(artifact_path: str) -> Path:
     return Path(f"{artifact_path}.containerspec.json")
 
 
+def _publish_staged_artifact(
+    staged: Path,
+    final_path: Path,
+    *,
+    hash_16: str,
+    spec_json: str,
+    target_params: dict[str, Any] | None,
+) -> None:
+    """Validate a staged artifact, move it into place, and record its sidecar."""
+    artifact_size, artifact_sha256 = _validate_and_hash_artifact(staged)
+    os.replace(staged, final_path)
+    write_sidecar(
+        str(_sidecar_path(str(final_path))),
+        hash_16=hash_16,
+        spec_json=spec_json,
+        artifact_size=artifact_size,
+        artifact_sha256=artifact_sha256,
+        target_params=target_params,
+    )
+
+
+async def _export_and_publish(
+    final_path: Path,
+    *,
+    hash_16: str,
+    canonical_json: str,
+    produce: Callable[[Path], Awaitable[None]],
+    target_params: dict[str, Any] | None = None,
+) -> None:
+    """Run ``produce`` against a private staging path and publish its artifact atomically.
+
+    The staged file keeps the final basename inside a same-parent directory, so
+    publication is a single ``os.replace`` on one filesystem. Nothing at
+    ``final_path`` or in its sidecar is touched unless ``produce`` leaves a
+    non-empty regular file behind.
+    """
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    export_dir = Path(tempfile.mkdtemp(dir=final_path.parent, prefix=".containerspec-export-"))
+    staged = export_dir / final_path.name
+    try:
+        await produce(staged)
+        finalization = asyncio.create_task(
+            asyncio.to_thread(
+                _publish_staged_artifact,
+                staged,
+                final_path,
+                hash_16=hash_16,
+                spec_json=canonical_json,
+                target_params=target_params,
+            )
+        )
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(finalization)
+                break
+            except asyncio.CancelledError:
+                # The thread cannot be cancelled. Let it finish before removing
+                # its staged input, even if the caller repeats cancellation.
+                cancelled = True
+                if finalization.done():
+                    break
+        finalization.result()
+        if cancelled:
+            raise asyncio.CancelledError()
+    finally:
+        # Finalization is settled above even on cancellation, so cleanup cannot
+        # remove staged input from underneath a live worker.
+        shutil.rmtree(export_dir, ignore_errors=True)
+
+
 def _sidecar_exists(
     artifact_path: str,
     hash_16: str,
@@ -88,56 +167,69 @@ def _sidecar_exists(
     if not os.path.lexists(artifact) and not os.path.lexists(sidecar):
         return False
 
-    def _fail(reason: str) -> bool:
+    def _miss(reason: str) -> bool:
+        # Routine invalidation: the artifact is intact, this build just does not match.
+        logger.debug(
+            "containerspec.cache.miss",
+            extra={"artifact": artifact_path, "hash": hash_16, "reason": reason},
+        )
+        return False
+
+    def _integrity_failure(reason: str) -> bool:
+        # The artifact or its metadata is missing, unreadable, or does not match its record.
         logger.warning(
             "containerspec.cache.integrity_failed",
-            extra={"artifact": artifact_path, "reason": reason},
+            extra={"artifact": artifact_path, "hash": hash_16, "reason": reason},
         )
         return False
 
     try:
         if not artifact.is_file():
-            return _fail("artifact_missing_or_not_file")
+            return _integrity_failure("artifact_missing_or_not_file")
         artifact_size = artifact.stat().st_size
     except OSError:
-        return _fail("artifact_missing_or_not_file")
+        return _integrity_failure("artifact_missing_or_not_file")
     if artifact_size == 0:
-        return _fail("artifact_empty")
+        return _integrity_failure("artifact_empty")
 
     try:
         raw: Any = json.loads(sidecar.read_text())
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return _fail("sidecar_missing_or_corrupt")
+    except FileNotFoundError:
+        return _miss("sidecar_missing")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _integrity_failure("sidecar_corrupt")
+    except OSError:
+        return _integrity_failure("sidecar_read_error")
     if not isinstance(raw, dict):
-        return _fail("sidecar_missing_or_corrupt")
+        return _integrity_failure("sidecar_corrupt")
     data = cast(dict[str, Any], raw)
 
     if data.get("hash") != hash_16:
-        return _fail("hash_mismatch")
+        return _miss("hash_mismatch")
 
     if expected_params is not None:
         if "target_params" not in data:
-            return _fail("missing_target_params")
+            return _miss("missing_target_params")
         if data["target_params"] != expected_params:
-            return _fail("target_params_mismatch")
+            return _miss("target_params_mismatch")
 
     if "artifact_size" not in data:
-        return _fail("missing_artifact_size")
+        return _miss("missing_artifact_size")
     recorded_size = data["artifact_size"]
     if type(recorded_size) is not int or artifact_size != recorded_size:
-        return _fail("artifact_size_mismatch")
+        return _integrity_failure("artifact_size_mismatch")
 
     if "artifact_sha256" not in data:
-        return _fail("missing_artifact_sha256")
+        return _miss("missing_artifact_sha256")
     recorded_sha256 = data["artifact_sha256"]
     if not isinstance(recorded_sha256, str):
-        return _fail("artifact_sha256_mismatch")
+        return _integrity_failure("artifact_sha256_mismatch")
     try:
         actual_sha256 = _file_sha256(artifact)
     except OSError:
-        return _fail("artifact_read_error")
+        return _integrity_failure("artifact_read_error")
     if actual_sha256 != recorded_sha256:
-        return _fail("artifact_sha256_mismatch")
+        return _integrity_failure("artifact_sha256_mismatch")
     return True
 
 
@@ -231,57 +323,51 @@ class FirecrackerRootfsTarget:
         pull: bool,
         context_path: str = ".",
     ) -> FirecrackerRootfs:
-        import tempfile
-
-        from containerspec.rootfs import write_sidecar
-
         hash_16 = tag.split("sha-")[-1]
 
-        if self.converter == "oci2rootfs":
-            from containerspec.rootfs import convert_oci_to_rootfs
-
-            with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as oci_tar:
-                oci_tar_path = oci_tar.name
-            try:
+        async def produce(staged: Path) -> None:
+            labels = {"containerspec.image_spec": canonical_json}
+            if self.converter == "oci2rootfs":
+                oci_tar_path = staged.parent / f"{staged.name}.oci.tar"
                 await backend.solve_and_export(
                     dockerfile=dockerfile,
                     tag=tag,
                     output_type="oci",
-                    output_path=oci_tar_path,
-                    labels={"containerspec.image_spec": canonical_json},
+                    output_path=str(oci_tar_path),
+                    labels=labels,
                     pull=pull,
                     context_path=context_path,
                 )
                 await convert_oci_to_rootfs(
-                    oci_tar_path=oci_tar_path,
-                    dest=self.path,
+                    oci_tar_path=str(oci_tar_path),
+                    dest=str(staged),
                     size_mb=self.size_mb,
                     converter_image=self.converter_image,
                 )
-            finally:
-                Path(oci_tar_path).unlink(missing_ok=True)
-        else:
-            from containerspec.rootfs import check_mke2fs, create_ext4
-
-            check_mke2fs()
-            with tempfile.TemporaryDirectory() as tmpdir:
+            else:
+                check_mke2fs()
+                # The filesystem tree needs its own directory so the ext4 image is
+                # not packed into the image it is producing.
+                rootfs_dir = staged.parent / "rootfs"
+                rootfs_dir.mkdir()
                 await backend.solve_and_export(
                     dockerfile=dockerfile,
                     tag=tag,
                     output_type="local",
-                    output_path=tmpdir,
-                    labels={"containerspec.image_spec": canonical_json},
+                    output_path=str(rootfs_dir),
+                    labels=labels,
                     pull=pull,
                     context_path=context_path,
                 )
-                await create_ext4(rootfs_dir=tmpdir, dest=self.path, size_mb=self.size_mb)
+                await create_ext4(
+                    rootfs_dir=str(rootfs_dir), dest=str(staged), size_mb=self.size_mb
+                )
 
-        await asyncio.to_thread(
-            write_sidecar,
-            f"{self.path}.containerspec.json",
+        await _export_and_publish(
+            Path(self.path),
             hash_16=hash_16,
-            spec_json=canonical_json,
-            artifact_path=self.path,
+            canonical_json=canonical_json,
+            produce=produce,
             target_params=self._target_params(),
         )
         return FirecrackerRootfs(path=self.path, hash=hash_16, size_mb=self.size_mb)
@@ -319,23 +405,23 @@ class OciTarget:
         context_path: str = ".",
     ) -> OciArtifact:
         hash_16 = tag.split("sha-")[-1]
-        await backend.solve_and_export(
-            dockerfile=dockerfile,
-            tag=tag,
-            output_type="oci",
-            output_path=self.path,
-            labels={"containerspec.image_spec": canonical_json},
-            pull=pull,
-            context_path=context_path,
-        )
-        from containerspec.rootfs import write_sidecar
 
-        await asyncio.to_thread(
-            write_sidecar,
-            f"{self.path}.containerspec.json",
+        async def produce(staged: Path) -> None:
+            await backend.solve_and_export(
+                dockerfile=dockerfile,
+                tag=tag,
+                output_type="oci",
+                output_path=str(staged),
+                labels={"containerspec.image_spec": canonical_json},
+                pull=pull,
+                context_path=context_path,
+            )
+
+        await _export_and_publish(
+            Path(self.path),
             hash_16=hash_16,
-            spec_json=canonical_json,
-            artifact_path=self.path,
+            canonical_json=canonical_json,
+            produce=produce,
         )
         return OciArtifact(path=self.path, hash=hash_16)
 

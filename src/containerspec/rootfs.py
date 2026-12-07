@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -77,22 +78,57 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
+def _validate_and_hash_artifact(artifact_path: Path) -> tuple[int, str]:
+    """Return ``(size, sha256)`` for a non-empty regular artifact file.
+
+    Publishing must fail rather than record integrity metadata that cannot be
+    verified, so a missing path raises ``FileNotFoundError`` and a non-regular or
+    empty path raises ``ValueError``. Symlinks are rejected: the recorded digest
+    describes the published artifact itself, never whatever a link resolves to.
+    """
+    st = os.lstat(artifact_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"artifact is not a regular file: {artifact_path}")
+    if st.st_size == 0:
+        raise ValueError(f"artifact is empty: {artifact_path}")
+    return st.st_size, _file_sha256(artifact_path)
+
+
 def write_sidecar(
     path: str,
     *,
     hash_16: str,
     spec_json: str,
     artifact_path: str | None = None,
+    artifact_size: int | None = None,
+    artifact_sha256: str | None = None,
     target_params: dict[str, Any] | None = None,
 ) -> None:
-    """Write sidecar metadata atomically (unique temp file + rename)."""
+    """Write sidecar metadata atomically (unique temp file + rename).
+
+    Artifact integrity metadata comes either from ``artifact_path``, which is
+    validated and hashed here, or from a precomputed ``artifact_size`` and
+    ``artifact_sha256`` pair measured from a private staged file before it was
+    published to its final path.
+    """
     data: dict[str, Any] = {"hash": hash_16, "spec": json.loads(spec_json)}
     if artifact_path is not None:
-        artifact = Path(artifact_path)
-        if artifact.is_file():
-            st = artifact.stat()
-            data["artifact_size"] = st.st_size
-            data["artifact_sha256"] = _file_sha256(artifact)
+        if artifact_size is not None or artifact_sha256 is not None:
+            raise ValueError(
+                "artifact_path and precomputed artifact_size/artifact_sha256 are mutually exclusive"
+            )
+        size, digest = _validate_and_hash_artifact(Path(artifact_path))
+        data["artifact_size"] = size
+        data["artifact_sha256"] = digest
+    elif artifact_size is not None or artifact_sha256 is not None:
+        if artifact_size is None or artifact_sha256 is None:
+            raise ValueError("artifact_size and artifact_sha256 must be supplied together")
+        if artifact_size <= 0:
+            raise ValueError(f"artifact_size must be positive: {artifact_size}")
+        if not artifact_sha256:
+            raise ValueError("artifact_sha256 must be a non-empty string")
+        data["artifact_size"] = artifact_size
+        data["artifact_sha256"] = artifact_sha256
     if target_params is not None:
         data["target_params"] = target_params
     fd, tmp_path = tempfile.mkstemp(

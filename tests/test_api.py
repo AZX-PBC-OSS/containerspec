@@ -320,7 +320,20 @@ class TestInputValidation:
         assert explicit_home._resolve_hf_home() == "/srv/app/.cache/huggingface"
 
         unknown_numeric = ImageSpec.from_registry("base", pin_digest=False).switch_user("1000:1000")
-        assert unknown_numeric._resolve_hf_home() == "/root/.cache/huggingface"
+        assert unknown_numeric._resolve_hf_home() is None
+
+        unknown_named = ImageSpec.from_registry("base", pin_digest=False).switch_user("nobody")
+        assert unknown_named._resolve_hf_home() is None
+
+        explicit_root = ImageSpec.from_registry("base", pin_digest=False).switch_user("root")
+        assert explicit_root._resolve_hf_home() == "/root/.cache/huggingface"
+
+        numeric_after_created_user = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("1000:1000")
+        )
+        assert numeric_after_created_user._resolve_hf_home() == "/home/app/.cache/huggingface"
 
         parent_user_stage = non_root.with_stage("base_stage")
         child = ImageSpec.from_stage(parent_user_stage)

@@ -50,10 +50,13 @@ rootfs = asyncio.run(
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
 
-`DockerTarget` returns a `BuiltImage` with `tag`, `digest` (`str | None`),
-`hf_home` (resolved from `HF_HOME`, default `/root/.cache/huggingface`), and
-`uid` (`int | None`, default `0`; `None` indicates an unknown numeric uid such
-as a named `switch_user()` without a preceding `.user()`).
+`DockerTarget` returns a `BuiltImage` with `tag`, `digest` (the built image's ID
+in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
+report one), `hf_home` (`str | None`, resolved from `HF_HOME` else
+`{home}/.cache/huggingface` for the active user; `None` when a non-root user's
+home directory is not statically known), and `uid` (`int | None`, resolved from
+the active user; `0` for root and `None` when the numeric uid is not statically
+known).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
@@ -209,6 +212,13 @@ Key portable rendering and user-switching behaviors:
   BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
   switches such as `switch_user("1000:1000")` followed by cache or tool
   installers require either a preceding `.user()` or an explicit `home=`.
+- **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
+  to the active user from the nearest preceding `.user()` or `.switch_user()` —
+  including one inherited from a parent stage — and wraps the `RUN` in a
+  `USER root` sandwich when a non-root user is active. Without an explicit
+  `uid=`/`gid=` it raises `ValueError` when no user was selected, or when the
+  active user has no statically known numeric uid and gid: pass both explicitly
+  or switch with a numeric `uid:gid`.
 - **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True)`
   and `tag(name, *, client=None, buildkit=True)` produce a distinct content hash
   and tag when `buildkit=False` vs `buildkit=True`. `build()` automatically

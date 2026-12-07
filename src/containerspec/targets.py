@@ -27,12 +27,23 @@ logger = logging.getLogger("containerspec")
 
 @dataclass(frozen=True)
 class BuiltImage:
-    """Result of building a Docker target."""
+    """Result of building a Docker target.
+
+    ``digest`` is the built image's ID in the local Docker daemon (``sha256:...``),
+    not a registry digest; it is ``None`` when the daemon did not report one.
+
+    ``hf_home`` and ``uid`` are resolved from the spec when the image is built
+    through ``ImageSpec.build()``; both are ``None`` when not enriched. ``hf_home``
+    is also ``None`` when the active non-root user's home is not statically known
+    (for example ``switch_user("1000:1000")`` without ``home=``), never root's
+    ``/root/.cache/huggingface``. ``uid`` is ``None`` when the active user's numeric
+    uid is not statically known.
+    """
 
     tag: str
     digest: str | None = None
-    hf_home: str = "/root/.cache/huggingface"
-    uid: int | None = 0
+    hf_home: str | None = None
+    uid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -233,6 +244,25 @@ def _sidecar_exists(
     return True
 
 
+def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
+    """Return the local daemon's image ID for ``tag``, or ``None`` when unavailable."""
+    if client is None:
+        return None
+    try:
+        image_id = getattr(client.images.get(tag), "id", None)
+    except Exception as exc:
+        # The digest is advisory: a completed build must not fail because the
+        # daemon could not report it.
+        logger.warning(
+            "containerspec.docker.digest_unavailable",
+            extra={"tag": tag, "error": str(exc)},
+        )
+        return None
+    if isinstance(image_id, str) and image_id:
+        return image_id
+    return None
+
+
 @dataclass(frozen=True)
 class DockerTarget:
     """Build and load into a Docker daemon."""
@@ -273,11 +303,13 @@ class DockerTarget:
             pull=pull,
             context_path=context_path,
         )
-        return BuiltImage(tag=tag)
+        digest = await asyncio.to_thread(_resolve_local_image_digest, client, tag)
+        return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
+        """Describe the cached image for ``hash``, inspecting the daemon for its ID."""
         tag = f"{self.name}:sha-{hash}"
-        return BuiltImage(tag=tag)
+        return BuiltImage(tag=tag, digest=_resolve_local_image_digest(client, tag))
 
 
 @dataclass(frozen=True)

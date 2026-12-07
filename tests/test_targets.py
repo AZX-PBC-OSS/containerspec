@@ -109,6 +109,67 @@ class TestDockerTarget:
         result = target.result_from_cache(hash="abc123def4567890", client=None)
         assert isinstance(result, BuiltImage)
         assert result.tag == "warden/test:sha-abc123def4567890"
+        assert result.digest is None
+
+    @pytest.mark.asyncio
+    async def test_export_reports_local_daemon_digest_off_the_event_loop_thread(self) -> None:
+        loop_thread = threading.get_ident()
+        lookup_threads: list[int] = []
+        image = MagicMock()
+        image.id = "sha256:local-image-id"
+
+        def get_image(tag: str) -> Any:
+            lookup_threads.append(threading.get_ident())
+            return image
+
+        client = MagicMock()
+        client.images.get.side_effect = get_image
+        target = DockerTarget(name="warden/test")
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=client,
+            backend=AsyncMock(),
+            pull=False,
+        )
+
+        assert result.digest == "sha256:local-image-id"
+        assert len(lookup_threads) == 1
+        assert lookup_threads[0] != loop_thread
+        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+
+    def test_result_from_cache_reports_local_daemon_digest(self) -> None:
+        image = MagicMock()
+        image.id = "sha256:local-image-id"
+        client = MagicMock()
+        client.images.get.return_value = image
+
+        result = DockerTarget(name="warden/test").result_from_cache(
+            hash="abc123def4567890", client=client
+        )
+
+        assert result.tag == "warden/test:sha-abc123def4567890"
+        assert result.digest == "sha256:local-image-id"
+        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+
+    def test_digest_lookup_failure_warns_and_omits_digest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = MagicMock()
+        client.images.get.side_effect = RuntimeError("image vanished")
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            result = DockerTarget(name="warden/test").result_from_cache(
+                hash="abc123def4567890", client=client
+            )
+
+        assert result.digest is None
+        records = _log_records(caplog, "containerspec.docker.digest_unavailable")
+        assert len(records) == 1
+        assert getattr(records[0], "tag", None) == "warden/test:sha-abc123def4567890"
+        assert "image vanished" in getattr(records[0], "error", "")
 
 
 class TestFirecrackerRootfsTarget:
@@ -477,21 +538,19 @@ class TestOciExport:
         assert (tmp_path / "tar.tar.containerspec.json").is_file()
 
 
-def _cache_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
+def _log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
     return [rec for rec in caplog.records if rec.message == event]
 
 
 def _integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         getattr(rec, "reason", "")
-        for rec in _cache_records(caplog, "containerspec.cache.integrity_failed")
+        for rec in _log_records(caplog, "containerspec.cache.integrity_failed")
     ]
 
 
 def _miss_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        getattr(rec, "reason", "") for rec in _cache_records(caplog, "containerspec.cache.miss")
-    ]
+    return [getattr(rec, "reason", "") for rec in _log_records(caplog, "containerspec.cache.miss")]
 
 
 class TestSidecarCacheIntegrity:
@@ -897,8 +956,8 @@ class TestSidecarCacheIntegrity:
             oci_path.write_bytes(b"modified payload")
             assert target.exists(hash="abc123def4567890", client=None) is False
 
-        (miss,) = _cache_records(caplog, "containerspec.cache.miss")
-        (failed,) = _cache_records(caplog, "containerspec.cache.integrity_failed")
+        (miss,) = _log_records(caplog, "containerspec.cache.miss")
+        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
         assert (getattr(miss, "artifact", ""), getattr(miss, "hash", "")) == (
             str(oci_path),
             "0000000000000000",
@@ -1163,13 +1222,11 @@ class TestResultTypes:
         r = BuiltImage(tag="x:sha-abc")
         assert r.tag == "x:sha-abc"
         assert r.digest is None
-        assert r.hf_home == "/root/.cache/huggingface"
-        assert r.uid == 0
+        assert r.hf_home is None
+        assert r.uid is None
 
         r2 = BuiltImage(tag="x:sha-abc", digest="sha256:xyz")
         assert r2.digest == "sha256:xyz"
-        assert r2.hf_home == "/root/.cache/huggingface"
-        assert r2.uid == 0
 
         r3 = BuiltImage(
             tag="x:sha-abc",
@@ -1179,9 +1236,6 @@ class TestResultTypes:
         )
         assert r3.hf_home == "/home/app/.cache/huggingface"
         assert r3.uid == 1000
-
-        r4 = BuiltImage(tag="x:sha-abc", uid=None)
-        assert r4.uid is None
 
     def test_firecracker_rootfs_fields(self) -> None:
         r = FirecrackerRootfs(path="/tmp/rootfs.ext4", hash="abc", size_mb=2048)

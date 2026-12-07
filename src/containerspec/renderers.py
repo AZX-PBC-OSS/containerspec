@@ -205,6 +205,9 @@ class RenderContext:
     current_user: User | None = None
     switched_user: str | None = None
     switched_home: str | None = None
+    # Distinguishes "root by default" from an explicit .switch_user("root"), since
+    # both leave current_user/switched_user unset while ctx.uid/ctx.gid are 0.
+    has_selected_user: bool = False
     current_workdir: str = "/"
     rust_installed: bool = False
     cargo_home: str | None = None
@@ -218,7 +221,11 @@ class RenderContext:
 
     @property
     def known_home(self) -> str | None:
-        """Return the active user's home directory, or ``None`` if unknown."""
+        """Return the active user's home directory when it is statically known.
+
+        ``None`` when a non-root user has no explicit ``home=`` and neither its name
+        nor numeric uid was recorded by a preceding ``User`` layer.
+        """
         if self.is_root:
             return "/root"
         if self.switched_home is not None:
@@ -229,20 +236,24 @@ class RenderContext:
                 return self.known_uids.get(int(user_part))
             if user_part in self.known_users:
                 return self.known_users[user_part][2]
-            return f"/home/{user_part}"
+            return None
         if self.current_user is not None:
             return f"/home/{self.current_user.name}"
         return "/root"
 
     @property
     def home(self) -> str:
+        """The active user's home directory, assuming ``/home/<name>`` for named accounts."""
         resolved = self.known_home
-        if resolved is None:
-            raise ValueError(
-                f"Cannot determine home directory for numeric USER {self.switched_user!r}; "
-                "pass home= to switch_user() or create the user with .user() first"
-            )
-        return resolved
+        if resolved is not None:
+            return resolved
+        user_part = (self.switched_user or "").partition(":")[0]
+        if user_part and not user_part.isdigit():
+            return f"/home/{user_part}"
+        raise ValueError(
+            f"Cannot determine home directory for numeric USER {self.switched_user!r}; "
+            "pass home= to switch_user() or create the user with .user() first"
+        )
 
     @property
     def is_root(self) -> bool:
@@ -323,7 +334,9 @@ class RenderContext:
             self.current_user = layer
             self.switched_user = None
             self.switched_home = None
+            self.has_selected_user = True
         elif isinstance(layer, SwitchUser):
+            self.has_selected_user = True
             user_part, _, group_part = layer.user.partition(":")
             if user_part in ("root", "0") and group_part in ("", "root", "0"):
                 self.current_user = None
@@ -695,7 +708,7 @@ def _render_chown(spec: ImageSpec, layer: Chown, index: int, ctx: RenderContext)
     """Render chown with USER root sandwich when non-root user is active."""
     uid, gid = spec.resolve_chown_uid_gid(layer, index=index)
     path = validate_fs_path(layer.path, field="chown path")
-    source = " from preceding .user()" if layer.uid is None and layer.gid is None else ""
+    source = " from active user" if layer.uid is None and layer.gid is None else ""
     lines: list[str] = [f'# chown("{path}") — resolved to uid={uid}, gid={gid}{source}']
 
     if not ctx.is_root:

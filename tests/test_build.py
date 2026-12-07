@@ -50,7 +50,7 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
-        client.images.get.assert_called_once_with(f"warden/test:sha-{hash_16}")
+        client.images.get.assert_called_with(f"warden/test:sha-{hash_16}")
         backend.solve_and_export.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -289,6 +289,24 @@ class TestBuildClientAndBackendResolution:
 
 
 class TestBuildMetadataEnrichment:
+    @pytest.mark.parametrize("cache_hit", [True, False], ids=["cache-hit", "fresh-build"])
+    @pytest.mark.asyncio
+    async def test_local_daemon_digest_survives_enrichment(self, cache_hit: bool) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        image = MagicMock()
+        image.id = "sha256:local-image-id"
+        client = MagicMock()
+        if cache_hit:
+            client.images.get.return_value = image
+        else:
+            client.images.get.side_effect = [Exception("not found"), image]
+        backend = AsyncMock()
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest == "sha256:local-image-id"
+
     @pytest.mark.asyncio
     async def test_default_hf_home_and_uid_on_cache_hit_and_miss(self) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
@@ -333,14 +351,14 @@ class TestBuildMetadataEnrichment:
             assert miss.uid == expected_uid
 
     @pytest.mark.asyncio
-    async def test_unknown_named_switch_user_sets_uid_none_and_non_root_hf_home(self) -> None:
+    async def test_unknown_named_switch_user_sets_uid_and_hf_home_none(self) -> None:
         spec_nobody = ImageSpec.from_registry("python:3.12", pin_digest=False).switch_user("nobody")
         client = MagicMock()
         client.images.get.side_effect = Exception("not found")
         result = await spec_nobody.build("warden/test", client=client, backend=AsyncMock())
         assert isinstance(result, BuiltImage)
         assert result.uid is None
-        assert result.hf_home == "/home/nobody/.cache/huggingface"
+        assert result.hf_home is None
 
         spec_user = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
             uid=1000, gid=1000, name="app"

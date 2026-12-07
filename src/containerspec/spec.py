@@ -578,6 +578,17 @@ class ImageSpec:
         return self._with(Workdir(path=path))
 
     def chown(self, path: str, *, uid: int | None = None, gid: int | None = None) -> ImageSpec:
+        """Take ownership of ``path`` recursively, creating the directory if needed.
+
+        Ownership defaults to the active user: the numeric uid and gid established by
+        the nearest preceding ``.user()`` or ``.switch_user()``, including a selection
+        inherited from a parent stage. Pass ``uid`` and ``gid`` together to override.
+
+        Raises:
+            ValueError: If only one of ``uid``/``gid`` is given, if no user has been
+                selected yet, or if the active user has no statically known numeric
+                uid and gid (for example ``switch_user("nobody")``).
+        """
         return self._with(Chown(path=path, uid=uid, gid=gid))
 
     def user(self, *, uid: int, gid: int, name: str, alpine: bool = False) -> ImageSpec:
@@ -1322,6 +1333,7 @@ class ImageSpec:
         return None
 
     def resolve_chown_uid_gid(self, chown: Chown, *, index: int) -> tuple[int, int]:
+        """Resolve the uid/gid a ``chown`` layer applies, honouring the active user."""
         if chown.uid is not None and chown.gid is not None:
             return (
                 validate_int(chown.uid, field="chown uid"),
@@ -1331,24 +1343,22 @@ class ImageSpec:
             raise ValueError(
                 f'chown("{chown.path}"): uid and gid must both be specified or both omitted'
             )
-        for layer in reversed(self.layers[:index]):
-            if isinstance(layer, User):
-                return (
-                    validate_int(layer.uid, field="chown uid (from user)"),
-                    validate_int(layer.gid, field="chown gid (from user)"),
-                )
-        parent = self._parent_stage()
-        while parent is not None:
-            for layer in reversed(parent.spec.layers):
-                if isinstance(layer, User):
-                    return (
-                        validate_int(layer.uid, field="chown uid (from user)"),
-                        validate_int(layer.gid, field="chown gid (from user)"),
-                    )
-            parent = parent.spec._parent_stage()
-        raise ValueError(
-            f'chown("{chown.path}"): no preceding .user() layer. '
-            f"Add .user() before .chown(), or specify uid/gid explicitly."
+        ctx = build_render_context(self, up_to=index)
+        if not ctx.has_selected_user:
+            raise ValueError(
+                f'chown("{chown.path}"): no preceding .user() or .switch_user() layer. '
+                f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
+                f"explicitly."
+            )
+        if ctx.uid is None or ctx.gid is None:
+            raise ValueError(
+                f'chown("{chown.path}"): the active user {ctx.user_directive!r} has no '
+                f"statically known numeric uid and gid. Pass uid= and gid= to .chown(), "
+                f"or switch with a numeric uid:gid."
+            )
+        return (
+            validate_int(ctx.uid, field="chown uid (from active user)"),
+            validate_int(ctx.gid, field="chown gid (from active user)"),
         )
 
     async def build(
@@ -1477,8 +1487,12 @@ class ImageSpec:
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)
 
-    def _resolve_hf_home(self) -> str:
-        """Resolve HF_HOME from env layers (last one wins) or active user home."""
+    def _resolve_hf_home(self) -> str | None:
+        """Resolve HF_HOME from env layers (last one wins) or the active user's home.
+
+        Returns ``None`` when a non-root user is active and its home directory is not
+        statically known, rather than claiming root's cache directory.
+        """
         current: ImageSpec | None = self
         while current is not None:
             for layer in reversed(current.layers):
@@ -1487,9 +1501,9 @@ class ImageSpec:
             parent = current._parent_stage()
             current = parent.spec if parent is not None else None
         home = build_render_context(self).known_home
-        if home is not None:
-            return f"{home}/.cache/huggingface"
-        return "/root/.cache/huggingface"
+        if home is None:
+            return None
+        return f"{home}/.cache/huggingface"
 
     def _resolve_uid(self) -> int | None:
         """Resolve uid from user/switch_user layers and inherited stages."""

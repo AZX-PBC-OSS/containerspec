@@ -89,6 +89,64 @@ class TestRenderContextChownSandwich:
         chown_section = df.split("# user(")[0]
         assert "USER root" not in chown_section
 
+    def test_chown_follows_switch_user_over_earlier_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("2000:2000")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in df
+        assert "1000:1000 /data" not in df
+
+    def test_chown_after_switch_user_without_user_layer(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in df
+
+    def test_chown_after_switch_user_root_has_no_sandwich(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user("root").chown("/data")
+        chown_section = spec.to_dockerfile().split("# chown", 1)[1]
+        assert "RUN mkdir -p /data && chown -R 0:0 /data" in chown_section
+        assert "USER" not in chown_section
+
+    def test_chown_resolves_named_user_created_by_earlier_layer(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("app")
+            .chown("/data")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER app" in df
+
+    def test_chown_inherits_active_user_two_stages_up(self) -> None:
+        grandparent = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .switch_user("2000:2000")
+            .with_stage("grandparent")
+        )
+        parent = ImageSpec.from_stage(grandparent).workdir("/app").with_stage("parent")
+        child = ImageSpec.from_stage(parent).chown("/data")
+        after_child = child.to_dockerfile().split("FROM parent\n", 1)[1]
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in (
+            after_child
+        )
+
+    @pytest.mark.parametrize("user", ["nobody", "2000"])
+    def test_chown_rejects_active_user_without_numeric_identity(self, user: str) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user(user).chown("/data")
+        with pytest.raises(ValueError, match="statically known numeric uid and gid") as exc_info:
+            spec.to_dockerfile()
+        assert repr(user) in str(exc_info.value)
+
 
 class TestRenderContextToolPaths:
     def test_nvm_env_uses_opt_when_installed_as_root(self) -> None:
@@ -218,6 +276,17 @@ class TestAlpineUserRendering:
 
 
 class TestSwitchUserRenderContext:
+    def test_unknown_named_user_keeps_conventional_tool_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .nvm_install("22")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV NVM_DIR=/home/nobody/.nvm" in df
+
     def test_switch_user_named_non_root_updates_home_and_omits_numeric_cache_owner(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)

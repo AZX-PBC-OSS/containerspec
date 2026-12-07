@@ -127,7 +127,7 @@ take packages raise `ValueError` if called with no arguments.
 | `env(vars, *, expand=False)` | `ImageSpec` | `ENV`. Keys sorted for hash stability. `$` is escaped as `\$` by default so literal values survive Docker build-time expansion; pass `expand=True` to allow intentional build-time expansion such as `PATH=/app/.venv/bin:$PATH`. Do not put secrets in `.env()` — Docker layers and saved debug Dockerfiles store values in plain text. |
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
-| `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the nearest preceding `.user()` layer (raises `ValueError` if there is none). Renders a `USER root` sandwich when a non-root user is active. |
+| `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage (raises `ValueError` if no user has been selected, or if the active user's numeric uid/gid is not statically known). Renders a `USER root` sandwich when a non-root user is active. |
 | `user(*, uid, gid, name)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. |
 | `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers require either a preceding `.user()` or explicit `home=`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
@@ -174,11 +174,13 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 | `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb` |
 | `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash` |
 
-`BuiltImage` fields: `tag` (`{name}:sha-{hash[:16]}`), `digest` (`str | None`),
-`hf_home` (resolved from the `HF_HOME` env var, default
-`/root/.cache/huggingface`), and `uid` (`int | None`, resolved from the active
-user layer with default `0`; `None` indicates an unknown numeric uid such as a
-named `switch_user()` without a preceding `.user()`).
+`BuiltImage` fields: `tag` (`{name}:sha-{hash[:16]}`), `digest` (the built
+image's ID in the local Docker daemon, `sha256:...`, or `None` when the daemon
+did not report one — this is not a registry digest), `hf_home` (`str | None`,
+resolved from the `HF_HOME` env var else `{home}/.cache/huggingface` for the
+active user; `None` when a non-root user's home directory is not statically
+known), and `uid` (`int | None`, resolved from the active user; `0` for root and
+`None` when the numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
 `<path>.containerspec.json` recording the hash, canonical spec, artifact
@@ -412,7 +414,10 @@ preceding `.user()` or an explicit `home=`.
 
 **chown gets a USER root sandwich.** Dockerfile's `USER` directive persists, so
 `RUN chown` fails with `EPERM` under a non-root user. ContainerSpec temporarily
-switches to `USER root`, runs the `chown`, then switches back:
+switches to `USER root`, runs the `chown`, then switches back. Ownership follows
+the active user — from `.user()` or `.switch_user()`, including one inherited
+from a parent stage — so an explicit `.switch_user("2000:2000")` wins over an
+earlier `.user()`:
 
 ```python
 from containerspec import ImageSpec
@@ -431,14 +436,17 @@ df = spec.to_dockerfile()
 RUN groupadd -g 1000 warden 2>/dev/null || true && useradd -u 1000 -g 1000 -m -d /home/warden warden 2>/dev/null || true
 USER 1000:1000
 
-# chown("/data") — resolved to uid=1000, gid=1000 from preceding .user()
+# chown("/data") — resolved to uid=1000, gid=1000 from active user
 USER root
 RUN mkdir -p /data && chown -R 1000:1000 /data
 USER 1000:1000
 ```
 
-The same `chown` under root (or before any `.user()`) renders a plain
-`RUN ... chown` with no sandwich.
+The same `chown` with an explicit `uid=`/`gid=` under root renders a plain
+`RUN ... chown` with no sandwich. Without explicit ownership, `chown` needs an
+active user with a statically known numeric uid and gid: a bare root spec, or a
+`switch_user("nobody")`/`switch_user("2000")`, raises `ValueError` rather than
+guessing.
 
 ## Runtime requirements
 

@@ -167,7 +167,7 @@ class TestDockerfile:
 
     def test_chown_no_user_layer_raises(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).chown("/data")
-        with pytest.raises(ValueError, match=r"no preceding \.user\(\) layer"):
+        with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
             spec.to_dockerfile()
 
     def test_user_name_rejects_shell_metacharacters(self) -> None:

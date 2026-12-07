@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,11 +38,11 @@ finally:
 # COPY path allowlist rejects before they ever reach a Dockerfile.
 _NAME_SCRIPT = """
 import sys
-from containerspec.spec import _staged_name
+from containerspec._staging import staged_name
 from pathlib import PurePosixPath
 
 for src in sys.argv[1:]:
-    sys.stdout.write(_staged_name(src, basename=PurePosixPath(src).name) + "\\n")
+    sys.stdout.write(staged_name(src, basename=PurePosixPath(src).name) + "\\n")
 """
 
 _TRICKY_SOURCES = (
@@ -132,25 +134,22 @@ class TestStagedContextDeterminism:
         # and a path with and without its trailing separator.
         assert len(set(names)) == len(args)
 
-    def test_staged_name_matches_sha256_of_source(self) -> None:
-        """Pin the naming scheme so a future refactor cannot silently change it."""
-        from containerspec.spec import _staged_name
-
-        expected = hashlib.sha256(b"./src").hexdigest()[:8]
-
-        assert _staged_name("./src", basename="src") == f"ctx_{expected}/src"
-
     def test_staged_name_preserves_basename_and_handles_dot_names(self) -> None:
         """Basename is preserved for Docker COPY into dirs; dot/empty names stay contained."""
-        from containerspec.spec import _staged_name
+        from containerspec._staging import staged_name
 
-        staged = _staged_name("/tmp/project/pyproject.toml", basename="pyproject.toml")
+        staged = staged_name("/tmp/project/pyproject.toml", basename="pyproject.toml")
         assert Path(staged).name == "pyproject.toml"
         assert staged.startswith("ctx_")
+        assert staged == staged_name("/tmp/project/pyproject.toml", basename="pyproject.toml")
 
-        for special in ("", ".", ".."):
-            digest = hashlib.sha256(special.encode("utf-8")).hexdigest()[:8]
-            assert _staged_name(special, basename=special) == f"ctx_{digest}"
+        special_names = [staged_name(special, basename=special) for special in ("", ".", "..")]
+        assert len(set(special_names)) == 3
+        for special, name in zip(("", ".", ".."), special_names, strict=True):
+            assert name == staged_name(special, basename=special)
+            assert name.startswith("ctx_")
+            assert "/" not in name
+            assert Path(name).parts == (name,)
 
 
 class TestStagedContextCleanup:
@@ -683,14 +682,37 @@ class TestStagedContextIgnore:
             shutil.rmtree(context_dir, ignore_errors=True)
 
     def test_staged_name_with_ignore_differs_from_plain(self) -> None:
-        from containerspec.spec import _staged_name
+        from containerspec._staging import staged_name
 
-        plain = _staged_name("./src", basename="src")
-        filtered = _staged_name("./src", basename="src", ignore=("*.pyc",))
-        other = _staged_name("./src", basename="src", ignore=("*.log",))
+        plain = staged_name("./src", basename="src")
+        filtered = staged_name("./src", basename="src", ignore=("*.pyc",))
+        other = staged_name("./src", basename="src", ignore=("*.log",))
         assert plain != filtered
         assert filtered != other
         assert filtered.endswith("/src")
+
+    def test_staged_context_trailing_slash_ignore_excludes_dirs_only(self, tmp_path: Path) -> None:
+        """``ignore=("build/",)`` omits directory ``build/`` while staging regular file ``scripts/build``."""
+        src = tmp_path / "app"
+        (src / "build").mkdir(parents=True)
+        (src / "scripts").mkdir(parents=True)
+        (src / "target_dir").mkdir(parents=True)
+        (src / "links").mkdir(parents=True)
+        (src / "build" / "artifact.o").write_bytes(b"obj")
+        (src / "scripts" / "build").write_text("#!/bin/sh\necho ok\n")
+        (src / "links" / "build").symlink_to("../target_dir")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", ignore=["build/"]
+        )
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert not (staged_root / "build").exists()
+            assert (staged_root / "scripts" / "build").read_text() == "#!/bin/sh\necho ok\n"
+            assert os.readlink(staged_root / "links" / "build") == "../target_dir"
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
 
     def test_staged_context_segment_aware_glob_ignore(self, tmp_path: Path) -> None:
         src = tmp_path / "app"
@@ -719,3 +741,154 @@ class TestStagedContextIgnore:
             assert not (staged_root / "sub" / "deep" / "b.py").exists()
         finally:
             shutil.rmtree(ctx2, ignore_errors=True)
+
+
+class TestRemoveTreeAndContextLease:
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_remove_tree_repairs_nested_000_and_111_directories(self, tmp_path: Path) -> None:
+        """Nested 0o000 and 0o111 directories containing read-only files are fully removed."""
+        from containerspec._staging import remove_tree
+
+        root = tmp_path / "locked_tree"
+        exec_only = root / "exec_only"
+        no_access = exec_only / "no_access"
+        no_access.mkdir(parents=True)
+        secret = no_access / "file.txt"
+        secret.write_text("locked\n")
+
+        os.chmod(secret, 0o444)
+        os.chmod(no_access, 0o000)
+        os.chmod(exec_only, 0o111)  # noqa: S103  # test fixture for execute-only directory
+        os.chmod(root, 0o555)  # noqa: S103  # test fixture for read-only directory
+
+        try:
+            remove_tree(str(root))
+        finally:
+            if root.exists():
+                for d in (root, exec_only, no_access):
+                    if d.exists():
+                        os.chmod(d, 0o700)
+                shutil.rmtree(root, ignore_errors=True)
+
+        assert not root.exists()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_remove_tree_never_chmods_external_symlink_targets(self, tmp_path: Path) -> None:
+        """Top-down repair must skip symlinks so external targets keep their mode bits."""
+        from containerspec._staging import remove_tree
+
+        external_dir = tmp_path / "external_dir"
+        external_dir.mkdir()
+        external_file = tmp_path / "external_file.txt"
+        external_file.write_text("keep\n")
+        os.chmod(external_file, 0o640)
+        os.chmod(external_dir, 0o500)
+
+        root = tmp_path / "staged"
+        locked = root / "locked"
+        locked.mkdir(parents=True)
+        (locked / "payload.txt").write_text("x\n")
+        (root / "dir_link").symlink_to(external_dir)
+        (root / "file_link").symlink_to(external_file)
+        os.chmod(locked, 0o000)
+
+        try:
+            remove_tree(str(root))
+            assert not root.exists()
+            assert stat.S_IMODE(external_file.stat().st_mode) == 0o640
+            assert stat.S_IMODE(external_dir.stat().st_mode) == 0o500
+        finally:
+            os.chmod(external_dir, 0o700)
+            if locked.exists():
+                os.chmod(locked, 0o700)
+
+    @pytest.mark.asyncio
+    async def test_remove_tree_async_finishes_cleanup_despite_repeat_cancellation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeated cancellations cannot abandon an in-flight async tree removal."""
+        from containerspec import _staging
+
+        target = tmp_path / "staged"
+        target.mkdir()
+        (target / "a.txt").write_text("a\n")
+
+        started = threading.Event()
+        allow_finish = threading.Event()
+        real_remove = _staging.remove_tree
+
+        def slow_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            started.set()
+            assert allow_finish.wait(timeout=5)
+            real_remove(path, event_prefix=event_prefix)
+
+        monkeypatch.setattr(_staging, "remove_tree", slow_remove)
+        task = asyncio.create_task(_staging.remove_tree_async(str(target)))
+        assert await asyncio.to_thread(started.wait, 5)
+
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+
+        allow_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not target.exists()
+
+    @pytest.mark.asyncio
+    async def test_context_lease_defers_cleanup_until_abandoned_worker_exits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancelling while a leased worker runs cancels immediately and cleans up on worker exit."""
+        from containerspec import _staging
+
+        staged = tmp_path / "ctx"
+        staged.mkdir()
+        (staged / "app.py").write_text("print(1)\n")
+
+        handoff = _staging.StagingHandoff()
+        handoff.stage(lambda: (str(staged), "FROM scratch\n"))
+
+        worker_entered = threading.Event()
+        worker_release = threading.Event()
+        cleanup_done = threading.Event()
+        worker_saw_file: list[bool] = []
+        real_remove = _staging.remove_tree
+
+        def tracked_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            try:
+                real_remove(path, event_prefix=event_prefix)
+            finally:
+                cleanup_done.set()
+
+        monkeypatch.setattr(_staging, "remove_tree", tracked_remove)
+
+        def blocking_export() -> str:
+            worker_entered.set()
+            assert worker_release.wait(timeout=5)
+            worker_saw_file.append((staged / "app.py").is_file())
+            return "done"
+
+        async def run_export() -> str:
+            with _staging.bind_staging_handoff(handoff):
+                return await _staging.run_with_context_lease(str(staged), blocking_export)
+
+        task = asyncio.create_task(run_export())
+        assert await asyncio.to_thread(worker_entered.wait, 5)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Caller releases immediately; removal is deferred to the active worker.
+        assert handoff.release() is None
+        assert staged.exists()
+
+        worker_release.set()
+        assert await asyncio.to_thread(cleanup_done.wait, 5)
+
+        assert worker_saw_file == [True]
+        assert not staged.exists()

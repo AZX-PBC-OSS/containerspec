@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -139,7 +140,7 @@ class TestValidationErrors:
 
 class TestHashPathIntegrity:
     def test_length_framing_prevents_path_content_boundary_collision(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         dir_a = tmp_path / "dir_a"
         dir_b = tmp_path / "dir_b"
@@ -147,62 +148,62 @@ class TestHashPathIntegrity:
         dir_b.mkdir()
         (dir_a / "a").write_bytes(b"bc")
         (dir_b / "ab").write_bytes(b"c")
-        assert _hash_path(str(dir_a)) != _hash_path(str(dir_b))
+        assert hash_path(str(dir_a)) != hash_path(str(dir_b))
 
     def test_file_mode_change_updates_hash(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         script = tmp_path / "run.sh"
         script.write_text("#!/bin/sh\necho hi\n")
         script.chmod(0o644)
-        hash_before = _hash_path(str(script))
+        hash_before = hash_path(str(script))
         script.chmod(0o755)
-        hash_after = _hash_path(str(script))
+        hash_after = hash_path(str(script))
         assert hash_before != hash_after
 
     def test_directory_file_mode_change_updates_hash(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         pkg = tmp_path / "pkg"
         pkg.mkdir()
         script = pkg / "entry.sh"
         script.write_text("#!/bin/sh\n")
         script.chmod(0o644)
-        hash_before = _hash_path(str(pkg))
+        hash_before = hash_path(str(pkg))
         script.chmod(0o755)
-        hash_after = _hash_path(str(pkg))
+        hash_after = hash_path(str(pkg))
         assert hash_before != hash_after
 
     def test_empty_directory_changes_hash(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         root = tmp_path / "tree"
         root.mkdir()
         (root / "file.txt").write_text("data")
-        hash_without_empty = _hash_path(str(root))
+        hash_without_empty = hash_path(str(root))
         (root / "empty_sub").mkdir()
-        hash_with_empty = _hash_path(str(root))
+        hash_with_empty = hash_path(str(root))
         assert hash_without_empty != hash_with_empty
 
     def test_intra_tree_symlink_cycle_hashes_link_target(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         root = tmp_path / "cyclic"
         root.mkdir()
         (root / "data.txt").write_text("hello")
         loop = root / "loop"
         loop.symlink_to(".")
-        h1 = _hash_path(str(root))
+        h1 = hash_path(str(root))
         assert len(h1) == 64
 
         loop.unlink()
         loop.symlink_to("data.txt")
-        h2 = _hash_path(str(root))
+        h2 = hash_path(str(root))
         assert h1 != h2
 
     def test_intra_tree_relative_symlinks_hash_without_error(self, tmp_path: Path) -> None:
         """Relative links to siblings, parents, missing entries and each other stay hashable."""
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         root = tmp_path / "tree"
         (root / "sub").mkdir(parents=True)
@@ -213,14 +214,14 @@ class TestHashPathIntegrity:
         (root / "ping").symlink_to("pong")
         (root / "pong").symlink_to("ping")
 
-        assert len(_hash_path(str(root))) == 64
+        assert len(hash_path(str(root))) == 64
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
     def test_unreadable_subdirectory_raises_instead_of_hashing_as_empty(
         self, tmp_path: Path
     ) -> None:
         """An unlistable directory must fail loudly, not hash as if it were empty."""
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         root = tmp_path / "tree"
         locked = root / "locked"
@@ -231,19 +232,19 @@ class TestHashPathIntegrity:
         locked.chmod(0o000)
         try:
             with pytest.raises(PermissionError):
-                _hash_path(str(root))
+                hash_path(str(root))
         finally:
             locked.chmod(0o755)
 
     def test_large_file_streamed_in_chunks_detects_tail_change(self, tmp_path: Path) -> None:
-        from containerspec.spec import _hash_path
+        from containerspec._staging import hash_path
 
         big = tmp_path / "blob.bin"
         prefix = b"x" * (65536 * 2 + 17)
         big.write_bytes(prefix + b"A")
-        h1 = _hash_path(str(big))
+        h1 = hash_path(str(big))
         big.write_bytes(prefix + b"B")
-        h2 = _hash_path(str(big))
+        h2 = hash_path(str(big))
         assert h1 != h2
 
     def test_multi_source_copy_hashes_all_sources(self, tmp_path: Path) -> None:
@@ -259,18 +260,58 @@ class TestHashPathIntegrity:
         spec2 = ImageSpec.from_registry("base", pin_digest=False).copy([str(a), str(b)], "/app/")
         assert spec1.content_hash(client=None) != spec2.content_hash(client=None)
 
+    def test_non_utf8_posix_name_hashes_and_stages_via_fsencode(self, tmp_path: Path) -> None:
+        """Surrogateescaped POSIX names hash and derive staged names without UnicodeEncodeError."""
+        from containerspec._staging import hash_entry, staged_name
+
+        non_utf8 = os.fsdecode(b"caf\xe9.txt")
+        sample = tmp_path / "sample.txt"
+        sample.write_bytes(b"payload")
+        st = os.lstat(sample)
+
+        h1 = hashlib.sha256()
+        hash_entry(h1, rel_path=non_utf8, full_path=sample, st=st)
+        h2 = hashlib.sha256()
+        hash_entry(h2, rel_path="cafe.txt", full_path=sample, st=st)
+        assert h1.hexdigest() != h2.hexdigest()
+
+        name_a = staged_name(non_utf8, basename=non_utf8)
+        name_b = staged_name(non_utf8, basename=non_utf8)
+        assert name_a == name_b
+        assert name_a.startswith("ctx_")
+        assert name_a.endswith(f"/{non_utf8}")
+
+    def test_live_non_utf8_filename_in_tree_hashes_deterministically(self, tmp_path: Path) -> None:
+        """A directory containing raw non-UTF-8 filenames hashes without encoding errors."""
+        from containerspec._staging import hash_path
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        raw_name = os.fsdecode(b"caf\xe9.txt")
+        entry = tree / raw_name
+        try:
+            entry.write_bytes(b"v1")
+        except OSError as exc:
+            pytest.skip(f"filesystem rejects non-UTF-8 filenames: {exc}")
+
+        h1 = hash_path(str(tree))
+        entry.write_bytes(b"v2")
+        h2 = hash_path(str(tree))
+        assert len(h1) == 64
+        assert h1 != h2
+
 
 def _pattern_ignores(tmp_path: Path, pattern: str, rel_path: str) -> bool:
     """Whether ``copy()``'s ignore filter excludes ``rel_path`` from its tree."""
-    from containerspec.spec import _hash_path
+    from containerspec._staging import hash_path
 
     tree = tmp_path / "tree"
     entry = tree / rel_path
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("data")
-    with_entry = _hash_path(str(tree), ignore=(pattern,))
+    with_entry = hash_path(str(tree), ignore=(pattern,))
     entry.unlink()
-    without_entry = _hash_path(str(tree), ignore=(pattern,))
+    without_entry = hash_path(str(tree), ignore=(pattern,))
     return with_entry == without_entry
 
 
@@ -458,11 +499,11 @@ class TestCopyIgnoreHashing:
         """Every documented glob branch excludes exactly the entries it should."""
         assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
 
-    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]"])
+    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/"])
     def test_malformed_glob_pattern_raises_at_construction(
         self, tmp_path: Path, pattern: str
     ) -> None:
-        """A bad character range fails eagerly, before any hashing or staging runs."""
+        """A bad character range or degenerate pattern fails eagerly, before hashing."""
         from containerspec import ImageSpec
 
         with pytest.raises(ValueError, match="Invalid ignore pattern"):
@@ -472,3 +513,65 @@ class TestCopyIgnoreHashing:
                 content_hash="sha256:abc",
                 ignore=[pattern],
             )
+
+    def test_trailing_slash_pattern_ignores_directories_only(self, tmp_path: Path) -> None:
+        """``build/`` excludes directories named ``build`` but keeps regular files and symlinks."""
+        from containerspec._staging import hash_path
+
+        project = tmp_path / "project"
+        (project / "build").mkdir(parents=True)
+        (project / "scripts").mkdir(parents=True)
+        (project / "target_dir").mkdir(parents=True)
+        (project / "links").mkdir(parents=True)
+        (project / "build" / "out.o").write_bytes(b"v1")
+        script_file = project / "scripts" / "build"
+        script_file.write_text("#!/bin/sh\necho v1\n")
+        dir_link = project / "links" / "build"
+        dir_link.symlink_to("../target_dir")
+
+        h_before = hash_path(str(project), ignore=("build/",))
+
+        # Mutating inside the ignored build/ directory must not affect the hash.
+        (project / "build" / "out.o").write_bytes(b"v2")
+        assert hash_path(str(project), ignore=("build/",)) == h_before
+
+        # Mutating the same-named regular file must bust the hash.
+        script_file.write_text("#!/bin/sh\necho v2\n")
+        h_after_file = hash_path(str(project), ignore=("build/",))
+        assert h_after_file != h_before
+
+        # Changing the symlink-to-directory named "build" must also bust the hash.
+        dir_link.unlink()
+        dir_link.symlink_to("../scripts")
+        h_after_link = hash_path(str(project), ignore=("build/",))
+        assert h_after_link != h_after_file
+
+    def test_path_qualified_trailing_slash_pattern_ignores_directory_only(
+        self, tmp_path: Path
+    ) -> None:
+        """``sub/build/`` excludes directory ``sub/build`` while keeping regular file ``sub/build``."""
+        from containerspec._staging import hash_path
+
+        dir_tree = tmp_path / "with_dir"
+        (dir_tree / "sub" / "build").mkdir(parents=True)
+        (dir_tree / "sub" / "build" / "artifact.bin").write_bytes(b"v1")
+        h_dir_before = hash_path(str(dir_tree), ignore=("sub/build/",))
+        (dir_tree / "sub" / "build" / "artifact.bin").write_bytes(b"v2")
+        assert hash_path(str(dir_tree), ignore=("sub/build/",)) == h_dir_before
+
+        file_tree = tmp_path / "with_file"
+        (file_tree / "sub").mkdir(parents=True)
+        (file_tree / "sub" / "build").write_text("v1\n")
+        h_file_before = hash_path(str(file_tree), ignore=("sub/build/",))
+        (file_tree / "sub" / "build").write_text("v2\n")
+        assert hash_path(str(file_tree), ignore=("sub/build/",)) != h_file_before
+
+        link_tree = tmp_path / "with_link"
+        (link_tree / "sub").mkdir(parents=True)
+        (link_tree / "real_dir").mkdir()
+        (link_tree / "alt_dir").mkdir()
+        (link_tree / "sub" / "build").symlink_to("../real_dir")
+        h_link_before = hash_path(str(link_tree), ignore=("sub/build/",))
+        (link_tree / "sub" / "build").unlink()
+        (link_tree / "sub" / "build").symlink_to("../alt_dir")
+        assert hash_path(str(link_tree), ignore=("sub/build/",)) != h_link_before

@@ -9,17 +9,27 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import stat
-import struct
 import tempfile
-import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+from containerspec._staging import (
+    StagingHandoff,
+    bind_staging_handoff,
+    compile_glob_pattern,
+    hash_paths,
+    hash_staged_paths,
+    make_copytree_ignore,
+    remove_tree,
+    remove_tree_async,
+    staged_name,
+    symlinked_source_error,
+    validate_tree_symlinks,
+)
 from containerspec.backends import BuildError
 from containerspec.layers import (
     AddPython,
@@ -89,319 +99,6 @@ class StageSpec:
 
 
 _VALID_DISTROS = ("debian", "alpine", "rhel", "fedora", "arch", "opensuse", "busybox")
-_HASH_CHUNK_SIZE = 65536
-
-
-class _Hasher(Protocol):
-    def update(self, data: bytes, /) -> None: ...
-
-
-def _frame(data: bytes) -> bytes:
-    """Length-prefix a byte sequence with a big-endian uint64."""
-    return struct.pack(">Q", len(data)) + data
-
-
-def _hash_entry(h: _Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
-    """Hash a single filesystem entry with kind tag, mode, framed path, and content."""
-    mode = struct.pack(">I", stat.S_IMODE(st.st_mode))
-    rel_bytes = _frame(rel_path.encode("utf-8"))
-
-    if stat.S_ISLNK(st.st_mode):
-        h.update(b"L")
-        h.update(mode)
-        h.update(rel_bytes)
-        h.update(_frame(os.readlink(full_path).encode("utf-8")))
-        return
-
-    if stat.S_ISDIR(st.st_mode):
-        h.update(b"D")
-        h.update(mode)
-        h.update(rel_bytes)
-        return
-
-    if stat.S_ISREG(st.st_mode):
-        h.update(b"F")
-        h.update(mode)
-        h.update(rel_bytes)
-        h.update(struct.pack(">Q", st.st_size))
-        bytes_read = 0
-        with full_path.open("rb") as f:
-            while chunk := f.read(_HASH_CHUNK_SIZE):
-                h.update(chunk)
-                bytes_read += len(chunk)
-        if bytes_read != st.st_size:
-            raise OSError(
-                f"File size changed while hashing {full_path}: "
-                f"expected {st.st_size} bytes, read {bytes_read}"
-            )
-        return
-
-    raise ValueError(f"Unsupported file type for copy() hashing: {full_path}")
-
-
-@functools.lru_cache(maxsize=256)
-def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
-    """Compile a segment-aware glob pattern into an anchored regular expression."""
-    i = 0
-    n = len(pattern)
-    parts: list[str] = ["^"]
-    while i < n:
-        ch = pattern[i]
-        if ch == "*":
-            if i + 1 < n and pattern[i + 1] == "*":
-                j = i + 2
-                while j < n and pattern[j] == "*":
-                    j += 1
-                if j < n and pattern[j] == "/":
-                    parts.append("(?:.*/)?")
-                    i = j + 1
-                else:
-                    parts.append(".*")
-                    i = j
-            else:
-                parts.append("[^/]*")
-                i += 1
-        elif ch == "?":
-            parts.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 1
-            if j >= n:
-                parts.append(re.escape(ch))
-                i += 1
-            else:
-                inner = pattern[i + 1 : j]
-                negated = False
-                if inner.startswith(("!", "^")):
-                    negated = True
-                    inner = inner[1:]
-                inner = inner.replace("\\", "\\\\")
-                if negated:
-                    parts.append(f"[^{inner}/]")
-                else:
-                    parts.append(f"(?!/)([{inner}])")
-                i = j + 1
-        else:
-            parts.append(re.escape(ch))
-            i += 1
-    parts.append("$")
-    try:
-        return re.compile("".join(parts))
-    except re.error as exc:
-        raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
-
-
-def _normalize_glob_pattern(pattern: str) -> str:
-    """Strip leading ``./`` and trailing ``/`` from an ignore pattern."""
-    pat = pattern
-    while pat.startswith("./"):
-        pat = pat[2:]
-    return pat.rstrip("/")
-
-
-def _is_ignored(rel_posix: str, name: str, patterns: tuple[str, ...]) -> bool:
-    """Return True if an entry matches any segment-aware ignore pattern.
-
-    Patterns containing ``/`` (after stripping leading ``./`` and trailing ``/``)
-    match against ``rel_posix`` only, where ``*`` and ``?`` do not cross ``/``
-    and ``**`` matches across path segments. Patterns without ``/`` match the
-    entry basename at any depth.
-    """
-    if not patterns:
-        return False
-    for raw in patterns:
-        pat = _normalize_glob_pattern(raw)
-        if not pat:
-            continue
-        regex = _compile_glob_pattern(pat)
-        target = rel_posix if "/" in pat else name
-        if regex.match(target) is not None:
-            return True
-    return False
-
-
-def _make_copytree_ignore(
-    root: Path, patterns: tuple[str, ...]
-) -> Callable[[str | os.PathLike[str], list[str]], set[str]]:
-    """Build a ``shutil.copytree`` ignore callback backed by ``_is_ignored``."""
-
-    def _ignore(directory: str | os.PathLike[str], names: list[str]) -> set[str]:
-        dir_path = Path(directory)
-        ignored: set[str] = set()
-        for name in names:
-            rel = (dir_path / name).relative_to(root).as_posix()
-            if _is_ignored(rel, name, patterns):
-                ignored.add(name)
-        return ignored
-
-    return _ignore
-
-
-def _symlinked_source_error(path: str) -> ValueError:
-    """Build the error for a ``copy()`` source root that is itself a symlink."""
-    return ValueError(
-        f"copy() source '{path}' is a symlink. A symlinked source root cannot be staged "
-        "into the build context without pointing outside it; pass the resolved target "
-        "path (or its parent directory) instead."
-    )
-
-
-def _intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:
-    """Build the error for a symlink that cannot be staged inside a copied tree."""
-    return ValueError(
-        f"copy() symlink {str(link_path)!r} -> {target!r} cannot be staged inside the "
-        f"copied tree: {reason}. Symlinks inside a copied directory must use a relative "
-        "target that stays inside that directory tree."
-    )
-
-
-def _validate_intra_tree_symlink(
-    root_real: str, rel_posix: str, link_path: Path, target: str
-) -> None:
-    """Reject a symlink inside a copied directory that leaves that directory tree.
-
-    Symlinks are staged verbatim and backends read the staged directory in place,
-    so an escaping link would let the build read arbitrary host paths. Targets must
-    therefore be relative, must never walk above the copied root lexically, and must
-    still resolve inside it once multi-hop chains are followed. Intra-tree relative
-    dangling links and cycles (``loop -> .``) stay valid.
-    """
-    if os.path.isabs(target):
-        raise _intra_tree_symlink_error(link_path, target, "its target is an absolute path")
-
-    depth = len(PurePosixPath(rel_posix).parent.parts)
-    for segment in PurePosixPath(target).parts:
-        if segment == "..":
-            depth -= 1
-            if depth < 0:
-                raise _intra_tree_symlink_error(
-                    link_path, target, "its target walks above the copied directory"
-                )
-        elif segment != ".":
-            depth += 1
-
-    # ``os.path.realpath`` rather than ``Path.resolve``: a valid intra-tree cycle
-    # such as ``a -> b, b -> a`` makes ``Path.resolve`` raise ``RuntimeError``
-    # instead of returning the path that is still inside the tree.
-    resolved = os.path.realpath(os.path.join(link_path.parent, target))
-    if not Path(resolved).is_relative_to(root_real):
-        raise _intra_tree_symlink_error(
-            link_path, target, f"it resolves to {resolved!r}, outside the copied directory"
-        )
-
-
-def _raise_walk_error(exc: OSError) -> None:
-    """Re-raise ``os.walk`` errors so an unreadable directory never hashes as empty."""
-    raise exc
-
-
-def _iter_tree_entries(
-    root: Path, ignore: tuple[str, ...]
-) -> list[tuple[str, Path, os.stat_result]]:
-    """List every non-ignored entry under ``root``, sorted by relative POSIX path.
-
-    Ignored directories are pruned so their whole subtree stays out of the result,
-    and walk errors propagate instead of silently truncating the tree.
-    """
-    entries: list[tuple[str, Path, os.stat_result]] = []
-    for dir_path, dirs, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
-        current = Path(dir_path)
-        dirs.sort()
-        kept_dirs: list[str] = []
-        for name in dirs:
-            entry_path = current / name
-            rel = entry_path.relative_to(root).as_posix()
-            if _is_ignored(rel, name, ignore):
-                continue
-            kept_dirs.append(name)
-            entries.append((rel, entry_path, os.lstat(entry_path)))
-        dirs[:] = kept_dirs
-        for name in files:
-            entry_path = current / name
-            rel = entry_path.relative_to(root).as_posix()
-            if _is_ignored(rel, name, ignore):
-                continue
-            entries.append((rel, entry_path, os.lstat(entry_path)))
-    entries.sort(key=lambda entry: entry[0])
-    return entries
-
-
-def _validate_tree_symlinks(root: Path, ignore: tuple[str, ...]) -> None:
-    """Validate every non-ignored symlink under ``root`` stays inside the tree."""
-    root_real = os.path.realpath(root)
-    for rel, entry_path, entry_st in _iter_tree_entries(root, ignore):
-        if stat.S_ISLNK(entry_st.st_mode):
-            _validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
-
-
-def _hash_path_into(path: str, h: _Hasher, *, ignore: tuple[str, ...] = ()) -> None:
-    """Hash a regular file or a directory tree into ``h`` without following symlinks.
-
-    Symlinks inside a copied directory are hashed as links after containment is
-    validated; a symlinked source root is rejected because staging would reproduce
-    a link pointing outside the build context.
-    """
-    p = Path(path)
-    try:
-        st = os.lstat(p)
-    except FileNotFoundError:
-        raise FileNotFoundError(
-            f"copy() source '{path}' does not exist. "
-            f"The file must exist at spec construction time for content hashing."
-        ) from None
-
-    if stat.S_ISLNK(st.st_mode):
-        raise _symlinked_source_error(path)
-
-    if stat.S_ISREG(st.st_mode):
-        _hash_entry(h, rel_path="", full_path=p, st=st)
-        return
-
-    if stat.S_ISDIR(st.st_mode):
-        _hash_entry(h, rel_path="", full_path=p, st=st)
-        root_real = os.path.realpath(p)
-        for rel, entry_path, entry_st in _iter_tree_entries(p, ignore):
-            if stat.S_ISLNK(entry_st.st_mode):
-                _validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
-            _hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
-        return
-
-    raise ValueError(f"Unsupported file type for copy() hashing: {path}")
-
-
-def _hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute a length-framed, mode-aware sha256 of a file or directory tree."""
-    h = hashlib.sha256()
-    _hash_path_into(path, h, ignore=ignore)
-    return h.hexdigest()
-
-
-def _hash_paths(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute a deterministic content hash across one or more copy sources."""
-    if len(paths) == 1:
-        return _hash_path(paths[0], ignore=ignore)
-    h = hashlib.sha256()
-    for path in paths:
-        h.update(_frame(path.encode("utf-8")))
-        _hash_path_into(path, h, ignore=ignore)
-    return h.hexdigest()
-
-
-def _hash_staged_paths(pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute the same deterministic content hash over staged paths."""
-    if len(pairs) == 1:
-        return _hash_path(str(pairs[0][1]), ignore=ignore)
-    h = hashlib.sha256()
-    for original_src, staged_path in pairs:
-        h.update(_frame(original_src.encode("utf-8")))
-        _hash_path_into(str(staged_path), h, ignore=ignore)
-    return h.hexdigest()
 
 
 def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
@@ -419,117 +116,6 @@ def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
 def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
     """Expand a normalized COPY source into its individual source paths."""
     return (src,) if isinstance(src, str) else src
-
-
-def _staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:
-    """Name a source under the staged build context, deterministically.
-
-    Stages each source inside a dedicated ``ctx_<digest>/`` subdirectory rather
-    than prefixing the filename: Docker's ``COPY <src> <dest/>`` derives the
-    destination filename from the source basename, so altering the filename
-    would rename files copied into directory destinations (including every
-    multi-source ``copy([a, b], "/dest/")``).
-
-    The discriminator is a sha256 prefix of the source string exactly as it
-    appears in the spec — the same string the COPY rewrite keys on. Built-in
-    ``hash()`` cannot be used here: it is PYTHONHASHSEED-salted for ``str``, so
-    it would emit a different Dockerfile, and therefore a different image, on
-    every run of an otherwise identical build. When ``ignore`` is non-empty,
-    the sorted patterns are folded into the discriminator so two copies of the
-    same directory with different ignore filters stage separately.
-    """
-    key = src if not ignore else f"{src}\0" + "\0".join(ignore)
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
-    if not basename or basename in (".", ".."):
-        return f"ctx_{digest}"
-    return f"ctx_{digest}/{basename}"
-
-
-def _remove_context_dir(path: str) -> None:
-    """Remove a staged build-context directory, repairing read-only entries.
-
-    ``_prepare_build_context`` copies sources with their mode bits, so a read-only
-    source tree lands read-only and a plain ``rmtree`` cannot empty it. Restore the
-    owner's access to the entry that failed and retry that operation once. Anything
-    still standing afterwards is reported: a leaked context is a full copy of the
-    user's sources, so it must never disappear silently.
-    """
-
-    def _repair_and_retry(
-        function: Callable[..., Any], failed_path: str, exc: BaseException
-    ) -> None:
-        """Restore owner access to the entry that failed and retry its removal once."""
-        if not isinstance(exc, PermissionError):
-            raise exc
-        if os.path.normpath(failed_path) != os.path.normpath(path):
-            # The context root's parent is the shared temp directory, not ours to chmod.
-            with contextlib.suppress(OSError):
-                os.chmod(os.path.dirname(failed_path), 0o700)
-        if not os.path.islink(failed_path):
-            # chmod follows symlinks: changing the mode of a link would change what it
-            # points at instead, and a link needs no permission of its own to unlink.
-            with contextlib.suppress(OSError):
-                os.chmod(failed_path, 0o700)
-        if function is os.rmdir or function is os.unlink:
-            function(failed_path)
-        else:
-            # Only removals can be retried: re-opening a directory hands back a
-            # handle rmtree can no longer adopt, and leaving the subtree in place
-            # surfaces as the warning below rather than a silent leak.
-            raise exc
-
-    failure: OSError | None = None
-    try:
-        shutil.rmtree(path, onexc=_repair_and_retry)
-    except OSError as exc:
-        failure = exc
-    if os.path.lexists(path):
-        logger.warning(
-            "containerspec.context.cleanup_failed",
-            extra={"path": path, "error": str(failure) if failure else "path still present"},
-        )
-        return
-    logger.debug("containerspec.context.cleaned", extra={"path": path})
-
-
-class _StagingHandoff:
-    """Single-owner handoff of a build-context directory staged on a worker thread.
-
-    ``asyncio.to_thread`` cannot interrupt its worker, so when ``build()`` is
-    cancelled mid-staging the thread keeps copying and eventually produces a
-    ``containerspec-context-*`` directory the caller never sees. Whoever takes the
-    lock second owns the removal: the caller when staging had already finished, the
-    worker when it finished after the caller had gone.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cancelled = False
-        self._staged_dir: str | None = None
-
-    def stage(self, prepare: Callable[[], tuple[str, str]]) -> tuple[str, str]:
-        """Stage the build context, or remove it if the caller already gave up.
-
-        A ``"."`` context path means nothing was staged — the working directory is
-        the context — so there is nothing for either side to remove.
-        """
-        context_path, dockerfile = prepare()
-        if context_path == ".":
-            return context_path, dockerfile
-        with self._lock:
-            if not self._cancelled:
-                self._staged_dir = context_path
-                return context_path, dockerfile
-        _remove_context_dir(context_path)
-        return context_path, dockerfile
-
-    def release(self) -> str | None:
-        """Give up the handoff and return the directory left for the caller to remove."""
-        with self._lock:
-            self._cancelled = True
-            staged_dir = self._staged_dir
-            self._staged_dir = None
-        return staged_dir
 
 
 @dataclass(frozen=True)
@@ -895,11 +481,13 @@ class ImageSpec:
         Patterns without ``/`` match the entry basename at any depth; patterns
         containing ``/`` match the relative POSIX path from the copied directory
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
-        matching across segments. Negation patterns starting with ``!`` and
-        malformed patterns (for example an invalid character range like ``[z-a]``)
-        raise ``ValueError`` at construction time. Ignored files and directories
-        are excluded from both content hashing and the staged build context, and
-        are never symlink-validated.
+        matching across segments. Patterns ending with a trailing ``/`` (such as
+        ``"build/"`` or ``"node_modules/"``) match directories only, leaving
+        same-named regular files and symlinks untouched. Negation patterns
+        starting with ``!`` and malformed patterns (for example an invalid
+        character range like ``[z-a]``) raise ``ValueError`` at construction
+        time. Ignored files and directories are excluded from both content
+        hashing and the staged build context, and are never symlink-validated.
 
         Symlinks inside a copied directory must use a relative target that stays
         inside that directory tree (``link -> target.txt``,
@@ -918,15 +506,7 @@ class ImageSpec:
                 raise ValueError("copy() ignore must be a sequence of patterns, not a bare str")
             cleaned: list[str] = []
             for pat in ignore:
-                if not pat or not pat.strip():
-                    raise ValueError("copy() ignore patterns cannot be empty or whitespace-only")
-                if pat.startswith("!"):
-                    raise ValueError(
-                        "copy() ignore does not support negation patterns starting with '!'"
-                    )
-                normalized_pat = _normalize_glob_pattern(pat)
-                if normalized_pat:
-                    _compile_glob_pattern(normalized_pat)
+                compile_glob_pattern(pat)
                 cleaned.append(pat)
             ignore_patterns = tuple(sorted(set(cleaned)))
 
@@ -945,7 +525,7 @@ class ImageSpec:
                 )
             )
         try:
-            computed = _hash_paths(src_paths, ignore=ignore_patterns)
+            computed = hash_paths(src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -1214,12 +794,6 @@ class ImageSpec:
             stage for stage, _ in self._collect_stages_with_hashes(client=None, _warned_pin=[True])
         )
 
-    def _resolve_digest(self, *, client: Any) -> str | None:
-        if not self.pin_digest or client is None or "@" in self.base:
-            return None
-        digest = client.images.get_registry_data(self.base).id
-        return str(digest) if digest is not None else None
-
     def _resolve_all_digests(self, *, client: Any) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
         if client is None:
@@ -1431,8 +1005,8 @@ class ImageSpec:
                             "local sources."
                         ) from None
                     if stat.S_ISLNK(st.st_mode):
-                        raise _symlinked_source_error(src)
-                    dest_name = _staged_name(src, basename=src_path.name, ignore=layer.ignore)
+                        raise symlinked_source_error(src)
+                    dest_name = staged_name(src, basename=src_path.name, ignore=layer.ignore)
                     layer_map[src] = dest_name
                     # The same (source, ignore) pair may be copied to several destinations;
                     # stage it once.
@@ -1442,7 +1016,7 @@ class ImageSpec:
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
                         if stat.S_ISDIR(st.st_mode):
                             ignore_fn = (
-                                _make_copytree_ignore(src_path, layer.ignore)
+                                make_copytree_ignore(src_path, layer.ignore)
                                 if layer.ignore
                                 else None
                             )
@@ -1450,7 +1024,7 @@ class ImageSpec:
                             # path the caller wrote. ``copytree(symlinks=True)`` copies link
                             # targets verbatim, and the staged re-hash below re-checks
                             # containment as a backstop against a staging defect.
-                            _validate_tree_symlinks(src_path, layer.ignore)
+                            validate_tree_symlinks(src_path, layer.ignore)
                             shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
                         else:
                             shutil.copy2(src_path, ctx_dest)
@@ -1459,7 +1033,7 @@ class ImageSpec:
                     staged_pairs = [
                         (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
                     ]
-                    staged_hash = _hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                    staged_hash = hash_staged_paths(staged_pairs, ignore=layer.ignore)
                     if staged_hash != layer.content_hash:
                         raise ValueError(
                             f"copy() source {layer.src!r} changed after spec construction "
@@ -1508,7 +1082,7 @@ class ImageSpec:
             df_path = Path(context_dir) / "Dockerfile"
             df_path.write_text(rewritten_dockerfile)
         except BaseException:
-            _remove_context_dir(context_dir)
+            remove_tree(context_dir)
             raise
 
         return context_dir, rewritten_dockerfile
@@ -1622,21 +1196,22 @@ class ImageSpec:
         )
         pull = not self.pin_digest
 
-        staging = _StagingHandoff()
+        staging = StagingHandoff()
         try:
             context_path, dockerfile = await asyncio.to_thread(
                 staging.stage, functools.partial(self._prepare_build_context, dockerfile)
             )
             try:
-                result = await target.export(
-                    dockerfile=dockerfile,
-                    tag=tag,
-                    canonical_json=canonical,
-                    client=client,
-                    backend=backend,
-                    pull=pull,
-                    context_path=context_path,
-                )
+                with bind_staging_handoff(staging):
+                    result = await target.export(
+                        dockerfile=dockerfile,
+                        tag=tag,
+                        canonical_json=canonical,
+                        client=client,
+                        backend=backend,
+                        pull=pull,
+                        context_path=context_path,
+                    )
             except MissingToolError:
                 raise
             except Exception as e:
@@ -1682,13 +1257,13 @@ class ImageSpec:
                 raise BuildError(message, dockerfile_path=dockerfile_debug_path) from e
         finally:
             # The staged context holds a full copy of the user's sources; it must
-            # not survive the build, success or failure. When a worker is still
-            # staging it owns the removal instead (see _StagingHandoff). Removal
-            # runs inline on purpose: offloading it would let a second cancellation
-            # abandon the cleanup.
+            # not survive the build, success or failure. When a staging or export
+            # worker still holds a lease, that worker owns removal instead (see
+            # StagingHandoff). Removal runs off the event loop shielded against
+            # repeat cancellation so large trees neither stall nor leak.
             staged_dir = staging.release()
             if staged_dir is not None:
-                _remove_context_dir(staged_dir)
+                await remove_tree_async(staged_dir)
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)
 

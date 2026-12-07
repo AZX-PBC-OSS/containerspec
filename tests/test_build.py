@@ -191,7 +191,7 @@ class TestBuildContextCleanup:
     def test_cleanup_never_changes_the_context_parent_permissions(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from containerspec.spec import _remove_context_dir
+        from containerspec._staging import remove_tree
 
         context = tmp_path / "containerspec-context-test"
         context.mkdir()
@@ -210,10 +210,10 @@ class TestBuildContextCleanup:
             chmod_paths.append(Path(path))
             real_chmod(path, mode)
 
-        monkeypatch.setattr("containerspec.spec.os.rmdir", deny_context_root)
-        monkeypatch.setattr("containerspec.spec.os.chmod", track_chmod)
+        monkeypatch.setattr("containerspec._staging.os.rmdir", deny_context_root)
+        monkeypatch.setattr("containerspec._staging.os.chmod", track_chmod)
         try:
-            _remove_context_dir(str(context))
+            remove_tree(str(context))
             assert tmp_path not in chmod_paths
             assert stat.S_IMODE(tmp_path.stat().st_mode) == original_mode
         finally:
@@ -235,7 +235,7 @@ class TestBuildContextCleanup:
         # cannot be repaired by chmod, so the failure has to be reported.
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("containerspec.spec.shutil.rmtree", side_effect=PermissionError("denied")),
+            patch("containerspec._staging.shutil.rmtree", side_effect=PermissionError("denied")),
         ):
             await spec.build("warden/test", client=client, backend=backend)
 
@@ -268,7 +268,7 @@ class TestBuildStagingCancellation:
         client.images.get.side_effect = Exception("not found")
         backend = AsyncMock()
 
-        from containerspec.spec import _remove_context_dir
+        from containerspec._staging import remove_tree
 
         real_prepare = ImageSpec._prepare_build_context
         staged_dirs: list[str] = []
@@ -285,16 +285,16 @@ class TestBuildStagingCancellation:
         removals: list[str] = []
         removed = threading.Event()
 
-        def tracking_remove(path: str) -> None:
+        def tracking_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
             removals.append(path)
             try:
-                _remove_context_dir(path)
+                remove_tree(path, event_prefix=event_prefix)
             finally:
                 removed.set()
 
         with (
             patch.object(ImageSpec, "_prepare_build_context", gated_prepare),
-            patch("containerspec.spec._remove_context_dir", side_effect=tracking_remove),
+            patch("containerspec._staging.remove_tree", side_effect=tracking_remove),
         ):
             task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
             assert await asyncio.to_thread(staged.wait, 5)
@@ -477,18 +477,6 @@ class TestResolveUid:
             .user(uid=2000, gid=2000, name="svc")
         )
         assert spec._resolve_uid() == 2000
-
-
-class TestResolveDigest:
-    def test_returns_none_when_pin_digest_false(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False)
-        assert spec._resolve_digest(client=MagicMock()) is None
-
-    def test_returns_digest_when_pin_digest_true(self) -> None:
-        client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:abc123")
-        spec = ImageSpec.from_registry("base", pin_digest=True)
-        assert spec._resolve_digest(client=client) == "sha256:abc123"
 
 
 class TestToBuildDockerfile:

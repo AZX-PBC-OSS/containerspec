@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -332,69 +333,76 @@ class TestStagedContextDuplicateSources:
 
 
 class TestStagedContextSymlinksAndIntegrity:
-    def test_symlinked_source_preserves_link_and_matches_hash(self, tmp_path: Path) -> None:
-        """Staged symlinks stay symlinks so staged bytes match the symlink hash."""
-        target = tmp_path / "target.txt"
-        target.write_text("v1\n")
-        link = tmp_path / "link.txt"
-        link.symlink_to(target)
-
-        first = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            str(link), "/app/link.txt"
-        )
-        first_hash = first.content_hash(client=None)
-        target.write_text("v2\n")
-        second = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            str(link), "/app/link.txt"
-        )
-
-        context_dir, _ = second._prepare_build_context(second.to_dockerfile())
-        try:
-            (staged_rel,) = _staged_entries(context_dir)
-            staged = Path(context_dir) / staged_rel
-            assert staged.is_symlink()
-            assert os.readlink(staged) == str(target)
-            assert first_hash == second.content_hash(client=None)
-        finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
-
-    def test_tree_with_symlink_cycle_stages_without_error(self, tmp_path: Path) -> None:
-        """Directory trees containing symlink cycles stage cleanly with symlinks preserved."""
+    def test_intra_tree_symlinks_are_staged_verbatim(self, tmp_path: Path) -> None:
+        """Intra-tree relative links stay links: sibling, parent, cycle, dangling, loop."""
         root = tmp_path / "tree"
-        root.mkdir()
-        (root / "data.txt").write_text("hello")
-        (root / "loop").symlink_to(root)
+        (root / "sub").mkdir(parents=True)
+        (root / "target.txt").write_text("hello\n")
+        (root / "link.txt").symlink_to("target.txt")
+        (root / "sub" / "up.txt").symlink_to("../target.txt")
+        (root / "loop").symlink_to(".")
+        (root / "dangling.txt").symlink_to("missing.txt")
+        (root / "ping").symlink_to("pong")
+        (root / "pong").symlink_to("ping")
 
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(root), "/app")
-        context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
-        try:
-            (staged_rel,) = _staged_entries(context_dir)
-            staged = Path(context_dir) / staged_rel
-            assert (staged / "loop").is_symlink()
-            assert (staged / "data.txt").read_text() == "hello"
-        finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
-
-    def test_dangling_symlink_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
-        """Dangling symlinks are staged and rewritten instead of leaving host paths in COPY."""
-        src = tmp_path / "dangling.txt"
-        src.symlink_to(tmp_path / "missing.txt")
-        good = tmp_path / "good.txt"
-        good.write_text("good\n")
-
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            [str(good), str(src)], "/app/"
-        )
         context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
         try:
-            assert f" {src} " not in dockerfile
-            copy_line = next(line for line in dockerfile.splitlines() if line.startswith("COPY "))
-            assert str(src) not in copy_line
-            staged_names = _staged_entries(context_dir)
-            assert len(staged_names) == 2
-            assert any((Path(context_dir) / name).is_symlink() for name in staged_names)
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert os.readlink(staged_root / "link.txt") == "target.txt"
+            assert os.readlink(staged_root / "sub" / "up.txt") == "../target.txt"
+            assert os.readlink(staged_root / "loop") == "."
+            assert os.readlink(staged_root / "dangling.txt") == "missing.txt"
+            assert os.readlink(staged_root / "ping") == "pong"
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
+
+    @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
+    def test_symlinked_source_root_rejected_at_staging(
+        self, tmp_path: Path, target_exists: bool
+    ) -> None:
+        """An explicit content_hash= source must still be staged, so a link root fails."""
+        target = tmp_path / "app.py"
+        if target_exists:
+            target.write_text("print(1)\n")
+        link = tmp_path / "link.py"
+        link.symlink_to("app.py")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(link), "/app/app.py", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="is a symlink"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize(
+        ("link_rel", "target"),
+        [
+            pytest.param("link.txt", "/etc/hostname", id="absolute-target"),
+            pytest.param("link.txt", "../outside.txt", id="parent-escape"),
+            pytest.param("sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+        ],
+    )
+    def test_escaping_symlink_rejected_at_staging(
+        self, tmp_path: Path, link_rel: str, target: str
+    ) -> None:
+        """content_hash= skips construction-time hashing, never containment validation."""
+        tree = tmp_path / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / link_rel).symlink_to(target)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(tree), "/app", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree") as exc_info:
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert str(tmp_path / "tree") in str(exc_info.value)
+        assert _leaked_context_dirs() == before
 
     def test_interrupted_staging_cleans_up_context_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -451,8 +459,68 @@ class TestStagedContextSymlinksAndIntegrity:
         )
         src.unlink()
 
-        with pytest.raises(FileNotFoundError, match="no longer exists at build time"):
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
             spec._prepare_build_context(spec.to_dockerfile())
+
+    def test_missing_explicit_hash_source_still_renders_then_fails_at_staging(
+        self, tmp_path: Path
+    ) -> None:
+        """Rendering with content_hash= stays disk-free; build() needs a real source."""
+        missing = tmp_path / "artifact.tar"
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(missing), "/app/artifact.tar", content_hash="sha256:abc"
+        )
+        assert f"COPY {missing} /app/artifact.tar" in spec.to_dockerfile()
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+    def test_partially_missing_multi_source_copy_fails_at_staging(self, tmp_path: Path) -> None:
+        """One present source must not mask another missing source in the same COPY."""
+        present = tmp_path / "pyproject.toml"
+        present.write_text("name = 'demo'\n")
+        missing = tmp_path / "uv.lock"
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(present), str(missing)], "/app/", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError, match=re.escape(str(missing))):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+    def test_source_path_through_a_file_fails_at_staging(self, tmp_path: Path) -> None:
+        """A path shaped like ``file/child`` reports the missing source, not a raw OS error."""
+        not_a_dir = tmp_path / "app.py"
+        not_a_dir.write_text("print(1)\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            f"{not_a_dir}/nested.txt", "/app/nested.txt", content_hash="sha256:abc"
+        )
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+    def test_escaping_symlink_added_after_construction_is_reported_by_source_path(
+        self, tmp_path: Path
+    ) -> None:
+        """A mutated tree fails closed naming the user's link, not a temp context path."""
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        (tree / "app.py").write_text("x = 1\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(tree), "/app")
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / "leak.txt").symlink_to("../outside.txt")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree") as exc_info:
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert str(tree / "leak.txt") in str(exc_info.value)
+        assert _leaked_context_dirs() == before
 
     def test_empty_explicit_content_hash_still_stages_local_path(self, tmp_path: Path) -> None:
         src = tmp_path / "data.txt"
@@ -486,6 +554,49 @@ class TestStagedContextSymlinksAndIntegrity:
 
 
 class TestStagedContextIgnore:
+    def test_relative_source_with_ignore_and_symlink_stages_from_caller_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The documented relative-path form uses the same root for walking and copying."""
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("print(1)\n")
+        (root / "cache.pyc").write_bytes(b"cache")
+        (root / "target.txt").write_text("target\n")
+        (root / "link.txt").symlink_to("target.txt")
+        monkeypatch.chdir(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "./tree", "/app", ignore=["*.pyc"]
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert (staged_root / "app.py").read_text() == "print(1)\n"
+            assert os.readlink(staged_root / "link.txt") == "target.txt"
+            assert not (staged_root / "cache.pyc").exists()
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_ignored_escaping_symlink_is_not_validated(self, tmp_path: Path) -> None:
+        """ignore= runs before containment, so an excluded escaping link cannot break a copy."""
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("print(1)\n")
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (root / "leak.txt").symlink_to("../outside.txt")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", ignore=["leak.txt"]
+        )
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert (staged_root / "app.py").read_text() == "print(1)\n"
+            assert not os.path.lexists(staged_root / "leak.txt")
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
     def test_staged_context_excludes_ignored_files_and_dirs(self, tmp_path: Path) -> None:
         src = tmp_path / "app"
         (src / "pkg" / "__pycache__").mkdir(parents=True)

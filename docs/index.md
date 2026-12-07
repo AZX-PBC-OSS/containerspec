@@ -23,7 +23,8 @@ content-hashed so the same configuration never rebuilds from scratch.
   Dockerfiles compatible with non-BuildKit builders (such as Modal, Beam, or
   legacy Docker).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
-  pipelines can pass `content_hash=` for remote artifacts.
+  pipelines can pass pre-computed `content_hash=` values to skip construction-time
+  hashing. Builds still require local sources.
 - **All package managers** — apt, apk, dnf, brew, pip, uv pip, plus language
   toolchains: nvm/npm/pnpm (Node), rustup/cargo (Rust), uvx (Python tools).
 - **Context-aware rendering** — cache mounts follow the active `USER`; `chown`

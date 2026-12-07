@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -39,7 +40,7 @@ class TestCopyUserHash:
         from containerspec import ImageSpec
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
-            "remote://file.py", "/app/file.py", content_hash="sha256:abc123"
+            "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
         assert spec.layers[0].content_hash == "sha256:abc123"
 
@@ -48,7 +49,7 @@ class TestCopyUserHash:
         from containerspec import ImageSpec
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
-            "remote://file.py", "/app/file.py", content_hash="sha256:abc123"
+            "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
         payload = spec._canonical_payload(client=None)
         copy_layer = next(layer for layer in payload["layers"] if layer["type"] == "copy")
@@ -74,6 +75,56 @@ class TestValidationErrors:
 
         with pytest.raises(FileNotFoundError, match="does not exist"):
             ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app")
+
+    @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
+    def test_copy_symlinked_source_root_raises(self, tmp_path: Path, target_exists: bool) -> None:
+        """A symlink root cannot be staged inside the context, so copy() rejects it."""
+        from containerspec import ImageSpec
+
+        target = tmp_path / "app.py"
+        if target_exists:
+            target.write_text("print(1)\n")
+        link = tmp_path / "link.py"
+        link.symlink_to("app.py")
+
+        with pytest.raises(ValueError, match="is a symlink"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(link), "/app/app.py")
+
+    @pytest.mark.parametrize(
+        ("link_rel", "target"),
+        [
+            pytest.param("link.txt", "/etc/hostname", id="absolute-target"),
+            pytest.param("link.txt", "../outside.txt", id="parent-escape"),
+            pytest.param("sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+        ],
+    )
+    def test_copy_escaping_symlink_inside_tree_raises(
+        self, tmp_path: Path, link_rel: str, target: str
+    ) -> None:
+        """Absolute and escaping relative targets would leak host paths to the builder."""
+        from containerspec import ImageSpec
+
+        tree = tmp_path / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "sub" / "target.txt").write_text("inside\n")
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / link_rel).symlink_to(target)
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
+
+    def test_copy_symlink_chain_escaping_tree_raises(self, tmp_path: Path) -> None:
+        """A lexically contained link is still rejected when its chain leaves the tree."""
+        from containerspec import ImageSpec
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / "hop").symlink_to("../outside.txt")
+        (tree / "alias").symlink_to("hop")
+
+        with pytest.raises(ValueError, match="outside the copied directory"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
 
     def test_build_error_has_context(self) -> None:
         """BuildError includes cmd and stderr for diagnostics."""
@@ -133,29 +184,56 @@ class TestHashPathIntegrity:
         hash_with_empty = _hash_path(str(root))
         assert hash_without_empty != hash_with_empty
 
-    def test_symlink_cycle_terminates_and_hashes_link_target(self, tmp_path: Path) -> None:
+    def test_intra_tree_symlink_cycle_hashes_link_target(self, tmp_path: Path) -> None:
         from containerspec.spec import _hash_path
 
         root = tmp_path / "cyclic"
         root.mkdir()
         (root / "data.txt").write_text("hello")
         loop = root / "loop"
-        loop.symlink_to("..")
+        loop.symlink_to(".")
         h1 = _hash_path(str(root))
         assert len(h1) == 64
 
         loop.unlink()
-        loop.symlink_to(".")
+        loop.symlink_to("data.txt")
         h2 = _hash_path(str(root))
         assert h1 != h2
 
-    def test_broken_symlink_hashes_without_error(self, tmp_path: Path) -> None:
+    def test_intra_tree_relative_symlinks_hash_without_error(self, tmp_path: Path) -> None:
+        """Relative links to siblings, parents, missing entries and each other stay hashable."""
         from containerspec.spec import _hash_path
 
-        broken = tmp_path / "dangling"
-        broken.symlink_to("/nonexistent/target/path")
-        h = _hash_path(str(broken))
-        assert len(h) == 64
+        root = tmp_path / "tree"
+        (root / "sub").mkdir(parents=True)
+        (root / "target.txt").write_text("data")
+        (root / "link.txt").symlink_to("target.txt")
+        (root / "sub" / "up.txt").symlink_to("../target.txt")
+        (root / "dangling.txt").symlink_to("missing.txt")
+        (root / "ping").symlink_to("pong")
+        (root / "pong").symlink_to("ping")
+
+        assert len(_hash_path(str(root))) == 64
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unreadable_subdirectory_raises_instead_of_hashing_as_empty(
+        self, tmp_path: Path
+    ) -> None:
+        """An unlistable directory must fail loudly, not hash as if it were empty."""
+        from containerspec.spec import _hash_path
+
+        root = tmp_path / "tree"
+        locked = root / "locked"
+        locked.mkdir(parents=True)
+        (locked / "secret.txt").write_text("data")
+        (root / "open.txt").write_text("open")
+
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                _hash_path(str(root))
+        finally:
+            locked.chmod(0o755)
 
     def test_large_file_streamed_in_chunks_detects_tail_change(self, tmp_path: Path) -> None:
         from containerspec.spec import _hash_path
@@ -180,6 +258,20 @@ class TestHashPathIntegrity:
         b.write_text("version = 2\n")
         spec2 = ImageSpec.from_registry("base", pin_digest=False).copy([str(a), str(b)], "/app/")
         assert spec1.content_hash(client=None) != spec2.content_hash(client=None)
+
+
+def _pattern_ignores(tmp_path: Path, pattern: str, rel_path: str) -> bool:
+    """Whether ``copy()``'s ignore filter excludes ``rel_path`` from its tree."""
+    from containerspec.spec import _hash_path
+
+    tree = tmp_path / "tree"
+    entry = tree / rel_path
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text("data")
+    with_entry = _hash_path(str(tree), ignore=(pattern,))
+    entry.unlink()
+    without_entry = _hash_path(str(tree), ignore=(pattern,))
+    return with_entry == without_entry
 
 
 class TestCopyIgnoreHashing:
@@ -337,3 +429,46 @@ class TestCopyIgnoreHashing:
             str(project), "/app", ignore=["./sub/**/*.py"]
         )
         assert spec2.content_hash(client=None) != spec3.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("pattern", "rel_path", "ignored"),
+        [
+            pytest.param("?.log", "a.log", True, id="question-mark-matches-one-char"),
+            pytest.param("?.log", "app.log", False, id="question-mark-not-three-chars"),
+            pytest.param("*.py[co]", "mod.pyc", True, id="positive-class-matches"),
+            pytest.param("*.py[co]", "mod.pyo", True, id="positive-class-second-char"),
+            pytest.param("*.py[co]", "mod.py", False, id="positive-class-requires-a-member"),
+            pytest.param("[!.]*", "visible.txt", True, id="negated-class-matches"),
+            pytest.param("[!.]*", ".hidden", False, id="negated-class-spares-dotfile"),
+            pytest.param("[^a-z]*", "9start.txt", True, id="caret-class-matches"),
+            pytest.param("[^a-z]*", "astart.txt", False, id="caret-class-spares-range"),
+            pytest.param("logs/**", "logs/a/b.txt", True, id="trailing-double-star-recursive"),
+            pytest.param("**", "a/b/c.txt", True, id="standalone-double-star-matches-all"),
+            pytest.param("sub/", "sub/nested.txt", True, id="trailing-slash-matches-directory"),
+            pytest.param("./sub/*.py", "sub/a.py", True, id="leading-dot-slash-normalised"),
+            pytest.param("*.py", "deep/a.py", True, id="slash-free-matches-any-depth"),
+            pytest.param("a\\b.txt", "a\\b.txt", True, id="backslash-is-literal"),
+            pytest.param("(a)+$^", "(a)+$^", True, id="metacharacters-match-literally"),
+            pytest.param("(a)+$^", "aa", False, id="metacharacters-are-not-a-regex"),
+        ],
+    )
+    def test_ignore_pattern_matrix(
+        self, tmp_path: Path, pattern: str, rel_path: str, ignored: bool
+    ) -> None:
+        """Every documented glob branch excludes exactly the entries it should."""
+        assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
+
+    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]"])
+    def test_malformed_glob_pattern_raises_at_construction(
+        self, tmp_path: Path, pattern: str
+    ) -> None:
+        """A bad character range fails eagerly, before any hashing or staging runs."""
+        from containerspec import ImageSpec
+
+        with pytest.raises(ValueError, match="Invalid ignore pattern"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(tmp_path / "not-on-disk"),
+                "/app",
+                content_hash="sha256:abc",
+                ignore=[pattern],
+            )

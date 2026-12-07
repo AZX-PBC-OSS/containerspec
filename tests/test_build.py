@@ -80,21 +80,25 @@ class TestBuildStringShortcut:
 
 
 class TestBuildStagedContextHandoff:
+    @pytest.mark.parametrize(
+        "content_hash", [None, "sha256:abc123"], ids=["auto-hashed", "explicit-hash"]
+    )
     @pytest.mark.asyncio
     async def test_backend_receives_rewritten_dockerfile_for_copy_layers(
-        self, tmp_path: Path
+        self, tmp_path: Path, content_hash: str | None
     ) -> None:
         """Backends must get the context-rewritten Dockerfile, not the original.
 
         The staged context contains copied sources under ``ctx_*`` names; a
-        Dockerfile still COPYing the original paths cannot build from it.
+        Dockerfile still COPYing the original paths cannot build from it. An
+        explicit ``content_hash=`` skips hashing but not staging.
         """
         src_file = tmp_path / "app.py"
         src_file.write_text("print('hi')\n")
         client = MagicMock()
         client.images.get.side_effect = Exception("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            str(src_file), "/app/app.py"
+            str(src_file), "/app/app.py", content_hash=content_hash
         )
         backend = AsyncMock()
 
@@ -104,6 +108,21 @@ class TestBuildStagedContextHandoff:
         assert kwargs["context_path"] != "."
         assert f"COPY {src_file}" not in kwargs["dockerfile"]
         assert "COPY ctx_" in kwargs["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_missing_explicit_hash_source_fails_before_backend(self, tmp_path: Path) -> None:
+        """A source that is not on disk cannot be staged, so build() fails loudly."""
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(tmp_path / "artifact.tar"), "/app/artifact.tar", content_hash="sha256:abc123"
+        )
+        backend = AsyncMock()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        backend.solve_and_export.assert_not_awaited()
 
 
 class TestBuildContextCleanup:
@@ -144,13 +163,13 @@ class TestBuildContextCleanup:
     async def test_removing_a_read_only_tree_leaves_symlink_targets_untouched(
         self, tmp_path: Path
     ) -> None:
-        """The permission repair must stay inside the staged context."""
-        outside = tmp_path / "outside.bin"
-        outside.write_bytes(b"data")
-        os.chmod(outside, 0o640)
+        """A read-only staged tree containing a symlink is removed without touching sources."""
         src_dir = tmp_path / "assets"
         src_dir.mkdir()
-        os.symlink(outside, src_dir / "link.bin")
+        payload = src_dir / "payload.bin"
+        payload.write_bytes(b"data")
+        os.chmod(payload, 0o640)
+        os.symlink("payload.bin", src_dir / "link.bin")
         os.chmod(src_dir, 0o555)  # noqa: S103
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src_dir), "/app/assets"
@@ -166,7 +185,8 @@ class TestBuildContextCleanup:
 
         staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
         assert not staged.exists()
-        assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+        # chmod follows symlinks; cleanup must never reach the user's own files.
+        assert stat.S_IMODE(payload.stat().st_mode) == 0o640
 
     def test_cleanup_never_changes_the_context_parent_permissions(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

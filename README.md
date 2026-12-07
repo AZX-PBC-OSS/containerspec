@@ -135,7 +135,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative POSIX paths with segment-aware `*` and recursive `**`; `!` negation patterns are not supported and raise `ValueError`). Hashes at spec construction time (including file mode bits, empty dirs, and cycle-safe symlink targets), and `build()` re-verifies staged sources against that hash. See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative POSIX paths with segment-aware `*` and recursive `**`; `!` negation and malformed patterns raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Pins external image digests when `pin_digest=True` and a Docker client is available. |
 
@@ -314,9 +314,9 @@ assert runtime_a.content_hash(client=None) != runtime_b.content_hash(client=None
 
 `copy()` hashes local sources at spec construction time and includes the hash in
 the canonical payload, so changing a copied file busts the cache automatically.
-At build time, `build()` re-verifies staged sources against that recorded hash
-and fails loudly if files mutated after spec construction so stale tags are
-never built with different bytes. Two modes:
+For auto-hashed sources, `build()` re-verifies staged sources against that
+recorded hash and fails loudly if files mutated after spec construction so stale
+tags are never built with different bytes. Two modes:
 
 **1. Local file exists** — `copy()` hashes the file (or directory, recursively)
 for you:
@@ -342,6 +342,8 @@ files or directories from both content hashing and build-context staging:
 - Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
   POSIX paths with segment-aware `*` and recursive `**`.
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
+- Malformed patterns (for example an invalid range like `[z-a]`) raise
+  `ValueError` at construction time.
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
@@ -349,18 +351,24 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 )
 ```
 
-**2. User-provided hash** — for CI pipelines where the file isn't local but its
-hash is known (e.g. an artifact fetched from a remote store):
+**2. User-provided hash** — skip local hashing when the digest is already known
+(CI pipelines, pre-computed digests, or large trees you don't want to walk):
 
 ```python
 from containerspec import ImageSpec
 
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "remote://artifact.tar",
+    "./artifact.tar",
     "/app/artifact.tar",
     content_hash="sha256:abc123def456",
 )
 ```
+
+`content_hash=` skips the construction-time hash, and the supplied value is
+trusted rather than recomputed at build time. `to_dockerfile()`,
+`content_hash()`, and `tag()` stay pure in-memory operations. `build()` still
+stages local sources into the build context, so every `copy()` source must exist
+on disk at build time.
 
 If the source path does not exist **and** no `content_hash` is provided,
 `copy()` raises `FileNotFoundError` with a message pointing at the
@@ -377,6 +385,18 @@ except FileNotFoundError as e:
     # that exists, or pass content_hash= explicitly: copy('/nonexistent',
     # '/app/x', content_hash='sha256:...')
 ```
+
+### Symlinks in copied directories
+
+Symlinks inside a copied directory are staged verbatim, so they must use a
+relative target that stays inside the copied tree (`link -> target.txt`,
+`sub/link -> ../shared.txt`). Intra-tree cycles such as `loop -> .` are fine.
+
+Absolute targets, targets that escape the tree such as `../outside.txt`, and
+symlinked copy sources raise `ValueError`: the staged context would otherwise
+link outside itself. Pass the resolved target path (or its parent directory)
+instead of a symlink source. `ignore=` runs first, so an ignored link is never
+validated or staged.
 
 ## Context-aware rendering
 

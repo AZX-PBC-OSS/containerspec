@@ -17,7 +17,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol
 
 from containerspec.backends import BuildError
@@ -191,7 +191,18 @@ def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
             parts.append(re.escape(ch))
             i += 1
     parts.append("$")
-    return re.compile("".join(parts))
+    try:
+        return re.compile("".join(parts))
+    except re.error as exc:
+        raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+
+
+def _normalize_glob_pattern(pattern: str) -> str:
+    """Strip leading ``./`` and trailing ``/`` from an ignore pattern."""
+    pat = pattern
+    while pat.startswith("./"):
+        pat = pat[2:]
+    return pat.rstrip("/")
 
 
 def _is_ignored(rel_posix: str, name: str, patterns: tuple[str, ...]) -> bool:
@@ -205,10 +216,7 @@ def _is_ignored(rel_posix: str, name: str, patterns: tuple[str, ...]) -> bool:
     if not patterns:
         return False
     for raw in patterns:
-        pat = raw
-        while pat.startswith("./"):
-            pat = pat[2:]
-        pat = pat.rstrip("/")
+        pat = _normalize_glob_pattern(raw)
         if not pat:
             continue
         regex = _compile_glob_pattern(pat)
@@ -235,8 +243,110 @@ def _make_copytree_ignore(
     return _ignore
 
 
+def _symlinked_source_error(path: str) -> ValueError:
+    """Build the error for a ``copy()`` source root that is itself a symlink."""
+    return ValueError(
+        f"copy() source '{path}' is a symlink. A symlinked source root cannot be staged "
+        "into the build context without pointing outside it; pass the resolved target "
+        "path (or its parent directory) instead."
+    )
+
+
+def _intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:
+    """Build the error for a symlink that cannot be staged inside a copied tree."""
+    return ValueError(
+        f"copy() symlink {str(link_path)!r} -> {target!r} cannot be staged inside the "
+        f"copied tree: {reason}. Symlinks inside a copied directory must use a relative "
+        "target that stays inside that directory tree."
+    )
+
+
+def _validate_intra_tree_symlink(
+    root_real: str, rel_posix: str, link_path: Path, target: str
+) -> None:
+    """Reject a symlink inside a copied directory that leaves that directory tree.
+
+    Symlinks are staged verbatim and backends read the staged directory in place,
+    so an escaping link would let the build read arbitrary host paths. Targets must
+    therefore be relative, must never walk above the copied root lexically, and must
+    still resolve inside it once multi-hop chains are followed. Intra-tree relative
+    dangling links and cycles (``loop -> .``) stay valid.
+    """
+    if os.path.isabs(target):
+        raise _intra_tree_symlink_error(link_path, target, "its target is an absolute path")
+
+    depth = len(PurePosixPath(rel_posix).parent.parts)
+    for segment in PurePosixPath(target).parts:
+        if segment == "..":
+            depth -= 1
+            if depth < 0:
+                raise _intra_tree_symlink_error(
+                    link_path, target, "its target walks above the copied directory"
+                )
+        elif segment != ".":
+            depth += 1
+
+    # ``os.path.realpath`` rather than ``Path.resolve``: a valid intra-tree cycle
+    # such as ``a -> b, b -> a`` makes ``Path.resolve`` raise ``RuntimeError``
+    # instead of returning the path that is still inside the tree.
+    resolved = os.path.realpath(os.path.join(link_path.parent, target))
+    if not Path(resolved).is_relative_to(root_real):
+        raise _intra_tree_symlink_error(
+            link_path, target, f"it resolves to {resolved!r}, outside the copied directory"
+        )
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    """Re-raise ``os.walk`` errors so an unreadable directory never hashes as empty."""
+    raise exc
+
+
+def _iter_tree_entries(
+    root: Path, ignore: tuple[str, ...]
+) -> list[tuple[str, Path, os.stat_result]]:
+    """List every non-ignored entry under ``root``, sorted by relative POSIX path.
+
+    Ignored directories are pruned so their whole subtree stays out of the result,
+    and walk errors propagate instead of silently truncating the tree.
+    """
+    entries: list[tuple[str, Path, os.stat_result]] = []
+    for dir_path, dirs, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        current = Path(dir_path)
+        dirs.sort()
+        kept_dirs: list[str] = []
+        for name in dirs:
+            entry_path = current / name
+            rel = entry_path.relative_to(root).as_posix()
+            if _is_ignored(rel, name, ignore):
+                continue
+            kept_dirs.append(name)
+            entries.append((rel, entry_path, os.lstat(entry_path)))
+        dirs[:] = kept_dirs
+        for name in files:
+            entry_path = current / name
+            rel = entry_path.relative_to(root).as_posix()
+            if _is_ignored(rel, name, ignore):
+                continue
+            entries.append((rel, entry_path, os.lstat(entry_path)))
+    entries.sort(key=lambda entry: entry[0])
+    return entries
+
+
+def _validate_tree_symlinks(root: Path, ignore: tuple[str, ...]) -> None:
+    """Validate every non-ignored symlink under ``root`` stays inside the tree."""
+    root_real = os.path.realpath(root)
+    for rel, entry_path, entry_st in _iter_tree_entries(root, ignore):
+        if stat.S_ISLNK(entry_st.st_mode):
+            _validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
+
+
 def _hash_path_into(path: str, h: _Hasher, *, ignore: tuple[str, ...] = ()) -> None:
-    """Hash a file, symlink, or directory tree into ``h`` without following symlinks."""
+    """Hash a regular file or a directory tree into ``h`` without following symlinks.
+
+    Symlinks inside a copied directory are hashed as links after containment is
+    validated; a symlinked source root is rejected because staging would reproduce
+    a link pointing outside the build context.
+    """
     p = Path(path)
     try:
         st = os.lstat(p)
@@ -246,33 +356,19 @@ def _hash_path_into(path: str, h: _Hasher, *, ignore: tuple[str, ...] = ()) -> N
             f"The file must exist at spec construction time for content hashing."
         ) from None
 
-    if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+    if stat.S_ISLNK(st.st_mode):
+        raise _symlinked_source_error(path)
+
+    if stat.S_ISREG(st.st_mode):
         _hash_entry(h, rel_path="", full_path=p, st=st)
         return
 
     if stat.S_ISDIR(st.st_mode):
         _hash_entry(h, rel_path="", full_path=p, st=st)
-        entries: list[tuple[str, Path, os.stat_result]] = []
-        for root, dirs, files in os.walk(p, followlinks=False):
-            root_path = Path(root)
-            dirs.sort()
-            kept_dirs: list[str] = []
-            for name in dirs:
-                entry_path = root_path / name
-                rel = entry_path.relative_to(p).as_posix()
-                if _is_ignored(rel, name, ignore):
-                    continue
-                kept_dirs.append(name)
-                entries.append((rel, entry_path, os.lstat(entry_path)))
-            dirs[:] = kept_dirs
-            for name in files:
-                entry_path = root_path / name
-                rel = entry_path.relative_to(p).as_posix()
-                if _is_ignored(rel, name, ignore):
-                    continue
-                entries.append((rel, entry_path, os.lstat(entry_path)))
-        entries.sort(key=lambda item: item[0])
-        for rel, entry_path, entry_st in entries:
+        root_real = os.path.realpath(p)
+        for rel, entry_path, entry_st in _iter_tree_entries(p, ignore):
+            if stat.S_ISLNK(entry_st.st_mode):
+                _validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
             _hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
         return
 
@@ -280,7 +376,7 @@ def _hash_path_into(path: str, h: _Hasher, *, ignore: tuple[str, ...] = ()) -> N
 
 
 def _hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute a length-framed, mode-aware sha256 of a file, symlink, or directory."""
+    """Compute a length-framed, mode-aware sha256 of a file or directory tree."""
     h = hashlib.sha256()
     _hash_path_into(path, h, ignore=ignore)
     return h.hexdigest()
@@ -370,8 +466,8 @@ def _remove_context_dir(path: str) -> None:
             with contextlib.suppress(OSError):
                 os.chmod(os.path.dirname(failed_path), 0o700)
         if not os.path.islink(failed_path):
-            # chmod follows symlinks, and the staged tree may contain links that
-            # point outside it; the link itself needs no permission to unlink.
+            # chmod follows symlinks: changing the mode of a link would change what it
+            # points at instead, and a link needs no permission of its own to unlink.
             with contextlib.suppress(OSError):
                 os.chmod(failed_path, 0o700)
         if function is os.rmdir or function is os.unlink:
@@ -783,19 +879,35 @@ class ImageSpec:
         For cache busting, the source content is hashed and included in the
         canonical payload. Two modes:
 
-        1. Local file exists: ``copy("./app.py", "/app/app.py")`` — hashes
-           the file/directory content automatically.
-        2. User provides hash: ``copy("remote://file", "/app/file", content_hash="sha256:...")``
-           — for CI pipelines where the file isn't local but its hash is known.
+        1. Local source exists: ``copy("./app.py", "/app/app.py")`` — hashes the
+           file or directory content automatically, and ``build()`` re-verifies the
+           staged bytes against that hash.
+        2. Caller provides the hash: ``copy("./artifact.tar", "/app/artifact.tar",
+           content_hash="sha256:...")`` — skips construction-time hashing for
+           pre-computed digests, large trees, or Dockerfile-only rendering.
+           ``content_hash()``, ``tag()``, and ``to_dockerfile()`` then never touch
+           the disk. The supplied hash is trusted rather than recomputed at build
+           time, but ``build()`` still stages every source, so each path must exist
+           locally when the spec is built.
 
         Optional ``ignore`` accepts segment-aware glob patterns (e.g.
         ``["__pycache__", "*.pyc", "node_modules/", "sub/*.tmp", "dist/**"]``).
         Patterns without ``/`` match the entry basename at any depth; patterns
         containing ``/`` match the relative POSIX path from the copied directory
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
-        matching across segments. Negation patterns starting with ``!`` are not
-        supported and raise ``ValueError``. Ignored files and directories are
-        excluded from both content hashing and the staged build context.
+        matching across segments. Negation patterns starting with ``!`` and
+        malformed patterns (for example an invalid character range like ``[z-a]``)
+        raise ``ValueError`` at construction time. Ignored files and directories
+        are excluded from both content hashing and the staged build context, and
+        are never symlink-validated.
+
+        Symlinks inside a copied directory must use a relative target that stays
+        inside that directory tree (``link -> target.txt``,
+        ``sub/link -> ../shared.txt``) and are staged verbatim. Absolute targets,
+        targets that escape the tree, and symlinked copy sources raise
+        ``ValueError``, because the build context would otherwise link outside
+        itself. Pass the resolved target path (or its parent directory) instead of
+        a symlink source.
 
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
@@ -812,6 +924,9 @@ class ImageSpec:
                     raise ValueError(
                         "copy() ignore does not support negation patterns starting with '!'"
                     )
+                normalized_pat = _normalize_glob_pattern(pat)
+                if normalized_pat:
+                    _compile_glob_pattern(normalized_pat)
                 cleaned.append(pat)
             ignore_patterns = tuple(sorted(set(cleaned)))
 
@@ -1274,9 +1389,13 @@ class ImageSpec:
 
         Collects Copy layers from the main spec AND all transitive stage specs,
         copies their local sources into a temp context directory (preserving
-        symlinks so staged bytes match what was hashed), verifies auto-hashed
-        sources have not changed since spec construction, and rewrites COPY
-        lines in the Dockerfile to use context-relative paths.
+        intra-tree symlinks so staged bytes match what was hashed), verifies
+        auto-hashed sources have not changed since spec construction, and rewrites
+        COPY lines in the Dockerfile to use context-relative paths.
+
+        A build context can only be staged from real local paths, so every source
+        must exist on disk — an explicit ``content_hash=`` skips construction-time
+        hashing, never build-time staging.
 
         Returns ``(context_path, effective_dockerfile)``. The effective
         Dockerfile is the one backends must build: rewritten when a staged
@@ -1292,20 +1411,6 @@ class ImageSpec:
         if not copy_layers_in_order:
             return ".", dockerfile
 
-        for layer in copy_layers_in_order:
-            if layer.auto_hashed:
-                for src in layer.src_paths:
-                    if not os.path.lexists(src):
-                        raise FileNotFoundError(
-                            f"copy() source {src!r} no longer exists at build time"
-                        )
-
-        has_existing = any(
-            os.path.lexists(src) for layer in copy_layers_in_order for src in layer.src_paths
-        )
-        if not has_existing:
-            return ".", dockerfile
-
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
         staged: set[str] = set()
         layer_maps: list[dict[str, str]] = []
@@ -1314,13 +1419,19 @@ class ImageSpec:
             for layer in copy_layers_in_order:
                 layer_map: dict[str, str] = {}
                 for src in layer.src_paths:
-                    if not os.path.lexists(src):
-                        if layer.auto_hashed:
-                            raise FileNotFoundError(
-                                f"copy() source {src!r} no longer exists at build time"
-                            )
-                        continue
                     src_path = Path(src)
+                    try:
+                        st = os.lstat(src_path)
+                    except (FileNotFoundError, NotADirectoryError):
+                        raise FileNotFoundError(
+                            f"copy() source {src!r} does not exist at build time. "
+                            "build() stages every copy() source into the build context, so "
+                            "each one must exist locally; only ignore= accepts glob "
+                            "patterns. Use content_hash= to render a Dockerfile without "
+                            "local sources."
+                        ) from None
+                    if stat.S_ISLNK(st.st_mode):
+                        raise _symlinked_source_error(src)
                     dest_name = _staged_name(src, basename=src_path.name, ignore=layer.ignore)
                     layer_map[src] = dest_name
                     # The same (source, ignore) pair may be copied to several destinations;
@@ -1329,20 +1440,20 @@ class ImageSpec:
                         staged.add(dest_name)
                         ctx_dest = Path(context_dir) / dest_name
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
-                        st = os.lstat(src_path)
-                        if stat.S_ISLNK(st.st_mode):
-                            os.symlink(os.readlink(src_path), ctx_dest)
-                            with contextlib.suppress(OSError, NotImplementedError):
-                                shutil.copystat(src_path, ctx_dest, follow_symlinks=False)
-                        elif stat.S_ISDIR(st.st_mode):
+                        if stat.S_ISDIR(st.st_mode):
                             ignore_fn = (
                                 _make_copytree_ignore(src_path, layer.ignore)
                                 if layer.ignore
                                 else None
                             )
+                            # Validate the source tree, so a rejected link is reported by the
+                            # path the caller wrote. ``copytree(symlinks=True)`` copies link
+                            # targets verbatim, and the staged re-hash below re-checks
+                            # containment as a backstop against a staging defect.
+                            _validate_tree_symlinks(src_path, layer.ignore)
                             shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
                         else:
-                            shutil.copy2(src_path, ctx_dest, follow_symlinks=False)
+                            shutil.copy2(src_path, ctx_dest)
 
                 if layer.auto_hashed:
                     staged_pairs = [

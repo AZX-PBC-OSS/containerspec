@@ -106,8 +106,8 @@ files from an external registry image without registering a build stage, use
 
 `copy()` hashes local sources at spec construction time and includes the hash
 in the canonical payload, so editing a copied file and rebuilding produces a new
-hash (no stale cache). At build time, `build()` re-verifies staged sources
-against that recorded hash and fails loudly if files mutated after spec
+hash (no stale cache). For auto-hashed sources, `build()` re-verifies staged
+sources against that recorded hash and fails loudly if files mutated after spec
 construction so stale tags are never built with different bytes:
 
 ```python
@@ -127,6 +127,8 @@ build artifacts or caches from both content hashing and build-context staging:
 - Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
   POSIX paths with segment-aware `*` and recursive `**`.
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
+- Malformed patterns (for example an invalid range like `[z-a]`) raise
+  `ValueError` at construction time.
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
@@ -134,19 +136,28 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 )
 ```
 
-For CI pipelines where the file isn't local but its hash is known, pass
-`content_hash=` explicitly:
+When the digest is already known — for example an artifact fetched in CI — pass
+`content_hash=` explicitly to skip the construction-time hash:
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "remote://artifact.tar",
+    "./artifact.tar",
     "/app/artifact.tar",
     content_hash="sha256:abc123def456",
 )
 ```
 
-If the source path does not exist and no `content_hash` is provided, `copy()`
-raises `FileNotFoundError` pointing at the `content_hash=` escape hatch.
+`to_dockerfile()`, `content_hash()`, and `tag()` remain pure in-memory
+operations with `content_hash=`. The supplied hash is trusted rather than
+recomputed at build time, but `build()` still stages every source into the build
+context, so each path must exist on disk at build time. If a source path
+does not exist and no `content_hash` is provided, `copy()` raises
+`FileNotFoundError` pointing at the `content_hash=` escape hatch.
+
+Symlinks inside a copied directory are staged verbatim and must use a relative
+target that stays inside the copied tree (`link -> target.txt`). Absolute
+targets, targets that escape the tree, and symlinked copy sources raise
+`ValueError`; pass the resolved target path instead of a symlink.
 
 ## Render a Dockerfile without Docker
 

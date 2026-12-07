@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import shutil
 import subprocess
@@ -11,11 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from containerspec._staging import run_with_context_lease
 from containerspec.rootfs import (
     _terminate_process,  # pyright: ignore[reportPrivateUsage]  # internal package helper
 )
 
 logger = logging.getLogger("containerspec")
+
+_BUILDAH_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 
 
 class BuildError(RuntimeError):
@@ -94,6 +98,70 @@ async def _run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes
         )
     logger.info(f"containerspec.{label}.complete")
     return proc.returncode, stdout, stderr
+
+
+async def _run_cleanup_command(
+    cmd: list[str],
+    *,
+    label: str,
+    timeout: float | None = None,
+) -> tuple[Exception | None, bool]:
+    """Run a buildah teardown command within a bounded timeout, absorbing cancellation.
+
+    Never raises operational errors directly: failures and timeouts are logged at
+    ``WARNING`` and returned alongside whether the caller was cancelled while waiting.
+    """
+    effective_timeout = _BUILDAH_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + effective_timeout
+    was_cancelled = False
+    timed_out = False
+    task = asyncio.create_task(_run_command(cmd, label=label))
+
+    while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if not done:
+                timed_out = True
+                break
+        except asyncio.CancelledError:
+            was_cancelled = True
+
+    if timed_out and not task.done():
+        task.cancel()
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                was_cancelled = True
+
+    err: Exception | None = None
+    if task.cancelled():
+        if timed_out:
+            err = BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
+        else:
+            was_cancelled = True
+    else:
+        exc = task.exception()
+        if exc is not None:
+            if not isinstance(exc, Exception):
+                raise exc
+            err = (
+                BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
+                if timed_out
+                else exc
+            )
+
+    if err is not None:
+        logger.warning(
+            "containerspec.buildah.cleanup_failed",
+            extra={"label": label, "cmd": cmd, "error": str(err)},
+        )
+    return err, was_cancelled
 
 
 @dataclass(frozen=True)
@@ -211,19 +279,42 @@ class BuildahBackend:
         _, stdout, _ = await _run_command(from_cmd, label="buildah.from")
         container_name = stdout.decode().strip()
 
+        mount_attempted = False
+        primary_failed = False
         try:
+            # Record mount intent before awaiting so cancellation after buildah
+            # mounts in its store still unmounts during teardown.
+            mount_attempted = True
             mount_cmd = ["buildah", "mount", container_name]
             _, stdout, _ = await _run_command(mount_cmd, label="buildah.mount")
             mountpoint = stdout.decode().strip()
 
             copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
             await _run_command(copy_cmd, label="buildah.copy")
-
-            umount_cmd = ["buildah", "umount", container_name]
-            await _run_command(umount_cmd, label="buildah.umount")
+        except BaseException:
+            primary_failed = True
+            raise
         finally:
-            rm_cmd = ["buildah", "rm", container_name]
-            await _run_command(rm_cmd, label="buildah.rm")
+            umount_err: Exception | None = None
+            cancelled_during_cleanup = False
+            if mount_attempted:
+                umount_err, umount_cancelled = await _run_cleanup_command(
+                    ["buildah", "umount", container_name],
+                    label="buildah.umount",
+                )
+                cancelled_during_cleanup = cancelled_during_cleanup or umount_cancelled
+            rm_err, rm_cancelled = await _run_cleanup_command(
+                ["buildah", "rm", container_name],
+                label="buildah.rm",
+            )
+            cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
+
+            if not primary_failed:
+                if cancelled_during_cleanup:
+                    raise asyncio.CancelledError
+                cleanup_err = umount_err or rm_err
+                if cleanup_err is not None:
+                    raise cleanup_err
 
 
 @dataclass
@@ -272,10 +363,12 @@ class DockerBackend:
             # context, so an absolute host path would not be found.
             build_kwargs["dockerfile"] = "Dockerfile"
             build_kwargs["path"] = context_path
-            await asyncio.to_thread(self.client.images.build, **build_kwargs)
         else:
             build_kwargs["fileobj"] = io.BytesIO(dockerfile.encode())
-            await asyncio.to_thread(self.client.images.build, **build_kwargs)
+        await run_with_context_lease(
+            context_path,
+            functools.partial(self.client.images.build, **build_kwargs),
+        )
         logger.info("containerspec.docker.complete", extra={"tag": tag})
 
 

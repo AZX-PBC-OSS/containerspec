@@ -6,13 +6,13 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
+from containerspec._staging import await_uninterruptible, remove_tree_async
 from containerspec.rootfs import (
     _file_sha256,  # pyright: ignore[reportPrivateUsage]  # internal package helper
     _validate_and_hash_artifact,  # pyright: ignore[reportPrivateUsage]  # internal package helper
@@ -133,6 +133,7 @@ async def _export_and_publish(
     final_path.parent.mkdir(parents=True, exist_ok=True)
     export_dir = Path(tempfile.mkdtemp(dir=final_path.parent, prefix=".containerspec-export-"))
     staged = export_dir / final_path.name
+    primary_failed = False
     try:
         await produce(staged)
         finalization = asyncio.create_task(
@@ -145,24 +146,18 @@ async def _export_and_publish(
                 target_params=target_params,
             )
         )
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(finalization)
-                break
-            except asyncio.CancelledError:
-                # The thread cannot be cancelled. Let it finish before removing
-                # its staged input, even if the caller repeats cancellation.
-                cancelled = True
-                if finalization.done():
-                    break
-        finalization.result()
-        if cancelled:
-            raise asyncio.CancelledError()
+        await await_uninterruptible(finalization)
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
         # Finalization is settled above even on cancellation, so cleanup cannot
         # remove staged input from underneath a live worker.
-        shutil.rmtree(export_dir, ignore_errors=True)
+        try:
+            await remove_tree_async(str(export_dir), event_prefix="containerspec.export")
+        except asyncio.CancelledError:
+            if not primary_failed:
+                raise
 
 
 def _sidecar_exists(
@@ -276,11 +271,13 @@ class DockerTarget:
     def exists(self, *, hash: str, client: Any | None) -> bool:
         if client is None:
             return False
+        from docker.errors import ImageNotFound
+
         tag = f"{self.name}:sha-{hash}"
         try:
             client.images.get(tag)
             return True
-        except Exception:
+        except ImageNotFound:
             return False
 
     async def export(

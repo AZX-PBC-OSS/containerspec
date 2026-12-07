@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from docker.errors import ImageNotFound
 
 from containerspec import (
     BuildError,
@@ -62,7 +63,7 @@ class TestBuildStringShortcut:
     @pytest.mark.asyncio
     async def test_string_target_cache_miss_dispatches_to_backend(self) -> None:
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         hash_16 = spec.content_hash(client=client)[:16]
         backend = AsyncMock()
@@ -96,7 +97,7 @@ class TestBuildStagedContextHandoff:
         src_file = tmp_path / "app.py"
         src_file.write_text("print('hi')\n")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src_file), "/app/app.py", content_hash=content_hash
         )
@@ -113,7 +114,7 @@ class TestBuildStagedContextHandoff:
     async def test_missing_explicit_hash_source_fails_before_backend(self, tmp_path: Path) -> None:
         """A source that is not on disk cannot be staged, so build() fails loudly."""
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(tmp_path / "artifact.tar"), "/app/artifact.tar", content_hash="sha256:abc123"
         )
@@ -145,7 +146,7 @@ class TestBuildContextCleanup:
             str(src_dir), "/app/assets"
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
 
         try:
@@ -175,7 +176,7 @@ class TestBuildContextCleanup:
             str(src_dir), "/app/assets"
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
 
         try:
@@ -229,7 +230,7 @@ class TestBuildContextCleanup:
             str(src), "/app/app.py"
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
         # A volume that refuses removal (e.g. an immutable or exhausted mount)
         # cannot be repaired by chmod, so the failure has to be reported.
@@ -265,7 +266,7 @@ class TestBuildStagingCancellation:
             str(src), "/app/app.py"
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
 
         from containerspec._staging import remove_tree
@@ -300,7 +301,7 @@ class TestBuildStagingCancellation:
             assert await asyncio.to_thread(staged.wait, 5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(task, timeout=5)
             released.set()
             assert await asyncio.to_thread(removed.wait, 5)
 
@@ -318,7 +319,7 @@ class TestBuildStagingCancellation:
             str(src), "/app/app.py"
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
         export_started = asyncio.Event()
 
@@ -328,14 +329,89 @@ class TestBuildStagingCancellation:
 
         backend.solve_and_export.side_effect = export
         task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
-        await export_started.wait()
+        await asyncio.wait_for(export_started.wait(), timeout=5)
         staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=5)
 
         assert not staged.exists()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_docker_py_build_keeps_context_until_worker_exits(
+        self, tmp_path: Path
+    ) -> None:
+        """docker-py runs on an uninterruptible worker thread that reads the staged context.
+
+        Cancelling ``build()`` must surface ``CancelledError`` promptly while keeping
+        the staged directory intact until that worker finishes and cleans it up.
+        """
+        from containerspec._staging import remove_tree
+
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        worker_done = threading.Event()
+        cleanup_done = threading.Event()
+        context_seen: list[Path] = []
+        worker_error: list[BaseException] = []
+        files_read: list[str] = []
+
+        class _Images:
+            def get(self, tag: str) -> object:
+                raise ImageNotFound("not found")
+
+            def build(self, **kwargs: object) -> None:
+                context = Path(str(kwargs["path"]))
+                context_seen.append(context)
+                worker_started.set()
+                try:
+                    assert release_worker.wait(timeout=5), "test did not release docker-py worker"
+                    for entry in sorted(p for p in context.rglob("*") if p.is_file()):
+                        entry.read_bytes()
+                        files_read.append(entry.name)
+                except BaseException as exc:
+                    worker_error.append(exc)
+                finally:
+                    worker_done.set()
+
+        def tracking_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            try:
+                remove_tree(path, event_prefix=event_prefix)
+            finally:
+                cleanup_done.set()
+
+        client = MagicMock()
+        client.images = _Images()
+        backend = DockerBackend(client=client)
+
+        with patch("containerspec._staging.remove_tree", side_effect=tracking_remove):
+            task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
+            assert await asyncio.to_thread(worker_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            (context,) = context_seen
+            try:
+                assert not worker_done.is_set()
+                assert context.exists()
+            finally:
+                release_worker.set()
+
+            assert await asyncio.to_thread(worker_done.wait, 5)
+            assert await asyncio.to_thread(cleanup_done.wait, 5)
+
+        assert worker_error == []
+        assert "Dockerfile" in files_read
+        assert "app.py" in files_read
+        assert not context.exists()
 
 
 class TestBuildRootfsTarget:
@@ -499,7 +575,7 @@ class TestBuildClientAndBackendResolution:
     async def test_created_client_is_handed_to_backend_detection(self) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         fake_client = MagicMock()
-        fake_client.images.get.side_effect = Exception("not found")
+        fake_client.images.get.side_effect = ImageNotFound("not found")
         fake_docker = MagicMock()
         fake_docker.from_env.return_value = fake_client
         backend = AsyncMock()
@@ -523,7 +599,7 @@ class TestBuildStartLog:
     async def test_names_a_non_buildkit_backend(self, caplog: pytest.LogCaptureFixture) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
 
         with caplog.at_level(logging.INFO, logger="containerspec"):
             await spec.build("warden/test", client=client, backend=DockerBackend(client=client))
@@ -536,7 +612,7 @@ class TestBuildStartLog:
     async def test_names_a_buildkit_backend(self, caplog: pytest.LogCaptureFixture) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         proc = AsyncMock()
         proc.returncode = 0
         proc.communicate.return_value = (b"", b"")
@@ -563,7 +639,7 @@ class TestBuildMetadataEnrichment:
         if cache_hit:
             client.images.get.return_value = image
         else:
-            client.images.get.side_effect = [Exception("not found"), image]
+            client.images.get.side_effect = [ImageNotFound("not found"), image]
         backend = AsyncMock()
 
         result = await spec.build("warden/test", client=client, backend=backend)
@@ -583,7 +659,7 @@ class TestBuildMetadataEnrichment:
         assert hit.uid == 0
 
         miss_client = MagicMock()
-        miss_client.images.get.side_effect = Exception("not found")
+        miss_client.images.get.side_effect = ImageNotFound("not found")
         miss = await spec.build("warden/test", client=miss_client, backend=AsyncMock())
         assert isinstance(miss, BuiltImage)
         assert miss.hf_home == "/root/.cache/huggingface"
@@ -608,7 +684,7 @@ class TestBuildMetadataEnrichment:
             assert hit.uid == expected_uid
 
             miss_client = MagicMock()
-            miss_client.images.get.side_effect = Exception("not found")
+            miss_client.images.get.side_effect = ImageNotFound("not found")
             miss = await spec.build("warden/test", client=miss_client, backend=AsyncMock())
             assert isinstance(miss, BuiltImage)
             assert miss.hf_home == "/custom/hf"
@@ -618,7 +694,7 @@ class TestBuildMetadataEnrichment:
     async def test_unknown_named_switch_user_sets_uid_and_hf_home_none(self) -> None:
         spec_nobody = ImageSpec.from_registry("python:3.12", pin_digest=False).switch_user("nobody")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         result = await spec_nobody.build("warden/test", client=client, backend=AsyncMock())
         assert isinstance(result, BuiltImage)
         assert result.uid is None
@@ -640,7 +716,7 @@ class TestBuildErrorHandling:
     ) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         cause = BuildError("buildx failed", cmd=["docker", "buildx", "build"], stderr="bad layer")
         backend = AsyncMock()
         backend.solve_and_export.side_effect = cause
@@ -680,7 +756,7 @@ class TestBuildErrorHandling:
     ) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         cause = BuildError("docker build failed", cmd=["docker", "build"], stderr="boom")
         backend = AsyncMock()
         backend.solve_and_export.side_effect = cause
@@ -701,7 +777,7 @@ class TestBuildErrorHandling:
     async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(self) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         err = MissingToolError("mke2fs not installed")
         backend = AsyncMock()
         backend.solve_and_export.side_effect = err
@@ -770,7 +846,7 @@ class TestBuildDockerBackendNonBuildKit:
             .uv_pip_install("httpx")
         )
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         backend = DockerBackend(client=client)
 
         result = await spec.build("warden/test", client=client, backend=backend)
@@ -789,13 +865,13 @@ class TestBuildDockerBackendNonBuildKit:
         spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
 
         bk_client = MagicMock()
-        bk_client.images.get.side_effect = Exception("not found")
+        bk_client.images.get.side_effect = ImageNotFound("not found")
         bk_backend = AsyncMock(spec=BuildKitBackend)
         bk_backend.supports_buildkit = True
         bk_result = await spec.build("warden/test", client=bk_client, backend=bk_backend)
 
         docker_client = MagicMock()
-        docker_client.images.get.side_effect = Exception("not found")
+        docker_client.images.get.side_effect = ImageNotFound("not found")
         docker_backend = DockerBackend(client=docker_client)
         docker_result = await spec.build(
             "warden/test", client=docker_client, backend=docker_backend
@@ -816,7 +892,7 @@ class TestBuildMultiStageDigestPinning:
             "node:22-slim": "sha256:2222bbbb",
         }
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
 
         fe_stage = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("frontend")
@@ -846,7 +922,7 @@ class TestBuildMultiStageDigestPinning:
             "ghcr.io/acme/assets:latest": "sha256:3333cccc",
         }
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
 
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_image(

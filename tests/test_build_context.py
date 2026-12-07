@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from docker.errors import ImageNotFound
 
 from containerspec import BuildError, ImageSpec, MissingToolError
 
@@ -158,7 +159,7 @@ class TestStagedContextCleanup:
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app/app.py"
         )
@@ -173,7 +174,7 @@ class TestStagedContextCleanup:
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app/app.py"
         )
@@ -202,7 +203,7 @@ class TestStagedContextCleanup:
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app/app.py"
         )

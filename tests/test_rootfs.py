@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +19,6 @@ from containerspec.rootfs import (
     check_mke2fs,
     convert_oci_to_rootfs,
     create_ext4,
-    read_sidecar,
     write_sidecar,
 )
 
@@ -61,7 +61,7 @@ class TestTerminateProcess:
         reaped = asyncio.Event()
 
         async def wait() -> int:
-            await kill_called.wait()
+            await asyncio.wait_for(kill_called.wait(), timeout=5)
             reaped.set()
             return -9
 
@@ -170,10 +170,10 @@ class TestCreateExt4:
             task = asyncio.create_task(
                 create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
             )
-            await started.wait()
+            await asyncio.wait_for(started.wait(), timeout=5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(task, timeout=5)
 
         proc.terminate.assert_called_once_with()
         proc.wait.assert_awaited()
@@ -364,28 +364,6 @@ class TestFileSha256:
         assert _file_sha256(artifact) == hashlib.sha256(payload).hexdigest()
 
 
-class TestReadSidecar:
-    def test_reads_valid_sidecar(self, tmp_path: Path) -> None:
-        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        sidecar_path.write_text(json.dumps({"hash": "abc123def4567890", "spec": {"base": {}}}))
-        data = read_sidecar(str(sidecar_path))
-        assert data is not None
-        assert data["hash"] == "abc123def4567890"
-
-    def test_returns_none_when_missing(self, tmp_path: Path) -> None:
-        assert read_sidecar(str(tmp_path / "nonexistent.json")) is None
-
-    def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
-        sidecar_path = tmp_path / "bad.json"
-        sidecar_path.write_text("not json")
-        assert read_sidecar(str(sidecar_path)) is None
-
-    def test_returns_none_on_non_dict_json(self, tmp_path: Path) -> None:
-        sidecar_path = tmp_path / "list.json"
-        sidecar_path.write_text('["not", "a", "dict"]')
-        assert read_sidecar(str(sidecar_path)) is None
-
-
 class TestConvertOciToRootfs:
     @patch("shutil.move")
     @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
@@ -502,10 +480,10 @@ class TestConvertOciToRootfs:
         task = asyncio.create_task(
             convert_oci_to_rootfs(oci_tar_path="/tmp/oci.tar", dest="/tmp/rootfs.ext4", size_mb=512)
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=5)
 
         convert.terminate.assert_called_once_with()
         convert.wait.assert_awaited()
@@ -531,3 +509,80 @@ class TestConvertOciToRootfs:
         )
         docker_cmd = list(mock_exec.call_args_list[1].args)
         assert "myreg/oci2rootfs:v2" in docker_cmd
+
+    @pytest.mark.asyncio
+    async def test_removes_read_only_work_dir_subtree(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        work_dir = tmp_path / "oci2rootfs-work"
+        work_dir.mkdir()
+        dest = tmp_path / "rootfs.ext4"
+
+        async def fake_exec(*cmd: str, **kwargs: object) -> AsyncMock:
+            proc = AsyncMock()
+            proc.returncode = 0
+            proc.communicate.return_value = (b"", b"")
+            if cmd[0] == "tar":
+                locked = work_dir / "oci" / "blobs"
+                locked.mkdir(parents=True)
+                (locked / "layer.tar").write_bytes(b"layer")
+                os.chmod(locked, 0o555)  # noqa: S103  # test fixture simulating read-only archive dir
+            elif cmd[0] == "docker":
+                (work_dir / "output" / "rootfs.ext4").write_bytes(b"ext4-bytes")
+            return proc
+
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+                patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
+                patch("containerspec.rootfs.asyncio.create_subprocess_exec", side_effect=fake_exec),
+            ):
+                await convert_oci_to_rootfs(
+                    oci_tar_path=str(tmp_path / "oci.tar"),
+                    dest=str(dest),
+                    size_mb=64,
+                )
+        finally:
+            locked = work_dir / "oci" / "blobs"
+            if locked.exists():
+                os.chmod(locked, 0o700)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        assert not work_dir.exists()
+        assert dest.read_bytes() == b"ext4-bytes"
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_logs_warning_when_work_dir_cleanup_fails(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        work_dir = tmp_path / "oci2rootfs-stuck"
+        work_dir.mkdir()
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate.return_value = (b"", b"")
+
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+                patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
+                patch("containerspec.rootfs.asyncio.create_subprocess_exec", return_value=proc),
+                patch("containerspec.rootfs.shutil.move"),
+                patch(
+                    "containerspec._staging.shutil.rmtree",
+                    side_effect=PermissionError("denied"),
+                ),
+            ):
+                await convert_oci_to_rootfs(
+                    oci_tar_path="/tmp/oci.tar",
+                    dest=str(tmp_path / "rootfs.ext4"),
+                    size_mb=64,
+                )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        (failure,) = [
+            r for r in caplog.records if r.message == "containerspec.oci2rootfs.cleanup_failed"
+        ]
+        assert getattr(failure, "path", None) == str(work_dir)
+        assert "denied" in getattr(failure, "error", "")

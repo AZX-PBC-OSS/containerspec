@@ -12,7 +12,9 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+
+from containerspec._staging import remove_tree_async
 
 logger = logging.getLogger("containerspec")
 
@@ -207,20 +209,6 @@ def write_sidecar(
     logger.debug("containerspec.sidecar.written", extra={"path": path, "hash": hash_16})
 
 
-def read_sidecar(path: str) -> dict[str, Any] | None:
-    """Read sidecar metadata. Returns None if missing or invalid."""
-    p = Path(path)
-    if not p.exists():
-        return None
-    try:
-        raw: Any = json.loads(p.read_text())
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    return cast(dict[str, Any], raw)
-
-
 async def convert_oci_to_rootfs(
     *,
     oci_tar_path: str,
@@ -236,6 +224,7 @@ async def convert_oci_to_rootfs(
     """
     size_str = f"{size_mb}M"
     work_dir = tempfile.mkdtemp(prefix="containerspec-oci2rootfs-")
+    primary_failed = False
     try:
         oci_dir = f"{work_dir}/oci"
         output_dir = f"{work_dir}/output"
@@ -275,5 +264,12 @@ async def convert_oci_to_rootfs(
 
         shutil.move(f"{output_dir}/rootfs.ext4", dest)
         logger.info("containerspec.oci2rootfs.complete", extra={"dest": dest})
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        try:
+            await remove_tree_async(work_dir, event_prefix="containerspec.oci2rootfs")
+        except asyncio.CancelledError:
+            if not primary_failed:
+                raise

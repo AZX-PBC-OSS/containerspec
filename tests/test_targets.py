@@ -4,12 +4,15 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from docker.errors import APIError, ImageNotFound
 
 from containerspec import (
     BuiltImage,
@@ -100,9 +103,23 @@ class TestDockerTarget:
 
     def test_exists_false_when_not_found(self) -> None:
         client = MagicMock()
-        client.images.get.side_effect = Exception("not found")
+        client.images.get.side_effect = ImageNotFound("not found")
         target = DockerTarget(name="warden/test")
         assert target.exists(hash="abc123", client=client) is False
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            pytest.param(APIError("daemon unavailable"), id="api-error"),
+            pytest.param(ConnectionError("socket refused"), id="connection-error"),
+        ],
+    )
+    def test_exists_propagates_daemon_errors(self, exc: Exception) -> None:
+        client = MagicMock()
+        client.images.get.side_effect = exc
+        target = DockerTarget(name="warden/test")
+        with pytest.raises(type(exc)):
+            target.exists(hash="abc123", client=client)
 
     def test_result_from_cache(self) -> None:
         target = DockerTarget(name="warden/test")
@@ -1100,10 +1117,10 @@ class TestExportPublicationFailures:
                 pull=False,
             )
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=5)
 
         _assert_published_artifact_untouched(oci_path, sidecar_before)
 
@@ -1147,19 +1164,165 @@ class TestExportPublicationFailures:
             finally:
                 finish_sidecar.set()
                 with pytest.raises(asyncio.CancelledError):
-                    await task
+                    await asyncio.wait_for(task, timeout=5)
                 assert await asyncio.to_thread(sidecar_finished.wait, 5)
 
         assert OciTarget(path=str(oci_path)).exists(hash=hash_16, client=None) is True
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
 
-class TestConcurrentPublication:
+class TestExportStagingCleanup:
     @pytest.mark.asyncio
-    async def test_interleaved_publication_never_certifies_the_other_artifacts_bytes(
+    async def test_read_only_rootfs_subtree_is_removed_off_the_event_loop(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Read-only subtrees exported by backends are repaired and removed off-thread."""
+        from containerspec._staging import remove_tree
+
+        rootfs_path = tmp_path / "rootfs.ext4"
+        backend = AsyncMock()
+        loop_thread = threading.get_ident()
+        cleanup_threads: list[int] = []
+
+        async def export_tree(**kwargs: object) -> None:
+            dest = Path(str(kwargs["output_path"]))
+            locked = dest / "proc"
+            locked.mkdir(parents=True)
+            (locked / "credential").write_bytes(b"secret material from the image")
+            os.chmod(locked, 0o555)  # noqa: S103  # exported image directory mode
+
+        backend.solve_and_export.side_effect = export_tree
+
+        def tracked_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            cleanup_threads.append(threading.get_ident())
+            remove_tree(path, event_prefix=event_prefix)
+
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch("containerspec.targets.check_mke2fs"),
+                patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+                patch("containerspec._staging.remove_tree", side_effect=tracked_remove),
+            ):
+                await FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64).export(
+                    dockerfile="FROM base\n",
+                    tag="containerspec-rootfs:sha-abc123def4567890",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=backend,
+                    pull=False,
+                )
+        finally:
+            for leftover in tmp_path.glob(".containerspec-export-*"):
+                locked = leftover / "rootfs" / "proc"
+                if locked.exists():
+                    os.chmod(locked, 0o755)  # noqa: S103  # test cleanup
+                shutil.rmtree(leftover, ignore_errors=True)
+
+        leftovers = sorted(tmp_path.glob(".containerspec-export-*"))
+        warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+        assert leftovers == []
+        assert warnings == []
+        assert len(cleanup_threads) == 1
+        assert cleanup_threads[0] != loop_thread
+
+    @pytest.mark.asyncio
+    async def test_unremovable_export_staging_logs_warning(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         oci_path = tmp_path / "image.tar"
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = _write_oci_archive
+
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec._staging.shutil.rmtree",
+                    side_effect=PermissionError("denied"),
+                ),
+            ):
+                await OciTarget(path=str(oci_path)).export(
+                    dockerfile="FROM base\n",
+                    tag="containerspec-oci:sha-abc123def4567890",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=backend,
+                    pull=False,
+                )
+
+            (leftover,) = list(tmp_path.glob(".containerspec-export-*"))
+            (failure,) = _log_records(caplog, "containerspec.export.cleanup_failed")
+            assert failure.levelno == logging.WARNING
+            assert getattr(failure, "path", None) == str(leftover)
+            assert "denied" in getattr(failure, "error", "")
+            assert not _log_records(caplog, "containerspec.export.cleaned")
+        finally:
+            for leftover in tmp_path.glob(".containerspec-export-*"):
+                shutil.rmtree(leftover, ignore_errors=True)
+
+
+class TestConcurrentPublication:
+    @pytest.mark.asyncio
+    async def test_concurrent_exports_never_certify_mismatched_bytes(self, tmp_path: Path) -> None:
+        oci_path = tmp_path / "image.tar"
+        hash_a = "aaaaaaaaaaaaaaaa"
+        hash_b = "bbbbbbbbbbbbbbbb"
+        bytes_a = b"artifact-a-bytes"
+        bytes_b = b"artifact-b-bytes"
+        rendezvous = threading.Barrier(2, timeout=5)
+        backend = AsyncMock()
+
+        async def produce_for_tag(**kwargs: object) -> None:
+            output_path = kwargs["output_path"]
+            tag = kwargs["tag"]
+            assert isinstance(output_path, str)
+            assert isinstance(tag, str)
+            payload = bytes_a if hash_a in tag else bytes_b
+            Path(output_path).write_bytes(payload)
+            await asyncio.to_thread(rendezvous.wait)
+
+        backend.solve_and_export.side_effect = produce_for_tag
+
+        async def export(hash_16: str) -> None:
+            await OciTarget(path=str(oci_path)).export(
+                dockerfile="FROM base\n",
+                tag=f"containerspec-oci:sha-{hash_16}",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(export(hash_a))
+            group.create_task(export(hash_b))
+
+        final_bytes = oci_path.read_bytes()
+        assert final_bytes in {bytes_a, bytes_b}
+        artifact_gen = hash_a if final_bytes == bytes_a else hash_b
+        other_gen = hash_b if artifact_gen == hash_a else hash_a
+
+        sidecar = json.loads((tmp_path / "image.tar.containerspec.json").read_text())
+        sidecar_gen = sidecar["hash"]
+        assert sidecar_gen in {hash_a, hash_b}
+
+        target = OciTarget(path=str(oci_path))
+        if sidecar_gen == artifact_gen:
+            assert target.exists(hash=artifact_gen, client=None) is True
+            assert target.exists(hash=other_gen, client=None) is False
+        else:
+            assert target.exists(hash=hash_a, client=None) is False
+            assert target.exists(hash=hash_b, client=None) is False
+
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+    @pytest.mark.asyncio
+    async def test_mixed_artifact_and_sidecar_generations_fail_closed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
         hash_a = "aaaaaaaaaaaaaaaa"
         hash_b = "bbbbbbbbbbbbbbbb"
         backend = AsyncMock()
@@ -1173,47 +1336,33 @@ class TestConcurrentPublication:
             Path(output_path).write_bytes(payload)
 
         backend.solve_and_export.side_effect = produce_for_tag
-
-        a_replaced_artifact = threading.Event()
-        b_published = threading.Event()
-
-        def gate_a_sidecar_write(path: str, **kwargs: Any) -> None:
-            """Hold export A between replacing the artifact and writing its sidecar."""
-            if kwargs["hash_16"] == hash_a:
-                a_replaced_artifact.set()
-                assert b_published.wait(timeout=5), "export B never finished publishing"
-            write_sidecar(path, **kwargs)
-
-        async def export(hash_16: str) -> None:
-            await OciTarget(path=str(oci_path)).export(
-                dockerfile="FROM base\n",
-                tag=f"containerspec-oci:sha-{hash_16}",
-                canonical_json='{"base": {}}',
-                client=None,
-                backend=backend,
-                pull=False,
-            )
-
-        async def export_b() -> None:
-            assert await asyncio.to_thread(a_replaced_artifact.wait, 5), (
-                "export A never replaced it"
-            )
-            await export(hash_b)
-            b_published.set()
-
-        with patch("containerspec.targets.write_sidecar", side_effect=gate_a_sidecar_write):
-            async with asyncio.TaskGroup() as group:
-                group.create_task(export(hash_a))
-                group.create_task(export_b())
-
-        # Export B's bytes are what landed last, but export A's sidecar replaced B's.
-        assert oci_path.read_bytes() == b"artifact-b-bytes"
         target = OciTarget(path=str(oci_path))
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag=f"containerspec-oci:sha-{hash_a}",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+        sidecar_a_text = sidecar_path.read_text()
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag=f"containerspec-oci:sha-{hash_b}",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+        sidecar_path.write_text(sidecar_a_text)
+
+        assert oci_path.read_bytes() == b"artifact-b-bytes"
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert target.exists(hash=hash_a, client=None) is False
             assert target.exists(hash=hash_b, client=None) is False
         assert "artifact_sha256_mismatch" in _integrity_reasons(caplog)
-        # Neither hash is certified for the bytes on disk: the next build rebuilds.
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
 

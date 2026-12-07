@@ -2,7 +2,11 @@
 
 Uses real Docker + buildx to build images, rootfs, and OCI tarballs.
 Tests that containers actually run and tools work end-to-end.
-Not mocked — these verify the real build pipeline.
+Image builds are not mocked — they verify the real build pipeline.
+
+OCI and rootfs builds pin ``BuildKitBackend`` so they exercise the buildx exporters the
+CI job provisions; ``auto_detect_backend`` would otherwise prefer buildah whenever it
+happens to be installed.
 """
 
 from __future__ import annotations
@@ -17,13 +21,104 @@ import pytest
 
 pytestmark = pytest.mark.e2e
 
+_DOCKER_CHECK_TIMEOUT_SECONDS = 15
+
+
+def _ensure_docker_available() -> None:
+    """Skip when the suite is not opted in; fail when it is but Docker is unusable."""
+    if os.environ.get("CONTAINERSPEC_E2E") != "1":
+        pytest.skip("set CONTAINERSPEC_E2E=1 to run integration tests")
+    try:
+        result = subprocess.run(
+            ["docker", "info"],  # noqa: S607
+            capture_output=True,
+            timeout=_DOCKER_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.fail(f"CONTAINERSPEC_E2E=1 but `docker info` could not run: {exc}")
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(f"CONTAINERSPEC_E2E=1 but `docker info` exited {result.returncode}: {detail}")
+
 
 @pytest.fixture(autouse=True)
 def _require_docker() -> None:
-    if os.environ.get("CONTAINERSPEC_E2E") != "1":
-        pytest.skip("set CONTAINERSPEC_E2E=1 to run integration tests")
-    if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:  # noqa: S607
-        pytest.skip("docker daemon not reachable")
+    """Gate every test in this module on the shared Docker availability check."""
+    _ensure_docker_available()
+
+
+class TestDockerAvailabilityGate:
+    """The opt-in gate: unset skips, set fails when Docker cannot serve the suite."""
+
+    @pytest.fixture(autouse=True)
+    def _require_docker(self) -> None:
+        """These tests exercise the gate, so they must not be gated by it."""
+
+    def test_skips_without_contacting_docker_when_e2e_flag_is_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONTAINERSPEC_E2E", raising=False)
+
+        def unexpected_check(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("Docker must not be contacted when the E2E suite is not opted in")
+
+        monkeypatch.setattr(subprocess, "run", unexpected_check)
+        with pytest.raises(pytest.skip.Exception, match="CONTAINERSPEC_E2E=1"):
+            _ensure_docker_available()
+
+    @pytest.mark.parametrize(
+        "check_error",
+        [
+            FileNotFoundError("docker"),
+            subprocess.TimeoutExpired(
+                cmd=["docker", "info"], timeout=_DOCKER_CHECK_TIMEOUT_SECONDS
+            ),
+        ],
+        ids=["docker-not-installed", "daemon-timeout"],
+    )
+    def test_fails_when_docker_availability_check_cannot_run(
+        self, monkeypatch: pytest.MonkeyPatch, check_error: Exception
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_E2E", "1")
+
+        def raise_check_error(*_args: object, **_kwargs: object) -> None:
+            raise check_error
+
+        monkeypatch.setattr(subprocess, "run", raise_check_error)
+        with pytest.raises(pytest.fail.Exception, match="could not run"):
+            _ensure_docker_available()
+
+    def test_fails_when_the_daemon_is_unreachable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_E2E", "1")
+        unreachable = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=["docker", "info"], returncode=1, stderr=unreachable.encode()
+            ),
+        )
+        with pytest.raises(pytest.fail.Exception, match=unreachable):
+            _ensure_docker_available()
+
+    def test_checks_the_daemon_with_a_bounded_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_E2E", "1")
+        commands: list[object] = []
+        check_timeouts: list[object] = []
+
+        def record_check(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            commands.append(args[0])
+            check_timeouts.append(kwargs.get("timeout"))
+            return subprocess.CompletedProcess(args=["docker", "info"], returncode=0, stderr=b"")
+
+        monkeypatch.setattr(subprocess, "run", record_check)
+        _ensure_docker_available()
+
+        assert commands == [["docker", "info"]]
+        assert check_timeouts == [_DOCKER_CHECK_TIMEOUT_SECONDS]
 
 
 def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
@@ -150,7 +245,7 @@ class TestDockerTargetBuild:
 class TestOciTargetBuild:
     @pytest.mark.asyncio
     async def test_oci_tarball_builds(self, tmp_path: Path) -> None:
-        from containerspec import ImageSpec, OciTarget
+        from containerspec import BuildKitBackend, ImageSpec, OciTarget
 
         spec = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
@@ -158,7 +253,10 @@ class TestOciTargetBuild:
             .entrypoint([])
         )
         oci_path = tmp_path / "image.tar"
-        result = await spec.build(OciTarget(path=str(oci_path)))
+        result = await spec.build(
+            OciTarget(path=str(oci_path)),
+            backend=BuildKitBackend(),
+        )
         assert oci_path.exists()
         assert result.path == str(oci_path)
         assert (tmp_path / "image.tar.containerspec.json").exists()
@@ -167,7 +265,7 @@ class TestOciTargetBuild:
 class TestFirecrackerRootfsBuild:
     @pytest.mark.asyncio
     async def test_rootfs_alpine_builds(self, tmp_path: Path) -> None:
-        from containerspec import FirecrackerRootfsTarget, ImageSpec
+        from containerspec import BuildKitBackend, FirecrackerRootfsTarget, ImageSpec
 
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
@@ -176,7 +274,8 @@ class TestFirecrackerRootfsBuild:
         )
         rootfs_path = tmp_path / "rootfs.ext4"
         result = await spec.build(
-            FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs")
+            FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs"),
+            backend=BuildKitBackend(),
         )
         assert rootfs_path.exists()
         assert result.path == str(rootfs_path)
@@ -184,7 +283,7 @@ class TestFirecrackerRootfsBuild:
 
     @pytest.mark.asyncio
     async def test_rootfs_second_build_skips(self, tmp_path: Path) -> None:
-        from containerspec import FirecrackerRootfsTarget, ImageSpec
+        from containerspec import BuildKitBackend, FirecrackerRootfsTarget, ImageSpec
 
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
@@ -193,8 +292,8 @@ class TestFirecrackerRootfsBuild:
         )
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs")
-        first = await spec.build(target)
-        second = await spec.build(target)
+        first = await spec.build(target, backend=BuildKitBackend())
+        second = await spec.build(target, backend=BuildKitBackend())
         assert first.hash == second.hash
         assert first.path == second.path
 

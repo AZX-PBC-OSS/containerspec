@@ -1,10 +1,27 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from containerspec import CopyFromStage, ImageSpec, StageSpec
+
+
+def _count_payload_builds(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
+    """Count canonical-payload builds while the real implementation still runs."""
+    builds = 0
+    build_payload = ImageSpec._build_canonical_payload
+
+    def counted_build_payload(self: ImageSpec, **kwargs: Any) -> dict[str, Any]:
+        nonlocal builds
+        builds += 1
+        return build_payload(self, **kwargs)
+
+    monkeypatch.setattr(ImageSpec, "_build_canonical_payload", counted_build_payload)
+    return lambda: builds
 
 
 class TestMultiStageBuild:
@@ -221,25 +238,41 @@ class TestMultiStageBuild:
         assert "FROM python:3.12-slim AS builder\n" in df
         assert "FROM python:3.12-slim\n" in df
 
-    def test_deep_linear_stage_chain_hashes_quickly_and_warns_at_most_once(
-        self, caplog: pytest.LogCaptureFixture
+    def test_deep_linear_stage_chain_hashes_each_stage_once_and_warns_once(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import logging
-        import time
-
+        stage_count = 15
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).workdir("/s0")
-        for i in range(1, 16):
+        for i in range(1, stage_count + 1):
             stage = spec.with_stage(f"stage_{i - 1}")
             spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
 
+        payload_builds = _count_payload_builds(monkeypatch)
+
         with caplog.at_level(logging.WARNING, logger="containerspec"):
-            start = time.perf_counter()
             digest = spec.content_hash(client=None)
-            elapsed = time.perf_counter() - start
 
         assert len(digest) == 64
-        assert elapsed < 0.5, f"15-stage chain hashing took too long: {elapsed:.3f}s"
+        # One payload per distinct spec: the 15 staged specs plus the final spec.
+        assert payload_builds() == stage_count + 1
         pin_warnings = [
             rec for rec in caplog.records if rec.message == "containerspec.hash.pin_digest_skipped"
         ]
-        assert len(pin_warnings) <= 1
+        assert len(pin_warnings) == 1
+
+    def test_stage_shared_by_sibling_branches_is_hashed_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).run_commands(
+            "echo shared"
+        )
+        left = ImageSpec.from_stage(shared.with_stage("shared")).with_stage("left")
+        right = ImageSpec.from_stage(shared.with_stage("shared")).with_stage("right")
+        spec = ImageSpec.from_stage(left).copy_from_stage(right, "/out", "/out")
+
+        payload_builds = _count_payload_builds(monkeypatch)
+        spec.content_hash(client=None)
+
+        # shared + left + right + the root spec; the shared sub-tree is memoised
+        # across the two branches instead of being hashed once per branch.
+        assert payload_builds() == 4

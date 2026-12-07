@@ -229,6 +229,7 @@ async def convert_oci_to_rootfs(
             timed_out, rm_cancelled, rm_err = await run_bounded_cleanup(
                 _remove_docker_container(container_name),
                 timeout=_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+                label="oci2rootfs.rm",
             )
             cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
             if timed_out:

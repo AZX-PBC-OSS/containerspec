@@ -130,8 +130,10 @@ def validate_duration(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_DURATION_PATTERN)
 
 
-def validate_directive_value(value: str, *, field: str) -> str:
+def validate_directive_value(value: object, *, field: str) -> str:
     """Validate a Dockerfile directive value against control characters and line continuation."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
         raise ValueError(f"Invalid {field}: control characters are not allowed")
     if value.rstrip(" ").endswith("\\"):

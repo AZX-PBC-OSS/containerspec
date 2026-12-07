@@ -1,12 +1,15 @@
-"""Real integration tests. Gated behind CONTAINERSPEC_E2E=1.
+"""Real integration tests.
 
-Uses real Docker + buildx to build images, rootfs, and OCI tarballs.
-Tests that containers actually run and tools work end-to-end.
-Image builds are not mocked — they verify the real build pipeline.
+- ``CONTAINERSPEC_E2E=1`` exercises real Docker builds (``BuildKitBackend`` via
+  ``docker buildx`` and ``DockerBackend`` via ``docker-py``) for images,
+  Firecracker ext4 rootfs, and OCI tarballs.
+- ``CONTAINERSPEC_BUILDAH_E2E=1`` exercises real daemonless ``BuildahBackend``
+  builds (``TestBuildahIntegration``) for OCI tarballs and Firecracker ext4
+  rootfs images without requiring a Docker daemon.
 
-OCI and rootfs builds pin ``BuildKitBackend`` so they exercise the buildx exporters the
-CI job provisions; ``auto_detect_backend`` would otherwise prefer buildah whenever it
-happens to be installed.
+Image builds are not mocked — they verify the real build pipelines end-to-end.
+Docker OCI and rootfs tests pin ``BuildKitBackend`` so they exercise the buildx
+exporters even on hosts where Buildah is also installed.
 """
 
 from __future__ import annotations
@@ -24,11 +27,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from containerspec import BuildBackend
+    from containerspec import BuildBackend, BuiltImage
 
 pytestmark = pytest.mark.e2e
 
 _DOCKER_CHECK_TIMEOUT_SECONDS = 15
+_BUILDAH_CHECK_TIMEOUT_SECONDS = 15
 
 
 def _ensure_docker_available() -> None:
@@ -47,6 +51,28 @@ def _ensure_docker_available() -> None:
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace").strip()
         pytest.fail(f"CONTAINERSPEC_E2E=1 but `docker info` exited {result.returncode}: {detail}")
+
+
+def _ensure_buildah_available() -> None:
+    """Skip when Buildah E2E is not opted in; fail closed when it is but Buildah is unusable."""
+    if os.environ.get("CONTAINERSPEC_BUILDAH_E2E") != "1":
+        pytest.skip("Set CONTAINERSPEC_BUILDAH_E2E=1 to run Buildah integration tests")
+    if shutil.which("buildah") is None:
+        pytest.fail("CONTAINERSPEC_BUILDAH_E2E=1 but `buildah` is not on PATH")
+    try:
+        result = subprocess.run(
+            ["buildah", "--version"],  # noqa: S607
+            capture_output=True,
+            timeout=_BUILDAH_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.fail(f"CONTAINERSPEC_BUILDAH_E2E=1 but `buildah --version` could not run: {exc}")
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(
+            f"CONTAINERSPEC_BUILDAH_E2E=1 but `buildah --version` exited {result.returncode}: {detail}"
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +152,109 @@ class TestDockerAvailabilityGate:
 
         assert commands == [["docker", "info"]]
         assert check_timeouts == [_DOCKER_CHECK_TIMEOUT_SECONDS]
+
+
+class TestBuildahAvailabilityGate:
+    """The Buildah opt-in gate: unset skips, set fails closed when Buildah is unusable."""
+
+    @pytest.fixture(autouse=True)
+    def _require_docker(self) -> None:
+        """These tests exercise the Buildah gate directly."""
+
+    def test_skips_without_contacting_buildah_when_flag_is_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONTAINERSPEC_BUILDAH_E2E", raising=False)
+
+        def unexpected_check(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("Buildah must not be contacted when CONTAINERSPEC_BUILDAH_E2E is unset")
+
+        monkeypatch.setattr(subprocess, "run", unexpected_check)
+        with pytest.raises(pytest.skip.Exception, match="CONTAINERSPEC_BUILDAH_E2E=1"):
+            _ensure_buildah_available()
+
+    def test_fails_when_buildah_binary_is_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_BUILDAH_E2E", "1")
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+        with pytest.raises(pytest.fail.Exception, match="not on PATH"):
+            _ensure_buildah_available()
+
+    @pytest.mark.parametrize(
+        "check_error",
+        [
+            FileNotFoundError("buildah"),
+            subprocess.TimeoutExpired(
+                cmd=["buildah", "--version"], timeout=_BUILDAH_CHECK_TIMEOUT_SECONDS
+            ),
+        ],
+        ids=["exec-failed", "version-timeout"],
+    )
+    def test_fails_when_buildah_version_cannot_run(
+        self, monkeypatch: pytest.MonkeyPatch, check_error: Exception
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_BUILDAH_E2E", "1")
+        monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/buildah")
+
+        def raise_check_error(*_args: object, **_kwargs: object) -> None:
+            raise check_error
+
+        monkeypatch.setattr(subprocess, "run", raise_check_error)
+        with pytest.raises(pytest.fail.Exception, match="could not run"):
+            _ensure_buildah_available()
+
+    def test_fails_when_buildah_version_exits_nonzero(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_BUILDAH_E2E", "1")
+        monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/buildah")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=["buildah", "--version"], returncode=1, stderr=b"storage error"
+            ),
+        )
+        with pytest.raises(pytest.fail.Exception, match="storage error"):
+            _ensure_buildah_available()
+
+
+def _buildah_rmi(tag: str) -> None:
+    subprocess.run(  # noqa: S603
+        ["buildah", "rmi", "-f", tag],  # noqa: S607
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def _buildah_container_names() -> set[str]:
+    result = subprocess.run(
+        ["buildah", "containers", "--format", "{{.ContainerName}}"],  # noqa: S607
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(f"`buildah containers` exited {result.returncode}: {detail}")
+    return {
+        line.strip() for line in result.stdout.decode(errors="replace").splitlines() if line.strip()
+    }
+
+
+def _buildah_cleanup_container(name: str) -> None:
+    subprocess.run(  # noqa: S603
+        ["buildah", "umount", name],  # noqa: S607
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    subprocess.run(  # noqa: S603
+        ["buildah", "rm", name],  # noqa: S607
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
 
 
 def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
@@ -288,14 +417,18 @@ class TestDockerTargetBuild:
             .uv_pip_install("httpx")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-uv")
-        assert built.tag.startswith("containerspec-test-uv:sha-")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-uv")
+            tag = built.tag
+            assert tag.startswith("containerspec-test-uv:sha-")
 
-        result = _docker_run(built.tag, "python", "-c", "import httpx; print('uv-ok')")
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"uv-ok" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "python", "-c", "import httpx; print('uv-ok')")
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"uv-ok" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_node_nvm_build_and_run(self) -> None:
@@ -308,17 +441,21 @@ class TestDockerTargetBuild:
             .npm_install("typescript")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-nvm")
-        assert built.tag.startswith("containerspec-test-nvm:sha-")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-nvm")
+            tag = built.tag
+            assert tag.startswith("containerspec-test-nvm:sha-")
 
-        result = _docker_run(built.tag, "node", "--version", timeout=120)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"v22" in result.stdout
+            result = _docker_run(tag, "node", "--version", timeout=120)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"v22" in result.stdout
 
-        result_ts = _docker_run(built.tag, "tsc", "--version", timeout=60)
-        assert result_ts.returncode == 0, result_ts.stderr.decode()
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result_ts = _docker_run(tag, "tsc", "--version", timeout=60)
+            assert result_ts.returncode == 0, result_ts.stderr.decode()
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_rust_cargo_build_and_run(self) -> None:
@@ -331,14 +468,18 @@ class TestDockerTargetBuild:
             .cargo_install("ripgrep")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-rust")
-        assert built.tag.startswith("containerspec-test-rust:sha-")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-rust")
+            tag = built.tag
+            assert tag.startswith("containerspec-test-rust:sha-")
 
-        result = _docker_run(built.tag, "rg", "--version", timeout=180)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"ripgrep" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "rg", "--version", timeout=180)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"ripgrep" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_expose_and_cmd(self) -> None:
@@ -351,12 +492,16 @@ class TestDockerTargetBuild:
             .cmd(["python", "-c", "print('cmd-works')"])
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-cmd")
-        result = _docker_run(built.tag, timeout=30)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"cmd-works" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-cmd")
+            tag = built.tag
+            result = _docker_run(tag, timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"cmd-works" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestOciTargetBuild:
@@ -460,20 +605,30 @@ class TestConcurrentBuilds:
             .entrypoint([])
         )
 
-        async with asyncio.TaskGroup() as tg:
-            task_a = tg.create_task(spec_a.build("containerspec-test-conc-a"))
-            task_b = tg.create_task(spec_b.build("containerspec-test-conc-b"))
+        task_a: asyncio.Task[BuiltImage] | None = None
+        task_b: asyncio.Task[BuiltImage] | None = None
+        try:
+            async with asyncio.TaskGroup() as tg:
+                task_a = tg.create_task(spec_a.build("containerspec-test-conc-a"))
+                task_b = tg.create_task(spec_b.build("containerspec-test-conc-b"))
 
-        built_a = task_a.result()
-        built_b = task_b.result()
-        assert built_a.tag != built_b.tag
+            built_a = task_a.result()
+            built_b = task_b.result()
+            assert built_a.tag != built_b.tag
 
-        result_a = _docker_run(built_a.tag, "python", "-c", "import httpx; print('a')")
-        assert result_a.returncode == 0, result_a.stderr.decode()
-        result_b = _docker_run(built_b.tag, "python", "-c", "import rich; print('b')")
-        assert result_b.returncode == 0, result_b.stderr.decode()
-
-        subprocess.run(["docker", "rmi", built_a.tag, built_b.tag], check=False, timeout=30)  # noqa: S603, S607
+            result_a = _docker_run(built_a.tag, "python", "-c", "import httpx; print('a')")
+            assert result_a.returncode == 0, result_a.stderr.decode()
+            result_b = _docker_run(built_b.tag, "python", "-c", "import rich; print('b')")
+            assert result_b.returncode == 0, result_b.stderr.decode()
+        finally:
+            for task in (task_a, task_b):
+                if (
+                    task is not None
+                    and task.done()
+                    and not task.cancelled()
+                    and task.exception() is None
+                ):
+                    _docker_rmi(task.result().tag)
 
 
 class TestRootlessBuild:
@@ -490,27 +645,31 @@ class TestRootlessBuild:
             .chown("/home/warden/.cache/huggingface")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-rootless")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-rootless")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "whoami", timeout=30)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"warden" in result.stdout
+            result = _docker_run(tag, "whoami", timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"warden" in result.stdout
 
-        result2 = _docker_run(built.tag, "python", "-c", "import httpx; print('ok')", timeout=30)
-        assert result2.returncode == 0, result2.stderr.decode()
+            result2 = _docker_run(tag, "python", "-c", "import httpx; print('ok')", timeout=30)
+            assert result2.returncode == 0, result2.stderr.decode()
 
-        result3 = _docker_run(
-            built.tag,
-            "python",
-            "-c",
-            "import os; print(os.environ.get('HF_HOME')); os.makedirs(os.environ['HF_HOME'], exist_ok=True); print('writable')",
-            timeout=30,
-        )
-        assert result3.returncode == 0, result3.stderr.decode()
-        assert b"/home/warden/.cache/huggingface" in result3.stdout
-        assert b"writable" in result3.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result3 = _docker_run(
+                tag,
+                "python",
+                "-c",
+                "import os; print(os.environ.get('HF_HOME')); os.makedirs(os.environ['HF_HOME'], exist_ok=True); print('writable')",
+                timeout=30,
+            )
+            assert result3.returncode == 0, result3.stderr.decode()
+            assert b"/home/warden/.cache/huggingface" in result3.stdout
+            assert b"writable" in result3.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestRootlessToolInstalls:
@@ -534,19 +693,21 @@ class TestRootlessToolInstalls:
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-uv-rootless")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-uv-rootless")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "whoami", timeout=30)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"app" in result.stdout
+            result = _docker_run(tag, "whoami", timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"app" in result.stdout
 
-        result2 = _docker_run(
-            built.tag, "/opt/venv/bin/python", "-c", "print('venv-ok')", timeout=30
-        )
-        assert result2.returncode == 0, result2.stderr.decode()
-        assert b"venv-ok" in result2.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result2 = _docker_run(tag, "/opt/venv/bin/python", "-c", "print('venv-ok')", timeout=30)
+            assert result2.returncode == 0, result2.stderr.decode()
+            assert b"venv-ok" in result2.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_nvm_node_runs_as_non_root_when_installed_before_user(self) -> None:
@@ -559,13 +720,17 @@ class TestRootlessToolInstalls:
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-nvm-rootless-before")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-nvm-rootless-before")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "/usr/local/bin/node", "--version", timeout=120)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"v22" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "/usr/local/bin/node", "--version", timeout=120)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"v22" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_nvm_node_runs_as_non_root_when_installed_after_user(self) -> None:
@@ -583,16 +748,20 @@ class TestRootlessToolInstalls:
             .npm_install("typescript")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-nvm-rootless-after")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-nvm-rootless-after")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "node", "--version", timeout=120)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"v22" in result.stdout
+            result = _docker_run(tag, "node", "--version", timeout=120)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"v22" in result.stdout
 
-        result_ts = _docker_run(built.tag, "tsc", "--version", timeout=60)
-        assert result_ts.returncode == 0, result_ts.stderr.decode()
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result_ts = _docker_run(tag, "tsc", "--version", timeout=60)
+            assert result_ts.returncode == 0, result_ts.stderr.decode()
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_rust_cargo_runs_as_non_root_when_installed_before_user(self) -> None:
@@ -606,13 +775,17 @@ class TestRootlessToolInstalls:
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-rust-rootless")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-rust-rootless")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "/opt/cargo/bin/rg", "--version", timeout=180)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"ripgrep" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "/opt/cargo/bin/rg", "--version", timeout=180)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"ripgrep" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_pnpm_install_builds_and_runs_as_non_root(self) -> None:
@@ -629,13 +802,17 @@ class TestRootlessToolInstalls:
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-pnpm-rootless")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-pnpm-rootless")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "/opt/pnpm/bin/cowsay", "hi", timeout=60)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"hi" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "/opt/pnpm/bin/cowsay", "hi", timeout=60)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"hi" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_yarn_install_builds_and_runs(self) -> None:
@@ -652,13 +829,17 @@ class TestRootlessToolInstalls:
             .yarn_install("cowsay")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-yarn")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-yarn")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "cowsay", "hi", timeout=60)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"hi" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = _docker_run(tag, "cowsay", "hi", timeout=60)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"hi" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestAlpineBuild:
@@ -672,16 +853,20 @@ class TestAlpineBuild:
             .apk_install("jq", "curl")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-alpine")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-alpine")
+            tag = built.tag
 
-        result = _docker_run(built.tag, "jq", "--version", timeout=30)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"jq" in result.stdout
+            result = _docker_run(tag, "jq", "--version", timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"jq" in result.stdout
 
-        result2 = _docker_run(built.tag, "curl", "--version", timeout=30)
-        assert result2.returncode == 0, result2.stderr.decode()
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result2 = _docker_run(tag, "curl", "--version", timeout=30)
+            assert result2.returncode == 0, result2.stderr.decode()
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestCacheConsistency:
@@ -738,28 +923,32 @@ class TestMultiStageBuild:
             .expose(80)
             .entrypoint(["nginx", "-g", "daemon off;"])
         )
-        built = await runtime.build("containerspec-test-multistage")
-        assert built.tag.startswith("containerspec-test-multistage:sha-")
+        tag: str | None = None
+        try:
+            built = await runtime.build("containerspec-test-multistage")
+            tag = built.tag
+            assert tag.startswith("containerspec-test-multistage:sha-")
 
-        result = subprocess.run(  # noqa: S603
-            [  # noqa: S607
-                "docker",
-                "run",
-                "--rm",
-                "--entrypoint",
-                "",
-                built.tag,
-                "cat",
-                "/usr/share/nginx/html/index.html",
-            ],
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"Hello from containerspec" in result.stdout
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            result = subprocess.run(  # noqa: S603
+                [  # noqa: S607
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "",
+                    tag,
+                    "cat",
+                    "/usr/share/nginx/html/index.html",
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"Hello from containerspec" in result.stdout
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestPortableAndExpressiveBuilds:
@@ -1126,3 +1315,110 @@ class TestPortableAndExpressiveBuilds:
         finally:
             if saved_path is not None:
                 Path(saved_path).unlink(missing_ok=True)
+
+
+class TestBuildahIntegration:
+    """Real daemonless Buildah builds gated behind CONTAINERSPEC_BUILDAH_E2E=1."""
+
+    @pytest.fixture(autouse=True)
+    def _require_docker(self) -> None:
+        """Gate Buildah integration tests on Buildah rather than Docker."""
+        _ensure_buildah_available()
+
+    @pytest.mark.asyncio
+    async def test_buildah_oci_tarball_builds_and_caches(self, tmp_path: Path) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        marker = tmp_path / "buildah-oci-marker.txt"
+        marker_bytes = b"containerspec-buildah-oci-ok\n"
+        marker.write_bytes(marker_bytes)
+
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .copy(str(marker), "/etc/containerspec-buildah-oci-marker.txt")
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        target = OciTarget(path=str(oci_path))
+        backend = BuildahBackend()
+        image_tag = spec.tag(target.name, client=None, buildkit=backend.supports_buildkit)
+        try:
+            result = await spec.build(target, backend=backend)
+            assert oci_path.exists()
+            assert result.path == str(oci_path)
+            assert (tmp_path / "image.tar.containerspec.json").exists()
+            assert (
+                _read_file_from_oci_tar(oci_path, "/etc/containerspec-buildah-oci-marker.txt")
+                == marker_bytes
+            )
+
+            cached = await spec.build(
+                target,
+                backend=_FailOnRebuildBackend(supports_buildkit=backend.supports_buildkit),
+            )
+            assert cached.hash == result.hash
+            assert cached.path == result.path
+        finally:
+            _buildah_rmi(image_tag)
+
+    @pytest.mark.asyncio
+    async def test_buildah_rootfs_builds_and_leaves_no_working_containers(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import BuildahBackend, FirecrackerRootfsTarget, ImageSpec
+
+        if shutil.which("mke2fs") is None:
+            pytest.fail(
+                "CONTAINERSPEC_BUILDAH_E2E=1 but `mke2fs` not found on PATH (install e2fsprogs)"
+            )
+        debugfs = _find_debugfs()
+
+        marker = tmp_path / "buildah-rootfs-marker.txt"
+        marker_bytes = b"containerspec-buildah-rootfs-ok\n"
+        marker.write_bytes(marker_bytes)
+
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .copy(str(marker), "/etc/containerspec-buildah-rootfs-marker.txt")
+            .entrypoint([])
+        )
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64, converter="mke2fs")
+        backend = BuildahBackend()
+        image_tag = spec.tag(target.name, client=None, buildkit=backend.supports_buildkit)
+        containers_before = _buildah_container_names()
+        try:
+            result = await spec.build(target, backend=backend)
+            assert rootfs_path.exists()
+            assert result.path == str(rootfs_path)
+            assert (tmp_path / "rootfs.ext4.containerspec.json").exists()
+
+            cat_result = subprocess.run(  # noqa: S603
+                [
+                    debugfs,
+                    "-R",
+                    "cat /etc/containerspec-buildah-rootfs-marker.txt",
+                    str(rootfs_path),
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert cat_result.returncode == 0, cat_result.stderr.decode(errors="replace")
+            assert cat_result.stdout == marker_bytes
+
+            containers_after = _buildah_container_names()
+            leaked_export = sorted(
+                name
+                for name in (containers_after - containers_before)
+                if name.startswith("containerspec-export-")
+            )
+            leaked_any = sorted(containers_after - containers_before)
+            assert not leaked_export, (
+                f"Buildah leaked containerspec-export-* working containers: {leaked_export}"
+            )
+            assert not leaked_any, f"Buildah leaked working containers: {leaked_any}"
+        finally:
+            for name in sorted(_buildah_container_names() - containers_before):
+                _buildah_cleanup_container(name)
+            _buildah_rmi(image_tag)

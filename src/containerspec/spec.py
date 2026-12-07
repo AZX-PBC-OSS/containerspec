@@ -72,10 +72,12 @@ from containerspec.layers import (
     layer_payload,
 )
 from containerspec.renderers import (
+    RenderContext,
     add_python_bootstrap_identity,
     build_render_context,
     nvm_bootstrap_identity,
     render_layer,
+    user_render_identity,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
@@ -605,6 +607,11 @@ class ImageSpec:
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
+        Always emits ``COPY --from=<image>`` in both ``buildkit=True`` and
+        ``buildkit=False`` modes. This is supported by BuildKit and classic
+        Docker (including ``DockerBackend``), but rejected by remote builders
+        that disallow external-image ``COPY --from``.
+
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
         """
@@ -700,18 +707,22 @@ class ImageSpec:
                     )
                     break
 
+        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
         layers: list[dict[str, Any]] = []
-        for index, layer in enumerate(self.layers):
+        for layer in self.layers:
             entry = layer_payload(
                 layer,
                 resolved_digests=resolved_digests,
                 pin_digest=self.pin_digest,
             )
             if isinstance(layer, AddPython):
-                entry.update(add_python_bootstrap_identity(self, layer, index, buildkit=buildkit))
+                entry.update(add_python_bootstrap_identity(self, layer, ctx))
             elif isinstance(layer, NvmInstall):
                 entry.update(nvm_bootstrap_identity())
+            elif isinstance(layer, User):
+                entry.update(user_render_identity(layer, ctx))
             layers.append(entry)
+            ctx.update(layer)
 
         payload: dict[str, Any] = {
             "base": base_entry,
@@ -921,7 +932,18 @@ class ImageSpec:
         return f"{name}:sha-{self.content_hash(client=client, buildkit=buildkit)[:16]}"
 
     def to_dockerfile(self, *, buildkit: bool = True) -> str:
-        """Generate a Dockerfile from the layer sequence. Pure — no Docker needed."""
+        """Generate a Dockerfile from the layer sequence. Pure — no Docker needed.
+
+        With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
+        BuildKit ``--mount=type=cache`` flags, and digest-pinned
+        ``COPY --from=ghcr.io/astral-sh/uv:...`` for ``add_python()``.
+
+        With ``buildkit=False``, omits ``# syntax=docker/dockerfile:1.7``, omits
+        ``--mount=type=cache`` flags, and switches ``add_python()`` to a
+        SHA-256-verified tarball download (avoiding implicit BuildKit directives
+        and implicit external-image ``COPY --from``). Explicit
+        ``copy_from_image()`` layers still emit ``COPY --from=<image>``.
+        """
         return self._render_dockerfile(from_ref=self.base, buildkit=buildkit)
 
     def _to_build_dockerfile(
@@ -1145,7 +1167,13 @@ class ImageSpec:
                 return stage
         return None
 
-    def resolve_chown_uid_gid(self, chown: Chown, *, index: int) -> tuple[int, int]:
+    def resolve_chown_uid_gid(
+        self,
+        chown: Chown,
+        *,
+        index: int,
+        ctx: RenderContext | None = None,
+    ) -> tuple[int, int]:
         """Resolve the uid/gid a ``chown`` layer applies, honouring the active user."""
         if chown.uid is not None and chown.gid is not None:
             return (
@@ -1156,22 +1184,22 @@ class ImageSpec:
             raise ValueError(
                 f'chown("{chown.path}"): uid and gid must both be specified or both omitted'
             )
-        ctx = build_render_context(self, up_to=index)
-        if not ctx.has_selected_user:
+        active_ctx = ctx if ctx is not None else build_render_context(self, up_to=index)
+        if not active_ctx.has_selected_user:
             raise ValueError(
                 f'chown("{chown.path}"): no preceding .user() or .switch_user() layer. '
                 f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
                 f"explicitly."
             )
-        if ctx.uid is None or ctx.gid is None:
+        if active_ctx.uid is None or active_ctx.gid is None:
             raise ValueError(
-                f'chown("{chown.path}"): the active user {ctx.user_directive!r} has no '
+                f'chown("{chown.path}"): the active user {active_ctx.user_directive!r} has no '
                 f"statically known numeric uid and gid. Pass uid= and gid= to .chown(), "
                 f"or switch with a numeric uid:gid."
             )
         return (
-            validate_int(ctx.uid, field="chown uid (from active user)"),
-            validate_int(ctx.gid, field="chown gid (from active user)"),
+            validate_int(active_ctx.uid, field="chown uid (from active user)"),
+            validate_int(active_ctx.gid, field="chown gid (from active user)"),
         )
 
     async def build(
@@ -1190,7 +1218,7 @@ class ImageSpec:
         and the staging worker finishes second owns that removal.
         """
         from containerspec.backends import auto_detect_backend
-        from containerspec.targets import DockerTarget
+        from containerspec.targets import AtomicCacheTarget, DockerTarget
 
         if isinstance(target, str):
             target = DockerTarget(name=target)
@@ -1220,7 +1248,7 @@ class ImageSpec:
             },
         )
 
-        if isinstance(target, DockerTarget):
+        if isinstance(target, AtomicCacheTarget):
             cached = await asyncio.to_thread(target.lookup_cache, hash=hash_16, client=client)
             if cached is not None:
                 logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
@@ -1280,14 +1308,22 @@ class ImageSpec:
                         with contextlib.suppress(OSError):
                             Path(candidate_path).unlink(missing_ok=True)
 
-                logger.error(
-                    "containerspec.build.failed",
-                    extra={
-                        "hash": hash_16,
-                        "dockerfile": dockerfile_debug_path,
-                        "error": str(e),
-                    },
-                )
+                cmd = e.cmd if isinstance(e, BuildError) else None
+                stderr = e.stderr if isinstance(e, BuildError) else None
+                returncode = e.returncode if isinstance(e, BuildError) else None
+                error_extra: dict[str, Any] = {
+                    "hash": hash_16,
+                    "dockerfile": dockerfile_debug_path,
+                    "error": str(e),
+                }
+                if cmd is not None:
+                    error_extra["cmd"] = cmd
+                if returncode is not None:
+                    error_extra["rc"] = returncode
+                if stderr is not None:
+                    error_extra["stderr"] = stderr
+
+                logger.error("containerspec.build.failed", extra=error_extra)
                 if dockerfile_debug_path is not None:
                     message = (
                         f"Build failed for {target.name}:sha-{hash_16}. "
@@ -1298,7 +1334,13 @@ class ImageSpec:
                         f"Build failed for {target.name}:sha-{hash_16}. "
                         f"Failed to save debug Dockerfile ({write_err})"
                     )
-                raise BuildError(message, dockerfile_path=dockerfile_debug_path) from e
+                raise BuildError(
+                    message,
+                    cmd=cmd,
+                    stderr=stderr,
+                    returncode=returncode,
+                    dockerfile_path=dockerfile_debug_path,
+                ) from e
         finally:
             # The staged context holds a full copy of the user's sources; it must
             # not survive the build, success or failure. When a staging or export

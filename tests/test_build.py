@@ -15,8 +15,10 @@ import pytest
 from docker.errors import ImageNotFound
 
 from containerspec import (
+    AtomicCacheTarget,
     BuildError,
     BuildKitBackend,
+    BuildTarget,
     BuiltImage,
     DockerBackend,
     DockerTarget,
@@ -725,7 +727,12 @@ class TestBuildErrorHandling:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
         client = MagicMock()
         client.images.get.side_effect = ImageNotFound("not found")
-        cause = BuildError("buildx failed", cmd=["docker", "buildx", "build"], stderr="bad layer")
+        cause = BuildError(
+            "buildx failed",
+            cmd=["docker", "buildx", "build"],
+            stderr="bad layer",
+            returncode=1,
+        )
         backend = AsyncMock()
         backend.solve_and_export.side_effect = cause
 
@@ -737,13 +744,14 @@ class TestBuildErrorHandling:
             ):
                 await spec.build("warden/test", client=client, backend=backend)
 
-            assert exc_info.value.__cause__ is cause
-            assert isinstance(exc_info.value.__cause__, BuildError)
-            assert exc_info.value.__cause__.cmd == ["docker", "buildx", "build"]
-            assert exc_info.value.__cause__.stderr == "bad layer"
-            assert exc_info.value.dockerfile_path is not None
+            err = exc_info.value
+            assert err.__cause__ is cause
+            assert err.cmd == ["docker", "buildx", "build"]
+            assert err.stderr == "bad layer"
+            assert err.returncode == 1
+            assert err.dockerfile_path is not None
 
-            saved_path = Path(exc_info.value.dockerfile_path)
+            saved_path = Path(err.dockerfile_path)
             assert saved_path.is_file()
             saved_text = saved_path.read_text()
             assert "FROM python:3.12" in saved_text
@@ -754,6 +762,9 @@ class TestBuildErrorHandling:
             ]
             assert len(failed_logs) == 1
             assert getattr(failed_logs[0], "error", None) == str(cause)
+            assert getattr(failed_logs[0], "cmd", None) == ["docker", "buildx", "build"]
+            assert getattr(failed_logs[0], "rc", None) == 1
+            assert getattr(failed_logs[0], "stderr", None) == "bad layer"
         finally:
             if saved_path is not None:
                 saved_path.unlink(missing_ok=True)
@@ -990,3 +1001,107 @@ class TestBuildMultiStageDigestPinning:
         df = backend.solve_and_export.call_args.kwargs["dockerfile"]
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+
+
+class TestCustomCacheTargetDispatch:
+    @pytest.mark.asyncio
+    async def test_atomic_cache_target_uses_lookup_cache_on_hit_and_miss(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _AtomicCustomTarget:
+            name = "custom-atomic"
+            needs_client = False
+
+            def __init__(self, cached_result: object | None) -> None:
+                self._cached = cached_result
+                self.lookup_calls: list[str] = []
+                self.export_calls: list[str] = []
+
+            def lookup_cache(self, *, hash: str, client: object | None) -> object | None:
+                self.lookup_calls.append(hash)
+                return self._cached
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                raise AssertionError("exists() must not be called for AtomicCacheTarget")
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> object:
+                raise AssertionError("result_from_cache() must not be called for AtomicCacheTarget")
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+            ) -> object:
+                self.export_calls.append(tag)
+                return ("exported", tag)
+
+        hit_target = _AtomicCustomTarget(cached_result=("cached", "ok"))
+        assert isinstance(hit_target, AtomicCacheTarget)
+        hit_result = await spec.build(hit_target, client=None, backend=AsyncMock())
+        assert hit_result == ("cached", "ok")
+        assert len(hit_target.lookup_calls) == 1
+        assert hit_target.export_calls == []
+
+        miss_target = _AtomicCustomTarget(cached_result=None)
+        miss_result = await spec.build(miss_target, client=None, backend=AsyncMock())
+        assert miss_result[0] == "exported"
+        assert len(miss_target.lookup_calls) == 1
+        assert len(miss_target.export_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_legacy_build_target_uses_exists_and_result_from_cache(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _LegacyCustomTarget:
+            name = "custom-legacy"
+            needs_client = False
+
+            def __init__(self, *, present: bool) -> None:
+                self._present = present
+                self.exists_calls: list[str] = []
+                self.cache_calls: list[str] = []
+                self.export_calls: list[str] = []
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                self.exists_calls.append(hash)
+                return self._present
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> object:
+                self.cache_calls.append(hash)
+                return ("legacy-cached", hash)
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+            ) -> object:
+                self.export_calls.append(tag)
+                return ("legacy-exported", tag)
+
+        hit_target = _LegacyCustomTarget(present=True)
+        assert isinstance(hit_target, BuildTarget)
+        assert not isinstance(hit_target, AtomicCacheTarget)
+        hit_result = await spec.build(hit_target, client=None, backend=AsyncMock())
+        assert hit_result[0] == "legacy-cached"
+        assert len(hit_target.exists_calls) == 1
+        assert len(hit_target.cache_calls) == 1
+        assert hit_target.export_calls == []
+
+        miss_target = _LegacyCustomTarget(present=False)
+        miss_result = await spec.build(miss_target, client=None, backend=AsyncMock())
+        assert miss_result[0] == "legacy-exported"
+        assert len(miss_target.exists_calls) == 1
+        assert miss_target.cache_calls == []
+        assert len(miss_target.export_calls) == 1

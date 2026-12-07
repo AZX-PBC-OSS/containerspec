@@ -8,6 +8,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -18,10 +19,15 @@ from containerspec._staging import run_with_context_lease
 logger = logging.getLogger("containerspec")
 
 _BUILDAH_CLEANUP_TIMEOUT_SECONDS: float = 30.0
+_BUILDAH_MISSING_CONTAINER_MARKERS = (
+    "container not known",
+    "no such container",
+    "no container with",
+)
 
 
 class BuildError(RuntimeError):
-    """Raised when a build subprocess fails. Includes stderr and command for diagnostics."""
+    """Raised when a build subprocess fails. Includes stderr, command, and return code."""
 
     def __init__(
         self,
@@ -29,11 +35,13 @@ class BuildError(RuntimeError):
         *,
         cmd: list[str] | None = None,
         stderr: str | None = None,
+        returncode: int | None = None,
         dockerfile_path: str | None = None,
     ) -> None:
         safe_cmd = redact_cmd(cmd) if cmd is not None else None
         self.cmd = safe_cmd
         self.stderr = stderr
+        self.returncode = returncode
         self.dockerfile_path = dockerfile_path
         parts = [message]
         if safe_cmd:
@@ -72,11 +80,19 @@ def _write_dockerfile_temp(dockerfile: str) -> str:
     return path
 
 
+def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
+    """Decode subprocess stdout expected to contain exactly one non-empty line."""
+    text = stdout.decode(errors="replace").strip()
+    lines = text.splitlines()
+    if len(lines) != 1 or not lines[0].strip():
+        raise BuildError(f"{label} returned unexpected output: {text!r}")
+    return lines[0].strip()
+
+
 async def _run_command(
     cmd: list[str],
     *,
     label: str,
-    log_failure: bool = True,
 ) -> tuple[int, bytes, bytes]:
     """Run a command, log it, return (rc, stdout, stderr)."""
     safe_cmd = redact_cmd(cmd)
@@ -95,14 +111,15 @@ async def _run_command(
         raise
     if proc.returncode != 0:
         err = stderr.decode() if stderr else "(no stderr)"
-        if log_failure:
-            logger.error(
-                f"containerspec.{label}.failed", extra={"rc": proc.returncode, "stderr": err}
-            )
+        logger.debug(
+            f"containerspec.{label}.failed",
+            extra={"rc": proc.returncode, "stderr": err},
+        )
         raise BuildError(
             f"{label} failed with exit code {proc.returncode}",
             cmd=cmd,
             stderr=err,
+            returncode=proc.returncode,
         )
     logger.info(f"containerspec.{label}.complete")
     return proc.returncode, stdout, stderr
@@ -113,6 +130,7 @@ async def _run_cleanup_command(
     *,
     label: str,
     timeout: float | None = None,
+    ignore_missing_container: bool = False,
 ) -> tuple[Exception | None, bool]:
     """Run a buildah teardown command within a bounded timeout, absorbing cancellation.
 
@@ -121,14 +139,22 @@ async def _run_cleanup_command(
     """
     effective_timeout = _BUILDAH_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
     timed_out, was_cancelled, raw_err = await run_bounded_cleanup(
-        _run_command(cmd, label=label, log_failure=False),
+        _run_command(cmd, label=label),
         timeout=effective_timeout,
+        label=label,
     )
     err: Exception | None = (
         BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
         if timed_out
         else raw_err
     )
+    if (
+        ignore_missing_container
+        and isinstance(err, BuildError)
+        and err.stderr is not None
+        and any(marker in err.stderr.lower() for marker in _BUILDAH_MISSING_CONTAINER_MARKERS)
+    ):
+        return None, was_cancelled
     if err is not None:
         logger.warning(
             "containerspec.buildah.cleanup_failed",
@@ -248,19 +274,26 @@ class BuildahBackend:
 
     async def _export_filesystem(self, *, tag: str, dest: str) -> None:
         """Export the working container's filesystem to dest using buildah mount."""
-        from_cmd = ["buildah", "from", tag]
-        _, stdout, _ = await _run_command(from_cmd, label="buildah.from")
-        container_name = stdout.decode().strip()
-
+        container_name = f"containerspec-export-{uuid.uuid4().hex[:12]}"
+        from_attempted = False
+        from_completed = False
         mount_attempted = False
         primary_failed = False
         try:
+            # Record acquisition intent before awaiting so cancellation or
+            # invalid stdout after buildah creates the container still cleans up.
+            from_attempted = True
+            from_cmd = ["buildah", "from", "--name", container_name, tag]
+            _, stdout, _ = await _run_command(from_cmd, label="buildah.from")
+            _parse_single_line_output(stdout, label="buildah.from")
+            from_completed = True
+
             # Record mount intent before awaiting so cancellation after buildah
             # mounts in its store still unmounts during teardown.
             mount_attempted = True
             mount_cmd = ["buildah", "mount", container_name]
             _, stdout, _ = await _run_command(mount_cmd, label="buildah.mount")
-            mountpoint = stdout.decode().strip()
+            mountpoint = _parse_single_line_output(stdout, label="buildah.mount")
 
             copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
             await _run_command(copy_cmd, label="buildah.copy")
@@ -269,6 +302,7 @@ class BuildahBackend:
             raise
         finally:
             umount_err: Exception | None = None
+            rm_err: Exception | None = None
             cancelled_during_cleanup = False
             if mount_attempted:
                 umount_err, umount_cancelled = await _run_cleanup_command(
@@ -276,11 +310,13 @@ class BuildahBackend:
                     label="buildah.umount",
                 )
                 cancelled_during_cleanup = cancelled_during_cleanup or umount_cancelled
-            rm_err, rm_cancelled = await _run_cleanup_command(
-                ["buildah", "rm", container_name],
-                label="buildah.rm",
-            )
-            cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
+            if from_attempted:
+                rm_err, rm_cancelled = await _run_cleanup_command(
+                    ["buildah", "rm", container_name],
+                    label="buildah.rm",
+                    ignore_missing_container=not from_completed,
+                )
+                cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
 
             if not primary_failed:
                 if cancelled_during_cleanup:

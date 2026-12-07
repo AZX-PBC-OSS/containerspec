@@ -199,7 +199,13 @@ By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfil
 BuildKit `--mount=type=cache` flags, and a digest-pinned
 `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`
 for `add_python()`. When targeting non-BuildKit builders (such as Modal, Beam,
-or legacy Docker), pass `buildkit=False` to render a plain portable Dockerfile:
+or legacy Docker), pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`,
+omit `--mount=type=cache` flags, and switch `add_python()` from
+`COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download
+(avoiding implicit BuildKit directives and implicit external-image `COPY --from`).
+Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported
+by BuildKit and classic Docker / `DockerBackend`, but rejected by remote
+builders that disallow external-image `COPY --from`):
 
 ```python
 from containerspec import ImageSpec
@@ -278,9 +284,10 @@ assert built2.tag == built1.tag
 
 ## Error handling
 
-`ImageSpec.build()` wraps build failures in `BuildError`, preserving the
-underlying backend error (including `.cmd` and `.stderr`) on `__cause__` and
-setting `.dockerfile_path` to the saved failed Dockerfile path when written:
+`ImageSpec.build()` wraps build failures in `BuildError`, carrying `.cmd`,
+`.stderr`, and `.returncode` directly on the raised exception alongside
+`.dockerfile_path` (the saved failed Dockerfile path when written), while
+keeping the underlying backend error chained on `__cause__`:
 
 ```python
 import asyncio
@@ -297,10 +304,10 @@ except BuildError as e:
     print(e)                  # Build failed for myapp:sha-<hash>. Failed Dockerfile
                               # saved to /tmp/containerspec-failed-<hash>.Dockerfile
     print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
-    cause = e.__cause__       # underlying backend error
-    if isinstance(cause, BuildError):
-        print(cause.cmd)      # full command list, e.g. ["docker", "buildx", ...]
-        print(cause.stderr)   # captured build log
+    print(e.cmd)              # full command list, e.g. ["docker", "buildx", ...]
+    print(e.returncode)       # subprocess exit code (or None)
+    print(e.stderr)           # captured build log (or None)
+    # e.__cause__ retains the original backend exception
 ```
 
 The saved Dockerfile lets you inspect the exact generated instructions. When no

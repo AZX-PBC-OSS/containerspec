@@ -549,7 +549,7 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
 
 
 def add_python_bootstrap_identity(
-    spec: ImageSpec, layer: AddPython, index: int, *, buildkit: bool
+    spec: ImageSpec, layer: AddPython, ctx: RenderContext
 ) -> dict[str, str]:
     """Return the canonical-payload fields that identify an ``AddPython`` bootstrap.
 
@@ -559,12 +559,18 @@ def add_python_bootstrap_identity(
     text) are spread across modules — folding the rendered lines into a digest keeps
     the cache key in step with every one of them without enumerating them here.
     """
-    if buildkit:
+    if ctx.buildkit:
         return {"uv_image": UV_IMAGE}
-    ctx = build_render_context(spec, up_to=index, buildkit=False)
     rendered = _render_add_python(spec, layer, ctx)
     digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()
     return {"uv_version": UV_VERSION, "bootstrap_sha256": digest}
+
+
+def user_render_identity(layer: User, ctx: RenderContext) -> dict[str, str]:
+    """Return the canonical-payload fields that identify a ``User`` layer's rendered output."""
+    rendered = _render_user(layer, ctx)
+    digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()
+    return {"render_sha256": digest}
 
 
 def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
@@ -707,7 +713,7 @@ def _render_workdir(layer: Workdir) -> list[str]:
 
 def _render_chown(spec: ImageSpec, layer: Chown, index: int, ctx: RenderContext) -> list[str]:
     """Render chown with USER root sandwich when non-root user is active."""
-    uid, gid = spec.resolve_chown_uid_gid(layer, index=index)
+    uid, gid = spec.resolve_chown_uid_gid(layer, index=index, ctx=ctx)
     path = validate_fs_path(layer.path, field="chown path")
     source = " from active user" if layer.uid is None and layer.gid is None else ""
     lines: list[str] = [f'# chown("{path}") — resolved to uid={uid}, gid={gid}{source}']

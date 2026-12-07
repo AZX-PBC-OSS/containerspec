@@ -10,11 +10,13 @@ import pytest
 
 @pytest.fixture
 def running_proc() -> tuple[MagicMock, asyncio.Event]:
-    """A subprocess double that keeps running until the awaiting task is cancelled.
+    """A subprocess double whose ``communicate()`` blocks until the gate releases.
 
     ``terminate``/``kill`` stay synchronous, as they are on a real
-    ``asyncio.subprocess.Process``, and ``wait()`` resolves once the caller tears
-    the child down. The event is set once the child is being waited on.
+    ``asyncio.subprocess.Process``. ``communicate()`` blocks until cancelled
+    (its gate is never set), while ``wait()`` resolves immediately with ``-15``
+    (SIGKILL escalation has its own test). The returned event is set once
+    ``communicate()`` has started.
     """
     proc = MagicMock()
     proc.returncode = None

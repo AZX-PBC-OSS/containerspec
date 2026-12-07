@@ -292,6 +292,40 @@ class TestImageSpecHash:
         )
         assert "expand" not in arg_layer
 
+    def test_user_render_profile_change_updates_dockerfile_and_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing DistroProfile user creation must bust the cache on direct and inherited specs."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        direct = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        base_stage = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .apt_install("ca-certificates")
+            .with_stage("base")
+        )
+        inherited = ImageSpec.from_stage(base_stage).user(uid=1000, gid=1000, name="app")
+
+        direct_df_before = direct.to_dockerfile()
+        direct_hash_before = direct.content_hash(client=None)
+        inherited_df_before = inherited.to_dockerfile()
+        inherited_hash_before = inherited.content_hash(client=None)
+
+        updated_debian = replace(
+            distros.DISTRO_PROFILES["debian"],
+            user_add=distros.DISTRO_PROFILES["debian"].user_add + " && true",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "debian", updated_debian)
+
+        assert direct.to_dockerfile() != direct_df_before
+        assert direct.content_hash(client=None) != direct_hash_before
+        assert inherited.to_dockerfile() != inherited_df_before
+        assert inherited.content_hash(client=None) != inherited_hash_before
+
 
 class TestGoldenHash:
     """Locks the cache contract. See spec for full rationale."""
@@ -319,13 +353,15 @@ class TestGoldenHash:
         '{"type": "env", "vars": {"HF_HOME": "/home/warden/.cache/huggingface", '
         '"HF_HUB_ENABLE_HF_TRANSFER": "1"}}, '
         '{"path": "/app", "type": "workdir"}, '
-        '{"alpine": false, "gid": 1000, "name": "warden", "type": "user", "uid": 1000}, '
+        '{"alpine": false, "gid": 1000, "name": "warden", '
+        '"render_sha256": "fee27ce8e36084372710fdf30f490265702aba42c73ba4cb83789c5efe85a7da", '
+        '"type": "user", "uid": 1000}, '
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
         '], "pin_digest": false}'
     )
 
-    _GOLDEN_HASH = "1a80b41b2d1c7852"
+    _GOLDEN_HASH = "155e4813e0c018cb"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

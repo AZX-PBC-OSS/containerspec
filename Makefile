@@ -1,16 +1,19 @@
-.PHONY: help install test e2e lint format format-check type-check docs-check check clean build publish
+.PHONY: help install test e2e e2e-buildah lint format format-check type-check docs-check build-check security check clean build publish
 
 help:
 	@echo "Available commands:"
 	@echo "  make install      - Install package and dev dependencies"
-	@echo "  make check        - Run full non-mutating local CI gate (lint, format-check, type-check, docs-check, test)"
-	@echo "  make test         - Run unit tests (skips Docker E2E tests by default)"
-	@echo "  make e2e          - Run Docker integration tests (requires Docker, buildx, mke2fs)"
+	@echo "  make check        - Run offline non-mutating local CI gate (lint, format-check, type-check, docs-check, test, build-check)"
+	@echo "  make security     - Run pip-audit dependency vulnerability scan (requires network)"
+	@echo "  make test         - Run unit tests (skips Docker and Buildah E2E tests by default)"
+	@echo "  make e2e          - Run Docker integration tests (requires Docker, buildx docker-container, e2fsprogs)"
+	@echo "  make e2e-buildah  - Run Buildah integration tests (requires Linux Buildah and e2fsprogs)"
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
 	@echo "  make format-check - Verify ruff formatting without modifying files"
 	@echo "  make type-check   - Run pyright type checker"
 	@echo "  make docs-check   - Verify MkDocs documentation builds cleanly (--strict)"
+	@echo "  make build-check  - Verify sdist/wheel contents and isolated installs in a temp dir"
 	@echo "  make clean        - Clean build artifacts"
 	@echo "  make build        - Build package"
 	@echo "  make publish      - Publish to PyPI"
@@ -23,6 +26,9 @@ test:
 
 e2e:
 	CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
+
+e2e-buildah:
+	CONTAINERSPEC_E2E=1 CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot uv run pytest tests/test_integration.py -k TestBuildah -v -rs
 
 lint:
 	uv run ruff check .
@@ -40,7 +46,27 @@ type-check:
 docs-check:
 	uv run mkdocs build --strict
 
-check: lint format-check type-check docs-check test
+build-check:
+	@bash -euo pipefail -c ' \
+		tmpdir="$$(mktemp -d)"; \
+		trap '\''rm -rf "$$tmpdir"'\'' EXIT; \
+		uv build --out-dir "$$tmpdir"; \
+		uv run --no-project python -m tarfile -l "$$tmpdir"/*.tar.gz; \
+		listing="$$(uv run --no-project python -m zipfile -l "$$tmpdir"/*.whl)"; \
+		printf "%s\n" "$$listing"; \
+		grep -q "containerspec/py.typed" <<< "$$listing"; \
+		uv venv "$$tmpdir/wheel-env"; \
+		uv pip install --python "$$tmpdir/wheel-env/bin/python" "$$tmpdir"/*.whl; \
+		(cd "$$tmpdir" && "$$tmpdir/wheel-env/bin/python" -c "import containerspec; assert containerspec.__version__"); \
+		uv venv "$$tmpdir/sdist-env"; \
+		uv pip install --python "$$tmpdir/sdist-env/bin/python" "$$tmpdir"/*.tar.gz; \
+		(cd "$$tmpdir" && "$$tmpdir/sdist-env/bin/python" -c "import containerspec; assert containerspec.__version__"); \
+	'
+
+security:
+	uv run pip-audit
+
+check: lint format-check type-check docs-check test build-check
 
 clean:
 	rm -rf build/

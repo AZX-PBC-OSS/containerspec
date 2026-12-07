@@ -65,10 +65,9 @@ image:
   `pin_digest=False` to disable digest resolution explicitly.
 - `build()` is `async` — `await` it or wrap with `asyncio.run()`.
 - `MissingToolError` is raised when `mke2fs` or `buildah` is required but not
-  on `PATH`. `ImageSpec.build()` wraps build failures in `BuildError`,
-  preserving the underlying backend error (including `.cmd` and `.stderr`) on
-  `__cause__` and setting `.dockerfile_path` to the saved failed Dockerfile path
-  when written.
+  on `PATH`. `ImageSpec.build()` wraps build failures in `BuildError`, exposing
+  `.cmd`, `.stderr`, `.returncode`, and `.dockerfile_path` (when written)
+  directly while keeping the underlying backend error chained on `__cause__`.
 
 ## Installing host tools
 

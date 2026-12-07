@@ -759,3 +759,59 @@ class TestConvertOciToRootfs:
         ]
         assert getattr(failure, "path", None) == str(work_dir)
         assert "denied" in getattr(failure, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_work_dir_cleanup_after_success_raises_cancelled(
+        self, tmp_path: Path
+    ) -> None:
+        import threading
+
+        from containerspec._staging import remove_tree
+
+        work_dir = tmp_path / "oci2rootfs-cancel-cleanup"
+        work_dir.mkdir()
+        dest = tmp_path / "rootfs.ext4"
+
+        async def fake_exec(*cmd: str, **kwargs: object) -> AsyncMock:
+            proc = AsyncMock()
+            proc.returncode = 0
+            proc.communicate.return_value = (b"", b"")
+            if cmd[0] == "docker":
+                (work_dir / "output" / "rootfs.ext4").write_bytes(b"ext4-bytes")
+            return proc
+
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+
+        def gated_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            cleanup_started.set()
+            assert release_cleanup.wait(timeout=5), "test did not release work_dir cleanup"
+            remove_tree(path, event_prefix=event_prefix)
+
+        with (
+            patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
+            patch("containerspec.rootfs.asyncio.create_subprocess_exec", side_effect=fake_exec),
+            patch("containerspec._staging.remove_tree", side_effect=gated_remove),
+        ):
+            task = asyncio.create_task(
+                convert_oci_to_rootfs(
+                    oci_tar_path=str(tmp_path / "oci.tar"),
+                    dest=str(dest),
+                    size_mb=64,
+                )
+            )
+            assert await asyncio.to_thread(cleanup_started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            try:
+                assert not task.done()
+            finally:
+                release_cleanup.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        assert dest.read_bytes() == b"ext4-bytes"
+        assert not work_dir.exists()

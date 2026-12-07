@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
-from containerspec._process import await_uninterruptible
+from containerspec._process import track_abandoned_task, wait_absorbing_cancel
 from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
 from containerspec.rootfs import (
     check_mke2fs,
@@ -22,6 +22,8 @@ from containerspec.rootfs import (
 )
 
 logger = logging.getLogger("containerspec")
+
+ARTIFACT_FINALIZATION_TIMEOUT_SECONDS: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,13 @@ class BuildTarget(Protocol):
     def result_from_cache(self, *, hash: str, client: Any | None) -> Any: ...
 
 
+@runtime_checkable
+class AtomicCacheTarget(BuildTarget, Protocol):
+    """A ``BuildTarget`` that checks cache existence and materializes its result atomically."""
+
+    def lookup_cache(self, *, hash: str, client: Any | None) -> Any | None: ...
+
+
 def _sidecar_path(artifact_path: str) -> Path:
     return Path(f"{artifact_path}.containerspec.json")
 
@@ -121,6 +130,7 @@ async def _export_and_publish(
     canonical_json: str,
     produce: Callable[[Path], Awaitable[None]],
     target_params: dict[str, Any] | None = None,
+    finalization_timeout: float | None = None,
 ) -> None:
     """Run ``produce`` against a private staging path and publish its artifact atomically.
 
@@ -132,9 +142,17 @@ async def _export_and_publish(
     final_path.parent.mkdir(parents=True, exist_ok=True)
     export_dir = Path(tempfile.mkdtemp(dir=final_path.parent, prefix=".containerspec-export-"))
     staged = export_dir / final_path.name
+    effective_timeout = (
+        ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
+        if finalization_timeout is None
+        else finalization_timeout
+    )
     primary_failed = False
+    finalization_abandoned = False
     try:
         await produce(staged)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         finalization = asyncio.create_task(
             asyncio.to_thread(
                 _publish_staged_artifact,
@@ -145,18 +163,49 @@ async def _export_and_publish(
                 target_params=target_params,
             )
         )
-        await await_uninterruptible(finalization)
+        completed, was_cancelled = await wait_absorbing_cancel(
+            finalization, deadline=started + effective_timeout
+        )
+        if completed:
+            finalization.result()
+            if was_cancelled:
+                raise asyncio.CancelledError
+        else:
+            finalization_abandoned = True
+            elapsed = round(loop.time() - started, 3)
+            logger.warning(
+                "containerspec.export.finalization_slow",
+                extra={
+                    "operation": "publish_artifact",
+                    "path": str(final_path),
+                    "export_dir": str(export_dir),
+                    "elapsed_seconds": elapsed,
+                },
+            )
+            track_abandoned_task(
+                finalization,
+                event="containerspec.export.finalization_failed",
+                extra={"path": str(final_path), "export_dir": str(export_dir)},
+            )
+            if was_cancelled:
+                raise asyncio.CancelledError
+            raise TimeoutError(
+                f"Artifact finalization for {final_path} did not finish within "
+                f"{effective_timeout:g}s"
+            )
     except BaseException:
         primary_failed = True
         raise
     finally:
-        # Finalization is settled above even on cancellation, so cleanup cannot
-        # remove staged input from underneath a live worker.
-        try:
-            await remove_tree_async(str(export_dir), event_prefix="containerspec.export")
-        except asyncio.CancelledError:
-            if not primary_failed:
-                raise
+        # Only remove export_dir once finalization has settled; if the worker
+        # stalled past its timeout, retain export_dir so cleanup cannot remove
+        # staged input from underneath a live worker.
+        if not finalization_abandoned:
+            try:
+                await remove_tree_async(str(export_dir), event_prefix="containerspec.export")
+            except asyncio.CancelledError:
+                if not primary_failed:
+                    raise
 
 
 def _sidecar_exists(
@@ -353,6 +402,11 @@ class FirecrackerRootfsTarget:
             params["converter_image"] = self.converter_image
         return params
 
+    def lookup_cache(self, *, hash: str, client: Any | None) -> FirecrackerRootfs | None:
+        if self.exists(hash=hash, client=client):
+            return self.result_from_cache(hash=hash, client=client)
+        return None
+
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return _sidecar_exists(self.path, hash, expected_params=self._target_params())
 
@@ -433,6 +487,11 @@ class OciTarget:
     @property
     def needs_client(self) -> bool:
         return False
+
+    def lookup_cache(self, *, hash: str, client: Any | None) -> OciArtifact | None:
+        if self.exists(hash=hash, client=client):
+            return self.result_from_cache(hash=hash, client=client)
+        return None
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return _sidecar_exists(self.path, hash)

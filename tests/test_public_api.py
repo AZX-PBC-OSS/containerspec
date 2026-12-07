@@ -56,6 +56,7 @@ class TestPublicApi:
             "FirecrackerRootfs",
             "OciArtifact",
             "BuildTarget",
+            "AtomicCacheTarget",
             "DockerTarget",
             "FirecrackerRootfsTarget",
             "OciTarget",

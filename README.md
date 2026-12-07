@@ -137,13 +137,13 @@ take packages raise `ValueError` if called with no arguments.
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
 | `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
-| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Pins external image digests when `pin_digest=True` and a Docker client is available. |
+| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Pins external image digests when `pin_digest=True` and a Docker client is available. Always emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). |
 
 #### Introspection / build
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` for plain portable Dockerfiles compatible with non-BuildKit remote builders (such as Modal, Beam, or legacy Docker) that reject external-image `COPY --from`, omitting the syntax header and cache mounts and downloading a pinned, SHA-256-verified `uv` release tarball for `add_python()`. See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
+| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives and implicit external-image `COPY --from`). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
 | `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Target-agnostic. Resolves the base digest via `client` when `pin_digest=True` (degrades to the tag string if `client=None`). `buildkit=False` produces a distinct content hash from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting (`True` by default for third-party `BuildBackend` implementations). |
 | `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. `buildkit=False` produces a distinct tag from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting. |
 | `build(target, *, client=None, backend=None)` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
@@ -570,9 +570,10 @@ Any registry you can `docker pull` works with `pin_digest=True`.
 
 ## Error handling and debugging
 
-`ImageSpec.build()` wraps build failures in `BuildError`, preserving the
-underlying backend error (including `.cmd` and `.stderr`) on `__cause__` and
-setting `.dockerfile_path` to the saved failed Dockerfile path when written:
+`ImageSpec.build()` wraps build failures in `BuildError`, carrying `.cmd`,
+`.stderr`, and `.returncode` directly on the raised exception alongside
+`.dockerfile_path` (the saved failed Dockerfile path when written), while
+keeping the underlying backend error chained on `__cause__`:
 
 ```python
 import asyncio
@@ -590,10 +591,10 @@ except BuildError as e:
     # Build failed for myapp:sha-<hash>. Failed Dockerfile saved to
     # /tmp/containerspec-failed-<hash>.Dockerfile
     print("dockerfile:", e.dockerfile_path)  # saved path, or None if not written
-    cause = e.__cause__                      # the underlying backend error
-    if isinstance(cause, BuildError):
-        print("cmd:", cause.cmd)             # e.g. ["docker", "buildx", "build", ...]
-        print("stderr:", cause.stderr)       # the captured build log
+    print("cmd:", e.cmd)                     # e.g. ["docker", "buildx", "build", ...]
+    print("returncode:", e.returncode)       # subprocess exit code, or None
+    print("stderr:", e.stderr)               # the captured build log, or None
+    # e.__cause__ retains the original backend exception
 ```
 
 The saved Dockerfile lets you inspect the exact generated instructions. When no

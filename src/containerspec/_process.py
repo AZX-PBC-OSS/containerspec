@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import re
 from collections.abc import Coroutine, Sequence
 from typing import Any
 
@@ -16,9 +17,34 @@ TERMINATE_GRACE_SECONDS: float = 5.0
 
 _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
+_REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
+
+abandoned_tasks: set[asyncio.Task[Any]] = set()
+
+
+def track_abandoned_task(
+    task: asyncio.Task[Any],
+    *,
+    event: str,
+    extra: dict[str, Any],
+) -> None:
+    """Keep a strong reference to an abandoned task and log any non-cancel failure."""
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        abandoned_tasks.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning(event, extra={**extra, "error": str(exc)})
+
+    abandoned_tasks.add(task)
+    task.add_done_callback(_on_done)
 
 
 def _redact_spec_label_value(raw_value: str) -> str:
+    if _REDACTED_PLACEHOLDER_RE.fullmatch(raw_value):
+        return raw_value
     raw_bytes = raw_value.encode("utf-8")
     digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
     return f"<redacted sha256:{digest} len={len(raw_bytes)}>"
@@ -83,29 +109,19 @@ async def wait_absorbing_cancel(
     return True, was_cancelled
 
 
-async def await_uninterruptible[T](task: asyncio.Task[T]) -> T:
-    """Await ``task`` to completion across repeated caller cancellations.
-
-    If ``task`` fails with an exception, that exception takes precedence; if it
-    succeeds after cancellation arrived while waiting, ``CancelledError`` is
-    re-raised so cancellation is never lost.
-    """
-    _, was_cancelled = await wait_absorbing_cancel(task)
-    result = task.result()
-    if was_cancelled:
-        raise asyncio.CancelledError
-    return result
-
-
 async def run_bounded_cleanup(
     coro: Coroutine[Any, Any, Any],
     *,
     timeout: float,
+    reap_timeout: float | None = None,
+    label: str = "cleanup",
 ) -> tuple[bool, bool, Exception | None]:
     """Run a teardown coroutine within ``timeout``, absorbing caller cancellation.
 
     If ``timeout`` expires before completion, cancels the teardown task and
-    waits uninterruptibly for it to finish reaping its subprocess.
+    waits up to ``reap_timeout`` for it to finish reaping its subprocess. If it
+    still has not settled, logs ``containerspec.cleanup.reap_slow``, tracks the
+    abandoned task, and returns so the caller is never hung indefinitely.
 
     Returns ``(timed_out, was_cancelled, error)``. Non-``Exception``
     ``BaseException`` failures (e.g. ``KeyboardInterrupt``) are re-raised.
@@ -116,9 +132,25 @@ async def run_bounded_cleanup(
     timed_out = not completed
 
     if timed_out and not task.done():
+        effective_reap_timeout = (
+            2 * TERMINATE_GRACE_SECONDS + 1.0 if reap_timeout is None else reap_timeout
+        )
         task.cancel()
-        _, cancelled_during_reap = await wait_absorbing_cancel(task)
+        reaped, cancelled_during_reap = await wait_absorbing_cancel(
+            task, deadline=loop.time() + effective_reap_timeout
+        )
         was_cancelled = was_cancelled or cancelled_during_reap
+        if not reaped:
+            logger.warning(
+                "containerspec.cleanup.reap_slow",
+                extra={"label": label, "reap_timeout_seconds": effective_reap_timeout},
+            )
+            track_abandoned_task(
+                task,
+                event="containerspec.cleanup.abandoned_failed",
+                extra={"label": label},
+            )
+            return True, was_cancelled, None
 
     err: Exception | None = None
     if task.cancelled():

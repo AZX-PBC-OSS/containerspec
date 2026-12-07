@@ -19,9 +19,13 @@ content-hashed so the same configuration never rebuilds from scratch.
   `copy_from_image()` for external registry images); stage changes bust the
   runtime cache.
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax
-  and cache mounts by default; pass `buildkit=False` for plain portable
-  Dockerfiles compatible with non-BuildKit builders (such as Modal, Beam, or
-  legacy Docker).
+  and cache mounts by default; pass `buildkit=False` to omit
+  `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
+  `add_python()` to a SHA-256-verified tarball download (avoiding implicit
+  BuildKit directives and implicit external-image `COPY --from`). Explicit
+  `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
+  BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
+  that disallow external-image `COPY --from`).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources.
@@ -32,12 +36,12 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Content-hash caching** — same spec, same hash, no rebuild. The hash is the
   cache key across all targets.
 - **Error diagnostics** — `ImageSpec.build()` wraps build failures in
-  `BuildError`, preserving the underlying backend error (including `.cmd` and
-  `.stderr`) on `__cause__` and recording the saved failed Dockerfile path on
-  `.dockerfile_path` when written so you can inspect the exact generated
-  instructions (and reproduce directly when no local `copy()` sources were
-  staged). Do not put secrets in `.env()` or build layers, as Docker layers and
-  saved debug Dockerfiles store values in plain text.
+  `BuildError`, exposing `.cmd`, `.stderr`, `.returncode`, and
+  `.dockerfile_path` (when written) directly on the raised error while keeping
+  the underlying backend exception chained on `__cause__` so you can inspect the
+  exact generated instructions (and reproduce directly when no local `copy()`
+  sources were staged). Do not put secrets in `.env()` or build layers, as
+  Docker layers and saved debug Dockerfiles store values in plain text.
 
 ## Next steps
 

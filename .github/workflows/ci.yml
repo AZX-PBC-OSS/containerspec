@@ -142,12 +142,23 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --group dev --extra build
 
-      - name: Install mke2fs for Firecracker rootfs builds
+      - name: Install e2fsprogs and Buildah
         run: |
           set -euo pipefail
-          if ! command -v mke2fs >/dev/null 2>&1; then
+          pkgs=()
+          command -v mke2fs >/dev/null 2>&1 || pkgs+=(e2fsprogs)
+          command -v buildah >/dev/null 2>&1 || pkgs+=(buildah)
+          command -v newuidmap >/dev/null 2>&1 || pkgs+=(uidmap)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends e2fsprogs
+            sudo apt-get install --yes --no-install-recommends "${pkgs[@]}"
+          fi
+          runner_user="$(id -un)"
+          if ! grep -q "^${runner_user}:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 200000-265535 "$runner_user"
+          fi
+          if ! grep -q "^${runner_user}:" /etc/subgid 2>/dev/null; then
+            sudo usermod --add-subgids 200000-265535 "$runner_user"
           fi
 
       # The stock docker driver cannot export OCI tarballs; the container driver
@@ -159,6 +170,14 @@ jobs:
 
       - name: Run Docker integration tests
         run: CONTAINERSPEC_E2E=1 uv run --no-sync pytest tests/test_integration.py -v -rs
+
+      - name: Run Buildah integration tests
+        env:
+          CONTAINERSPEC_E2E: "1"
+          CONTAINERSPEC_BUILDAH_E2E: "1"
+          STORAGE_DRIVER: "vfs"
+          BUILDAH_ISOLATION: "chroot"
+        run: uv run --no-sync pytest tests/test_integration.py -k TestBuildah -v -rs
 
   build:
     runs-on: ubuntu-latest
@@ -185,13 +204,13 @@ jobs:
       - name: Check package contents
         run: |
           ls -la dist/
-          uv run python -m tarfile -l dist/*.tar.gz
-          uv run python -m zipfile -l dist/*.whl
+          uv run --no-project python -m tarfile -l dist/*.tar.gz
+          uv run --no-project python -m zipfile -l dist/*.whl
 
       - name: Assert wheel ships py.typed marker
         run: |
           set -euo pipefail
-          listing="$(uv run python -m zipfile -l dist/*.whl)"
+          listing="$(uv run --no-project python -m zipfile -l dist/*.whl)"
           grep -q "containerspec/py.typed" <<< "$listing"
 
       - name: Test installation from wheel

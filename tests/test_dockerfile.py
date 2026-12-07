@@ -1037,6 +1037,35 @@ class TestDockerfileExpressiveness:
             with pytest.raises(ValueError):
                 bad.to_dockerfile()
 
+    def test_env_and_arg_reject_non_string_values(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        bad_env = base.env({"PORT": 8080})  # type: ignore[dict-item]
+        bad_arg = base.arg("PORT", 8080)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="must be a str"):
+            bad_env.to_dockerfile()
+        with pytest.raises(ValueError, match="must be a str"):
+            bad_arg.to_dockerfile()
+
+    def test_copy_from_image_renders_in_both_buildkit_modes(self) -> None:
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_image(
+            "ghcr.io/astral-sh/uv:0.13.7@sha256:abc123",
+            ["/uv", "/uvx"],
+            "/bin/",
+            chown="0:0",
+        )
+        expected_line = (
+            "COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:abc123 --chown=0:0 /uv /uvx /bin/"
+        )
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+
+        assert df_bk.startswith("# syntax=docker/dockerfile:1.7\n")
+        assert expected_line in df_bk
+        assert "# syntax=" not in df_plain
+        assert df_plain.startswith("FROM debian:bookworm-slim\n")
+        assert expected_line in df_plain
+
     def test_copy_from_image_renders_without_registering_stage(self) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_image(
             "ghcr.io/astral-sh/uv:0.13.7@sha256:abc123",

@@ -76,6 +76,24 @@ class TestLayerPayload:
             "bootstrap_sha256": hashlib.sha256(bootstrap.encode("utf-8")).hexdigest(),
         }
 
+    def test_user_payload_records_render_sha256(self) -> None:
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        rendered_block = next(
+            block.rstrip("\n")
+            for block in spec.to_dockerfile().split("\n\n")
+            if block.startswith("# user(")
+        )
+        assert _layer_payload(spec, "user") == {
+            "type": "user",
+            "uid": 1000,
+            "gid": 1000,
+            "name": "app",
+            "alpine": False,
+            "render_sha256": hashlib.sha256(rendered_block.encode("utf-8")).hexdigest(),
+        }
+
     def test_copy_payload(self, tmp_path) -> None:
         src = tmp_path / "file.py"
         src.write_text("print('hello')")

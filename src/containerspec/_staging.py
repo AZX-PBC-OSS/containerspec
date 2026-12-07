@@ -18,13 +18,13 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
-from containerspec._process import wait_absorbing_cancel
+from containerspec._process import abandoned_tasks, track_abandoned_task, wait_absorbing_cancel
 
 logger = logging.getLogger("containerspec")
 
 HASH_CHUNK_SIZE: Final[int] = 65536
 TREE_CLEANUP_TIMEOUT_SECONDS: float = 30.0
-_abandoned_workers: set[asyncio.Task[Any]] = set()
+_abandoned_workers = abandoned_tasks
 
 
 def file_sha256(path: Path) -> str:
@@ -539,20 +539,11 @@ async def remove_tree_async(
             f"{event_prefix}.cleanup_slow",
             extra={"path": path, "elapsed_seconds": elapsed},
         )
-
-        def _on_cleanup_done(done_task: asyncio.Task[None]) -> None:
-            _abandoned_workers.discard(done_task)
-            if done_task.cancelled():
-                return
-            exc = done_task.exception()
-            if exc is not None:
-                logger.warning(
-                    f"{event_prefix}.cleanup_failed",
-                    extra={"path": path, "error": str(exc)},
-                )
-
-        _abandoned_workers.add(task)
-        task.add_done_callback(_on_cleanup_done)
+        track_abandoned_task(
+            task,
+            event=f"{event_prefix}.cleanup_failed",
+            extra={"path": path},
+        )
     if was_cancelled:
         raise asyncio.CancelledError
 
@@ -654,17 +645,6 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
         finally:
             handoff.unborrow()
 
-    def _on_abandoned_done(done_task: asyncio.Task[T | _Aborted]) -> None:
-        _abandoned_workers.discard(done_task)
-        if done_task.cancelled():
-            return
-        exc = done_task.exception()
-        if exc is not None:
-            logger.warning(
-                "containerspec.build.abandoned_worker_failed",
-                extra={"context_path": context_path, "error": str(exc)},
-            )
-
     try:
         worker = asyncio.create_task(asyncio.to_thread(_run))
     except BaseException:
@@ -675,8 +655,11 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
         await asyncio.shield(worker)
     except asyncio.CancelledError:
         abort_before_start.set()
-        _abandoned_workers.add(worker)
-        worker.add_done_callback(_on_abandoned_done)
+        track_abandoned_task(
+            worker,
+            event="containerspec.build.abandoned_worker_failed",
+            extra={"context_path": context_path},
+        )
         raise
 
     result = worker.result()

@@ -61,6 +61,7 @@ from containerspec.layers import (
 from containerspec.rootfs import MissingToolError
 from containerspec.spec import ImageSpec, StageSpec
 from containerspec.targets import (
+    AtomicCacheTarget,
     BuildTarget,
     BuiltImage,
     DockerTarget,
@@ -75,6 +76,7 @@ __all__ = [
     "ApkInstall",
     "AptInstall",
     "Arg",
+    "AtomicCacheTarget",
     "AurInstall",
     "BrewInstall",
     "BuildBackend",

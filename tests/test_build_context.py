@@ -1076,3 +1076,58 @@ class TestRemoveTreeAndContextLease:
 
         # Borrow count returned to zero, so caller release reclaims ownership.
         assert handoff.release() == str(staged)
+
+    @pytest.mark.asyncio
+    async def test_context_lease_queued_worker_aborts_before_running_func(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation before a queued leased worker starts skips func and unborrows."""
+        from containerspec import _staging
+
+        staged = tmp_path / "ctx-queued"
+        staged.mkdir()
+        (staged / "app.py").write_text("print(1)\n")
+
+        handoff = _staging.StagingHandoff()
+        handoff.stage(lambda: (str(staged), "FROM scratch\n"))
+
+        real_to_thread = asyncio.to_thread
+        queued = asyncio.Event()
+        release_queue = asyncio.Event()
+        func_called = False
+
+        async def gated_to_thread(fn: object, *args: object, **kwargs: object) -> object:
+            queued.set()
+            await asyncio.wait_for(release_queue.wait(), timeout=5)
+            return await real_to_thread(fn, *args, **kwargs)  # type: ignore[arg-type]
+
+        def should_not_run() -> str:
+            nonlocal func_called
+            func_called = True
+            return "ran"
+
+        monkeypatch.setattr(_staging.asyncio, "to_thread", gated_to_thread)
+        before_workers = set(_staging._abandoned_workers)
+
+        async def run_export() -> str:
+            with _staging.bind_staging_handoff(handoff):
+                return await _staging.run_with_context_lease(str(staged), should_not_run)
+
+        task = asyncio.create_task(run_export())
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert handoff.release() is None
+        assert staged.exists()
+        (worker,) = _staging._abandoned_workers - before_workers
+
+        release_queue.set()
+        worker_result = await asyncio.wait_for(worker, timeout=5)
+        await asyncio.sleep(0)
+
+        assert worker_result is _staging._ABORTED
+        assert func_called is False
+        assert not staged.exists()
+        assert worker not in _staging._abandoned_workers

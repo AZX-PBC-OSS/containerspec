@@ -24,7 +24,8 @@ The [`Makefile`](Makefile) exposes the common workflows:
 make lint        # ruff check
 make format      # ruff format + auto-fix
 make type-check  # pyright on src/
-make test        # pytest
+make test        # pytest (skips Docker E2E tests by default)
+make e2e         # real Docker integration tests (CONTAINERSPEC_E2E=1)
 ```
 
 Before opening a PR, make sure all of these pass:
@@ -34,6 +35,26 @@ make lint
 make type-check
 make test
 ```
+
+### Running Docker E2E tests
+
+`make test` (and `uv run pytest tests/`) skips the real Docker E2E suite in
+`tests/test_integration.py` by default. To opt in locally:
+
+```bash
+make e2e
+# equivalent to:
+CONTAINERSPEC_E2E=1 uv run --no-sync pytest tests/test_integration.py -v -rs
+```
+
+Prerequisites for `make e2e`:
+
+- A running Docker daemon (`docker info` succeeds).
+- A `docker-container` BuildKit builder for OCI tarball exports (the default
+  `docker` driver cannot export OCI tarballs; e.g.
+  `docker buildx create --name containerspec --driver docker-container --use --bootstrap`).
+- `e2fsprogs` (`mke2fs` and `debugfs` on `PATH`) for Firecracker rootfs ext4
+  builds.
 
 ## Commit messages
 
@@ -55,7 +76,7 @@ Common types: `feat`, `fix`, `perf`, `refactor`, `docs`, `build`, `ci`,
 2. Make your changes, keeping files small and focused.
 3. Run `make lint`, `make type-check`, and `make test` locally.
 4. Open a pull request against `main` using the PR template.
-5. Ensure CI passes on all matrix jobs (lint, typecheck, test, security, build).
+5. Ensure CI passes on all matrix jobs (lint, typecheck, test, security, integration, build).
 
 ## Releases
 

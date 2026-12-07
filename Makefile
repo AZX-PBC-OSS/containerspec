@@ -1,9 +1,10 @@
-.PHONY: help install test lint format type-check clean build publish
+.PHONY: help install test e2e lint format type-check clean build publish
 
 help:
 	@echo "Available commands:"
 	@echo "  make install      - Install package and dev dependencies"
 	@echo "  make test         - Run tests with coverage"
+	@echo "  make e2e          - Run Docker integration tests (requires Docker, buildx, mke2fs)"
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
 	@echo "  make type-check   - Run pyright type checker"
@@ -16,6 +17,9 @@ install:
 
 test:
 	uv run pytest
+
+e2e:
+	CONTAINERSPEC_E2E=1 uv run --no-sync pytest tests/test_integration.py -v -rs
 
 lint:
 	uv run ruff check .

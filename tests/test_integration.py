@@ -12,12 +12,19 @@ happens to be installed.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
+import shutil
 import subprocess
-from pathlib import Path
+import tarfile
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from containerspec import BuildBackend
 
 pytestmark = pytest.mark.e2e
 
@@ -139,6 +146,95 @@ def _docker_rmi(tag: str) -> None:
     )
 
 
+def _make_backend(backend_name: str) -> BuildBackend:
+    from containerspec import BuildKitBackend, DockerBackend
+
+    if backend_name == "buildkit":
+        return BuildKitBackend()
+    if backend_name == "docker":
+        return DockerBackend()
+    raise ValueError(f"Unknown backend_name: {backend_name!r}")
+
+
+def _normalize_tar_path(name: str) -> str:
+    return PurePosixPath(name).as_posix().lstrip("/")
+
+
+def _read_file_from_oci_tar(oci_path: Path, container_path: str) -> bytes | None:
+    """Extract a file's bytes from an OCI image layout tarball's layer tars."""
+    target = _normalize_tar_path(container_path)
+    with tarfile.open(oci_path, "r:*") as outer:
+        members = {_normalize_tar_path(m.name): m for m in outer.getmembers() if m.isfile()}
+
+        def _read_blob(rel_path: str) -> bytes:
+            member = members.get(rel_path)
+            if member is None:
+                pytest.fail(f"OCI tarball {oci_path} missing expected entry {rel_path!r}")
+            extracted = outer.extractfile(member)
+            if extracted is None:
+                pytest.fail(f"OCI tarball {oci_path} entry {rel_path!r} is not readable")
+            with extracted:
+                return extracted.read()
+
+        index = json.loads(_read_blob("index.json"))
+        pending: list[dict[str, object]] = list(index.get("manifests", []))
+        seen_digests: set[str] = set()
+
+        while pending:
+            desc = pending.pop(0)
+            annotations = desc.get("annotations")
+            if (
+                isinstance(annotations, dict)
+                and annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+            ):
+                continue
+            digest = desc.get("digest")
+            if not isinstance(digest, str) or ":" not in digest or digest in seen_digests:
+                continue
+            seen_digests.add(digest)
+            algo, hex_digest = digest.split(":", 1)
+            doc = json.loads(_read_blob(f"blobs/{algo}/{hex_digest}"))
+
+            if isinstance(doc.get("manifests"), list):
+                pending.extend(m for m in doc["manifests"] if isinstance(m, dict))
+                continue
+
+            layers = doc.get("layers")
+            if not isinstance(layers, list):
+                continue
+            for layer in reversed(layers):
+                if not isinstance(layer, dict):
+                    continue
+                media_type = str(layer.get("mediaType", ""))
+                if "tar" not in media_type:
+                    continue
+                layer_digest = layer.get("digest")
+                if not isinstance(layer_digest, str) or ":" not in layer_digest:
+                    continue
+                layer_algo, layer_hex = layer_digest.split(":", 1)
+                layer_bytes = _read_blob(f"blobs/{layer_algo}/{layer_hex}")
+                with tarfile.open(fileobj=io.BytesIO(layer_bytes), mode="r:*") as layer_tar:
+                    for entry in layer_tar.getmembers():
+                        if entry.isfile() and _normalize_tar_path(entry.name) == target:
+                            file_obj = layer_tar.extractfile(entry)
+                            if file_obj is not None:
+                                with file_obj:
+                                    return file_obj.read()
+    return None
+
+
+def _find_debugfs() -> str:
+    debugfs = shutil.which("debugfs")
+    if debugfs is not None:
+        return debugfs
+    mke2fs = shutil.which("mke2fs")
+    if mke2fs is not None:
+        sibling = Path(mke2fs).with_name("debugfs")
+        if sibling.is_file():
+            return str(sibling)
+    pytest.fail("debugfs not found on PATH (install e2fsprogs)")
+
+
 class TestDockerTargetBuild:
     @pytest.mark.asyncio
     async def test_python_pip_build_and_run(self) -> None:
@@ -247,9 +343,14 @@ class TestOciTargetBuild:
     async def test_oci_tarball_builds(self, tmp_path: Path) -> None:
         from containerspec import BuildKitBackend, ImageSpec, OciTarget
 
+        marker = tmp_path / "oci-marker.txt"
+        marker_bytes = b"containerspec-oci-copy-ok\n"
+        marker.write_bytes(marker_bytes)
+
         spec = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
             .pip_install("httpx")
+            .copy(str(marker), "/etc/containerspec-oci-marker.txt")
             .entrypoint([])
         )
         oci_path = tmp_path / "image.tar"
@@ -260,6 +361,9 @@ class TestOciTargetBuild:
         assert oci_path.exists()
         assert result.path == str(oci_path)
         assert (tmp_path / "image.tar.containerspec.json").exists()
+        assert (
+            _read_file_from_oci_tar(oci_path, "/etc/containerspec-oci-marker.txt") == marker_bytes
+        )
 
 
 class TestFirecrackerRootfsBuild:
@@ -267,9 +371,14 @@ class TestFirecrackerRootfsBuild:
     async def test_rootfs_alpine_builds(self, tmp_path: Path) -> None:
         from containerspec import BuildKitBackend, FirecrackerRootfsTarget, ImageSpec
 
+        marker = tmp_path / "rootfs-marker.txt"
+        marker_bytes = b"containerspec-rootfs-copy-ok\n"
+        marker.write_bytes(marker_bytes)
+
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
             .apk_install("openrc")
+            .copy(str(marker), "/etc/containerspec-rootfs-marker.txt")
             .entrypoint([])
         )
         rootfs_path = tmp_path / "rootfs.ext4"
@@ -280,6 +389,20 @@ class TestFirecrackerRootfsBuild:
         assert rootfs_path.exists()
         assert result.path == str(rootfs_path)
         assert (tmp_path / "rootfs.ext4.containerspec.json").exists()
+
+        cat_result = subprocess.run(  # noqa: S603
+            [
+                _find_debugfs(),
+                "-R",
+                "cat /etc/containerspec-rootfs-marker.txt",
+                str(rootfs_path),
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert cat_result.returncode == 0, cat_result.stderr.decode(errors="replace")
+        assert cat_result.stdout == marker_bytes
 
     @pytest.mark.asyncio
     async def test_rootfs_second_build_skips(self, tmp_path: Path) -> None:
@@ -735,7 +858,10 @@ class TestPortableAndExpressiveBuilds:
                 _docker_rmi(tag)
 
     @pytest.mark.asyncio
-    async def test_staged_multisource_ignore_symlinks_and_chown(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_staged_multisource_ignore_symlinks_and_chown(
+        self, tmp_path: Path, backend_name: str
+    ) -> None:
         from containerspec import ImageSpec
 
         src_dir = tmp_path / "src"
@@ -750,6 +876,12 @@ class TestPortableAndExpressiveBuilds:
         deep_dir = sub_dir / "deep"
         deep_dir.mkdir()
         (deep_dir / "b.py").write_text("b = 2\n")
+        build_dir = src_dir / "build"
+        build_dir.mkdir()
+        (build_dir / "artifact.o").write_bytes(b"obj")
+        scripts_dir = src_dir / "scripts"
+        scripts_dir.mkdir()
+        (scripts_dir / "build").write_text("run-build\n")
         (src_dir / "link.txt").symlink_to("keep.txt")
 
         extra = tmp_path / "extra.txt"
@@ -764,14 +896,17 @@ class TestPortableAndExpressiveBuilds:
                 str(src_dir),
                 "/app",
                 chown="1000:1000",
-                ignore=("__pycache__", "sub/*.py"),
+                ignore=("__pycache__", "sub/*.py", "build/"),
             )
             .copy([str(extra), str(extra2)], "/extra/", chown="1000:1000")
             .entrypoint([])
         )
         tag: str | None = None
         try:
-            built = await spec.build("containerspec-test-staged-copy")
+            built = await spec.build(
+                f"containerspec-test-staged-copy-{backend_name}",
+                backend=_make_backend(backend_name),
+            )
             tag = built.tag
 
             check_script = (
@@ -780,6 +915,9 @@ class TestPortableAndExpressiveBuilds:
                 'echo "pycache_exists=$(test -e /app/__pycache__ && echo yes || echo no)"\n'
                 'echo "sub_a_exists=$(test -e /app/sub/a.py && echo yes || echo no)"\n'
                 'echo "sub_deep_b_exists=$(test -f /app/sub/deep/b.py && echo yes || echo no)"\n'
+                'echo "build_dir_exists=$(test -e /app/build && echo yes || echo no)"\n'
+                'echo "scripts_build_exists=$(test -f /app/scripts/build && echo yes || echo no)"\n'
+                'echo "scripts_build_content=$(cat /app/scripts/build)"\n'
                 'echo "link_is_symlink=$(test -L /app/link.txt && echo yes || echo no)"\n'
                 'echo "link_target=$(readlink /app/link.txt)"\n'
                 'echo "extra_exists=$(test -f /extra/extra.txt && echo yes || echo no)"\n'
@@ -797,12 +935,49 @@ class TestPortableAndExpressiveBuilds:
             assert checks["pycache_exists"] == "no"
             assert checks["sub_a_exists"] == "no"
             assert checks["sub_deep_b_exists"] == "yes"
+            assert checks["build_dir_exists"] == "no"
+            assert checks["scripts_build_exists"] == "yes"
+            assert checks["scripts_build_content"] == "run-build"
             assert checks["link_is_symlink"] == "yes"
             assert checks["link_target"] == "keep.txt"
             assert checks["extra_exists"] == "yes"
             assert checks["extra_owner"] == "1000:1000"
             assert checks["extra2_exists"] == "yes"
             assert checks["extra2_owner"] == "1000:1000"
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_arg_literal_dollar_and_expand(self, backend_name: str) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .arg("LITERAL", "abc$def")
+            .arg("BASE", "/opt")
+            .arg("SUB", "$BASE/app", expand=True)
+            .env({"OUT_LITERAL": "$LITERAL", "OUT_SUB": "$SUB"}, expand=True)
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build(
+                f"containerspec-test-arg-expand-{backend_name}",
+                backend=_make_backend(backend_name),
+            )
+            tag = built.tag
+
+            env_result = _docker_run(tag, "env", timeout=30)
+            assert env_result.returncode == 0, env_result.stderr.decode()
+            env_map = dict(
+                line.split("=", 1)
+                for line in env_result.stdout.decode().splitlines()
+                if "=" in line
+            )
+            assert env_map.get("OUT_LITERAL") == "abc$def"
+            assert env_map.get("OUT_SUB") == "/opt/app"
         finally:
             if tag is not None:
                 _docker_rmi(tag)

@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 logger = logging.getLogger("containerspec")
+
+_HASH_CHUNK_SIZE = 65536
+
+
+def _file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 of a file in streaming 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(_HASH_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class MissingToolError(RuntimeError):
@@ -64,18 +77,39 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
-def write_sidecar(path: str, *, hash_16: str, spec_json: str) -> None:
+def write_sidecar(
+    path: str,
+    *,
+    hash_16: str,
+    spec_json: str,
+    artifact_path: str | None = None,
+    target_params: dict[str, Any] | None = None,
+) -> None:
     """Write sidecar metadata atomically (unique temp file + rename)."""
-    data = {"hash": hash_16, "spec": json.loads(spec_json)}
+    data: dict[str, Any] = {"hash": hash_16, "spec": json.loads(spec_json)}
+    if artifact_path is not None:
+        artifact = Path(artifact_path)
+        if artifact.is_file():
+            st = artifact.stat()
+            data["artifact_size"] = st.st_size
+            data["artifact_sha256"] = _file_sha256(artifact)
+    if target_params is not None:
+        data["target_params"] = target_params
     fd, tmp_path = tempfile.mkstemp(
         dir=os.path.dirname(path) or ".", prefix=".containerspec-", suffix=".tmp"
     )
     try:
-        with os.fdopen(fd, "w") as f:
+        try:
+            f = os.fdopen(fd, "w")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with f:
             json.dump(data, f, sort_keys=True)
         os.replace(tmp_path, path)
-    except Exception:
-        os.unlink(tmp_path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
         raise
     logger.debug("containerspec.sidecar.written", extra={"path": path, "hash": hash_16})
 
@@ -86,9 +120,12 @@ def read_sidecar(path: str) -> dict[str, Any] | None:
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text())
-    except (json.JSONDecodeError, OSError):
+        raw: Any = json.loads(p.read_text())
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return None
+    if not isinstance(raw, dict):
+        return None
+    return cast(dict[str, Any], raw)
 
 
 async def convert_oci_to_rootfs(

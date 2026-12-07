@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
+
+from containerspec.rootfs import (
+    _file_sha256,  # pyright: ignore[reportPrivateUsage]  # internal package helper
+)
+
+logger = logging.getLogger("containerspec")
 
 
 @dataclass(frozen=True)
@@ -14,6 +23,8 @@ class BuiltImage:
 
     tag: str
     digest: str | None = None
+    hf_home: str = "/root/.cache/huggingface"
+    uid: int | None = 0
 
 
 @dataclass(frozen=True)
@@ -64,16 +75,70 @@ def _sidecar_path(artifact_path: str) -> Path:
     return Path(f"{artifact_path}.containerspec.json")
 
 
-def _sidecar_exists(artifact_path: str, hash_16: str) -> bool:
-    """Check if a sidecar exists with a matching bare 16-char hash."""
+def _sidecar_exists(
+    artifact_path: str,
+    hash_16: str,
+    *,
+    expected_params: dict[str, Any] | None = None,
+) -> bool:
+    """Check if an artifact and its sidecar exist and pass integrity checks."""
+    artifact = Path(artifact_path)
     sidecar = _sidecar_path(artifact_path)
-    if not sidecar.exists():
+
+    if not os.path.lexists(artifact) and not os.path.lexists(sidecar):
         return False
+
+    def _fail(reason: str) -> bool:
+        logger.warning(
+            "containerspec.cache.integrity_failed",
+            extra={"artifact": artifact_path, "reason": reason},
+        )
+        return False
+
     try:
-        data = json.loads(sidecar.read_text())
-        return data.get("hash") == hash_16
-    except (json.JSONDecodeError, KeyError):
-        return False
+        if not artifact.is_file():
+            return _fail("artifact_missing_or_not_file")
+        artifact_size = artifact.stat().st_size
+    except OSError:
+        return _fail("artifact_missing_or_not_file")
+    if artifact_size == 0:
+        return _fail("artifact_empty")
+
+    try:
+        raw: Any = json.loads(sidecar.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return _fail("sidecar_missing_or_corrupt")
+    if not isinstance(raw, dict):
+        return _fail("sidecar_missing_or_corrupt")
+    data = cast(dict[str, Any], raw)
+
+    if data.get("hash") != hash_16:
+        return _fail("hash_mismatch")
+
+    if expected_params is not None:
+        if "target_params" not in data:
+            return _fail("missing_target_params")
+        if data["target_params"] != expected_params:
+            return _fail("target_params_mismatch")
+
+    if "artifact_size" not in data:
+        return _fail("missing_artifact_size")
+    recorded_size = data["artifact_size"]
+    if type(recorded_size) is not int or artifact_size != recorded_size:
+        return _fail("artifact_size_mismatch")
+
+    if "artifact_sha256" not in data:
+        return _fail("missing_artifact_sha256")
+    recorded_sha256 = data["artifact_sha256"]
+    if not isinstance(recorded_sha256, str):
+        return _fail("artifact_sha256_mismatch")
+    try:
+        actual_sha256 = _file_sha256(artifact)
+    except OSError:
+        return _fail("artifact_read_error")
+    if actual_sha256 != recorded_sha256:
+        return _fail("artifact_sha256_mismatch")
+    return True
 
 
 @dataclass(frozen=True)
@@ -146,8 +211,14 @@ class FirecrackerRootfsTarget:
     def needs_client(self) -> bool:
         return self.converter == "oci2rootfs"
 
+    def _target_params(self) -> dict[str, Any]:
+        params: dict[str, Any] = {"size_mb": self.size_mb, "converter": self.converter}
+        if self.converter == "oci2rootfs":
+            params["converter_image"] = self.converter_image
+        return params
+
     def exists(self, *, hash: str, client: Any | None) -> bool:
-        return _sidecar_exists(self.path, hash)
+        return _sidecar_exists(self.path, hash, expected_params=self._target_params())
 
     async def export(
         self,
@@ -177,8 +248,9 @@ class FirecrackerRootfsTarget:
                     tag=tag,
                     output_type="oci",
                     output_path=oci_tar_path,
-                    labels={},
+                    labels={"containerspec.image_spec": canonical_json},
                     pull=pull,
+                    context_path=context_path,
                 )
                 await convert_oci_to_rootfs(
                     oci_tar_path=oci_tar_path,
@@ -187,9 +259,7 @@ class FirecrackerRootfsTarget:
                     converter_image=self.converter_image,
                 )
             finally:
-                from pathlib import Path as _Path
-
-                _Path(oci_tar_path).unlink(missing_ok=True)
+                Path(oci_tar_path).unlink(missing_ok=True)
         else:
             from containerspec.rootfs import check_mke2fs, create_ext4
 
@@ -200,15 +270,19 @@ class FirecrackerRootfsTarget:
                     tag=tag,
                     output_type="local",
                     output_path=tmpdir,
-                    labels={},
+                    labels={"containerspec.image_spec": canonical_json},
                     pull=pull,
+                    context_path=context_path,
                 )
                 await create_ext4(rootfs_dir=tmpdir, dest=self.path, size_mb=self.size_mb)
 
-        write_sidecar(
+        await asyncio.to_thread(
+            write_sidecar,
             f"{self.path}.containerspec.json",
             hash_16=hash_16,
             spec_json=canonical_json,
+            artifact_path=self.path,
+            target_params=self._target_params(),
         )
         return FirecrackerRootfs(path=self.path, hash=hash_16, size_mb=self.size_mb)
 
@@ -256,10 +330,12 @@ class OciTarget:
         )
         from containerspec.rootfs import write_sidecar
 
-        write_sidecar(
+        await asyncio.to_thread(
+            write_sidecar,
             f"{self.path}.containerspec.json",
             hash_16=hash_16,
             spec_json=canonical_json,
+            artifact_path=self.path,
         )
         return OciArtifact(path=self.path, hash=hash_16)
 

@@ -2,25 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 import hashlib
+import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+import re
+import stat
+import struct
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from containerspec.backends import BuildError
 from containerspec.layers import (
     AddPython,
     ApkInstall,
     AptInstall,
+    Arg,
     AurInstall,
     BrewInstall,
     CargoInstall,
     Chown,
     Cmd,
     Copy,
+    CopyFromImage,
     CopyFromStage,
     DnfInstall,
     Entrypoint,
@@ -28,6 +37,7 @@ from containerspec.layers import (
     Expose,
     GemInstall,
     GoInstall,
+    Healthcheck,
     Layer,
     NpmInstall,
     NvmInstall,
@@ -36,6 +46,7 @@ from containerspec.layers import (
     PnpmInstall,
     RunCommands,
     RustInstall,
+    SwitchUser,
     User,
     UvPipInstall,
     UvxInstall,
@@ -46,9 +57,14 @@ from containerspec.layers import (
     frozen_mapping,
     layer_payload,
 )
-from containerspec.renderers import render_dockerfile
+from containerspec.renderers import build_render_context, render_layer
 from containerspec.rootfs import MissingToolError
-from containerspec.validation import validate_image_ref, validate_int, validate_name
+from containerspec.validation import (
+    validate_fs_path,
+    validate_image_ref,
+    validate_int,
+    validate_name,
+)
 
 if TYPE_CHECKING:
     from containerspec.targets import BuildTarget
@@ -64,38 +80,260 @@ class StageSpec:
     spec: ImageSpec
 
 
-def _hash_path(path: str) -> str:
-    """Compute a recursive sha256 of a file or directory for cache busting."""
+_VALID_DISTROS = ("debian", "alpine", "rhel", "fedora", "arch", "opensuse", "busybox")
+_HASH_CHUNK_SIZE = 65536
+
+
+class _Hasher(Protocol):
+    def update(self, data: bytes, /) -> None: ...
+
+
+def _frame(data: bytes) -> bytes:
+    """Length-prefix a byte sequence with a big-endian uint64."""
+    return struct.pack(">Q", len(data)) + data
+
+
+def _hash_entry(h: _Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
+    """Hash a single filesystem entry with kind tag, mode, framed path, and content."""
+    mode = struct.pack(">I", stat.S_IMODE(st.st_mode))
+    rel_bytes = _frame(rel_path.encode("utf-8"))
+
+    if stat.S_ISLNK(st.st_mode):
+        h.update(b"L")
+        h.update(mode)
+        h.update(rel_bytes)
+        h.update(_frame(os.readlink(full_path).encode("utf-8")))
+        return
+
+    if stat.S_ISDIR(st.st_mode):
+        h.update(b"D")
+        h.update(mode)
+        h.update(rel_bytes)
+        return
+
+    if stat.S_ISREG(st.st_mode):
+        h.update(b"F")
+        h.update(mode)
+        h.update(rel_bytes)
+        h.update(struct.pack(">Q", st.st_size))
+        bytes_read = 0
+        with full_path.open("rb") as f:
+            while chunk := f.read(_HASH_CHUNK_SIZE):
+                h.update(chunk)
+                bytes_read += len(chunk)
+        if bytes_read != st.st_size:
+            raise OSError(
+                f"File size changed while hashing {full_path}: "
+                f"expected {st.st_size} bytes, read {bytes_read}"
+            )
+        return
+
+    raise ValueError(f"Unsupported file type for copy() hashing: {full_path}")
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a segment-aware glob pattern into an anchored regular expression."""
+    i = 0
+    n = len(pattern)
+    parts: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                j = i + 2
+                while j < n and pattern[j] == "*":
+                    j += 1
+                if j < n and pattern[j] == "/":
+                    parts.append("(?:.*/)?")
+                    i = j + 1
+                else:
+                    parts.append(".*")
+                    i = j
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape(ch))
+                i += 1
+            else:
+                inner = pattern[i + 1 : j]
+                negated = False
+                if inner.startswith(("!", "^")):
+                    negated = True
+                    inner = inner[1:]
+                inner = inner.replace("\\", "\\\\")
+                if negated:
+                    parts.append(f"[^{inner}/]")
+                else:
+                    parts.append(f"(?!/)([{inner}])")
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _is_ignored(rel_posix: str, name: str, patterns: tuple[str, ...]) -> bool:
+    """Return True if an entry matches any segment-aware ignore pattern.
+
+    Patterns containing ``/`` (after stripping leading ``./`` and trailing ``/``)
+    match against ``rel_posix`` only, where ``*`` and ``?`` do not cross ``/``
+    and ``**`` matches across path segments. Patterns without ``/`` match the
+    entry basename at any depth.
+    """
+    if not patterns:
+        return False
+    for raw in patterns:
+        pat = raw
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.rstrip("/")
+        if not pat:
+            continue
+        regex = _compile_glob_pattern(pat)
+        target = rel_posix if "/" in pat else name
+        if regex.match(target) is not None:
+            return True
+    return False
+
+
+def _make_copytree_ignore(
+    root: Path, patterns: tuple[str, ...]
+) -> Callable[[str | os.PathLike[str], list[str]], set[str]]:
+    """Build a ``shutil.copytree`` ignore callback backed by ``_is_ignored``."""
+
+    def _ignore(directory: str | os.PathLike[str], names: list[str]) -> set[str]:
+        dir_path = Path(directory)
+        ignored: set[str] = set()
+        for name in names:
+            rel = (dir_path / name).relative_to(root).as_posix()
+            if _is_ignored(rel, name, patterns):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
+
+
+def _hash_path_into(path: str, h: _Hasher, *, ignore: tuple[str, ...] = ()) -> None:
+    """Hash a file, symlink, or directory tree into ``h`` without following symlinks."""
     p = Path(path)
-    if not p.exists():
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
         raise FileNotFoundError(
             f"copy() source '{path}' does not exist. "
             f"The file must exist at spec construction time for content hashing."
-        )
+        ) from None
+
+    if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+        _hash_entry(h, rel_path="", full_path=p, st=st)
+        return
+
+    if stat.S_ISDIR(st.st_mode):
+        _hash_entry(h, rel_path="", full_path=p, st=st)
+        entries: list[tuple[str, Path, os.stat_result]] = []
+        for root, dirs, files in os.walk(p, followlinks=False):
+            root_path = Path(root)
+            dirs.sort()
+            kept_dirs: list[str] = []
+            for name in dirs:
+                entry_path = root_path / name
+                rel = entry_path.relative_to(p).as_posix()
+                if _is_ignored(rel, name, ignore):
+                    continue
+                kept_dirs.append(name)
+                entries.append((rel, entry_path, os.lstat(entry_path)))
+            dirs[:] = kept_dirs
+            for name in files:
+                entry_path = root_path / name
+                rel = entry_path.relative_to(p).as_posix()
+                if _is_ignored(rel, name, ignore):
+                    continue
+                entries.append((rel, entry_path, os.lstat(entry_path)))
+        entries.sort(key=lambda item: item[0])
+        for rel, entry_path, entry_st in entries:
+            _hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
+        return
+
+    raise ValueError(f"Unsupported file type for copy() hashing: {path}")
+
+
+def _hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
+    """Compute a length-framed, mode-aware sha256 of a file, symlink, or directory."""
     h = hashlib.sha256()
-    if p.is_file():
-        h.update(p.read_bytes())
-        return h.hexdigest()
-    files = sorted(p.rglob("*"))
-    for f in files:
-        if f.is_file():
-            rel = f.relative_to(p).as_posix()
-            h.update(rel.encode())
-            h.update(f.read_bytes())
+    _hash_path_into(path, h, ignore=ignore)
     return h.hexdigest()
 
 
-def _staged_name(src: str, *, basename: str) -> str:
+def _hash_paths(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> str:
+    """Compute a deterministic content hash across one or more copy sources."""
+    if len(paths) == 1:
+        return _hash_path(paths[0], ignore=ignore)
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(_frame(path.encode("utf-8")))
+        _hash_path_into(path, h, ignore=ignore)
+    return h.hexdigest()
+
+
+def _hash_staged_paths(pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()) -> str:
+    """Compute the same deterministic content hash over staged paths."""
+    if len(pairs) == 1:
+        return _hash_path(str(pairs[0][1]), ignore=ignore)
+    h = hashlib.sha256()
+    for original_src, staged_path in pairs:
+        h.update(_frame(original_src.encode("utf-8")))
+        _hash_path_into(str(staged_path), h, ignore=ignore)
+    return h.hexdigest()
+
+
+def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
+    """Normalize a COPY source argument to a single str or multi-element tuple."""
+    if isinstance(src, str):
+        return src
+    paths = tuple(src)
+    if not paths:
+        raise ValueError("copy source sequence cannot be empty")
+    if len(paths) == 1:
+        return paths[0]
+    return paths
+
+
+def _staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:
     """Name a source under the staged build context, deterministically.
+
+    Stages each source inside a dedicated ``ctx_<digest>/`` subdirectory rather
+    than prefixing the filename: Docker's ``COPY <src> <dest/>`` derives the
+    destination filename from the source basename, so altering the filename
+    would rename files copied into directory destinations (including every
+    multi-source ``copy([a, b], "/dest/")``).
 
     The discriminator is a sha256 prefix of the source string exactly as it
     appears in the spec — the same string the COPY rewrite keys on. Built-in
     ``hash()`` cannot be used here: it is PYTHONHASHSEED-salted for ``str``, so
     it would emit a different Dockerfile, and therefore a different image, on
-    every run of an otherwise identical build.
+    every run of an otherwise identical build. When ``ignore`` is non-empty,
+    the sorted patterns are folded into the discriminator so two copies of the
+    same directory with different ignore filters stage separately.
     """
-    digest = hashlib.sha256(src.encode("utf-8")).hexdigest()[:8]
-    return f"ctx_{digest}_{basename}"
+    key = src if not ignore else f"{src}\0" + "\0".join(ignore)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+    if not basename or basename in (".", ".."):
+        return f"ctx_{digest}"
+    return f"ctx_{digest}/{basename}"
 
 
 @dataclass(frozen=True)
@@ -114,10 +352,16 @@ class ImageSpec:
     layers: tuple[Layer, ...] = ()
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
+    stage_name: str | None = None
 
     @classmethod
     def from_registry(
-        cls, base: str, *, pin_digest: bool = True, distro: str | None = None
+        cls,
+        base: str,
+        *,
+        pin_digest: bool = True,
+        distro: str | None = None,
+        stage_name: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
 
@@ -125,30 +369,54 @@ class ImageSpec:
             base: Base image reference (e.g. ``"python:3.12-slim"``, ``"alpine:3.20"``).
             pin_digest: When True, resolve and pin the base image manifest digest in the hash.
             distro: Declare the base image's distro family for correct rendering before any
-                package install. One of ``"debian"``, ``"alpine"``, ``"rhel"``. When None
-                (default), inferred from the first ``.apt_install()``/``.apk_install()``/
-                ``.dnf_install()`` call. Set explicitly if ``.user()`` precedes any package
-                install on a non-Debian base (e.g. Alpine). An explicitly-set distro always
-                participates in the content hash, so adding it to a previously-distro-less
+                package install. One of ``"debian"``, ``"alpine"``, ``"rhel"``, ``"fedora"``,
+                ``"arch"``, ``"opensuse"``, ``"busybox"``. When None (default), inferred from
+                the first package-install call. Set explicitly if ``.user()`` precedes any
+                package install on a non-Debian base (e.g. Alpine). An explicitly-set distro
+                always participates in the content hash, so adding it to a previously-distro-less
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
+            stage_name: Optional ``AS <name>`` alias for the final stage.
         """
         if not base or not base.strip():
             raise ValueError("from_registry requires a non-empty base image reference")
-        if distro is not None and distro not in (
-            "debian",
-            "alpine",
-            "rhel",
-            "fedora",
-            "arch",
-            "opensuse",
-            "busybox",
-        ):
+        if distro is not None and distro not in _VALID_DISTROS:
             raise ValueError(
                 f"distro must be one of 'debian', 'alpine', 'rhel', 'fedora', "
                 f"'arch', 'opensuse', 'busybox' — got {distro!r}"
             )
-        return cls(base=base, pin_digest=pin_digest, layers=(), stages=(), distro=distro)
+        return cls(
+            base=base,
+            pin_digest=pin_digest,
+            layers=(),
+            stages=(),
+            distro=distro,
+            stage_name=stage_name,
+        )
+
+    @classmethod
+    def from_stage(
+        cls,
+        stage: StageSpec,
+        *,
+        stage_name: str | None = None,
+        distro: str | None = None,
+    ) -> ImageSpec:
+        """Create an ImageSpec whose base is an earlier named build stage."""
+        if distro is not None and distro not in _VALID_DISTROS:
+            raise ValueError(
+                f"distro must be one of 'debian', 'alpine', 'rhel', 'fedora', "
+                f"'arch', 'opensuse', 'busybox' — got {distro!r}"
+            )
+        effective_distro = distro if distro is not None else stage.spec.distro
+        return cls(
+            base=stage.name,
+            pin_digest=False,
+            layers=(),
+            stages=(stage,),
+            distro=effective_distro,
+            stage_name=stage_name,
+        )
 
     def _with(self, layer: Layer) -> ImageSpec:
         return replace(self, layers=(*self.layers, layer))
@@ -261,11 +529,24 @@ class ImageSpec:
             raise ValueError("pip_install requires at least one package")
         return self._with(PipInstall(packages=tuple(sorted(packages))))
 
-    def env(self, vars: Mapping[str, str]) -> ImageSpec:
+    def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
+        """Set environment variables (ENV).
+
+        By default (``expand=False``), ``$`` characters are escaped so literal
+        values survive Docker build-time substitution intact. Pass
+        ``expand=True`` to allow intentional build-time variable expansion such
+        as ``{"PATH": "/app/.venv/bin:$PATH"}``.
+        """
         sorted_vars = {k: vars[k] for k in sorted(vars)}
-        return self._with(Env(vars=frozen_mapping(sorted_vars)))
+        return self._with(Env(vars=frozen_mapping(sorted_vars), expand=expand))
+
+    def arg(self, name: str, default: str | None = None) -> ImageSpec:
+        """Declare a build argument (ARG)."""
+        return self._with(Arg(name=name, default=default))
 
     def run_commands(self, *commands: str) -> ImageSpec:
+        if not commands:
+            raise ValueError("run_commands requires at least one command")
         return self._with(RunCommands(commands=tuple(commands)))
 
     def workdir(self, path: str) -> ImageSpec:
@@ -294,6 +575,17 @@ class ImageSpec:
         """
         return self._with(User(uid=uid, gid=gid, name=name, alpine=alpine))
 
+    def switch_user(self, user: str, *, home: str | None = None) -> ImageSpec:
+        """Emit a bare ``USER <user>`` directive without creating an account.
+
+        Pass ``home`` when switching to a numeric UID or an existing account
+        whose home directory differs from ``/home/<user>`` and subsequent
+        layers need the home path for caches or tool installs.
+        """
+        if home is not None:
+            validate_fs_path(home, field="switch_user home")
+        return self._with(SwitchUser(user=user, home=home))
+
     def entrypoint(self, commands: Sequence[str] | None) -> ImageSpec:
         normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
         return self._with(Entrypoint(commands=normalized))
@@ -308,8 +600,60 @@ class ImageSpec:
     def volume(self, *paths: str) -> ImageSpec:
         return self._with(Volume(paths=tuple(sorted(paths))))
 
-    def copy(self, src: str, dest: str, *, content_hash: str | None = None) -> ImageSpec:
-        """Copy a file or directory into the image (COPY).
+    def healthcheck(
+        self,
+        cmd: str | Sequence[str] | None,
+        *,
+        interval: str | None = None,
+        timeout: str | None = None,
+        start_period: str | None = None,
+        start_interval: str | None = None,
+        retries: int | None = None,
+    ) -> ImageSpec:
+        """Configure a container healthcheck (``HEALTHCHECK``).
+
+        Pass ``cmd=None`` to disable any inherited healthcheck (``HEALTHCHECK NONE``);
+        Docker forbids timing/retry options with ``HEALTHCHECK NONE``.
+        Pass a shell string for ``HEALTHCHECK CMD <cmd>`` or a sequence of strings
+        for exec-form ``HEALTHCHECK CMD [...]``.
+        """
+        if cmd is None:
+            if any(
+                opt is not None
+                for opt in (interval, timeout, start_period, start_interval, retries)
+            ):
+                raise ValueError("healthcheck(None) does not accept timing/retry options")
+            normalized_cmd: str | tuple[str, ...] | None = None
+        elif isinstance(cmd, str):
+            if not cmd or not cmd.strip():
+                raise ValueError("healthcheck command cannot be empty")
+            normalized_cmd = cmd
+        else:
+            cmd_tuple = tuple(cmd)
+            if not cmd_tuple:
+                raise ValueError("healthcheck command sequence cannot be empty")
+            normalized_cmd = cmd_tuple
+        return self._with(
+            Healthcheck(
+                cmd=normalized_cmd,
+                interval=interval,
+                timeout=timeout,
+                start_period=start_period,
+                start_interval=start_interval,
+                retries=retries,
+            )
+        )
+
+    def copy(
+        self,
+        src: str | Sequence[str],
+        dest: str,
+        *,
+        content_hash: str | None = None,
+        chown: str | None = None,
+        ignore: Sequence[str] | None = None,
+    ) -> ImageSpec:
+        """Copy one or more files or directories into the image (COPY).
 
         For cache busting, the source content is hashed and included in the
         canonical payload. Two modes:
@@ -319,40 +663,111 @@ class ImageSpec:
         2. User provides hash: ``copy("remote://file", "/app/file", content_hash="sha256:...")``
            — for CI pipelines where the file isn't local but its hash is known.
 
-        If the file doesn't exist AND no ``content_hash`` is provided, raises
+        Optional ``ignore`` accepts segment-aware glob patterns (e.g.
+        ``["__pycache__", "*.pyc", "node_modules/", "sub/*.tmp", "dist/**"]``).
+        Patterns without ``/`` match the entry basename at any depth; patterns
+        containing ``/`` match the relative POSIX path from the copied directory
+        root, with ``*`` and ``?`` restricted to a single path segment and ``**``
+        matching across segments. Negation patterns starting with ``!`` are not
+        supported and raise ``ValueError``. Ignored files and directories are
+        excluded from both content hashing and the staged build context.
+
+        If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
         """
-        if content_hash is not None:
-            return self._with(Copy(src=src, dest=dest, content_hash=content_hash))
-        try:
-            computed = _hash_path(src)
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                f"copy() source '{src}' does not exist. "
-                f"Either provide a local path that exists, or pass content_hash= "
-                f"explicitly: copy('{src}', '{dest}', content_hash='sha256:...')"
-            ) from None
-        return self._with(Copy(src=src, dest=dest, content_hash=computed))
+        ignore_patterns: tuple[str, ...] = ()
+        if ignore is not None:
+            if isinstance(ignore, str):
+                raise ValueError("copy() ignore must be a sequence of patterns, not a bare str")
+            cleaned: list[str] = []
+            for pat in ignore:
+                if not pat or not pat.strip():
+                    raise ValueError("copy() ignore patterns cannot be empty or whitespace-only")
+                if pat.startswith("!"):
+                    raise ValueError(
+                        "copy() ignore does not support negation patterns starting with '!'"
+                    )
+                cleaned.append(pat)
+            ignore_patterns = tuple(sorted(set(cleaned)))
 
-    def copy_from_stage(self, stage: StageSpec, src: str, dest: str) -> ImageSpec:
+        normalized_src = _normalize_copy_src(src)
+        src_paths = (normalized_src,) if isinstance(normalized_src, str) else normalized_src
+        if content_hash is not None:
+            return self._with(
+                Copy(
+                    src=normalized_src,
+                    dest=dest,
+                    content_hash=content_hash,
+                    chown=chown,
+                    ignore=ignore_patterns,
+                    auto_hashed=False,
+                )
+            )
+        try:
+            computed = _hash_paths(src_paths, ignore=ignore_patterns)
+        except FileNotFoundError as exc:
+            missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
+            raise FileNotFoundError(
+                f"{missing} "
+                f"Either provide a local path that exists, or pass content_hash= "
+                f"explicitly: copy({src!r}, {dest!r}, content_hash='sha256:...')"
+            ) from None
+        return self._with(
+            Copy(
+                src=normalized_src,
+                dest=dest,
+                content_hash=computed,
+                chown=chown,
+                ignore=ignore_patterns,
+                auto_hashed=True,
+            )
+        )
+
+    def copy_from_stage(
+        self,
+        stage: StageSpec,
+        src: str | Sequence[str],
+        dest: str,
+        *,
+        chown: str | None = None,
+    ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
         The stage's content hash is included in the canonical payload, so changes
-        to the stage's spec bust the cache. The stage is registered on first use;
-        duplicate stage names are ignored so the Dockerfile emits a single
-        ``FROM ... AS <name>`` per stage.
+        to the stage's spec bust the cache. Identical duplicate stages are
+        deduplicated; reusing a stage name with a different spec raises
+        ``ValueError``.
         """
+        normalized_src = _normalize_copy_src(src)
+        collected = self._with_stage(stage)._collect_stages_with_hashes(
+            client=None, _warned_pin=[True]
+        )
+        stage_hash = next(h for s, h in collected if s.name == stage.name)
+
         with_layer = self._with(
             CopyFromStage(
                 stage_name=stage.name,
-                stage_hash=stage.spec.content_hash(client=None),
-                src=src,
+                stage_hash=stage_hash,
+                src=normalized_src,
                 dest=dest,
+                chown=chown,
             )
         )
         if any(s.name == stage.name for s in with_layer.stages):
             return with_layer
         return with_layer._with_stage(stage)
+
+    def copy_from_image(
+        self,
+        image: str,
+        src: str | Sequence[str],
+        dest: str,
+        *,
+        chown: str | None = None,
+    ) -> ImageSpec:
+        """Copy files from an external image reference without registering a stage."""
+        normalized_src = _normalize_copy_src(src)
+        return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
 
     def with_stage(self, name: str) -> StageSpec:
         """Create a named build stage from this spec for use in multi-stage builds."""
@@ -397,94 +812,324 @@ class ImageSpec:
             raise ValueError("uvx_install requires at least one package")
         return self._with(UvxInstall(packages=tuple(sorted(packages))))
 
-    def _canonical_payload(self, *, client: Any) -> dict[str, Any]:
-        if self.pin_digest and client is not None:
-            digest = client.images.get_registry_data(self.base).id
-            base_entry: dict[str, Any] = {"ref": self.base, "digest": digest}
-        elif self.pin_digest and client is None:
-            logger.warning(
-                "containerspec.hash.pin_digest_skipped",
-                extra={"reason": "no client available for daemonless target, using tag string"},
-            )
-            base_entry: dict[str, Any] = {"ref": self.base}
+    def _build_canonical_payload(
+        self,
+        *,
+        client: Any,
+        resolved_digests: dict[str, str],
+        buildkit: bool,
+        stages_with_hashes: tuple[tuple[StageSpec, str], ...],
+        warned_pin: list[bool],
+    ) -> dict[str, Any]:
+        stage_names = {s.name for s, _ in stages_with_hashes}
+
+        if self.pin_digest and self.base in resolved_digests:
+            base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
+        elif (
+            self.pin_digest
+            and client is None
+            and "@" not in self.base
+            and self.base not in stage_names
+        ):
+            if not warned_pin[0]:
+                warned_pin[0] = True
+                logger.warning(
+                    "containerspec.hash.pin_digest_skipped",
+                    extra={"reason": "no client available for daemonless target, using tag string"},
+                )
+            base_entry = {"ref": self.base}
         else:
             base_entry = {"ref": self.base}
+
+        if self.pin_digest and client is None and not warned_pin[0]:
+            for layer in self.layers:
+                if isinstance(layer, CopyFromImage) and "@" not in layer.image:
+                    warned_pin[0] = True
+                    logger.warning(
+                        "containerspec.hash.pin_digest_skipped",
+                        extra={
+                            "reason": "no client available for daemonless target, using tag string"
+                        },
+                    )
+                    break
+
         payload: dict[str, Any] = {
             "base": base_entry,
             "pin_digest": self.pin_digest,
-            "layers": [layer_payload(layer) for layer in self.layers],
+            "layers": [
+                layer_payload(
+                    layer,
+                    resolved_digests=resolved_digests,
+                    pin_digest=self.pin_digest,
+                )
+                for layer in self.layers
+            ],
         }
+        if not buildkit:
+            payload["buildkit"] = False
         if self.distro:
             payload["distro"] = self.distro
-        if self.stages:
+        if self.stage_name:
+            payload["stage_name"] = self.stage_name
+        if stages_with_hashes:
             payload["stages"] = [
-                {
-                    "name": s.name,
-                    "hash": s.spec.content_hash(client=client),
-                }
-                for s in self.stages
+                {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
             ]
         return payload
 
-    def _canonical_json(self, *, client: Any) -> str:
-        import json
+    def _collect_stages_with_hashes(
+        self,
+        *,
+        client: Any = None,
+        resolved_digests: dict[str, str] | None = None,
+        buildkit: bool = True,
+        _memo: dict[int, tuple[str, tuple[tuple[StageSpec, str], ...]]] | None = None,
+        _warned_pin: list[bool] | None = None,
+    ) -> tuple[tuple[StageSpec, str], ...]:
+        """Collect transitive stages in dependency order and hash each stage bottom-up once.
 
-        return json.dumps(self._canonical_payload(client=client), sort_keys=True)
+        Raises ``ValueError`` if two stages share a name with different specs.
+        """
+        digests = resolved_digests if resolved_digests is not None else {}
+        memo = _memo if _memo is not None else {}
+        warned_pin = _warned_pin if _warned_pin is not None else [False]
 
-    def content_hash(self, *, client: Any = None) -> str:
-        import hashlib
+        ordered: list[tuple[StageSpec, str]] = []
+        seen: dict[str, str] = {}
 
-        return hashlib.sha256(self._canonical_json(client=client).encode()).hexdigest()
+        def _add(stage: StageSpec, stage_hash: str) -> None:
+            if stage.name in seen:
+                if seen[stage.name] != stage_hash:
+                    raise ValueError(
+                        f"Conflicting duplicate stage name {stage.name!r}: "
+                        f"two stages share the name {stage.name!r} with different specs"
+                    )
+                return
+            seen[stage.name] = stage_hash
+            ordered.append((stage, stage_hash))
 
-    def tag(self, name: str, *, client: Any = None) -> str:
-        return f"{name}:sha-{self.content_hash(client=client)[:16]}"
+        def _visit(stage: StageSpec) -> None:
+            spec_id = id(stage.spec)
+            if spec_id in memo:
+                stage_hash, dep_entries = memo[spec_id]
+                for dep_stage, dep_hash in dep_entries:
+                    _add(dep_stage, dep_hash)
+                _add(stage, stage_hash)
+                return
 
-    def _resolve_digest(self, *, client: Any) -> str | None:
-        if not self.pin_digest:
-            return None
-        return client.images.get_registry_data(self.base).id
+            dep_entries = stage.spec._collect_stages_with_hashes(
+                client=client,
+                resolved_digests=digests,
+                buildkit=buildkit,
+                _memo=memo,
+                _warned_pin=warned_pin,
+            )
+            for dep_stage, dep_hash in dep_entries:
+                _add(dep_stage, dep_hash)
 
-    def to_dockerfile(self) -> str:
-        """Generate a Dockerfile from the layer sequence. Pure — no Docker needed."""
-        return self._render_dockerfile(from_ref=self.base)
-
-    def _to_build_dockerfile(self, *, client: Any) -> str:
-        from_ref = self.base
-        if self.pin_digest:
-            digest = self._resolve_digest(client=client)
-            if digest:
-                from_ref = f"{self.base}@{digest}"
-        return self._render_dockerfile(from_ref=from_ref)
-
-    def _render_dockerfile(self, *, from_ref: str) -> str:
-        lines: list[str] = ["# syntax=docker/dockerfile:1.7"]
+            payload = stage.spec._build_canonical_payload(
+                client=client,
+                resolved_digests=digests,
+                buildkit=buildkit,
+                stages_with_hashes=dep_entries,
+                warned_pin=warned_pin,
+            )
+            stage_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            memo[spec_id] = (stage_hash, dep_entries)
+            _add(stage, stage_hash)
 
         for stage in self.stages:
-            stage_df = stage.spec._render_dockerfile(from_ref=stage.spec.base)
-            stage_lines = stage_df.split("\n")
-            # Drop the embedded stage's syntax directive: it must appear exactly
-            # once, as the first line of the combined Dockerfile (Docker rejects
-            # "only one syntax parser directive can be used").
-            stage_lines = stage_lines[1:]
-            if stage_lines and stage_lines[0].startswith("FROM "):
-                base = validate_image_ref(stage.spec.base, field="stage base image")
-                name = validate_name(stage.name, field="stage name")
-                stage_lines[0] = f"FROM {base} AS {name}"
-            lines.extend(stage_lines)
-            lines.append("")
+            _visit(stage)
 
-        lines.append(f"FROM {validate_image_ref(from_ref, field='base image')}")
+        return tuple(ordered)
+
+    def _collect_stages(self) -> tuple[StageSpec, ...]:
+        """Collect all stages transitively in dependency order, deduplicating identical stages.
+
+        Raises ``ValueError`` if two stages share a name with different specs.
+        """
+        return tuple(
+            stage for stage, _ in self._collect_stages_with_hashes(client=None, _warned_pin=[True])
+        )
+
+    def _resolve_digest(self, *, client: Any) -> str | None:
+        if not self.pin_digest or client is None or "@" in self.base:
+            return None
+        digest = client.images.get_registry_data(self.base).id
+        return str(digest) if digest is not None else None
+
+    def _resolve_all_digests(self, *, client: Any) -> dict[str, str]:
+        """Resolve registry digests once for all unique pinned image refs across stages and self."""
+        if client is None:
+            return {}
+        stages = self._collect_stages()
+        stage_names = {s.name for s in stages}
+        resolved: dict[str, str] = {}
+
+        def _resolve_ref(ref: str) -> None:
+            if "@" not in ref and ref not in resolved:
+                digest = client.images.get_registry_data(ref).id
+                if digest is not None:
+                    resolved[ref] = str(digest)
+
+        for spec in (*(s.spec for s in stages), self):
+            if not spec.pin_digest:
+                continue
+            if spec.base not in stage_names:
+                _resolve_ref(spec.base)
+            for layer in spec.layers:
+                if isinstance(layer, CopyFromImage):
+                    _resolve_ref(layer.image)
+
+        return resolved
+
+    def _canonical_payload(
+        self,
+        *,
+        client: Any,
+        resolved_digests: dict[str, str] | None = None,
+        buildkit: bool = True,
+    ) -> dict[str, Any]:
+        digests = (
+            resolved_digests
+            if resolved_digests is not None
+            else self._resolve_all_digests(client=client)
+        )
+        warned_pin = [False]
+        stages_with_hashes = self._collect_stages_with_hashes(
+            client=client,
+            resolved_digests=digests,
+            buildkit=buildkit,
+            _warned_pin=warned_pin,
+        )
+        return self._build_canonical_payload(
+            client=client,
+            resolved_digests=digests,
+            buildkit=buildkit,
+            stages_with_hashes=stages_with_hashes,
+            warned_pin=warned_pin,
+        )
+
+    def _canonical_json(
+        self,
+        *,
+        client: Any,
+        resolved_digests: dict[str, str] | None = None,
+        buildkit: bool = True,
+    ) -> str:
+        return json.dumps(
+            self._canonical_payload(
+                client=client, resolved_digests=resolved_digests, buildkit=buildkit
+            ),
+            sort_keys=True,
+        )
+
+    def _content_hash(
+        self,
+        *,
+        client: Any = None,
+        resolved_digests: dict[str, str] | None = None,
+        buildkit: bool = True,
+    ) -> str:
+        return hashlib.sha256(
+            self._canonical_json(
+                client=client, resolved_digests=resolved_digests, buildkit=buildkit
+            ).encode()
+        ).hexdigest()
+
+    def content_hash(self, *, client: Any = None, buildkit: bool = True) -> str:
+        return self._content_hash(client=client, buildkit=buildkit)
+
+    def tag(self, name: str, *, client: Any = None, buildkit: bool = True) -> str:
+        return f"{name}:sha-{self.content_hash(client=client, buildkit=buildkit)[:16]}"
+
+    def to_dockerfile(self, *, buildkit: bool = True) -> str:
+        """Generate a Dockerfile from the layer sequence. Pure — no Docker needed."""
+        return self._render_dockerfile(from_ref=self.base, buildkit=buildkit)
+
+    def _to_build_dockerfile(
+        self,
+        *,
+        client: Any,
+        buildkit: bool = True,
+        resolved_digests: dict[str, str] | None = None,
+    ) -> str:
+        digests = (
+            resolved_digests
+            if resolved_digests is not None
+            else self._resolve_all_digests(client=client)
+        )
+        from_ref = self.base
+        if self.pin_digest and self.base in digests:
+            from_ref = f"{self.base}@{digests[self.base]}"
+        return self._render_dockerfile(
+            from_ref=from_ref,
+            buildkit=buildkit,
+            resolved_digests=digests,
+        )
+
+    def _render_dockerfile(
+        self,
+        *,
+        from_ref: str,
+        buildkit: bool = True,
+        include_header: bool = True,
+        stage_as: str | None = None,
+        resolved_digests: dict[str, str] | None = None,
+        include_stages: bool = True,
+    ) -> str:
+        lines: list[str] = []
+        if include_header and buildkit:
+            lines.append("# syntax=docker/dockerfile:1.7")
+
+        digests = resolved_digests or {}
+        collected_stages: tuple[StageSpec, ...] = ()
+        if include_stages:
+            collected_stages = self._collect_stages()
+            for stage in collected_stages:
+                stage_from = stage.spec.base
+                if stage.spec.pin_digest and stage_from in digests:
+                    stage_from = f"{stage_from}@{digests[stage_from]}"
+                stage_df = stage.spec._render_dockerfile(
+                    from_ref=stage_from,
+                    buildkit=buildkit,
+                    include_header=False,
+                    stage_as=stage.name,
+                    resolved_digests=digests,
+                    include_stages=False,
+                )
+                lines.extend(stage_df.rstrip("\n").split("\n"))
+                lines.append("")
+
+        effective_stage_as = stage_as if stage_as is not None else self.stage_name
+        if effective_stage_as is not None:
+            validated_as = validate_name(effective_stage_as, field="stage name")
+            if include_stages and any(s.name == validated_as for s in collected_stages):
+                raise ValueError(
+                    f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
+                )
+            field = "stage base image" if stage_as is not None else "base image"
+            validated_from = validate_image_ref(from_ref, field=field)
+            lines.append(f"FROM {validated_from} AS {validated_as}")
+        else:
+            validated_from = validate_image_ref(from_ref, field="base image")
+            lines.append(f"FROM {validated_from}")
+
+        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
         for i, layer in enumerate(self.layers):
             lines.append("")
-            lines.extend(render_dockerfile(self, layer, i))
+            lines.extend(render_layer(self, layer, i, ctx, resolved_digests=digests))
+            ctx.update(layer)
         return "\n".join(lines) + "\n"
 
     def _prepare_build_context(self, dockerfile: str) -> tuple[str, str]:
         """Create a build context directory from Copy layers across all stages.
 
-        Collects Copy layers from the main spec AND all stage specs, copies their
-        local sources into a temp context directory, and rewrites COPY paths in
-        the Dockerfile to use context-relative paths.
+        Collects Copy layers from the main spec AND all transitive stage specs,
+        copies their local sources into a temp context directory (preserving
+        symlinks so staged bytes match what was hashed), verifies auto-hashed
+        sources have not changed since spec construction, and rewrites COPY
+        lines in the Dockerfile to use context-relative paths.
 
         Returns ``(context_path, effective_dockerfile)``. The effective
         Dockerfile is the one backends must build: rewritten when a staged
@@ -493,45 +1138,142 @@ class ImageSpec:
         import shutil
         import tempfile
 
-        all_copy_layers: list[Copy] = [
-            layer for layer in self.layers if isinstance(layer, Copy) and layer.content_hash
-        ]
-        for stage in self.stages:
-            all_copy_layers.extend(
-                layer
-                for layer in stage.spec.layers
-                if isinstance(layer, Copy) and layer.content_hash
+        copy_layers_in_order: list[Copy] = []
+        for stage in self._collect_stages():
+            copy_layers_in_order.extend(
+                layer for layer in stage.spec.layers if isinstance(layer, Copy)
             )
+        copy_layers_in_order.extend(layer for layer in self.layers if isinstance(layer, Copy))
 
-        if not all_copy_layers:
+        if not copy_layers_in_order:
+            return ".", dockerfile
+
+        for layer in copy_layers_in_order:
+            if layer.auto_hashed:
+                for src in layer.src_paths:
+                    if not os.path.lexists(src):
+                        raise FileNotFoundError(
+                            f"copy() source {src!r} no longer exists at build time"
+                        )
+
+        has_existing = any(
+            os.path.lexists(src) for layer in copy_layers_in_order for src in layer.src_paths
+        )
+        if not has_existing:
             return ".", dockerfile
 
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-        rewritten_dockerfile = dockerfile
         staged: set[str] = set()
+        layer_maps: list[dict[str, str]] = []
 
-        for layer in all_copy_layers:
-            src_path = Path(layer.src)
-            if not src_path.exists():
-                continue
-            dest_name = _staged_name(layer.src, basename=src_path.name)
-            ctx_dest = Path(context_dir) / dest_name
-            # The same source may be copied to several destinations; stage it once.
-            if dest_name not in staged:
-                staged.add(dest_name)
-                if src_path.is_dir():
-                    shutil.copytree(src_path, ctx_dest)
-                else:
-                    shutil.copy2(src_path, ctx_dest)
-            rewritten_dockerfile = rewritten_dockerfile.replace(
-                f"COPY {layer.src} {layer.dest}",
-                f"COPY {dest_name} {layer.dest}",
+        try:
+            for layer in copy_layers_in_order:
+                layer_map: dict[str, str] = {}
+                for src in layer.src_paths:
+                    if not os.path.lexists(src):
+                        if layer.auto_hashed:
+                            raise FileNotFoundError(
+                                f"copy() source {src!r} no longer exists at build time"
+                            )
+                        continue
+                    src_path = Path(src)
+                    dest_name = _staged_name(src, basename=src_path.name, ignore=layer.ignore)
+                    layer_map[src] = dest_name
+                    # The same (source, ignore) pair may be copied to several destinations;
+                    # stage it once.
+                    if dest_name not in staged:
+                        staged.add(dest_name)
+                        ctx_dest = Path(context_dir) / dest_name
+                        ctx_dest.parent.mkdir(parents=True, exist_ok=True)
+                        st = os.lstat(src_path)
+                        if stat.S_ISLNK(st.st_mode):
+                            os.symlink(os.readlink(src_path), ctx_dest)
+                            with contextlib.suppress(OSError, NotImplementedError):
+                                shutil.copystat(src_path, ctx_dest, follow_symlinks=False)
+                        elif stat.S_ISDIR(st.st_mode):
+                            ignore_fn = (
+                                _make_copytree_ignore(src_path, layer.ignore)
+                                if layer.ignore
+                                else None
+                            )
+                            shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
+                        else:
+                            shutil.copy2(src_path, ctx_dest, follow_symlinks=False)
+
+                if layer.auto_hashed:
+                    staged_pairs = [
+                        (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
+                    ]
+                    staged_hash = _hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                    if staged_hash != layer.content_hash:
+                        raise ValueError(
+                            f"copy() source {layer.src!r} changed after spec construction "
+                            f"(expected {layer.content_hash[:16]}, got {staged_hash[:16]}). "
+                            "Reconstruct the ImageSpec to include the updated files."
+                        )
+
+                layer_maps.append(layer_map)
+
+            rewritten_lines: list[str] = []
+            copy_idx = 0
+            for line in dockerfile.splitlines():
+                if line.startswith("COPY "):
+                    tokens = line.split(" ")
+                    flag_end = 1
+                    while flag_end < len(tokens) and tokens[flag_end].startswith("--"):
+                        flag_end += 1
+                    flags = tokens[1:flag_end]
+                    if (
+                        not any(f.startswith("--from=") for f in flags)
+                        and len(tokens) - flag_end >= 2
+                    ):
+                        sources = tokens[flag_end:-1]
+                        dest = tokens[-1]
+                        if copy_idx < len(copy_layers_in_order):
+                            expected = copy_layers_in_order[copy_idx]
+                            if tuple(sources) == expected.src_paths and dest == expected.dest:
+                                layer_map = layer_maps[copy_idx]
+                                copy_idx += 1
+                                new_sources = [layer_map.get(s, s) for s in sources]
+                                rewritten_lines.append(
+                                    " ".join(["COPY", *flags, *new_sources, dest])
+                                )
+                                continue
+                rewritten_lines.append(line)
+
+            if copy_idx != len(copy_layers_in_order):
+                raise RuntimeError(
+                    f"Failed to rewrite all COPY instructions in build context: "
+                    f"rewrote {copy_idx} of {len(copy_layers_in_order)} copy layers"
+                )
+
+            rewritten_dockerfile = "\n".join(rewritten_lines) + (
+                "\n" if dockerfile.endswith("\n") else ""
             )
-
-        df_path = Path(context_dir) / "Dockerfile"
-        df_path.write_text(rewritten_dockerfile)
+            df_path = Path(context_dir) / "Dockerfile"
+            df_path.write_text(rewritten_dockerfile)
+        except BaseException:
+            shutil.rmtree(context_dir, ignore_errors=True)
+            raise
 
         return context_dir, rewritten_dockerfile
+
+    def _enrich_result(self, result: Any) -> Any:
+        from containerspec.targets import BuiltImage
+
+        if isinstance(result, BuiltImage):
+            return replace(
+                result,
+                hf_home=self._resolve_hf_home(),
+                uid=self._resolve_uid(),
+            )
+        return result
+
+    def _parent_stage(self) -> StageSpec | None:
+        for stage in self.stages:
+            if stage.name == self.base:
+                return stage
+        return None
 
     def resolve_chown_uid_gid(self, chown: Chown, *, index: int) -> tuple[int, int]:
         if chown.uid is not None and chown.gid is not None:
@@ -549,6 +1291,15 @@ class ImageSpec:
                     validate_int(layer.uid, field="chown uid (from user)"),
                     validate_int(layer.gid, field="chown gid (from user)"),
                 )
+        parent = self._parent_stage()
+        while parent is not None:
+            for layer in reversed(parent.spec.layers):
+                if isinstance(layer, User):
+                    return (
+                        validate_int(layer.uid, field="chown uid (from user)"),
+                        validate_int(layer.gid, field="chown gid (from user)"),
+                    )
+            parent = parent.spec._parent_stage()
         raise ValueError(
             f'chown("{chown.path}"): no preceding .user() layer. '
             f"Add .user() before .chown(), or specify uid/gid explicitly."
@@ -561,7 +1312,12 @@ class ImageSpec:
         client: Any = None,
         backend: Any = None,
     ) -> Any:
-        """Build an artifact. Uses TaskGroup for concurrent builds when called in parallel."""
+        """Build an artifact for the given target.
+
+        Blocking Docker client, digest lookup, cache check, and build-context
+        staging operations are offloaded to worker threads via
+        ``asyncio.to_thread`` so concurrent builds do not block the event loop.
+        """
         from containerspec.backends import auto_detect_backend
         from containerspec.targets import DockerTarget
 
@@ -570,11 +1326,15 @@ class ImageSpec:
         if client is None and target.needs_client:
             import docker
 
-            client = docker.from_env()
+            client = await asyncio.to_thread(docker.from_env)
         if backend is None:
-            backend = auto_detect_backend(target=target)
+            backend = await asyncio.to_thread(auto_detect_backend, target=target)
 
-        hash_str = self.content_hash(client=client)
+        use_buildkit = bool(getattr(backend, "supports_buildkit", True))
+        resolved_digests = await asyncio.to_thread(self._resolve_all_digests, client=client)
+        hash_str = self._content_hash(
+            client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
+        )
         hash_16 = hash_str[:16]
 
         logger.info(
@@ -582,50 +1342,84 @@ class ImageSpec:
             extra={"target": type(target).__name__, "hash": hash_16, "base": self.base},
         )
 
-        if target.exists(hash=hash_16, client=client):
+        if await asyncio.to_thread(target.exists, hash=hash_16, client=client):
             logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-            return target.result_from_cache(hash=hash_16, client=client)
+            cached = await asyncio.to_thread(target.result_from_cache, hash=hash_16, client=client)
+            return self._enrich_result(cached)
 
         logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 
         tag = f"{target.name}:sha-{hash_16}"
-        canonical = self._canonical_json(client=client)
-        dockerfile = self._to_build_dockerfile(client=client)
+        canonical = self._canonical_json(
+            client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
+        )
+        dockerfile = self._to_build_dockerfile(
+            client=client,
+            buildkit=use_buildkit,
+            resolved_digests=resolved_digests,
+        )
         pull = not self.pin_digest
 
-        context_path, dockerfile = self._prepare_build_context(dockerfile)
-
+        context_path = "."
         try:
-            result = await target.export(
-                dockerfile=dockerfile,
-                tag=tag,
-                canonical_json=canonical,
-                client=client,
-                backend=backend,
-                pull=pull,
-                context_path=context_path,
-            )
-        except (MissingToolError, BuildError):
-            raise
-        except Exception as e:
-            import tempfile
-
-            fd, dockerfile_debug_path = tempfile.mkstemp(
-                suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
+            context_path, dockerfile = await asyncio.to_thread(
+                self._prepare_build_context, dockerfile
             )
             try:
-                with os.fdopen(fd, "w") as f:
-                    f.write(dockerfile)
-            except OSError:
-                pass
-            logger.error(
-                "containerspec.build.failed",
-                extra={"hash": hash_16, "dockerfile": dockerfile_debug_path},
-            )
-            raise BuildError(
-                f"Build failed for {target.name}:sha-{hash_16}. "
-                f"Failed Dockerfile saved to {dockerfile_debug_path}",
-            ) from e
+                result = await target.export(
+                    dockerfile=dockerfile,
+                    tag=tag,
+                    canonical_json=canonical,
+                    client=client,
+                    backend=backend,
+                    pull=pull,
+                    context_path=context_path,
+                )
+            except MissingToolError:
+                raise
+            except Exception as e:
+                import tempfile
+
+                dockerfile_debug_path: str | None = None
+                write_err: OSError | None = None
+                fd: int | None = None
+                candidate_path: str | None = None
+                try:
+                    fd, candidate_path = tempfile.mkstemp(
+                        suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
+                    )
+                    with os.fdopen(fd, "w") as f:
+                        fd = None
+                        f.write(dockerfile)
+                    dockerfile_debug_path = candidate_path
+                except OSError as err:
+                    write_err = err
+                    if fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                    if candidate_path is not None:
+                        with contextlib.suppress(OSError):
+                            Path(candidate_path).unlink(missing_ok=True)
+
+                logger.error(
+                    "containerspec.build.failed",
+                    extra={
+                        "hash": hash_16,
+                        "dockerfile": dockerfile_debug_path,
+                        "error": str(e),
+                    },
+                )
+                if dockerfile_debug_path is not None:
+                    message = (
+                        f"Build failed for {target.name}:sha-{hash_16}. "
+                        f"Failed Dockerfile saved to {dockerfile_debug_path}"
+                    )
+                else:
+                    message = (
+                        f"Build failed for {target.name}:sha-{hash_16}. "
+                        f"Failed to save debug Dockerfile ({write_err})"
+                    )
+                raise BuildError(message, dockerfile_path=dockerfile_debug_path) from e
         finally:
             # The staged context holds a full copy of the user's sources; it must
             # not survive the build, success or failure.
@@ -635,21 +1429,25 @@ class ImageSpec:
                 shutil.rmtree(context_path, ignore_errors=True)
                 logger.debug("containerspec.context.cleaned", extra={"path": context_path})
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
-        return result
+        return self._enrich_result(result)
 
     def _resolve_hf_home(self) -> str:
-        """Resolve HF_HOME from env layers. Used by consumers that need it."""
-        for layer in self.layers:
-            if isinstance(layer, Env) and "HF_HOME" in layer.vars:
-                return layer.vars["HF_HOME"]
+        """Resolve HF_HOME from env layers (last one wins) or active user home."""
+        current: ImageSpec | None = self
+        while current is not None:
+            for layer in reversed(current.layers):
+                if isinstance(layer, Env) and "HF_HOME" in layer.vars:
+                    return layer.vars["HF_HOME"]
+            parent = current._parent_stage()
+            current = parent.spec if parent is not None else None
+        home = build_render_context(self).known_home
+        if home is not None:
+            return f"{home}/.cache/huggingface"
         return "/root/.cache/huggingface"
 
-    def _resolve_uid(self) -> int:
-        """Resolve uid from user layers. Used by consumers that need it."""
-        for layer in reversed(self.layers):
-            if isinstance(layer, User):
-                return layer.uid
-        return 0
+    def _resolve_uid(self) -> int | None:
+        """Resolve uid from user/switch_user layers and inherited stages."""
+        return build_render_context(self).uid
 
     def __repr__(self) -> str:
         return f"ImageSpec(base={self.base!r}, layers={len(self.layers)})"

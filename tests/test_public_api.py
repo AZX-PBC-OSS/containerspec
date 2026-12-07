@@ -35,6 +35,7 @@ class TestPublicApi:
             "AddPython",
             "AptInstall",
             "ApkInstall",
+            "Arg",
             "UvPipInstall",
             "PipInstall",
             "Env",
@@ -42,11 +43,15 @@ class TestPublicApi:
             "Workdir",
             "Chown",
             "User",
+            "SwitchUser",
             "Entrypoint",
             "Expose",
             "Cmd",
             "Volume",
+            "Healthcheck",
             "Copy",
+            "CopyFromImage",
+            "CopyFromStage",
             "BuiltImage",
             "FirecrackerRootfs",
             "OciArtifact",
@@ -61,4 +66,5 @@ class TestPublicApi:
             "BuildError",
             "MissingToolError",
         ]:
+            assert name in containerspec.__all__, f"Missing from __all__: {name}"
             assert hasattr(containerspec, name), f"Missing export: {name}"

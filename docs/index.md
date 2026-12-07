@@ -14,8 +14,14 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Three output targets** — Docker image, Firecracker rootfs ext4, OCI tarball.
 - **Three build backends** — `docker buildx` (BuildKit), `buildah` (daemonless),
   docker-py (fallback).
-- **Multi-stage builds** — `with_stage()` + `copy_from_stage()` compose a build
-  stage into a runtime image; stage changes bust the runtime cache.
+- **Multi-stage builds** — `with_stage()`, `from_stage()`, and
+  `copy_from_stage()` compose build stages into a runtime image (with
+  `copy_from_image()` for external registry images); stage changes bust the
+  runtime cache.
+- **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax
+  and cache mounts by default; pass `buildkit=False` for plain portable
+  Dockerfiles compatible with non-BuildKit builders (such as Modal, Beam, or
+  legacy Docker).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass `content_hash=` for remote artifacts.
 - **All package managers** — apt, apk, dnf, brew, pip, uv pip, plus language
@@ -24,8 +30,13 @@ content-hashed so the same configuration never rebuilds from scratch.
   gets a `USER root` sandwich under non-root users.
 - **Content-hash caching** — same spec, same hash, no rebuild. The hash is the
   cache key across all targets.
-- **Error diagnostics** — `BuildError` carries `cmd`/`stderr`; failed
-  Dockerfiles are saved to `/tmp` for reproduction.
+- **Error diagnostics** — `ImageSpec.build()` wraps build failures in
+  `BuildError`, preserving the underlying backend error (including `.cmd` and
+  `.stderr`) on `__cause__` and recording the saved failed Dockerfile path on
+  `.dockerfile_path` when written so you can inspect the exact generated
+  instructions (and reproduce directly when no local `copy()` sources were
+  staged). Do not put secrets in `.env()` or build layers, as Docker layers and
+  saved debug Dockerfiles store values in plain text.
 
 ## Next steps
 

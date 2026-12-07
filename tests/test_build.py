@@ -1,17 +1,22 @@
 from __future__ import annotations
 
-import json
+import logging
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from containerspec import (
+    BuildError,
+    BuildKitBackend,
     BuiltImage,
+    DockerBackend,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
     ImageSpec,
+    MissingToolError,
     OciArtifact,
     OciTarget,
 )
@@ -103,7 +108,8 @@ class TestBuildRootfsTarget:
         kwargs = backend.solve_and_export.call_args.kwargs
         assert kwargs["output_type"] == "local"
         assert kwargs["output_path"] is not None
-        assert kwargs["labels"] == {}
+        assert kwargs["labels"] == {"containerspec.image_spec": spec._canonical_json(client=None)}
+        assert kwargs["context_path"] == "."
         assert kwargs["pull"] is True
         assert isinstance(result, FirecrackerRootfs)
         assert result.path == str(rootfs_path)
@@ -111,14 +117,47 @@ class TestBuildRootfsTarget:
         assert result.size_mb == 64
 
     @pytest.mark.asyncio
+    async def test_rootfs_with_copy_passes_staged_context_and_rewritten_dockerfile(
+        self, tmp_path: Path
+    ) -> None:
+        src = tmp_path / "init.sh"
+        src.write_text("#!/bin/sh\necho boot\n")
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            str(src), "/etc/init.sh"
+        )
+        backend = AsyncMock()
+
+        with (
+            patch("containerspec.rootfs.check_mke2fs"),
+            patch("containerspec.rootfs.create_ext4", new_callable=AsyncMock),
+        ):
+            result = await spec.build(target, client=None, backend=backend)
+
+        assert isinstance(result, FirecrackerRootfs)
+        kwargs = backend.solve_and_export.call_args.kwargs
+        assert kwargs["context_path"] != "."
+        assert f"COPY {src}" not in kwargs["dockerfile"]
+        assert "COPY ctx_" in kwargs["dockerfile"]
+        assert "/etc/init.sh" in kwargs["dockerfile"]
+
+    @pytest.mark.asyncio
     async def test_cache_hit_skips_backend(self, tmp_path: Path) -> None:
+        from containerspec.rootfs import write_sidecar
+
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"fake ext4")
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         hash_16 = spec.content_hash(client=None)[:16]
-        sidecar = tmp_path / "rootfs.ext4.containerspec.json"
-        sidecar.write_text(json.dumps({"hash": hash_16, "spec": {}}))
+        write_sidecar(
+            str(tmp_path / "rootfs.ext4.containerspec.json"),
+            hash_16=hash_16,
+            spec_json=spec._canonical_json(client=None),
+            artifact_path=str(rootfs_path),
+            target_params={"size_mb": 64, "converter": "mke2fs"},
+        )
         backend = AsyncMock()
 
         with (
@@ -234,3 +273,291 @@ class TestBuildClientAndBackendResolution:
         fake_docker.from_env.assert_called_once()
         assert isinstance(result, BuiltImage)
         backend.solve_and_export.assert_awaited_once()
+
+
+class TestBuildMetadataEnrichment:
+    @pytest.mark.asyncio
+    async def test_default_hf_home_and_uid_on_cache_hit_and_miss(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        hit_client = MagicMock()
+        hit_client.images.get.return_value = MagicMock()
+        hit = await spec.build("warden/test", client=hit_client, backend=AsyncMock())
+        assert isinstance(hit, BuiltImage)
+        assert hit.hf_home == "/root/.cache/huggingface"
+        assert hit.uid == 0
+
+        miss_client = MagicMock()
+        miss_client.images.get.side_effect = Exception("not found")
+        miss = await spec.build("warden/test", client=miss_client, backend=AsyncMock())
+        assert isinstance(miss, BuiltImage)
+        assert miss.hf_home == "/root/.cache/huggingface"
+        assert miss.uid == 0
+
+    @pytest.mark.asyncio
+    async def test_custom_last_wins_hf_home_and_user_or_switch_user_on_hit_and_miss(self) -> None:
+        spec_user = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .env({"HF_HOME": "/first/hf"})
+            .env({"HF_HOME": "/custom/hf"})
+            .user(uid=1000, gid=1000, name="app")
+        )
+        spec_switch = spec_user.switch_user("2000:2000")
+
+        for spec, expected_uid in ((spec_user, 1000), (spec_switch, 2000)):
+            hit_client = MagicMock()
+            hit_client.images.get.return_value = MagicMock()
+            hit = await spec.build("warden/test", client=hit_client, backend=AsyncMock())
+            assert isinstance(hit, BuiltImage)
+            assert hit.hf_home == "/custom/hf"
+            assert hit.uid == expected_uid
+
+            miss_client = MagicMock()
+            miss_client.images.get.side_effect = Exception("not found")
+            miss = await spec.build("warden/test", client=miss_client, backend=AsyncMock())
+            assert isinstance(miss, BuiltImage)
+            assert miss.hf_home == "/custom/hf"
+            assert miss.uid == expected_uid
+
+    @pytest.mark.asyncio
+    async def test_unknown_named_switch_user_sets_uid_none_and_non_root_hf_home(self) -> None:
+        spec_nobody = ImageSpec.from_registry("python:3.12", pin_digest=False).switch_user("nobody")
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        result = await spec_nobody.build("warden/test", client=client, backend=AsyncMock())
+        assert isinstance(result, BuiltImage)
+        assert result.uid is None
+        assert result.hf_home == "/home/nobody/.cache/huggingface"
+
+        spec_user = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        result_user = await spec_user.build("warden/test", client=client, backend=AsyncMock())
+        assert isinstance(result_user, BuiltImage)
+        assert result_user.uid == 1000
+        assert result_user.hf_home == "/home/app/.cache/huggingface"
+
+
+class TestBuildErrorHandling:
+    @pytest.mark.asyncio
+    async def test_wraps_backend_build_error_and_saves_failed_dockerfile(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        cause = BuildError("buildx failed", cmd=["docker", "buildx", "build"], stderr="bad layer")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = cause
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                pytest.raises(BuildError, match="Failed Dockerfile saved to ") as exc_info,
+            ):
+                await spec.build("warden/test", client=client, backend=backend)
+
+            assert exc_info.value.__cause__ is cause
+            assert isinstance(exc_info.value.__cause__, BuildError)
+            assert exc_info.value.__cause__.cmd == ["docker", "buildx", "build"]
+            assert exc_info.value.__cause__.stderr == "bad layer"
+            assert exc_info.value.dockerfile_path is not None
+
+            saved_path = Path(exc_info.value.dockerfile_path)
+            assert saved_path.is_file()
+            saved_text = saved_path.read_text()
+            assert "FROM python:3.12" in saved_text
+            assert "WORKDIR /app" in saved_text
+
+            failed_logs = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert len(failed_logs) == 1
+            assert getattr(failed_logs[0], "error", None) == str(cause)
+        finally:
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_debug_dockerfile_write_failure_preserves_build_error_and_cause(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        cause = BuildError("docker build failed", cmd=["docker", "build"], stderr="boom")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = cause
+
+        def _readonly_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr(tempfile, "mkstemp", _readonly_mkstemp)
+
+        with pytest.raises(BuildError, match="Failed to save debug Dockerfile") as exc_info:
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert exc_info.value.__cause__ is cause
+        assert exc_info.value.dockerfile_path is None
+        assert "read-only filesystem" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        err = MissingToolError("mke2fs not installed")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = err
+
+        before = set(Path(tempfile.gettempdir()).glob("containerspec-failed-*.Dockerfile"))
+        with pytest.raises(MissingToolError) as exc_info:
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert exc_info.value is err
+        after = set(Path(tempfile.gettempdir()).glob("containerspec-failed-*.Dockerfile"))
+        assert after == before
+
+
+class TestBuildDaemonlessPinDigestDefault:
+    @pytest.mark.asyncio
+    async def test_oci_target_with_default_pin_digest_true_and_no_client(
+        self, tmp_path: Path
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        spec = ImageSpec.from_registry("python:3.12-slim")
+        assert spec.pin_digest is True
+        backend = AsyncMock()
+
+        result = await spec.build(OciTarget(path=str(oci_path)), client=None, backend=backend)
+
+        assert isinstance(result, OciArtifact)
+        assert result.path == str(oci_path)
+        backend.solve_and_export.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_rootfs_target_with_default_pin_digest_true_and_no_client(
+        self, tmp_path: Path
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        spec = ImageSpec.from_registry("alpine:3.20")
+        assert spec.pin_digest is True
+        backend = AsyncMock()
+
+        with (
+            patch("containerspec.rootfs.check_mke2fs"),
+            patch("containerspec.rootfs.create_ext4", new_callable=AsyncMock),
+        ):
+            result = await spec.build(
+                FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64),
+                client=None,
+                backend=backend,
+            )
+
+        assert isinstance(result, FirecrackerRootfs)
+        assert result.path == str(rootfs_path)
+        backend.solve_and_export.assert_awaited_once()
+
+
+class TestBuildDockerBackendNonBuildKit:
+    @pytest.mark.asyncio
+    async def test_docker_backend_receives_non_buildkit_dockerfile(self) -> None:
+        from containerspec.renderers import UV_VERSION
+
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .add_python("3.12")
+            .apt_install("git")
+            .uv_pip_install("httpx")
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = DockerBackend(client=client)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        client.images.build.assert_called_once()
+        df = client.images.build.call_args.kwargs["fileobj"].read().decode()
+        assert "# syntax=" not in df
+        assert "--mount=type=cache" not in df
+        assert "COPY --from=ghcr.io/astral-sh/uv:latest" not in df
+        assert f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/" in df
+        assert "sha256sum -c -" in df
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_produces_distinct_tag_from_buildkit_backend(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
+
+        bk_client = MagicMock()
+        bk_client.images.get.side_effect = Exception("not found")
+        bk_backend = AsyncMock(spec=BuildKitBackend)
+        bk_backend.supports_buildkit = True
+        bk_result = await spec.build("warden/test", client=bk_client, backend=bk_backend)
+
+        docker_client = MagicMock()
+        docker_client.images.get.side_effect = Exception("not found")
+        docker_backend = DockerBackend(client=docker_client)
+        docker_result = await spec.build(
+            "warden/test", client=docker_client, backend=docker_backend
+        )
+
+        assert isinstance(bk_result, BuiltImage)
+        assert isinstance(docker_result, BuiltImage)
+        assert bk_result.tag != docker_result.tag
+        assert bk_result.tag == spec.tag("warden/test", client=None, buildkit=True)
+        assert docker_result.tag == spec.tag("warden/test", client=None, buildkit=False)
+
+
+class TestBuildMultiStageDigestPinning:
+    @pytest.mark.asyncio
+    async def test_resolves_unique_registry_digests_once_and_pins_stages_and_final(self) -> None:
+        digests = {
+            "python:3.12-slim": "sha256:1111aaaa",
+            "node:22-slim": "sha256:2222bbbb",
+        }
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        fe_stage = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("frontend")
+        py_stage = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("wheels")
+        runtime = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .copy_from_stage(fe_stage, "/dist", "/srv/static")
+            .copy_from_stage(py_stage, "/wheels", "/wheels")
+        )
+        backend = AsyncMock()
+
+        await runtime.build("warden/app", client=client, backend=backend)
+
+        called_refs = [call.args[0] for call in client.images.get_registry_data.call_args_list]
+        assert sorted(called_refs) == ["node:22-slim", "python:3.12-slim"]
+        assert len(called_refs) == 2
+
+        df = backend.solve_and_export.call_args.kwargs["dockerfile"]
+        assert "FROM node:22-slim@sha256:2222bbbb AS frontend\n" in df
+        assert "FROM python:3.12-slim@sha256:1111aaaa AS wheels\n" in df
+        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+
+    @pytest.mark.asyncio
+    async def test_copy_from_image_pins_digest_in_build_dockerfile(self) -> None:
+        digests = {
+            "python:3.12-slim": "sha256:1111aaaa",
+            "ghcr.io/acme/assets:latest": "sha256:3333cccc",
+        }
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_image(
+            "ghcr.io/acme/assets:latest", "/assets", "/srv/assets"
+        )
+        backend = AsyncMock()
+
+        await spec.build("warden/app", client=client, backend=backend)
+
+        df = backend.solve_and_export.call_args.kwargs["dockerfile"]
+        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df

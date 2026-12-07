@@ -8,6 +8,7 @@ Not mocked — these verify the real build pipeline.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -31,6 +32,15 @@ def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedP
         capture_output=True,
         timeout=timeout,
         check=False,
+    )
+
+
+def _docker_rmi(tag: str) -> None:
+    subprocess.run(  # noqa: S603
+        ["docker", "rmi", "-f", tag],  # noqa: S607
+        capture_output=True,
+        check=False,
+        timeout=30,
     )
 
 
@@ -498,3 +508,202 @@ class TestMultiStageBuild:
         assert b"Hello from containerspec" in result.stdout
 
         subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+
+
+class TestPortableAndExpressiveBuilds:
+    """End-to-end acceptance tests for portable rendering, non-root bootstrap,
+    staged build contexts, and Dockerfile directives against a real Docker daemon.
+    """
+
+    @pytest.mark.asyncio
+    async def test_portable_docker_backend_env_healthcheck_and_switch_user(self) -> None:
+        from containerspec import DockerBackend, ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"LITERAL": "price$50"})
+            .env({"PATH": "/custom/bin:$PATH"}, expand=True)
+            .healthcheck(["sh", "-c", "exit 0"], interval="30s", timeout="5s", retries=2)
+            .switch_user("nobody")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build(
+                "containerspec-test-portable-directives",
+                backend=DockerBackend(),
+            )
+            tag = built.tag
+            assert built.uid is None
+
+            env_result = _docker_run(tag, "env", timeout=30)
+            assert env_result.returncode == 0, env_result.stderr.decode()
+            env_map = dict(
+                line.split("=", 1)
+                for line in env_result.stdout.decode().splitlines()
+                if "=" in line
+            )
+            assert env_map.get("LITERAL") == "price$50"
+            path_value = env_map.get("PATH", "")
+            assert path_value.startswith("/custom/bin:")
+            assert "/usr/bin" in path_value.split(":")
+
+            user_result = _docker_run(tag, "id", "-un", timeout=30)
+            assert user_result.returncode == 0, user_result.stderr.decode()
+            assert user_result.stdout.decode().strip() == "nobody"
+
+            inspect_result = subprocess.run(  # noqa: S603
+                ["docker", "inspect", tag],  # noqa: S607
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert inspect_result.returncode == 0, inspect_result.stderr.decode()
+            inspect_data = json.loads(inspect_result.stdout.decode())
+            healthcheck = inspect_data[0]["Config"]["Healthcheck"]
+            assert healthcheck["Test"] == ["CMD", "sh", "-c", "exit 0"]
+            assert healthcheck["Interval"] == 30_000_000_000
+            assert healthcheck["Timeout"] == 5_000_000_000
+            assert healthcheck["Retries"] == 2
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    async def test_alpine_portable_add_python_first_layer(self) -> None:
+        from containerspec import DockerBackend, ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .add_python("3.12")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build(
+                "containerspec-test-alpine-python",
+                backend=DockerBackend(),
+            )
+            tag = built.tag
+
+            result = _docker_run(
+                tag,
+                "/opt/venv/bin/python",
+                "-c",
+                "import sys; print(sys.version_info[:2])",
+                timeout=60,
+            )
+            assert result.returncode == 0, result.stderr.decode()
+            assert result.stdout.decode().strip() == "(3, 12)"
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    async def test_non_root_portable_add_python(self) -> None:
+        from containerspec import DockerBackend, ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .add_python("3.12")
+            .uv_pip_install("packaging")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build(
+                "containerspec-test-nonroot-python",
+                backend=DockerBackend(),
+            )
+            tag = built.tag
+
+            whoami_result = _docker_run(tag, "whoami", timeout=30)
+            assert whoami_result.returncode == 0, whoami_result.stderr.decode()
+            assert whoami_result.stdout.decode().strip() == "app"
+
+            pkg_result = _docker_run(
+                tag,
+                "python",
+                "-c",
+                "import packaging; print(packaging.__name__)",
+                timeout=60,
+            )
+            assert pkg_result.returncode == 0, pkg_result.stderr.decode()
+            assert pkg_result.stdout.decode().strip() == "packaging"
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    async def test_staged_multisource_ignore_symlinks_and_chown(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "keep.txt").write_text("keep\n")
+        pycache_dir = src_dir / "__pycache__"
+        pycache_dir.mkdir()
+        (pycache_dir / "skip.pyc").write_bytes(b"pyc")
+        sub_dir = src_dir / "sub"
+        sub_dir.mkdir()
+        (sub_dir / "a.py").write_text("a = 1\n")
+        deep_dir = sub_dir / "deep"
+        deep_dir.mkdir()
+        (deep_dir / "b.py").write_text("b = 2\n")
+        (src_dir / "link.txt").symlink_to("keep.txt")
+
+        extra = tmp_path / "extra.txt"
+        extra.write_text("extra\n")
+        extra2 = tmp_path / "extra2.txt"
+        extra2.write_text("extra2\n")
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .copy(
+                str(src_dir),
+                "/app",
+                chown="1000:1000",
+                ignore=("__pycache__", "sub/*.py"),
+            )
+            .copy([str(extra), str(extra2)], "/extra/", chown="1000:1000")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-staged-copy")
+            tag = built.tag
+
+            check_script = (
+                'echo "keep_exists=$(test -f /app/keep.txt && echo yes || echo no)"\n'
+                'echo "keep_owner=$(stat -c %u:%g /app/keep.txt)"\n'
+                'echo "pycache_exists=$(test -e /app/__pycache__ && echo yes || echo no)"\n'
+                'echo "sub_a_exists=$(test -e /app/sub/a.py && echo yes || echo no)"\n'
+                'echo "sub_deep_b_exists=$(test -f /app/sub/deep/b.py && echo yes || echo no)"\n'
+                'echo "link_is_symlink=$(test -L /app/link.txt && echo yes || echo no)"\n'
+                'echo "link_target=$(readlink /app/link.txt)"\n'
+                'echo "extra_exists=$(test -f /extra/extra.txt && echo yes || echo no)"\n'
+                'echo "extra_owner=$(stat -c %u:%g /extra/extra.txt)"\n'
+                'echo "extra2_exists=$(test -f /extra/extra2.txt && echo yes || echo no)"\n'
+                'echo "extra2_owner=$(stat -c %u:%g /extra/extra2.txt)"\n'
+            )
+            result = _docker_run(tag, "sh", "-c", check_script, timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            checks = dict(
+                line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line
+            )
+            assert checks["keep_exists"] == "yes"
+            assert checks["keep_owner"] == "1000:1000"
+            assert checks["pycache_exists"] == "no"
+            assert checks["sub_a_exists"] == "no"
+            assert checks["sub_deep_b_exists"] == "yes"
+            assert checks["link_is_symlink"] == "yes"
+            assert checks["link_target"] == "keep.txt"
+            assert checks["extra_exists"] == "yes"
+            assert checks["extra_owner"] == "1000:1000"
+            assert checks["extra2_exists"] == "yes"
+            assert checks["extra2_owner"] == "1000:1000"
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)

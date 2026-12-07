@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +9,7 @@ import pytest
 
 from containerspec import (
     BuildahBackend,
+    BuildBackend,
     BuildError,
     BuildKitBackend,
     DockerBackend,
@@ -26,6 +28,11 @@ def _ok_proc() -> AsyncMock:
 
 
 class TestBuildKitBackend:
+    def test_supports_buildkit_is_true(self) -> None:
+        backend = BuildKitBackend()
+        assert isinstance(backend, BuildBackend)
+        assert backend.supports_buildkit is True
+
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
     async def test_solve_and_export_calls_buildx(self, mock_exec: MagicMock) -> None:
@@ -236,6 +243,11 @@ class TestBuildKitBackend:
 
 
 class TestBuildahBackend:
+    def test_supports_buildkit_is_true(self) -> None:
+        backend = BuildahBackend()
+        assert isinstance(backend, BuildBackend)
+        assert backend.supports_buildkit is True
+
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
     async def test_calls_buildah_bud_then_push_for_oci(self, mock_exec: MagicMock) -> None:
@@ -330,9 +342,9 @@ class TestBuildahBackend:
     ) -> None:
         """Buildah must build the passed dockerfile arg, never sniff the context dir.
 
-        A Dockerfile sitting in context_path must not hijack the build — the same
-        failure class that C1 fixed for BuildKit. build() forwards the rewritten
-        Dockerfile as the arg; the backend must hand buildah exactly that.
+        A Dockerfile sitting in context_path must not hijack the build. build()
+        forwards the rewritten Dockerfile as the arg; the backend must hand
+        buildah exactly that.
         """
         (tmp_path / "Dockerfile").write_text("FROM decoy:latest\n")
         built_content: list[str] = []
@@ -464,6 +476,11 @@ class TestBuildahBackend:
 
 
 class TestDockerBackend:
+    def test_supports_buildkit_is_false(self) -> None:
+        backend = DockerBackend()
+        assert isinstance(backend, BuildBackend)
+        assert backend.supports_buildkit is False
+
     @pytest.mark.asyncio
     async def test_build_calls_images_build(self) -> None:
         client = MagicMock()
@@ -544,22 +561,102 @@ class TestDockerBackend:
         fake_client.images.build.assert_called_once()
 
 
+class TestBuildError:
+    def test_defaults(self) -> None:
+        err = BuildError("build failed")
+        assert err.cmd is None
+        assert err.stderr is None
+        assert err.dockerfile_path is None
+        assert str(err) == "build failed"
+
+    def test_stores_cmd_stderr_and_dockerfile_path(self) -> None:
+        err = BuildError(
+            "build failed",
+            cmd=["docker", "buildx", "build"],
+            stderr="syntax error",
+            dockerfile_path="/tmp/containerspec-failed.Dockerfile",
+        )
+        assert err.cmd == ["docker", "buildx", "build"]
+        assert err.stderr == "syntax error"
+        assert err.dockerfile_path == "/tmp/containerspec-failed.Dockerfile"
+        assert "docker buildx build" in str(err)
+        assert "syntax error" in str(err)
+
+
+def _completed_proc(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(
+        args=["docker", "buildx", "version"],
+        returncode=returncode,
+    )
+
+
 class TestAutoDetect:
+    @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_docker_target_uses_buildkit_when_docker_available(self, mock_which: MagicMock) -> None:
+    def test_docker_target_uses_buildkit_when_buildx_available(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
         mock_which.return_value = "/usr/bin/docker"
+        mock_run.return_value = _completed_proc(0)
         from containerspec.backends import auto_detect_backend
 
         backend = auto_detect_backend(target=DockerTarget(name="x"))
         assert isinstance(backend, BuildKitBackend)
+        mock_run.assert_called_once_with(
+            ["docker", "buildx", "version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
 
+    @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_docker_target_falls_back_to_dockerbackend(self, mock_which: MagicMock) -> None:
+    def test_docker_target_falls_back_to_dockerbackend_when_buildx_nonzero(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_which.return_value = "/usr/bin/docker"
+        mock_run.return_value = _completed_proc(1)
+        from containerspec.backends import auto_detect_backend
+
+        backend = auto_detect_backend(target=DockerTarget(name="x"))
+        assert isinstance(backend, DockerBackend)
+
+    @patch("containerspec.backends.subprocess.run")
+    @patch("containerspec.backends.shutil.which")
+    def test_docker_target_falls_back_to_dockerbackend_when_buildx_times_out(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_which.return_value = "/usr/bin/docker"
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["docker", "buildx"], timeout=5)
+        from containerspec.backends import auto_detect_backend
+
+        backend = auto_detect_backend(target=DockerTarget(name="x"))
+        assert isinstance(backend, DockerBackend)
+
+    @patch("containerspec.backends.subprocess.run")
+    @patch("containerspec.backends.shutil.which")
+    def test_docker_target_falls_back_to_dockerbackend_when_buildx_oserror(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_which.return_value = "/usr/bin/docker"
+        mock_run.side_effect = OSError("exec failed")
+        from containerspec.backends import auto_detect_backend
+
+        backend = auto_detect_backend(target=DockerTarget(name="x"))
+        assert isinstance(backend, DockerBackend)
+
+    @patch("containerspec.backends.subprocess.run")
+    @patch("containerspec.backends.shutil.which")
+    def test_docker_target_falls_back_to_dockerbackend_when_docker_missing(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
         mock_which.return_value = None
         from containerspec.backends import auto_detect_backend
 
         backend = auto_detect_backend(target=DockerTarget(name="x"))
         assert isinstance(backend, DockerBackend)
+        mock_run.assert_not_called()
 
     @patch("containerspec.backends.shutil.which")
     def test_rootfs_target_uses_buildah_when_available(self, mock_which: MagicMock) -> None:
@@ -572,28 +669,55 @@ class TestAutoDetect:
         backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
         assert isinstance(backend, BuildahBackend)
 
+    @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_rootfs_target_falls_back_to_buildkit(self, mock_which: MagicMock) -> None:
+    def test_rootfs_target_falls_back_to_buildkit(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
         def which(cmd: str) -> str | None:
             return "/usr/bin/docker" if cmd == "docker" else None
 
         mock_which.side_effect = which
+        mock_run.return_value = _completed_proc(0)
         from containerspec.backends import auto_detect_backend
 
         backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
         assert isinstance(backend, BuildKitBackend)
 
+    @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_rootfs_target_falls_back_to_dockerbackend(self, mock_which: MagicMock) -> None:
-        mock_which.return_value = None
+    def test_rootfs_target_falls_back_to_dockerbackend_when_buildx_unavailable(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        def which(cmd: str) -> str | None:
+            return "/usr/bin/docker" if cmd == "docker" else None
+
+        mock_which.side_effect = which
+        mock_run.return_value = _completed_proc(1)
         from containerspec.backends import auto_detect_backend
 
         backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
         assert isinstance(backend, DockerBackend)
 
+    @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_no_target_defaults_to_docker_flow(self, mock_which: MagicMock) -> None:
+    def test_rootfs_target_falls_back_to_dockerbackend(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_which.return_value = None
+        from containerspec.backends import auto_detect_backend
+
+        backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
+        assert isinstance(backend, DockerBackend)
+        mock_run.assert_not_called()
+
+    @patch("containerspec.backends.subprocess.run")
+    @patch("containerspec.backends.shutil.which")
+    def test_no_target_defaults_to_docker_flow(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
         mock_which.return_value = "/usr/bin/docker"
+        mock_run.return_value = _completed_proc(0)
         from containerspec.backends import auto_detect_backend
 
         backend = auto_detect_backend()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +10,7 @@ import pytest
 
 from containerspec.rootfs import (
     MissingToolError,
+    _file_sha256,
     check_buildah,
     check_mke2fs,
     convert_oci_to_rootfs,
@@ -111,12 +114,82 @@ class TestWriteSidecar:
         assert data["hash"] == "0123456789abcdef"
         assert "sha-" not in data["hash"]
 
+    def test_records_artifact_size_sha256_and_target_params(self, tmp_path: Path) -> None:
+        artifact = tmp_path / "rootfs.ext4"
+        payload = b"x" * 200_000
+        artifact.write_bytes(payload)
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+
+        write_sidecar(
+            str(sidecar_path),
+            hash_16="0123456789abcdef",
+            spec_json='{"base": {}}',
+            artifact_path=str(artifact),
+            target_params={"size_mb": 512},
+        )
+
+        data = json.loads(sidecar_path.read_text())
+        assert data["artifact_size"] == len(payload)
+        assert data["artifact_sha256"] == hashlib.sha256(payload).hexdigest()
+        assert data["target_params"] == {"size_mb": 512}
+
+    def test_omits_artifact_fields_when_artifact_missing(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        write_sidecar(
+            str(sidecar_path),
+            hash_16="0123456789abcdef",
+            spec_json="{}",
+            artifact_path=str(tmp_path / "missing.ext4"),
+        )
+        data = json.loads(sidecar_path.read_text())
+        assert "artifact_size" not in data
+        assert "artifact_sha256" not in data
+        assert "target_params" not in data
+
+    def test_cleans_up_temp_file_on_replace_failure(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        with (
+            patch("containerspec.rootfs.os.replace", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            write_sidecar(str(sidecar_path), hash_16="0123456789abcdef", spec_json="{}")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_cleans_up_temp_file_on_base_exception(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        with (
+            patch("containerspec.rootfs.os.replace", side_effect=KeyboardInterrupt()),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            write_sidecar(str(sidecar_path), hash_16="0123456789abcdef", spec_json="{}")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_closes_fd_and_removes_temp_file_when_fdopen_fails(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        with (
+            patch("containerspec.rootfs.os.fdopen", side_effect=OSError("fdopen failed")),
+            patch("containerspec.rootfs.os.close", wraps=os.close) as mock_close,
+            pytest.raises(OSError, match="fdopen failed"),
+        ):
+            write_sidecar(str(sidecar_path), hash_16="0123456789abcdef", spec_json="{}")
+        mock_close.assert_called_once()
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestFileSha256:
+    def test_streams_large_file_across_multiple_chunks(self, tmp_path: Path) -> None:
+        artifact = tmp_path / "large.bin"
+        payload = bytes(range(256)) * 1024  # 256 KiB (> 64 KiB chunk size)
+        artifact.write_bytes(payload)
+        assert _file_sha256(artifact) == hashlib.sha256(payload).hexdigest()
+
 
 class TestReadSidecar:
     def test_reads_valid_sidecar(self, tmp_path: Path) -> None:
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
         sidecar_path.write_text(json.dumps({"hash": "abc123def4567890", "spec": {"base": {}}}))
         data = read_sidecar(str(sidecar_path))
+        assert data is not None
         assert data["hash"] == "abc123def4567890"
 
     def test_returns_none_when_missing(self, tmp_path: Path) -> None:
@@ -125,6 +198,11 @@ class TestReadSidecar:
     def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
         sidecar_path = tmp_path / "bad.json"
         sidecar_path.write_text("not json")
+        assert read_sidecar(str(sidecar_path)) is None
+
+    def test_returns_none_on_non_dict_json(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "list.json"
+        sidecar_path.write_text('["not", "a", "dict"]')
         assert read_sidecar(str(sidecar_path)) is None
 
 

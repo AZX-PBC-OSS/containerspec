@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
+import pytest
+
 from containerspec import CopyFromStage, ImageSpec, StageSpec
 
 
@@ -82,3 +86,160 @@ class TestMultiStageBuild:
         assert "FROM node:22 AS builder" in df
         assert "COPY --from=deps" in df
         assert "COPY --from=builder" in df
+
+    def test_multistage_non_buildkit_omits_syntax_and_mounts(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .apt_install("build-essential")
+            .uv_pip_install("httpx")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy_from_stage(builder, "/opt/venv", "/opt/venv")
+            .pip_install("rich")
+        )
+        df = runtime.to_dockerfile(buildkit=False)
+        assert df.startswith("FROM python:3.12-slim AS builder\n")
+        assert "# syntax=" not in df
+        assert "--mount=type=cache" not in df
+
+    def test_from_stage_inherits_distro_and_supports_stage_name(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            .apk_install("ca-certificates")
+            .with_stage("base")
+        )
+        final = ImageSpec.from_stage(base_stage, stage_name="app").user(
+            uid=1000, gid=1000, name="svc"
+        )
+        df = final.to_dockerfile()
+        assert "FROM alpine:3.20 AS base\n" in df
+        assert "FROM base AS app\n" in df
+        assert "addgroup -g 1000 svc" in df
+
+    def test_from_stage_allows_distro_override(self) -> None:
+        base_stage = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, distro="alpine"
+        ).with_stage("base")
+        final = ImageSpec.from_stage(base_stage, distro="debian").user(
+            uid=1000, gid=1000, name="svc"
+        )
+        assert final.distro == "debian"
+        assert "groupadd -g 1000 svc" in final.to_dockerfile()
+
+    def test_transitive_stages_emitted_in_dependency_order_and_deduplicated(self) -> None:
+        base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
+        deps = ImageSpec.from_stage(base).run_commands("echo deps").with_stage("deps")
+        assets = ImageSpec.from_stage(base).run_commands("echo assets").with_stage("assets")
+        runtime = (
+            ImageSpec.from_stage(deps)
+            .copy_from_stage(assets, "/assets", "/assets")
+            .copy_from_stage(base, "/etc/os-release", "/tmp/os-release")
+        )
+        df = runtime.to_dockerfile()
+        assert df.count("AS base") == 1
+        assert df.count("AS deps") == 1
+        assert df.count("AS assets") == 1
+        assert df.index("AS base") < df.index("AS deps")
+        assert df.index("AS base") < df.index("AS assets")
+        assert df.index("AS deps") < df.rindex("FROM deps")
+
+    def test_conflicting_duplicate_stage_name_raises_in_copy_from_stage(self) -> None:
+        builder_a = (
+            ImageSpec.from_registry("node:22", pin_digest=False).workdir("/a").with_stage("builder")
+        )
+        builder_b = (
+            ImageSpec.from_registry("node:22", pin_digest=False).workdir("/b").with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            builder_a, "/a/dist", "/srv/a"
+        )
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
+            spec.copy_from_stage(builder_b, "/b/dist", "/srv/b")
+
+    def test_conflicting_transitive_stage_name_raises(self) -> None:
+        shared_a = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .workdir("/a")
+            .with_stage("shared")
+        )
+        shared_b = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .workdir("/b")
+            .with_stage("shared")
+        )
+        stage_one = ImageSpec.from_stage(shared_a).with_stage("one")
+        stage_two = ImageSpec.from_stage(shared_b).with_stage("two")
+        spec = ImageSpec.from_stage(stage_one)
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'shared'"):
+            spec.copy_from_stage(stage_two, "/out", "/out")
+
+    def test_final_stage_name_colliding_with_earlier_stage_raises(self) -> None:
+        base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("app")
+        final = ImageSpec.from_stage(base, stage_name="app")
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            final.to_dockerfile()
+
+    def test_to_build_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id="sha256:1111aaaa")
+
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .workdir("/build")
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
+            builder, "/build/out", "/app/out"
+        )
+
+        df = runtime._to_build_dockerfile(client=client)
+        assert "FROM python:3.12-slim@sha256:1111aaaa AS builder\n" in df
+        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
+
+    def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
+        client = MagicMock()
+        pinned_ref = "python:3.12-slim@sha256:deadbeef"
+        builder = ImageSpec.from_registry(pinned_ref, pin_digest=True).with_stage("builder")
+        runtime = ImageSpec.from_stage(builder)
+
+        df = runtime._to_build_dockerfile(client=client)
+        assert f"FROM {pinned_ref} AS builder\n" in df
+        assert "FROM builder\n" in df
+        client.images.get_registry_data.assert_not_called()
+
+    def test_to_build_dockerfile_with_none_client_and_pin_digest_true_degrades_gracefully(
+        self,
+    ) -> None:
+        builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
+        runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
+            builder, "/out", "/out"
+        )
+        df = runtime._to_build_dockerfile(client=None)
+        assert "FROM python:3.12-slim AS builder\n" in df
+        assert "FROM python:3.12-slim\n" in df
+
+    def test_deep_linear_stage_chain_hashes_quickly_and_warns_at_most_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+        import time
+
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).workdir("/s0")
+        for i in range(1, 16):
+            stage = spec.with_stage(f"stage_{i - 1}")
+            spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            start = time.perf_counter()
+            digest = spec.content_hash(client=None)
+            elapsed = time.perf_counter() - start
+
+        assert len(digest) == 64
+        assert elapsed < 0.5, f"15-stage chain hashing took too long: {elapsed:.3f}s"
+        pin_warnings = [
+            rec for rec in caplog.records if rec.message == "containerspec.hash.pin_digest_skipped"
+        ]
+        assert len(pin_warnings) <= 1

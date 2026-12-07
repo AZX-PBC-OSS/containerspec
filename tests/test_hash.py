@@ -175,6 +175,60 @@ class TestImageSpecHash:
         with pytest.raises(ValueError, match="distro must be one of"):
             ImageSpec.from_registry("base", pin_digest=False, distro="solaris")
 
+    def test_stage_name_omitted_when_none_and_affects_hash_when_set(self) -> None:
+        unnamed = ImageSpec.from_registry("base", pin_digest=False)
+        named = ImageSpec.from_registry("base", pin_digest=False, stage_name="runtime")
+        assert "stage_name" not in unnamed._canonical_payload(client=None)
+        assert named._canonical_payload(client=None)["stage_name"] == "runtime"
+        assert unnamed.content_hash(client=None) != named.content_hash(client=None)
+
+    def test_multistage_content_hash_resolves_shared_base_once(self) -> None:
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id="sha256:abc123")
+        stage = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
+        runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
+            stage, "/out", "/out"
+        )
+        h = runtime.content_hash(client=client)
+        assert len(h) == 64
+        client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
+
+    def test_buildkit_false_changes_content_hash_and_tag(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
+        payload_bk = spec._canonical_payload(client=None, buildkit=True)
+        payload_plain = spec._canonical_payload(client=None, buildkit=False)
+
+        assert "buildkit" not in payload_bk
+        assert payload_plain["buildkit"] is False
+        assert spec.content_hash(client=None, buildkit=True) != spec.content_hash(
+            client=None, buildkit=False
+        )
+        assert spec.tag("app", client=None, buildkit=True) != spec.tag(
+            "app", client=None, buildkit=False
+        )
+
+    def test_copy_from_image_pins_digest_in_payload_and_hash(self) -> None:
+        digests = {
+            "python:3.12-slim": "sha256:base1111",
+            "ghcr.io/acme/assets:latest": "sha256:assets1111",
+        }
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_image(
+            "ghcr.io/acme/assets:latest", "/assets", "/srv/assets"
+        )
+        payload = spec._canonical_payload(client=client)
+        copy_layer = next(
+            layer for layer in payload["layers"] if layer["type"] == "copy_from_image"
+        )
+        assert copy_layer["image_digest"] == "sha256:assets1111"
+        h1 = spec.content_hash(client=client)
+
+        digests["ghcr.io/acme/assets:latest"] = "sha256:assets2222"
+        h2 = spec.content_hash(client=client)
+        assert h1 != h2
+
 
 class TestGoldenHash:
     """Locks the cache contract. See spec for full rationale."""

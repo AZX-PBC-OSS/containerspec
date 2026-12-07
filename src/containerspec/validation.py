@@ -39,6 +39,10 @@ _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Image references (FROM): registry/repo:tag@digest — allow ``:`` and ``@``.
 _IMAGE_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
+# User/group specs (USER / COPY --chown): user, uid, user:group, uid:gid.
+_USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
+# Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
+_DURATION_PATTERN = re.compile(r"(?:\d+(?:ns|us|µs|ms|s|m|h))+", re.ASCII)
 
 
 def validate_package(name: str) -> str:
@@ -91,6 +95,30 @@ def validate_env_key(value: str, *, field: str) -> str:
 def validate_image_ref(value: str, *, field: str) -> str:
     """Validate a FROM image reference against directive injection."""
     return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
+
+
+def validate_chown(value: str, *, field: str) -> str:
+    """Validate a COPY --chown user[:group] / uid[:gid] specification."""
+    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+
+
+def validate_user_spec(value: str, *, field: str) -> str:
+    """Validate a USER directive user[:group] / uid[:gid] specification."""
+    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+
+
+def validate_duration(value: str, *, field: str) -> str:
+    """Validate a Docker Go-style duration string (e.g. ``10s``, ``500ms``, ``1m30s``)."""
+    return _validate(value, field=field, pattern=_DURATION_PATTERN)
+
+
+def validate_directive_value(value: str, *, field: str) -> str:
+    """Validate an ENV/ARG value against control characters and line continuation."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise ValueError(f"Invalid {field}: control characters are not allowed")
+    if value.endswith("\\"):
+        raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
+    return value
 
 
 def validate_int(value: object, *, field: str) -> int:

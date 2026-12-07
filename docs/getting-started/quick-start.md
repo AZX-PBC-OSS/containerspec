@@ -37,7 +37,7 @@ spec = (
 
 # 1. Docker image — loaded into the Docker daemon.
 image = asyncio.run(spec.build("myapp"))
-print(image.tag)  # myapp:sha-<16 hex chars>
+print(image.tag, image.digest, image.hf_home, image.uid)  # myapp:sha-<16 hex chars> ...
 
 # 2. OCI tarball — no Docker daemon needed (docker buildx or buildah).
 oci = asyncio.run(spec.build(OciTarget(path="./myapp.tar")))
@@ -49,6 +49,11 @@ rootfs = asyncio.run(
 )
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
+
+`DockerTarget` returns a `BuiltImage` with `tag`, `digest` (`str | None`),
+`hf_home` (resolved from `HF_HOME`, default `/root/.cache/huggingface`), and
+`uid` (`int | None`, default `0`; `None` indicates an unknown numeric uid such
+as a named `switch_user()` without a preceding `.user()`).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
@@ -89,13 +94,18 @@ print(runtime.to_dockerfile())
 
 The stage's content hash feeds the runtime's hash, so changing the builder spec
 (e.g. adding a `run_commands` step) busts the runtime cache automatically.
-Multiple stages are supported — call `copy_from_stage()` once per stage.
+Multiple stages are supported — call `copy_from_stage()` once per stage. To copy
+files from an external registry image without registering a build stage, use
+`copy_from_image()`, which also pins external image digests when
+`pin_digest=True` and a Docker client is available.
 
 ## copy() with content hashing
 
-`copy()` hashes the source content into the canonical payload, so editing a
-copied file and rebuilding produces a new hash (no stale cache). For local files
-the hash is computed for you:
+`copy()` hashes local sources at spec construction time and includes the hash
+in the canonical payload, so editing a copied file and rebuilding produces a new
+hash (no stale cache). At build time, `build()` re-verifies staged sources
+against that recorded hash and fails loudly if files mutated after spec
+construction so stale tags are never built with different bytes:
 
 ```python
 from containerspec import ImageSpec
@@ -103,6 +113,21 @@ from containerspec import ImageSpec
 # ./app.py exists on disk; its content is hashed into the spec.
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
     "./app.py", "/app/app.py"
+)
+```
+
+When copying a directory, pass `ignore=` with glob exclusion patterns to exclude
+build artifacts or caches from both content hashing and build-context staging:
+
+- Slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at
+  any depth.
+- Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
+  POSIX paths with segment-aware `*` and recursive `**`.
+- Negation patterns starting with `!` are not supported and raise `ValueError`.
+
+```python
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+    "./app", "/app", ignore=("__pycache__", "*.pyc", "sub/**/*.log")
 )
 ```
 
@@ -143,12 +168,62 @@ print(spec.to_dockerfile())
 print(spec.tag("warden/vllm"))  # warden/vllm:sha-<16 hex chars>
 ```
 
+### Non-BuildKit Dockerfiles
+
+By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
+BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:latest`
+for `add_python()`. When targeting non-BuildKit builders (such as Modal, Beam,
+or legacy Docker), pass `buildkit=False` to render a plain portable Dockerfile:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .apt_install("curl", "git")
+    .add_python("3.12")
+    .uv_pip_install("httpx")
+)
+
+# Omits the BuildKit syntax header and --mount=type=cache flags, and
+# downloads a pinned, SHA-256-verified uv release tarball for add_python():
+portable_dockerfile = spec.to_dockerfile(buildkit=False)
+print(portable_dockerfile)
+print(spec.tag("myapp", buildkit=False))  # distinct hash/tag from buildkit=True
+```
+
+Key portable rendering and user-switching behaviors:
+
+- **`add_python(version)`** installs Python via `uv` into `/opt/venv` (or
+  `{home}/.venv` when called as a non-root user with `buildkit=False`). In
+  `buildkit=False` mode, it downloads a pinned, SHA-256-verified `uv` release
+  tarball (inferring the distro family from the base image when `distro=` is
+  unset; non-root portable mode requires `curl`, `wget`, or `python3` in the
+  image).
+- **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
+  without creating an account. Named users without a known numeric uid omit
+  BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
+  switches such as `switch_user("1000:1000")` followed by cache or tool
+  installers require either a preceding `.user()` or an explicit `home=`.
+- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True)`
+  and `tag(name, *, client=None, buildkit=True)` produce a distinct content hash
+  and tag when `buildkit=False` vs `buildkit=True`. `build()` automatically
+  passes the backend's `supports_buildkit` setting (`True` by default for
+  third-party `BuildBackend` implementations; `False` for `DockerBackend`).
+  `auto_detect_backend()` checks `docker buildx version` and falls back to
+  `DockerBackend` when `docker` or `buildx` is unavailable.
+
 ## Caching
 
-`build()` computes the content hash and skips the build when the artifact
-already exists. For `DockerTarget` it checks the Docker daemon for an image
-tagged `{name}:sha-{hash[:16]}`; for `FirecrackerRootfsTarget` and `OciTarget`
-it checks a sidecar file (`<path>.containerspec.json`) recording the hash.
+`build()` computes the content hash (including the backend's `supports_buildkit`
+setting) and skips the build when the artifact already exists. For
+`DockerTarget` it checks the Docker daemon for an image tagged
+`{name}:sha-{hash[:16]}`; for `FirecrackerRootfsTarget` and `OciTarget` it
+checks a sidecar file (`<path>.containerspec.json`) recording the hash and
+verifies artifact integrity — checking that the artifact file exists with
+non-zero size and failing closed (rebuilding) if `artifact_size`,
+`artifact_sha256`, or required target parameters (`size_mb`, `converter`, and
+`converter_image` for `oci2rootfs`) are missing or mismatched.
 
 ```python
 # First call builds; second call with the same spec is a cache hit and skips.
@@ -159,10 +234,9 @@ assert built2.tag == built1.tag
 
 ## Error handling
 
-`build()` wraps build failures in a `BuildError`. The message records the failed
-target tag and the path where the failed Dockerfile was saved for debugging. The
-populated `cmd`/`stderr` diagnostics are on the chained cause (the backend
-`BuildError`):
+`ImageSpec.build()` wraps build failures in `BuildError`, preserving the
+underlying backend error (including `.cmd` and `.stderr`) on `__cause__` and
+setting `.dockerfile_path` to the saved failed Dockerfile path when written:
 
 ```python
 import asyncio
@@ -176,19 +250,29 @@ spec = (
 try:
     asyncio.run(spec.build("myapp"))
 except BuildError as e:
-    print(e)              # Build failed for myapp:sha-<hash>. Failed Dockerfile
-                          # saved to /tmp/containerspec-failed-<hash>.Dockerfile
-    cause = e.__cause__   # the backend BuildError
+    print(e)                  # Build failed for myapp:sha-<hash>. Failed Dockerfile
+                              # saved to /tmp/containerspec-failed-<hash>.Dockerfile
+    print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
+    cause = e.__cause__       # underlying backend error
     if isinstance(cause, BuildError):
-        print(cause.cmd)     # full command list, e.g. ["docker", "buildx", ...]
-        print(cause.stderr)  # captured build log
+        print(cause.cmd)      # full command list, e.g. ["docker", "buildx", ...]
+        print(cause.stderr)   # captured build log
 ```
 
-Reproduce the failure directly with the saved Dockerfile:
+The saved Dockerfile lets you inspect the exact generated instructions. When no
+local `copy()` sources were staged, you can reproduce the build directly:
 
 ```bash
 docker buildx build -f /tmp/containerspec-failed-<hash>.Dockerfile .
 ```
+
+When local `copy()` sources were staged, the temporary build context directory
+is cleaned up on exit, so the saved Dockerfile is for inspecting instructions
+rather than running directly without recreating the build context.
+
+!!! warning "Do not put secrets in `.env()` or build layers"
+    Docker image layers and saved debug Dockerfiles store values in plain text.
+    Never pass secrets or credentials through `.env()` or other build layers.
 
 ## `build()` is async
 

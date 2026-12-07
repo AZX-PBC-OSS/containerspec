@@ -6,20 +6,24 @@ from containerspec import (
     AddPython,
     ApkInstall,
     AptInstall,
+    Arg,
     BrewInstall,
     Chown,
     Cmd,
     Copy,
+    CopyFromImage,
     CopyFromStage,
     DnfInstall,
     Entrypoint,
     Env,
     Expose,
+    Healthcheck,
     ImageSpec,
     NpmInstall,
     NvmInstall,
     PipInstall,
     RunCommands,
+    SwitchUser,
     User,
     UvPipInstall,
     Volume,
@@ -221,3 +225,184 @@ class TestInputValidation:
     def test_from_registry_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="non-empty base"):
             ImageSpec.from_registry("")
+
+    def test_run_commands_empty_raises(self) -> None:
+        with pytest.raises(ValueError, match="at least one command"):
+            ImageSpec.from_registry("base").run_commands()
+
+    def test_copy_empty_source_sequence_raises(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.copy([], "/app/")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.copy_from_stage(stage, [], "/app/")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.copy_from_image("img:latest", [], "/app/")
+
+    def test_new_fluent_layer_methods(self, tmp_path) -> None:
+        f1 = tmp_path / "a.txt"
+        f2 = tmp_path / "b.txt"
+        f1.write_text("a")
+        f2.write_text("b")
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False, stage_name="final")
+            .arg("VER", "1.0")
+            .copy([str(f1)], "/app/a.txt")
+            .copy([str(f1), str(f2)], "/app/", chown="1000:1000")
+            .copy_from_image("ghcr.io/astral-sh/uv:latest", ["/uv", "/uvx"], "/bin/")
+            .switch_user("cennan")
+        )
+        assert spec.stage_name == "final"
+        assert isinstance(spec.layers[0], Arg)
+        assert isinstance(spec.layers[1], Copy)
+        assert spec.layers[1].src == str(f1)
+        assert spec.layers[1].src_paths == (str(f1),)
+        assert isinstance(spec.layers[2], Copy)
+        assert spec.layers[2].src == (str(f1), str(f2))
+        assert spec.layers[2].src_paths == (str(f1), str(f2))
+        assert spec.layers[2].chown == "1000:1000"
+        assert isinstance(spec.layers[3], CopyFromImage)
+        assert spec.layers[3].src_paths == ("/uv", "/uvx")
+        assert isinstance(spec.layers[4], SwitchUser)
+        assert spec.layers[4].user == "cennan"
+
+    def test_resolve_hf_home_last_env_wins(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HF_HOME": "/first"})
+            .env({"HF_HOME": "/second"})
+        )
+        assert spec._resolve_hf_home() == "/second"
+
+    def test_resolve_hf_home_derives_from_non_root_user_and_stage_inheritance(self) -> None:
+        non_root = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        assert non_root._resolve_hf_home() == "/home/app/.cache/huggingface"
+
+        explicit_home = ImageSpec.from_registry("base", pin_digest=False).switch_user(
+            "1000:1000", home="/srv/app"
+        )
+        assert explicit_home._resolve_hf_home() == "/srv/app/.cache/huggingface"
+
+        unknown_numeric = ImageSpec.from_registry("base", pin_digest=False).switch_user("1000:1000")
+        assert unknown_numeric._resolve_hf_home() == "/root/.cache/huggingface"
+
+        parent_user_stage = non_root.with_stage("base_stage")
+        child = ImageSpec.from_stage(parent_user_stage)
+        assert child._resolve_hf_home() == "/home/app/.cache/huggingface"
+        assert child._resolve_uid() == 1000
+
+        parent_env_stage = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HF_HOME": "/stage/hf"})
+            .with_stage("env_stage")
+        )
+        assert ImageSpec.from_stage(parent_env_stage)._resolve_hf_home() == "/stage/hf"
+        assert (
+            ImageSpec.from_stage(parent_env_stage).env({"HF_HOME": "/child/hf"})._resolve_hf_home()
+            == "/child/hf"
+        )
+
+    def test_resolve_uid_handles_switch_user(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.switch_user("1000")._resolve_uid() == 1000
+        assert base.switch_user("2000:2000")._resolve_uid() == 2000
+        assert base.user(uid=1000, gid=1000, name="app").switch_user("root")._resolve_uid() == 0
+        assert base.user(uid=1000, gid=1000, name="app").switch_user("0:0")._resolve_uid() == 0
+        assert (
+            base.user(uid=1000, gid=1000, name="app")
+            .switch_user("root")
+            .switch_user("app")
+            ._resolve_uid()
+            == 1000
+        )
+        assert base.user(uid=1000, gid=1000, name="app").switch_user("other")._resolve_uid() is None
+        assert base.switch_user("nobody")._resolve_uid() is None
+
+    def test_switch_user_home_validation(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        spec = base.switch_user("1000:1000", home="/home/app")
+        layer = spec.layers[0]
+        assert isinstance(layer, SwitchUser)
+        assert layer.home == "/home/app"
+
+        with pytest.raises(ValueError):
+            base.switch_user("1000:1000", home="/home/app\nUSER root")
+        with pytest.raises(ValueError):
+            base.switch_user("1000:1000", home="/home/*")
+
+    def test_healthcheck_fluent_api(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        shell_spec = base.healthcheck("curl -f http://localhost/ || exit 1")
+        assert isinstance(shell_spec.layers[0], Healthcheck)
+        assert shell_spec.layers[0].cmd == "curl -f http://localhost/ || exit 1"
+        assert shell_spec.layers[0].interval is None
+
+        exec_spec = base.healthcheck(
+            ["curl", "-f", "http://localhost/health"],
+            interval="30s",
+            timeout="5s",
+            start_period="10s",
+            start_interval="2s",
+            retries=3,
+        )
+        hc = exec_spec.layers[0]
+        assert isinstance(hc, Healthcheck)
+        assert hc.cmd == ("curl", "-f", "http://localhost/health")
+        assert hc.interval == "30s"
+        assert hc.timeout == "5s"
+        assert hc.start_period == "10s"
+        assert hc.start_interval == "2s"
+        assert hc.retries == 3
+
+        none_spec = base.healthcheck(None)
+        assert isinstance(none_spec.layers[0], Healthcheck)
+        assert none_spec.layers[0].cmd is None
+
+    def test_healthcheck_validation_errors(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for bad_kwargs in (
+            {"interval": "10s"},
+            {"timeout": "5s"},
+            {"start_period": "15s"},
+            {"start_interval": "2s"},
+            {"retries": 3},
+        ):
+            with pytest.raises(ValueError, match="does not accept timing/retry options"):
+                base.healthcheck(None, **bad_kwargs)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.healthcheck("")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.healthcheck("   ")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            base.healthcheck([])
+
+    def test_copy_ignore_normalization_and_validation(self, tmp_path) -> None:
+        src = tmp_path / "pkg"
+        src.mkdir()
+        (src / "app.py").write_text("x = 1\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        spec = base.copy(
+            str(src),
+            "/app",
+            ignore=["node_modules", "*.pyc", "__pycache__", "*.pyc"],
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, Copy)
+        assert layer.ignore == ("*.pyc", "__pycache__", "node_modules")
+
+        spec_empty = base.copy(str(src), "/app", ignore=[])
+        assert isinstance(spec_empty.layers[0], Copy)
+        assert spec_empty.layers[0].ignore == ()
+
+        with pytest.raises(ValueError, match="empty or whitespace-only"):
+            base.copy(str(src), "/app", ignore=[""])
+        with pytest.raises(ValueError, match="empty or whitespace-only"):
+            base.copy(str(src), "/app", ignore=["*.pyc", "   "])
+        with pytest.raises(ValueError, match="not a bare str"):
+            base.copy(str(src), "/app", ignore="*.pyc")

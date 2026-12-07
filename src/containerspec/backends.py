@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +18,16 @@ class BuildError(RuntimeError):
     """Raised when a build subprocess fails. Includes stderr and command for diagnostics."""
 
     def __init__(
-        self, message: str, *, cmd: list[str] | None = None, stderr: str | None = None
+        self,
+        message: str,
+        *,
+        cmd: list[str] | None = None,
+        stderr: str | None = None,
+        dockerfile_path: str | None = None,
     ) -> None:
         self.cmd = cmd
         self.stderr = stderr
+        self.dockerfile_path = dockerfile_path
         parts = [message]
         if cmd:
             parts.append(f"Command: {' '.join(cmd)}")
@@ -32,6 +39,9 @@ class BuildError(RuntimeError):
 @runtime_checkable
 class BuildBackend(Protocol):
     """A build execution backend."""
+
+    @property
+    def supports_buildkit(self) -> bool: ...
 
     async def solve_and_export(
         self,
@@ -87,6 +97,10 @@ class BuildKitBackend:
     url: str | None = None
     builder: str | None = None
 
+    @property
+    def supports_buildkit(self) -> bool:
+        return True
+
     async def solve_and_export(
         self,
         *,
@@ -126,6 +140,10 @@ class BuildahBackend:
     ``output_type="docker"`` (use BuildKitBackend or DockerBackend for that).
     Linux-only — ``MissingToolError`` if buildah is not on PATH.
     """
+
+    @property
+    def supports_buildkit(self) -> bool:
+        return True
 
     async def solve_and_export(
         self,
@@ -204,6 +222,10 @@ class DockerBackend:
 
     client: Any = None
 
+    @property
+    def supports_buildkit(self) -> bool:
+        return False
+
     async def solve_and_export(
         self,
         *,
@@ -247,6 +269,23 @@ class DockerBackend:
         logger.info("containerspec.docker.complete", extra={"tag": tag})
 
 
+def _has_docker_buildx() -> bool:
+    """Return True when the ``docker`` CLI is installed and ``buildx`` is available."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["docker", "buildx", "version"],  # noqa: S607 -- docker CLI verified on PATH above
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def auto_detect_backend(*, target: Any = None) -> BuildBackend:
     """Pick the best backend for the given target.
 
@@ -260,12 +299,12 @@ def auto_detect_backend(*, target: Any = None) -> BuildBackend:
     is_docker_target = isinstance(target, DockerTarget) if target else True
 
     if is_docker_target:
-        if shutil.which("docker") is not None:
+        if _has_docker_buildx():
             return BuildKitBackend()
         return DockerBackend()
 
     if shutil.which("buildah") is not None:
         return BuildahBackend()
-    if shutil.which("docker") is not None:
+    if _has_docker_buildx():
         return BuildKitBackend()
     return DockerBackend()

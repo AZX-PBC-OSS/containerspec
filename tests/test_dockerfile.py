@@ -643,3 +643,421 @@ class TestDockerfile:
         spec = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq")
         df = spec.to_dockerfile()
         assert 'SHELL ["/bin/bash", "-o", "pipefail", "-c"]' in df
+
+
+class TestNonBuildKitRendering:
+    def test_omits_syntax_header_and_leading_blank_lines(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).workdir("/app")
+        df = spec.to_dockerfile(buildkit=False)
+        assert "# syntax=" not in df
+        assert df.startswith("FROM python:3.12-slim\n")
+
+    def test_omits_cache_mounts_across_all_installers(self) -> None:
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .apt_install("git")
+            .apk_install("curl")
+            .dnf_install("jq")
+            .uv_pip_install("httpx")
+            .pip_install("rich")
+            .npm_install("typescript")
+            .pnpm_install("react")
+            .cargo_install("ripgrep")
+            .uvx_install("ruff")
+            .yarn_install("eslint")
+            .go_install("github.com/junegunn/fzf@latest")
+        )
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert "--mount=type=cache" in df_bk
+        assert "--mount=type=cache" not in df_plain
+        assert "--mount=" not in df_plain
+        assert 'RUN ["apt-get", "update"]' in df_plain
+        assert 'RUN ["uv", "pip", "install", "httpx"]' in df_plain
+        assert 'RUN ["pip", "install", "--no-cache-dir", "rich"]' in df_plain
+        assert 'RUN ["uv", "tool", "install", "ruff"]' in df_plain
+
+    def test_add_python_non_buildkit_root_debian_default(self) -> None:
+        from containerspec.renderers import UV_SHA256, UV_VERSION
+
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+        assert "ghcr.io/astral-sh/uv" not in df
+        assert "https://astral.sh/uv/install.sh" not in df
+        assert (
+            f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-${{target}}.tar.gz"
+            in df
+        )
+        for digest in UV_SHA256.values():
+            assert digest in df
+        assert "sha256sum -c -" in df
+        assert "mv /tmp/uv-extract/*/uv /tmp/uv-extract/*/uvx /bin/" in df
+        assert "apt-get install -y --no-install-recommends curl ca-certificates" in df
+        assert "| sh " not in df
+        assert "| bash" not in df
+        assert "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python" in df
+        assert "RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv" in df
+        assert "ENV PATH=/opt/venv/bin:$PATH" in df
+
+    @pytest.mark.parametrize(
+        ("distro", "expected_curl"),
+        [
+            ("alpine", "apk add --no-cache curl ca-certificates"),
+            ("busybox", "apk add --no-cache curl ca-certificates"),
+            ("rhel", "dnf install -y curl ca-certificates && dnf clean all"),
+            ("fedora", "dnf install -y curl ca-certificates && dnf clean all"),
+            (
+                "arch",
+                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+            ),
+            ("opensuse", "zypper install -y curl ca-certificates && zypper clean -a"),
+        ],
+    )
+    def test_add_python_non_buildkit_uses_distro_curl_installer(
+        self, distro: str, expected_curl: str
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+        assert expected_curl in df
+
+    @pytest.mark.parametrize(
+        ("base", "expected_curl"),
+        [
+            ("alpine:3.20", "apk add --no-cache curl ca-certificates"),
+            ("localhost:5000/alpine:3.20", "apk add --no-cache curl ca-certificates"),
+            ("python:3.12-alpine", "apk add --no-cache curl ca-certificates"),
+            ("python:3.12-slim", "apt-get install -y --no-install-recommends curl ca-certificates"),
+            (
+                "nvidia/cuda:13.3.0-devel-ubuntu24.04",
+                "apt-get install -y --no-install-recommends curl ca-certificates",
+            ),
+            ("fedora:40", "dnf install -y curl ca-certificates && dnf clean all"),
+            ("rockylinux:9", "dnf install -y curl ca-certificates && dnf clean all"),
+            (
+                "archlinux:latest",
+                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+            ),
+            ("opensuse/leap:15.6", "zypper install -y curl ca-certificates && zypper clean -a"),
+        ],
+    )
+    def test_add_python_non_buildkit_infers_distro_from_base_image(
+        self, base: str, expected_curl: str
+    ) -> None:
+        spec = ImageSpec.from_registry(base, pin_digest=False).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+        assert expected_curl in df
+
+    def test_add_python_non_buildkit_unknown_base_uses_generic_pm_fallback(self) -> None:
+        spec = ImageSpec.from_registry("custom/my-base:1.0", pin_digest=False).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+        assert "command -v apt-get" in df
+        assert "command -v apk" in df
+        assert "command -v dnf" in df
+        assert "command -v pacman" in df
+        assert "command -v zypper" in df
+
+    def test_infer_distro_from_base_handles_digests_ports_and_unknown_bases(self) -> None:
+        from containerspec.distros import infer_distro_from_base
+
+        assert infer_distro_from_base("localhost:5000/alpine:3.20@sha256:abc") == "alpine"
+        assert infer_distro_from_base("localhost:5000/alpine") == "alpine"
+        assert infer_distro_from_base("registry.access.redhat.com/ubi9/ubi-minimal:9.4") == "rhel"
+        assert infer_distro_from_base("python:3.12-alpine3.20") == "alpine"
+        assert infer_distro_from_base("golang:1.22") == "debian"
+        assert infer_distro_from_base("custom/internal:v2") is None
+
+    def test_add_python_non_buildkit_infers_alpine_from_apk_install(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("git")
+            .add_python("3.12")
+        )
+        df = spec.to_dockerfile(buildkit=False)
+        assert "apk add --no-cache curl ca-certificates" in df
+        assert "apt-get" not in df
+
+    def test_add_python_non_buildkit_non_root_installs_in_user_home_with_downloader_fallbacks(
+        self,
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .add_python("3.12")
+        )
+        df = spec.to_dockerfile(buildkit=False)
+        assert "apt-get" not in df
+        assert "command -v curl" in df
+        assert "command -v wget" in df
+        assert "command -v python3" in df
+        assert "containerspec: portable add_python() requires curl, wget, or python3" in df
+        assert "sha256sum -c -" in df
+        assert "mv /tmp/uv-extract/*/uv /tmp/uv-extract/*/uvx /home/warden/.local/bin/" in df
+        assert "ENV PATH=/home/warden/.local/bin:$PATH" in df
+        assert "ENV UV_PYTHON_INSTALL_DIR=/home/warden/.local/share/uv/python" in df
+        assert "uv venv --python 3.12 /home/warden/.venv" in df
+        assert "ENV PATH=/home/warden/.venv/bin:$PATH" in df
+        assert "ENV VIRTUAL_ENV=/home/warden/.venv" in df
+
+
+class TestUvxInstallRendering:
+    def test_uvx_install_root_uses_uv_tool_install_per_package(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uvx_install("ruff", "mypy")
+        df = spec.to_dockerfile()
+        assert "uvx --system" not in df
+        assert "ENV UV_TOOL_DIR=/opt/uv-tools" in df
+        assert "ENV UV_TOOL_BIN_DIR=/usr/local/bin" in df
+        assert '["uv", "tool", "install", "mypy"]' in df
+        assert '["uv", "tool", "install", "ruff"]' in df
+        assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked" in df
+
+    def test_uvx_install_non_root_uses_home_dirs_and_path(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .uvx_install("ruff")
+        )
+        df = spec.to_dockerfile()
+        assert "ENV UV_TOOL_DIR=/home/warden/.local/share/uv/tools" in df
+        assert "ENV UV_TOOL_BIN_DIR=/home/warden/.local/bin" in df
+        assert "ENV PATH=/home/warden/.local/bin:$PATH" in df
+        assert (
+            '--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000 ["uv", "tool", "install", "ruff"]'
+            in df
+        )
+
+
+class TestEnvExpansionAndEscaping:
+    def test_env_escapes_dollar_by_default(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).env(
+            {"TOKEN": "abc$def", "MSG": "hello $USER", "MIXED": "\\$x"}
+        )
+        df = spec.to_dockerfile()
+        assert 'ENV TOKEN="abc\\$def"' in df
+        assert 'ENV MSG="hello \\$USER"' in df
+        assert 'ENV MIXED="\\\\\\$x"' in df
+
+    def test_env_expand_true_preserves_dollar_for_substitution(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).env(
+            {"PATH": "/app/.venv/bin:$PATH", "GREETING": "hello $USER"},
+            expand=True,
+        )
+        df = spec.to_dockerfile()
+        assert "ENV PATH=/app/.venv/bin:$PATH" in df
+        assert 'ENV GREETING="hello $USER"' in df
+
+
+class TestDockerfileExpressiveness:
+    def test_arg_variants(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("NO_DEFAULT")
+            .arg("EMPTY", "")
+            .arg("SIMPLE", "1.2.3")
+            .arg("QUOTED", 'hello "world" \\x')
+        )
+        df = spec.to_dockerfile()
+        assert "ARG NO_DEFAULT\n" in df
+        assert 'ARG EMPTY=""\n' in df
+        assert "ARG SIMPLE=1.2.3\n" in df
+        assert 'ARG QUOTED="hello \\"world\\" \\\\x"\n' in df
+
+    def test_arg_rejects_invalid_name_and_default(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for bad in (
+            base.arg("BAD NAME"),
+            base.arg("A\nRUN evil"),
+            base.arg("OK", "val\nRUN evil"),
+            base.arg("OK", "val\tother"),
+            base.arg("OK", "trailing\\"),
+        ):
+            with pytest.raises(ValueError):
+                bad.to_dockerfile()
+
+    def test_copy_from_image_renders_without_registering_stage(self) -> None:
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_image(
+            "ghcr.io/astral-sh/uv:0.13.7@sha256:abc123",
+            ["/uv", "/uvx"],
+            "/bin/",
+            chown="0:0",
+        )
+        df = spec.to_dockerfile()
+        assert df.count("\nFROM ") == 1
+        assert (
+            "COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:abc123 --chown=0:0 /uv /uvx /bin/" in df
+        )
+
+    def test_copy_from_image_rejects_bad_inputs(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for bad in (
+            base.copy_from_image("img\nUSER root", "/a", "/b"),
+            base.copy_from_image("img:latest", "/a\nUSER root", "/b"),
+            base.copy_from_image("img:latest", "/a", "/b", chown="root; evil"),
+        ):
+            with pytest.raises(ValueError):
+                bad.to_dockerfile()
+
+    def test_copy_chown_and_multi_source(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            ["pyproject.toml", "uv.lock"],
+            "/app/",
+            content_hash="sha256:abc",
+            chown="1000:1000",
+        )
+        df = spec.to_dockerfile()
+        assert "COPY --chown=1000:1000 pyproject.toml uv.lock /app/" in df
+
+    def test_copy_from_stage_chown_and_multi_source(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        spec = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            builder, ["/app/dist", "/app/public"], "/srv/", chown="nginx:nginx"
+        )
+        df = spec.to_dockerfile()
+        assert "COPY --from=builder --chown=nginx:nginx /app/dist /app/public /srv/" in df
+
+    def test_copy_chown_rejects_invalid_specs(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for bad_chown in ("", "1000:1000; evil", "a:b:c", ":1000", "1000:", "-bad", "u\nUSER root"):
+            spec = base.copy("a.py", "/app/", content_hash="sha256:abc", chown=bad_chown)
+            with pytest.raises(ValueError):
+                spec.to_dockerfile()
+
+    def test_switch_user_emits_bare_user_directive(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user("cennan")
+        df = spec.to_dockerfile()
+        assert "USER cennan" in df
+        assert "useradd" not in df
+        assert "groupadd" not in df
+
+    def test_switch_user_rejects_invalid_spec(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for bad_user in ("", "root; id", "app\nRUN evil", "a:b:c"):
+            with pytest.raises(ValueError):
+                base.switch_user(bad_user).to_dockerfile()
+
+    def test_named_final_stage(self) -> None:
+        spec = ImageSpec.from_registry(
+            "python:3.12-slim", pin_digest=False, stage_name="runtime"
+        ).workdir("/app")
+        df = spec.to_dockerfile()
+        assert "FROM python:3.12-slim AS runtime\n" in df
+
+    def test_named_final_stage_rejects_invalid_name(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, stage_name="bad\nUSER root")
+        with pytest.raises(ValueError):
+            spec.to_dockerfile()
+
+
+class TestHealthcheckRendering:
+    def test_healthcheck_none(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).healthcheck(None).to_dockerfile()
+        assert "# healthcheck(None)\nHEALTHCHECK NONE\n" in df
+
+    def test_healthcheck_shell_form_without_options(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .healthcheck("curl -f http://localhost:8000/health || exit 1")
+            .to_dockerfile()
+        )
+        assert "HEALTHCHECK CMD curl -f http://localhost:8000/health || exit 1\n" in df
+
+    def test_healthcheck_exec_form_with_all_options_in_canonical_order(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .healthcheck(
+                ["curl", "-f", "http://localhost:8000/health"],
+                retries=5,
+                start_interval="500ms",
+                start_period="1m30s",
+                timeout="10s",
+                interval="2h",
+            )
+            .to_dockerfile()
+        )
+        assert (
+            "HEALTHCHECK --interval=2h --timeout=10s --start-period=1m30s "
+            "--start-interval=500ms --retries=5 "
+            'CMD ["curl", "-f", "http://localhost:8000/health"]\n'
+        ) in df
+
+    @pytest.mark.parametrize(
+        "duration",
+        ["10ns", "25us", "50µs", "500ms", "10s", "1m30s", "2h15m30s500ms"],
+    )
+    def test_healthcheck_valid_duration_units(self, duration: str) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .healthcheck(["true"], interval=duration)
+            .to_dockerfile()
+        )
+        assert f"HEALTHCHECK --interval={duration} CMD " in df
+
+    @pytest.mark.parametrize(
+        "bad_duration",
+        [
+            "",
+            "10",
+            "10d",
+            "-5s",
+            "1.5s",
+            " 10s",
+            "10s ",
+            "10 s",
+            "10s\n",
+            "10s\nUSER root",
+            "10s; touch /pwned",
+            "10s && id",
+        ],
+    )
+    def test_healthcheck_rejects_invalid_durations(self, bad_duration: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        for kw in ("interval", "timeout", "start_period", "start_interval"):
+            spec = base.healthcheck(["true"], **{kw: bad_duration})  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                spec.to_dockerfile()
+
+    @pytest.mark.parametrize("bad_retries", [0, -1, True, False, "3"])
+    def test_healthcheck_rejects_invalid_retries(self, bad_retries: object) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).healthcheck(
+            ["true"],
+            retries=bad_retries,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "bad_cmd",
+        [
+            "curl http://localhost/\nRUN touch /pwned",
+            "curl http://localhost/\rUSER root",
+            "curl\thttp://localhost/",
+            "curl http://localhost/\x00",
+            "curl http://localhost/\x7f",
+            "curl http://localhost/ \\",
+        ],
+    )
+    def test_healthcheck_shell_cmd_rejects_control_chars_and_continuation(
+        self, bad_cmd: str
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).healthcheck(bad_cmd)
+        with pytest.raises(ValueError):
+            spec.to_dockerfile()
+
+    def test_healthcheck_exec_cmd_escapes_newline_in_comment(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .healthcheck(["sh", "-c", "x\nRUN touch /pwned #"])
+            .to_dockerfile()
+        )
+        assert "\nRUN" not in df
+        assert 'HEALTHCHECK CMD ["sh", "-c", "x\\nRUN touch /pwned #"]\n' in df
+
+    def test_direct_healthcheck_none_with_options_rejected_at_render(self) -> None:
+        from containerspec.layers import Healthcheck
+
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(Healthcheck(cmd=None, interval="10s"),),
+        )
+        with pytest.raises(ValueError, match="does not accept timing/retry options"):
+            spec.to_dockerfile()

@@ -11,6 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from containerspec.rootfs import (
+    _terminate_process,  # pyright: ignore[reportPrivateUsage]  # internal package helper
+)
+
 logger = logging.getLogger("containerspec")
 
 
@@ -73,7 +77,13 @@ async def _run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, stderr = await proc.communicate()
+    except BaseException:
+        # A cancelled or failed wait leaves the CLI running; reap it before the
+        # caller sees the failure, then let the original exception propagate.
+        await _terminate_process(proc)
+        raise
     if proc.returncode != 0:
         err = stderr.decode() if stderr else "(no stderr)"
         logger.error(f"containerspec.{label}.failed", extra={"rc": proc.returncode, "stderr": err})
@@ -247,7 +257,7 @@ class DockerBackend:
         if self.client is None:
             import docker
 
-            self.client = docker.from_env()
+            self.client = await asyncio.to_thread(docker.from_env)
         logger.info("containerspec.docker.build", extra={"tag": tag})
         build_kwargs: dict[str, Any] = {
             "tag": tag,
@@ -269,10 +279,14 @@ class DockerBackend:
         logger.info("containerspec.docker.complete", extra={"tag": tag})
 
 
-def _has_docker_buildx() -> bool:
-    """Return True when the ``docker`` CLI is installed and ``buildx`` is available."""
+def _probe_docker_buildx() -> tuple[bool, str | None]:
+    """Return whether the ``docker`` CLI can build with buildx, and why not.
+
+    The reason is a low-cardinality token suitable as a structured log field, and
+    is only set when buildx is unavailable.
+    """
     if shutil.which("docker") is None:
-        return False
+        return False, "docker_not_on_path"
     try:
         proc = subprocess.run(
             ["docker", "buildx", "version"],  # noqa: S607 -- docker CLI verified on PATH above
@@ -281,13 +295,21 @@ def _has_docker_buildx() -> bool:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except OSError:
+        return False, "os_error"
+    if proc.returncode != 0:
+        return False, "nonzero_exit"
+    return True, None
 
 
-def auto_detect_backend(*, target: Any = None) -> BuildBackend:
+def auto_detect_backend(*, target: Any = None, client: Any = None) -> BuildBackend:
     """Pick the best backend for the given target.
+
+    ``client`` is a Docker client the caller already created; it is handed to a
+    ``DockerBackend`` so a fallback build reuses that connection instead of
+    negotiating a second one.
 
     - DockerTarget: BuildKitBackend if buildx is available, else DockerBackend.
     - FirecrackerRootfsTarget / OciTarget: BuildahBackend if available (daemonless),
@@ -299,12 +321,17 @@ def auto_detect_backend(*, target: Any = None) -> BuildBackend:
     is_docker_target = isinstance(target, DockerTarget) if target else True
 
     if is_docker_target:
-        if _has_docker_buildx():
+        has_buildx, reason = _probe_docker_buildx()
+        if has_buildx:
             return BuildKitBackend()
-        return DockerBackend()
+        logger.warning(
+            "containerspec.backend.buildx_unavailable",
+            extra={"reason": reason, "fallback_backend": "DockerBackend"},
+        )
+        return DockerBackend(client=client)
 
     if shutil.which("buildah") is not None:
         return BuildahBackend()
-    if _has_docker_buildx():
+    if _probe_docker_buildx()[0]:
         return BuildKitBackend()
-    return DockerBackend()
+    return DockerBackend(client=client)

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import shutil
+import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +18,7 @@ from containerspec import (
     BuildKitBackend,
     BuiltImage,
     DockerBackend,
+    DockerTarget,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
     ImageSpec,
@@ -98,6 +104,218 @@ class TestBuildStagedContextHandoff:
         assert kwargs["context_path"] != "."
         assert f"COPY {src_file}" not in kwargs["dockerfile"]
         assert "COPY ctx_" in kwargs["dockerfile"]
+
+
+class TestBuildContextCleanup:
+    @pytest.mark.asyncio
+    async def test_removes_read_only_staged_tree(self, tmp_path: Path) -> None:
+        """Staging copies the source's mode bits, so a read-only tree lands read-only.
+
+        A plain rmtree cannot empty that, which would leak a full copy of the
+        user's sources.
+        """
+        src_dir = tmp_path / "assets"
+        nested = src_dir / "nested"
+        nested.mkdir(parents=True)
+        (nested / "weights.bin").write_bytes(b"data")
+        os.chmod(nested / "weights.bin", 0o444)
+        # Fixture inside pytest's per-test tmp dir; no mode here is group- or world-writable.
+        os.chmod(nested, 0o555)  # noqa: S103
+        os.chmod(src_dir, 0o555)  # noqa: S103
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src_dir), "/app/assets"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = AsyncMock()
+
+        try:
+            await spec.build("warden/test", client=client, backend=backend)
+        finally:
+            os.chmod(nested / "weights.bin", 0o644)
+            os.chmod(nested, 0o755)  # noqa: S103
+            os.chmod(src_dir, 0o755)  # noqa: S103
+
+        staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+        # Path(".") always exists, so this also proves a context was staged.
+        assert not staged.exists()
+
+    @pytest.mark.asyncio
+    async def test_removing_a_read_only_tree_leaves_symlink_targets_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        """The permission repair must stay inside the staged context."""
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"data")
+        os.chmod(outside, 0o640)
+        src_dir = tmp_path / "assets"
+        src_dir.mkdir()
+        os.symlink(outside, src_dir / "link.bin")
+        os.chmod(src_dir, 0o555)  # noqa: S103
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src_dir), "/app/assets"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = AsyncMock()
+
+        try:
+            await spec.build("warden/test", client=client, backend=backend)
+        finally:
+            os.chmod(src_dir, 0o755)  # noqa: S103
+
+        staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+        assert not staged.exists()
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+
+    def test_cleanup_never_changes_the_context_parent_permissions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec.spec import _remove_context_dir
+
+        context = tmp_path / "containerspec-context-test"
+        context.mkdir()
+        (context / "payload").write_bytes(b"data")
+        original_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+        real_rmdir = os.rmdir
+        real_chmod = os.chmod
+        chmod_paths: list[Path] = []
+
+        def deny_context_root(path: str, *, dir_fd: int | None = None) -> None:
+            if Path(path) == context:
+                raise PermissionError("denied")
+            real_rmdir(path, dir_fd=dir_fd)
+
+        def track_chmod(path: str, mode: int) -> None:
+            chmod_paths.append(Path(path))
+            real_chmod(path, mode)
+
+        monkeypatch.setattr("containerspec.spec.os.rmdir", deny_context_root)
+        monkeypatch.setattr("containerspec.spec.os.chmod", track_chmod)
+        try:
+            _remove_context_dir(str(context))
+            assert tmp_path not in chmod_paths
+            assert stat.S_IMODE(tmp_path.stat().st_mode) == original_mode
+        finally:
+            real_chmod(tmp_path, original_mode)
+
+    @pytest.mark.asyncio
+    async def test_reports_failed_cleanup_without_claiming_success(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = AsyncMock()
+        # A volume that refuses removal (e.g. an immutable or exhausted mount)
+        # cannot be repaired by chmod, so the failure has to be reported.
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("containerspec.spec.shutil.rmtree", side_effect=PermissionError("denied")),
+        ):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+        try:
+            (failure,) = [
+                rec
+                for rec in caplog.records
+                if rec.message == "containerspec.context.cleanup_failed"
+            ]
+            assert getattr(failure, "path", None) == str(staged)
+            assert "denied" in getattr(failure, "error", "")
+            assert not [
+                rec for rec in caplog.records if rec.message == "containerspec.context.cleaned"
+            ]
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+
+class TestBuildStagingCancellation:
+    @pytest.mark.asyncio
+    async def test_cancelling_mid_staging_leaves_no_context_directory(self, tmp_path: Path) -> None:
+        """A worker thread cannot be interrupted, so it must clean up after itself."""
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = AsyncMock()
+
+        from containerspec.spec import _remove_context_dir
+
+        real_prepare = ImageSpec._prepare_build_context
+        staged_dirs: list[str] = []
+        staged = threading.Event()
+        released = threading.Event()
+
+        def gated_prepare(self: ImageSpec, dockerfile: str) -> tuple[str, str]:
+            context_dir, rewritten = real_prepare(self, dockerfile)
+            staged_dirs.append(context_dir)
+            staged.set()
+            assert released.wait(timeout=5)
+            return context_dir, rewritten
+
+        removals: list[str] = []
+        removed = threading.Event()
+
+        def tracking_remove(path: str) -> None:
+            removals.append(path)
+            try:
+                _remove_context_dir(path)
+            finally:
+                removed.set()
+
+        with (
+            patch.object(ImageSpec, "_prepare_build_context", gated_prepare),
+            patch("containerspec.spec._remove_context_dir", side_effect=tracking_remove),
+        ):
+            task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
+            assert await asyncio.to_thread(staged.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            released.set()
+            assert await asyncio.to_thread(removed.wait, 5)
+
+        (staged_dir,) = staged_dirs
+        assert removals == [staged_dir]
+        assert not Path(staged_dir).exists()
+        backend.solve_and_export.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_export_removes_the_handed_off_context(self, tmp_path: Path) -> None:
+        """Once staging hands over ownership, build() still cleans up on cancellation."""
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        backend = AsyncMock()
+        export_started = asyncio.Event()
+
+        async def export(**kwargs: object) -> None:
+            export_started.set()
+            await asyncio.Event().wait()
+
+        backend.solve_and_export.side_effect = export
+        task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
+        await export_started.wait()
+        staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not staged.exists()
 
 
 class TestBuildRootfsTarget:
@@ -270,7 +488,7 @@ class TestToBuildDockerfile:
 
 class TestBuildClientAndBackendResolution:
     @pytest.mark.asyncio
-    async def test_imports_docker_and_auto_detects_backend(self) -> None:
+    async def test_created_client_is_handed_to_backend_detection(self) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         fake_client = MagicMock()
         fake_client.images.get.side_effect = Exception("not found")
@@ -279,13 +497,51 @@ class TestBuildClientAndBackendResolution:
         backend = AsyncMock()
         with (
             patch.dict(sys.modules, {"docker": fake_docker}),
-            patch("containerspec.backends.auto_detect_backend", return_value=backend),
+            patch("containerspec.backends.auto_detect_backend", return_value=backend) as detect,
         ):
             result = await spec.build("warden/test", client=None, backend=None)
 
         fake_docker.from_env.assert_called_once()
         assert isinstance(result, BuiltImage)
         backend.solve_and_export.assert_awaited_once()
+        # Detection must reuse the client build() just created instead of
+        # negotiating a second daemon connection.
+        assert detect.call_args.kwargs["client"] is fake_client
+        assert isinstance(detect.call_args.kwargs["target"], DockerTarget)
+
+
+class TestBuildStartLog:
+    @pytest.mark.asyncio
+    async def test_names_a_non_buildkit_backend(self, caplog: pytest.LogCaptureFixture) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build("warden/test", client=client, backend=DockerBackend(client=client))
+
+        (record,) = [r for r in caplog.records if r.message == "containerspec.build.start"]
+        assert getattr(record, "backend", None) == "DockerBackend"
+        assert getattr(record, "buildkit", None) is False
+
+    @pytest.mark.asyncio
+    async def test_names_a_buildkit_backend(self, caplog: pytest.LogCaptureFixture) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = MagicMock()
+        client.images.get.side_effect = Exception("not found")
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate.return_value = (b"", b"")
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch("containerspec.backends.asyncio.create_subprocess_exec", return_value=proc),
+        ):
+            await spec.build("warden/test", client=client, backend=BuildKitBackend())
+
+        (record,) = [r for r in caplog.records if r.message == "containerspec.build.start"]
+        assert getattr(record, "backend", None) == "BuildKitBackend"
+        assert getattr(record, "buildkit", None) is True
 
 
 class TestBuildMetadataEnrichment:

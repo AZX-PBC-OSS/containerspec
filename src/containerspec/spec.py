@@ -10,8 +10,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import struct
+import tempfile
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -344,6 +347,93 @@ def _staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> st
     if not basename or basename in (".", ".."):
         return f"ctx_{digest}"
     return f"ctx_{digest}/{basename}"
+
+
+def _remove_context_dir(path: str) -> None:
+    """Remove a staged build-context directory, repairing read-only entries.
+
+    ``_prepare_build_context`` copies sources with their mode bits, so a read-only
+    source tree lands read-only and a plain ``rmtree`` cannot empty it. Restore the
+    owner's access to the entry that failed and retry that operation once. Anything
+    still standing afterwards is reported: a leaked context is a full copy of the
+    user's sources, so it must never disappear silently.
+    """
+
+    def _repair_and_retry(
+        function: Callable[..., Any], failed_path: str, exc: BaseException
+    ) -> None:
+        """Restore owner access to the entry that failed and retry its removal once."""
+        if not isinstance(exc, PermissionError):
+            raise exc
+        if os.path.normpath(failed_path) != os.path.normpath(path):
+            # The context root's parent is the shared temp directory, not ours to chmod.
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.dirname(failed_path), 0o700)
+        if not os.path.islink(failed_path):
+            # chmod follows symlinks, and the staged tree may contain links that
+            # point outside it; the link itself needs no permission to unlink.
+            with contextlib.suppress(OSError):
+                os.chmod(failed_path, 0o700)
+        if function is os.rmdir or function is os.unlink:
+            function(failed_path)
+        else:
+            # Only removals can be retried: re-opening a directory hands back a
+            # handle rmtree can no longer adopt, and leaving the subtree in place
+            # surfaces as the warning below rather than a silent leak.
+            raise exc
+
+    failure: OSError | None = None
+    try:
+        shutil.rmtree(path, onexc=_repair_and_retry)
+    except OSError as exc:
+        failure = exc
+    if os.path.lexists(path):
+        logger.warning(
+            "containerspec.context.cleanup_failed",
+            extra={"path": path, "error": str(failure) if failure else "path still present"},
+        )
+        return
+    logger.debug("containerspec.context.cleaned", extra={"path": path})
+
+
+class _StagingHandoff:
+    """Single-owner handoff of a build-context directory staged on a worker thread.
+
+    ``asyncio.to_thread`` cannot interrupt its worker, so when ``build()`` is
+    cancelled mid-staging the thread keeps copying and eventually produces a
+    ``containerspec-context-*`` directory the caller never sees. Whoever takes the
+    lock second owns the removal: the caller when staging had already finished, the
+    worker when it finished after the caller had gone.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._staged_dir: str | None = None
+
+    def stage(self, prepare: Callable[[], tuple[str, str]]) -> tuple[str, str]:
+        """Stage the build context, or remove it if the caller already gave up.
+
+        A ``"."`` context path means nothing was staged — the working directory is
+        the context — so there is nothing for either side to remove.
+        """
+        context_path, dockerfile = prepare()
+        if context_path == ".":
+            return context_path, dockerfile
+        with self._lock:
+            if not self._cancelled:
+                self._staged_dir = context_path
+                return context_path, dockerfile
+        _remove_context_dir(context_path)
+        return context_path, dockerfile
+
+    def release(self) -> str | None:
+        """Give up the handoff and return the directory left for the caller to remove."""
+        with self._lock:
+            self._cancelled = True
+            staged_dir = self._staged_dir
+            self._staged_dir = None
+        return staged_dir
 
 
 @dataclass(frozen=True)
@@ -1192,9 +1282,6 @@ class ImageSpec:
         Dockerfile is the one backends must build: rewritten when a staged
         context was created, the input unchanged otherwise.
         """
-        import shutil
-        import tempfile
-
         copy_layers_in_order: list[Copy] = []
         for stage in self._collect_stages():
             copy_layers_in_order.extend(
@@ -1310,7 +1397,7 @@ class ImageSpec:
             df_path = Path(context_dir) / "Dockerfile"
             df_path.write_text(rewritten_dockerfile)
         except BaseException:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            _remove_context_dir(context_dir)
             raise
 
         return context_dir, rewritten_dockerfile
@@ -1373,6 +1460,8 @@ class ImageSpec:
         Blocking Docker client, digest lookup, cache check, and build-context
         staging operations are offloaded to worker threads via
         ``asyncio.to_thread`` so concurrent builds do not block the event loop.
+        Cancelling mid-build still removes a staged context: whichever of the caller
+        and the staging worker finishes second owns that removal.
         """
         from containerspec.backends import auto_detect_backend
         from containerspec.targets import DockerTarget
@@ -1384,7 +1473,7 @@ class ImageSpec:
 
             client = await asyncio.to_thread(docker.from_env)
         if backend is None:
-            backend = await asyncio.to_thread(auto_detect_backend, target=target)
+            backend = await asyncio.to_thread(auto_detect_backend, target=target, client=client)
 
         use_buildkit = bool(getattr(backend, "supports_buildkit", True))
         resolved_digests = await asyncio.to_thread(self._resolve_all_digests, client=client)
@@ -1395,7 +1484,13 @@ class ImageSpec:
 
         logger.info(
             "containerspec.build.start",
-            extra={"target": type(target).__name__, "hash": hash_16, "base": self.base},
+            extra={
+                "target": type(target).__name__,
+                "hash": hash_16,
+                "base": self.base,
+                "backend": type(backend).__name__,
+                "buildkit": use_buildkit,
+            },
         )
 
         if await asyncio.to_thread(target.exists, hash=hash_16, client=client):
@@ -1416,10 +1511,10 @@ class ImageSpec:
         )
         pull = not self.pin_digest
 
-        context_path = "."
+        staging = _StagingHandoff()
         try:
             context_path, dockerfile = await asyncio.to_thread(
-                self._prepare_build_context, dockerfile
+                staging.stage, functools.partial(self._prepare_build_context, dockerfile)
             )
             try:
                 result = await target.export(
@@ -1434,8 +1529,6 @@ class ImageSpec:
             except MissingToolError:
                 raise
             except Exception as e:
-                import tempfile
-
                 dockerfile_debug_path: str | None = None
                 write_err: OSError | None = None
                 fd: int | None = None
@@ -1478,12 +1571,13 @@ class ImageSpec:
                 raise BuildError(message, dockerfile_path=dockerfile_debug_path) from e
         finally:
             # The staged context holds a full copy of the user's sources; it must
-            # not survive the build, success or failure.
-            if context_path != ".":
-                import shutil
-
-                shutil.rmtree(context_path, ignore_errors=True)
-                logger.debug("containerspec.context.cleaned", extra={"path": context_path})
+            # not survive the build, success or failure. When a worker is still
+            # staging it owns the removal instead (see _StagingHandoff). Removal
+            # runs inline on purpose: offloading it would let a second cancellation
+            # abandon the cleanup.
+            staged_dir = staging.release()
+            if staged_dir is not None:
+                _remove_context_dir(staged_dir)
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)
 

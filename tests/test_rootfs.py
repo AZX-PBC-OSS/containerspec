@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +13,7 @@ import pytest
 from containerspec.rootfs import (
     MissingToolError,
     _file_sha256,
+    _terminate_process,
     check_buildah,
     check_mke2fs,
     convert_oci_to_rootfs,
@@ -18,6 +21,71 @@ from containerspec.rootfs import (
     read_sidecar,
     write_sidecar,
 )
+
+
+class TestTerminateProcess:
+    @pytest.mark.asyncio
+    async def test_escalates_to_kill_when_sigterm_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wait_cancelled = asyncio.Event()
+
+        async def never_exits() -> int:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                wait_cancelled.set()
+            return 0
+
+        proc = MagicMock()
+        proc.wait = AsyncMock(side_effect=never_exits)
+        monkeypatch.setattr("containerspec.rootfs._TERMINATE_GRACE_SECONDS", 0.01)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await _terminate_process(proc)
+
+        await asyncio.wait_for(wait_cancelled.wait(), timeout=1)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        (unreaped,) = [
+            r for r in caplog.records if r.message == "containerspec.process.reap_failed"
+        ]
+        assert getattr(unreaped, "grace_seconds", None) == 0.01
+
+    @pytest.mark.asyncio
+    async def test_kill_fallback_returns_after_the_child_is_reaped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        proc = MagicMock()
+        kill_called = asyncio.Event()
+        reaped = asyncio.Event()
+
+        async def wait() -> int:
+            await kill_called.wait()
+            reaped.set()
+            return -9
+
+        proc.wait = AsyncMock(side_effect=wait)
+        proc.kill.side_effect = kill_called.set
+        monkeypatch.setattr("containerspec.rootfs._TERMINATE_GRACE_SECONDS", 0.01)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await _terminate_process(proc)
+
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        assert reaped.is_set()
+        assert not [r for r in caplog.records if r.message == "containerspec.process.reap_failed"]
+
+    @pytest.mark.asyncio
+    async def test_tolerates_a_process_that_already_exited(self) -> None:
+        proc = MagicMock()
+        proc.terminate.side_effect = ProcessLookupError
+        proc.wait = AsyncMock(return_value=0)
+
+        await _terminate_process(proc)
+
+        proc.kill.assert_not_called()
 
 
 class TestCheckMke2fs:
@@ -90,6 +158,26 @@ class TestCreateExt4:
             pytest.raises(RuntimeError, match="disk full error"),
         ):
             await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
+
+    @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_cancelling_terminates_and_reaps_mke2fs(
+        self, mock_exec: MagicMock, running_proc: tuple[MagicMock, asyncio.Event]
+    ) -> None:
+        proc, started = running_proc
+        mock_exec.return_value = proc
+        with patch("containerspec.rootfs.check_mke2fs"):
+            task = asyncio.create_task(
+                create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_awaited()
+        proc.kill.assert_not_called()
 
 
 class TestWriteSidecar:
@@ -394,6 +482,33 @@ class TestConvertOciToRootfs:
                 size_mb=512,
             )
         assert mock_exec.call_count == 1
+        mock_move.assert_not_called()
+
+    @patch("shutil.move")
+    @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_cancelling_terminates_the_running_container(
+        self,
+        mock_exec: MagicMock,
+        mock_move: MagicMock,
+        running_proc: tuple[MagicMock, asyncio.Event],
+    ) -> None:
+        extract = AsyncMock()
+        extract.returncode = 0
+        extract.communicate.return_value = (b"", b"")
+        convert, started = running_proc
+        mock_exec.side_effect = [extract, convert]
+
+        task = asyncio.create_task(
+            convert_oci_to_rootfs(oci_tar_path="/tmp/oci.tar", dest="/tmp/rootfs.ext4", size_mb=512)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        convert.terminate.assert_called_once_with()
+        convert.wait.assert_awaited()
         mock_move.assert_not_called()
 
     @patch("shutil.move")

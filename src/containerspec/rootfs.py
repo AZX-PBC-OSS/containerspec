@@ -18,6 +18,9 @@ logger = logging.getLogger("containerspec")
 
 _HASH_CHUNK_SIZE = 65536
 
+# How long a child gets to honour SIGTERM before teardown escalates to SIGKILL.
+_TERMINATE_GRACE_SECONDS = 5.0
+
 
 def _file_sha256(path: Path) -> str:
     """Compute hex SHA-256 of a file in streaming 64 KiB chunks."""
@@ -30,6 +33,65 @@ def _file_sha256(path: Path) -> str:
 
 class MissingToolError(RuntimeError):
     """Raised when a required host tool (e.g. mke2fs) is not found."""
+
+
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    """Stop a child process and reap it, escalating to ``kill`` after a grace period.
+
+    Cancellation and failure paths own a child the event loop will never wait on
+    again; without this a cancelled build leaves ``mke2fs``/``tar``/``docker run``
+    running after the caller has gone. A process that already exited is a no-op, so
+    the original failure stays the one that propagates.
+    """
+    cancelled = False
+    waiter = asyncio.create_task(proc.wait())
+    loop = asyncio.get_running_loop()
+
+    async def wait_bounded() -> bool:
+        """Wait without letting repeated caller cancellation abandon the child."""
+        nonlocal cancelled
+        deadline = loop.time() + _TERMINATE_GRACE_SECONDS
+        while True:
+            try:
+                done, _ = await asyncio.wait({waiter}, timeout=max(0.0, deadline - loop.time()))
+                if not done:
+                    return False
+                waiter.result()
+                return True
+            except asyncio.CancelledError:
+                cancelled = True
+
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    if not await wait_bounded():
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        if not await wait_bounded():
+            # The child may be stuck in the kernel; do not also leak our waiter.
+            waiter.cancel()
+            logger.warning(
+                "containerspec.process.reap_failed",
+                extra={"pid": proc.pid, "grace_seconds": _TERMINATE_GRACE_SECONDS},
+            )
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _communicate_and_check(proc: asyncio.subprocess.Process, *, failure: str) -> None:
+    """Wait for a child process, tearing it down if the wait is interrupted.
+
+    Raises ``RuntimeError`` naming ``failure`` when the child exits non-zero.
+    """
+    try:
+        _, stderr = await proc.communicate()
+    except BaseException:
+        await _terminate_process(proc)
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{failure} failed with exit code {proc.returncode}:\n"
+            f"{stderr.decode() if stderr else '(no stderr)'}"
+        )
 
 
 def check_mke2fs() -> None:
@@ -69,12 +131,7 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"mke2fs failed with exit code {proc.returncode}:\n"
-            f"{stderr.decode() if stderr else '(no stderr)'}"
-        )
+    await _communicate_and_check(proc, failure="mke2fs")
     logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
@@ -177,8 +234,6 @@ async def convert_oci_to_rootfs(
     The converter_image must have oci2rootfs CLI installed. Build one from
     https://github.com/arcboxlabs/oci2rootfs or provide your own.
     """
-    import tempfile
-
     size_str = f"{size_mb}M"
     work_dir = tempfile.mkdtemp(prefix="containerspec-oci2rootfs-")
     try:
@@ -193,12 +248,7 @@ async def convert_oci_to_rootfs(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"tar extract failed with exit code {proc.returncode}:\n"
-                f"{stderr.decode() if stderr else '(no stderr)'}"
-            )
+        await _communicate_and_check(proc, failure="tar extract")
 
         convert_cmd = [
             "docker",
@@ -221,18 +271,9 @@ async def convert_oci_to_rootfs(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"oci2rootfs failed with exit code {proc.returncode}:\n"
-                f"{stderr.decode() if stderr else '(no stderr)'}"
-            )
+        await _communicate_and_check(proc, failure="oci2rootfs")
 
-        import shutil as _shutil
-
-        _shutil.move(f"{output_dir}/rootfs.ext4", dest)
+        shutil.move(f"{output_dir}/rootfs.ext4", dest)
         logger.info("containerspec.oci2rootfs.complete", extra={"dest": dest})
     finally:
-        import shutil as _shutil
-
-        _shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import subprocess
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +21,7 @@ from containerspec import (
     FirecrackerRootfsTarget,
     MissingToolError,
 )
+from containerspec.backends import _run_command
 
 
 def _ok_proc() -> AsyncMock:
@@ -475,6 +480,60 @@ class TestBuildahBackend:
         ]
 
 
+class TestCommandCancellation:
+    @pytest.mark.asyncio
+    async def test_cancelling_a_running_command_terminates_and_reaps_the_child(
+        self, running_proc: tuple[MagicMock, asyncio.Event]
+    ) -> None:
+        """Cancellation must not orphan docker buildx / buildah."""
+        proc, started = running_proc
+        with patch("containerspec.backends.asyncio.create_subprocess_exec", return_value=proc):
+            task = asyncio.create_task(_run_command(["buildah", "bud"], label="buildah.bud"))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_awaited()
+        proc.kill.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_repeated_cancellation_still_waits_for_the_child_to_exit(self) -> None:
+        """A repeated abort must not abandon teardown while the child is being reaped."""
+        proc = MagicMock()
+        communicate_started = asyncio.Event()
+        wait_started = asyncio.Event()
+        finish_wait = asyncio.Event()
+        wait_finished = asyncio.Event()
+
+        async def communicate() -> tuple[bytes, bytes]:
+            communicate_started.set()
+            await asyncio.Event().wait()
+
+        async def wait() -> int:
+            wait_started.set()
+            await finish_wait.wait()
+            wait_finished.set()
+            return -15
+
+        proc.communicate = AsyncMock(side_effect=communicate)
+        proc.wait = AsyncMock(side_effect=wait)
+        with patch("containerspec.backends.asyncio.create_subprocess_exec", return_value=proc):
+            task = asyncio.create_task(_run_command(["buildah", "bud"], label="buildah.bud"))
+            await communicate_started.wait()
+            task.cancel()
+            await wait_started.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            finish_wait.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        proc.terminate.assert_called_once_with()
+        assert wait_finished.is_set()
+
+
 class TestDockerBackend:
     def test_supports_buildkit_is_false(self) -> None:
         backend = DockerBackend()
@@ -541,11 +600,18 @@ class TestDockerBackend:
         client.images.build.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_creates_client_lazily_when_none(self) -> None:
+    async def test_creates_client_lazily_off_the_event_loop(self) -> None:
+        loop_thread = threading.get_ident()
+        factory_threads: list[int] = []
         fake_client = MagicMock()
         fake_client.images.build.return_value = (MagicMock(), [])
         fake_docker = MagicMock()
-        fake_docker.from_env.return_value = fake_client
+
+        def from_env() -> MagicMock:
+            factory_threads.append(threading.get_ident())
+            return fake_client
+
+        fake_docker.from_env.side_effect = from_env
         backend = DockerBackend(client=None)
         with patch.dict(sys.modules, {"docker": fake_docker}):
             await backend.solve_and_export(
@@ -556,7 +622,8 @@ class TestDockerBackend:
                 labels={},
                 pull=True,
             )
-        fake_docker.from_env.assert_called_once()
+        assert factory_threads
+        assert factory_threads[0] != loop_thread
         assert backend.client is fake_client
         fake_client.images.build.assert_called_once()
 
@@ -590,17 +657,25 @@ def _completed_proc(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
     )
 
 
+def _probe_raising(exc: BaseException) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+    def _raise(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise exc
+
+    return _raise
+
+
 class TestAutoDetect:
     @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
     def test_docker_target_uses_buildkit_when_buildx_available(
-        self, mock_which: MagicMock, mock_run: MagicMock
+        self, mock_which: MagicMock, mock_run: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
         mock_which.return_value = "/usr/bin/docker"
         mock_run.return_value = _completed_proc(0)
         from containerspec.backends import auto_detect_backend
 
-        backend = auto_detect_backend(target=DockerTarget(name="x"))
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            backend = auto_detect_backend(target=DockerTarget(name="x"))
         assert isinstance(backend, BuildKitBackend)
         mock_run.assert_called_once_with(
             ["docker", "buildx", "version"],
@@ -609,54 +684,62 @@ class TestAutoDetect:
             timeout=5,
             check=False,
         )
+        assert not [
+            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
+        ]
+
+    @pytest.mark.parametrize(
+        ("docker_path", "probe", "reason"),
+        [
+            (None, lambda *args, **kwargs: _completed_proc(0), "docker_not_on_path"),
+            ("/usr/bin/docker", lambda *args, **kwargs: _completed_proc(1), "nonzero_exit"),
+            (
+                "/usr/bin/docker",
+                _probe_raising(subprocess.TimeoutExpired(cmd="docker", timeout=5)),
+                "timeout",
+            ),
+            ("/usr/bin/docker", _probe_raising(OSError("exec failed")), "os_error"),
+        ],
+        ids=["docker-missing", "buildx-nonzero-exit", "buildx-timeout", "exec-oserror"],
+    )
+    def test_buildx_fallback_warns_with_a_reason(
+        self,
+        docker_path: str | None,
+        probe: Callable[..., subprocess.CompletedProcess[bytes]],
+        reason: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from containerspec.backends import auto_detect_backend
+
+        with (
+            patch("containerspec.backends.shutil.which", return_value=docker_path),
+            patch("containerspec.backends.subprocess.run", side_effect=probe),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+        ):
+            backend = auto_detect_backend(target=DockerTarget(name="x"))
+
+        assert isinstance(backend, DockerBackend)
+        (record,) = [
+            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
+        ]
+        assert getattr(record, "reason", None) == reason
+        assert getattr(record, "fallback_backend", None) == "DockerBackend"
 
     @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
-    def test_docker_target_falls_back_to_dockerbackend_when_buildx_nonzero(
+    def test_reuses_the_supplied_docker_client_for_the_fallback(
         self, mock_which: MagicMock, mock_run: MagicMock
     ) -> None:
+        """A detected fallback must build over the caller's daemon connection."""
         mock_which.return_value = "/usr/bin/docker"
         mock_run.return_value = _completed_proc(1)
         from containerspec.backends import auto_detect_backend
 
-        backend = auto_detect_backend(target=DockerTarget(name="x"))
+        existing = MagicMock()
+        backend = auto_detect_backend(target=DockerTarget(name="x"), client=existing)
+
         assert isinstance(backend, DockerBackend)
-
-    @patch("containerspec.backends.subprocess.run")
-    @patch("containerspec.backends.shutil.which")
-    def test_docker_target_falls_back_to_dockerbackend_when_buildx_times_out(
-        self, mock_which: MagicMock, mock_run: MagicMock
-    ) -> None:
-        mock_which.return_value = "/usr/bin/docker"
-        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["docker", "buildx"], timeout=5)
-        from containerspec.backends import auto_detect_backend
-
-        backend = auto_detect_backend(target=DockerTarget(name="x"))
-        assert isinstance(backend, DockerBackend)
-
-    @patch("containerspec.backends.subprocess.run")
-    @patch("containerspec.backends.shutil.which")
-    def test_docker_target_falls_back_to_dockerbackend_when_buildx_oserror(
-        self, mock_which: MagicMock, mock_run: MagicMock
-    ) -> None:
-        mock_which.return_value = "/usr/bin/docker"
-        mock_run.side_effect = OSError("exec failed")
-        from containerspec.backends import auto_detect_backend
-
-        backend = auto_detect_backend(target=DockerTarget(name="x"))
-        assert isinstance(backend, DockerBackend)
-
-    @patch("containerspec.backends.subprocess.run")
-    @patch("containerspec.backends.shutil.which")
-    def test_docker_target_falls_back_to_dockerbackend_when_docker_missing(
-        self, mock_which: MagicMock, mock_run: MagicMock
-    ) -> None:
-        mock_which.return_value = None
-        from containerspec.backends import auto_detect_backend
-
-        backend = auto_detect_backend(target=DockerTarget(name="x"))
-        assert isinstance(backend, DockerBackend)
-        mock_run.assert_not_called()
+        assert backend.client is existing
 
     @patch("containerspec.backends.shutil.which")
     def test_rootfs_target_uses_buildah_when_available(self, mock_which: MagicMock) -> None:

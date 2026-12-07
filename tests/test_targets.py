@@ -22,6 +22,7 @@ from containerspec import (
     OciArtifact,
     OciTarget,
 )
+from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
 
 EXT4_IMAGE_BYTES = b"ext4-image-bytes"
@@ -62,14 +63,32 @@ def _materialize_fault(fault: str, dest: str) -> None:
         Path(dest).mkdir()
 
 
+def _write_artifact_sidecar(
+    sidecar_path: Path,
+    *,
+    artifact_path: Path,
+    hash_16: str,
+    spec_json: str = "{}",
+    target_params: dict[str, Any] | None = None,
+) -> None:
+    artifact_size, artifact_sha256 = validate_and_hash_artifact(artifact_path)
+    write_sidecar(
+        str(sidecar_path),
+        hash_16=hash_16,
+        spec_json=spec_json,
+        artifact_size=artifact_size,
+        artifact_sha256=artifact_sha256,
+        target_params=target_params,
+    )
+
+
 def _publish_existing_artifact(path: Path, *, target_params: dict[str, Any] | None = None) -> str:
     path.write_bytes(PUBLISHED_BYTES)
     sidecar_path = Path(f"{path}.containerspec.json")
-    write_sidecar(
-        str(sidecar_path),
+    _write_artifact_sidecar(
+        sidecar_path,
+        artifact_path=path,
         hash_16="previoushash1234",
-        spec_json="{}",
-        artifact_path=str(path),
         target_params=target_params,
     )
     return sidecar_path.read_text()
@@ -121,12 +140,55 @@ class TestDockerTarget:
         with pytest.raises(type(exc)):
             target.exists(hash="abc123", client=client)
 
+    def test_lookup_cache_returns_built_image_in_one_lookup(self) -> None:
+        image = MagicMock()
+        image.id = "sha256:local-image-id"
+        client = MagicMock()
+        client.images.get.return_value = image
+        target = DockerTarget(name="warden/test")
+
+        result = target.lookup_cache(hash="abc123def4567890", client=client)
+
+        assert result == BuiltImage(
+            tag="warden/test:sha-abc123def4567890",
+            digest="sha256:local-image-id",
+        )
+        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+
+    def test_lookup_cache_returns_none_on_miss_or_no_client(self) -> None:
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        target = DockerTarget(name="warden/test")
+        assert target.lookup_cache(hash="abc123", client=client) is None
+        assert target.lookup_cache(hash="abc123", client=None) is None
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            pytest.param(APIError("daemon unavailable"), id="api-error"),
+            pytest.param(ConnectionError("socket refused"), id="connection-error"),
+        ],
+    )
+    def test_lookup_cache_propagates_daemon_errors(self, exc: Exception) -> None:
+        client = MagicMock()
+        client.images.get.side_effect = exc
+        target = DockerTarget(name="warden/test")
+        with pytest.raises(type(exc)):
+            target.lookup_cache(hash="abc123", client=client)
+
     def test_result_from_cache(self) -> None:
         target = DockerTarget(name="warden/test")
         result = target.result_from_cache(hash="abc123def4567890", client=None)
         assert isinstance(result, BuiltImage)
         assert result.tag == "warden/test:sha-abc123def4567890"
         assert result.digest is None
+
+    def test_result_from_cache_propagates_image_not_found(self) -> None:
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("pruned")
+        target = DockerTarget(name="warden/test")
+        with pytest.raises(ImageNotFound):
+            target.result_from_cache(hash="abc123def4567890", client=client)
 
     @pytest.mark.asyncio
     async def test_export_reports_local_daemon_digest_off_the_event_loop_thread(self) -> None:
@@ -171,15 +233,21 @@ class TestDockerTarget:
         assert result.digest == "sha256:local-image-id"
         client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
 
-    def test_digest_lookup_failure_warns_and_omits_digest(
+    @pytest.mark.asyncio
+    async def test_export_digest_lookup_failure_warns_and_omits_digest(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         client = MagicMock()
         client.images.get.side_effect = RuntimeError("image vanished")
 
         with caplog.at_level(logging.WARNING, logger="containerspec"):
-            result = DockerTarget(name="warden/test").result_from_cache(
-                hash="abc123def4567890", client=client
+            result = await DockerTarget(name="warden/test").export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=client,
+                backend=AsyncMock(),
+                pull=False,
             )
 
         assert result.digest is None
@@ -205,11 +273,10 @@ class TestFirecrackerRootfsTarget:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"fake ext4")
         sidecar = tmp_path / "rootfs.ext4.containerspec.json"
-        write_sidecar(
-            str(sidecar),
+        _write_artifact_sidecar(
+            sidecar,
+            artifact_path=rootfs_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(rootfs_path),
             target_params={"size_mb": 1024, "converter": "mke2fs"},
         )
         target = FirecrackerRootfsTarget(path=str(rootfs_path))
@@ -454,11 +521,10 @@ class TestOciTarget:
         oci_path = tmp_path / "tar.tar"
         oci_path.write_bytes(b"fake tar")
         sidecar = tmp_path / "tar.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar),
+        _write_artifact_sidecar(
+            sidecar,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         target = OciTarget(path=str(oci_path))
         assert target.exists(hash="abc123def4567890", client=None) is True
@@ -628,11 +694,10 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(EXT4_IMAGE_BYTES)
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=rootfs_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(rootfs_path),
         )
         rootfs_path.write_bytes(b"")
         target = FirecrackerRootfsTarget(path=str(rootfs_path))
@@ -659,11 +724,10 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid oci archive payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         with caplog.at_level(logging.WARNING, logger="containerspec"):
             assert (
@@ -771,11 +835,10 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"original artifact content")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         oci_path.write_bytes(b"truncated")
         with caplog.at_level(logging.WARNING, logger="containerspec"):
@@ -790,11 +853,10 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"AAAA-original-payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         oci_path.write_bytes(b"BBBB-original-payload")
         with caplog.at_level(logging.WARNING, logger="containerspec"):
@@ -809,14 +871,13 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         with (
-            patch("containerspec.targets._file_sha256", side_effect=OSError("io error")),
+            patch("containerspec.targets.file_sha256", side_effect=OSError("io error")),
             caplog.at_level(logging.WARNING, logger="containerspec"),
         ):
             assert (
@@ -830,11 +891,10 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=rootfs_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(rootfs_path),
             target_params={"size_mb": 512, "converter": "mke2fs"},
         )
         same_size = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=512)
@@ -852,11 +912,10 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=rootfs_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(rootfs_path),
             target_params={"size_mb": 512, "converter": "mke2fs"},
         )
         mke2fs_target = FirecrackerRootfsTarget(
@@ -878,11 +937,10 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=rootfs_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(rootfs_path),
             target_params={
                 "size_mb": 512,
                 "converter": "oci2rootfs",
@@ -928,11 +986,10 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="differenthash1234",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert (
@@ -960,11 +1017,10 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"original payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        write_sidecar(
-            str(sidecar_path),
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
             hash_16="abc123def4567890",
-            spec_json="{}",
-            artifact_path=str(oci_path),
         )
         target = OciTarget(path=str(oci_path))
 

@@ -12,10 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
-from containerspec._staging import await_uninterruptible, remove_tree_async
+from containerspec._process import await_uninterruptible
+from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
 from containerspec.rootfs import (
-    _file_sha256,  # pyright: ignore[reportPrivateUsage]  # internal package helper
-    _validate_and_hash_artifact,  # pyright: ignore[reportPrivateUsage]  # internal package helper
     check_mke2fs,
     convert_oci_to_rootfs,
     create_ext4,
@@ -103,7 +102,7 @@ def _publish_staged_artifact(
     target_params: dict[str, Any] | None,
 ) -> None:
     """Validate a staged artifact, move it into place, and record its sidecar."""
-    artifact_size, artifact_sha256 = _validate_and_hash_artifact(staged)
+    artifact_size, artifact_sha256 = validate_and_hash_artifact(staged)
     os.replace(staged, final_path)
     write_sidecar(
         str(_sidecar_path(str(final_path))),
@@ -231,7 +230,7 @@ def _sidecar_exists(
     if not isinstance(recorded_sha256, str):
         return _integrity_failure("artifact_sha256_mismatch")
     try:
-        actual_sha256 = _file_sha256(artifact)
+        actual_sha256 = file_sha256(artifact)
     except OSError:
         return _integrity_failure("artifact_read_error")
     if actual_sha256 != recorded_sha256:
@@ -239,23 +238,28 @@ def _sidecar_exists(
     return True
 
 
+def _extract_image_id(image: Any) -> str | None:
+    image_id = getattr(image, "id", None)
+    if isinstance(image_id, str) and image_id:
+        return image_id
+    return None
+
+
 def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
     """Return the local daemon's image ID for ``tag``, or ``None`` when unavailable."""
     if client is None:
         return None
     try:
-        image_id = getattr(client.images.get(tag), "id", None)
+        image = client.images.get(tag)
     except Exception as exc:
-        # The digest is advisory: a completed build must not fail because the
-        # daemon could not report it.
+        # The digest is advisory on the post-build export path: a completed
+        # build must not fail because the daemon could not report its ID.
         logger.warning(
             "containerspec.docker.digest_unavailable",
             extra={"tag": tag, "error": str(exc)},
         )
         return None
-    if isinstance(image_id, str) and image_id:
-        return image_id
-    return None
+    return _extract_image_id(image)
 
 
 @dataclass(frozen=True)
@@ -268,17 +272,25 @@ class DockerTarget:
     def needs_client(self) -> bool:
         return True
 
-    def exists(self, *, hash: str, client: Any | None) -> bool:
+    def lookup_cache(self, *, hash: str, client: Any | None) -> BuiltImage | None:
+        """Check whether ``hash`` exists in the daemon and return its ``BuiltImage`` in one lookup.
+
+        Returns ``None`` on a cache miss (``ImageNotFound`` or no client). Other
+        daemon or transport errors propagate instead of masquerading as a miss.
+        """
         if client is None:
-            return False
+            return None
         from docker.errors import ImageNotFound
 
         tag = f"{self.name}:sha-{hash}"
         try:
-            client.images.get(tag)
-            return True
+            image = client.images.get(tag)
         except ImageNotFound:
-            return False
+            return None
+        return BuiltImage(tag=tag, digest=_extract_image_id(image))
+
+    def exists(self, *, hash: str, client: Any | None) -> bool:
+        return self.lookup_cache(hash=hash, client=client) is not None
 
     async def export(
         self,
@@ -306,7 +318,10 @@ class DockerTarget:
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
         """Describe the cached image for ``hash``, inspecting the daemon for its ID."""
         tag = f"{self.name}:sha-{hash}"
-        return BuiltImage(tag=tag, digest=_resolve_local_image_digest(client, tag))
+        if client is None:
+            return BuiltImage(tag=tag, digest=None)
+        image = client.images.get(tag)
+        return BuiltImage(tag=tag, digest=_extract_image_id(image))
 
 
 @dataclass(frozen=True)

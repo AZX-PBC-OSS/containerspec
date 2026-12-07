@@ -27,6 +27,7 @@ from containerspec import (
     OciArtifact,
     OciTarget,
 )
+from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
 
 
@@ -57,7 +58,7 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
-        client.images.get.assert_called_with(f"warden/test:sha-{hash_16}")
+        client.images.get.assert_called_once_with(f"warden/test:sha-{hash_16}")
         backend.solve_and_export.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -475,11 +476,13 @@ class TestBuildRootfsTarget:
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         hash_16 = spec.content_hash(client=None)[:16]
+        artifact_size, artifact_sha256 = validate_and_hash_artifact(rootfs_path)
         write_sidecar(
             str(tmp_path / "rootfs.ext4.containerspec.json"),
             hash_16=hash_16,
             spec_json=spec._canonical_json(client=None),
-            artifact_path=str(rootfs_path),
+            artifact_size=artifact_size,
+            artifact_sha256=artifact_sha256,
             target_params={"size_mb": 64, "converter": "mke2fs"},
         )
         backend = AsyncMock()
@@ -646,6 +649,11 @@ class TestBuildMetadataEnrichment:
 
         assert isinstance(result, BuiltImage)
         assert result.digest == "sha256:local-image-id"
+        if cache_hit:
+            client.images.get.assert_called_once()
+            backend.solve_and_export.assert_not_awaited()
+        else:
+            backend.solve_and_export.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_default_hf_home_and_uid_on_cache_hit_and_miss(self) -> None:
@@ -774,7 +782,13 @@ class TestBuildErrorHandling:
         assert "read-only filesystem" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(self) -> None:
+    async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        isolated_tmp = tmp_path / "tmp"
+        isolated_tmp.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         client = MagicMock()
         client.images.get.side_effect = ImageNotFound("not found")
@@ -782,13 +796,11 @@ class TestBuildErrorHandling:
         backend = AsyncMock()
         backend.solve_and_export.side_effect = err
 
-        before = set(Path(tempfile.gettempdir()).glob("containerspec-failed-*.Dockerfile"))
         with pytest.raises(MissingToolError) as exc_info:
             await spec.build("warden/test", client=client, backend=backend)
 
         assert exc_info.value is err
-        after = set(Path(tempfile.gettempdir()).glob("containerspec-failed-*.Dockerfile"))
-        assert after == before
+        assert list(isolated_tmp.glob("containerspec-failed-*.Dockerfile")) == []
 
 
 class TestBuildDaemonlessPinDigestDefault:
@@ -882,6 +894,49 @@ class TestBuildDockerBackendNonBuildKit:
         assert bk_result.tag != docker_result.tag
         assert bk_result.tag == spec.tag("warden/test", client=None, buildkit=True)
         assert docker_result.tag == spec.tag("warden/test", client=None, buildkit=False)
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_copy_bearing_build_succeeds_and_cleans_up_staged_context(
+        self, tmp_path: Path
+    ) -> None:
+        """Primary leased docker-py success path stages sources, builds, returns BuiltImage, and cleans up."""
+        src = tmp_path / "app.py"
+        src.write_text("print('leased-ok')\n")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        expected_tag = spec.tag("warden/test", client=None, buildkit=False)
+
+        built_image = MagicMock()
+        built_image.id = "sha256:leased-image-id"
+        seen_kwargs: dict[str, object] = {}
+        staged_bytes: list[str] = []
+
+        def fake_build(**kwargs: object) -> tuple[MagicMock, list[object]]:
+            seen_kwargs.update(kwargs)
+            ctx_path = Path(str(kwargs["path"]))
+            df_text = (ctx_path / "Dockerfile").read_text()
+            assert "COPY ctx_" in df_text
+            staged_files = list(ctx_path.glob("ctx_*/app.py"))
+            assert len(staged_files) == 1
+            staged_bytes.append(staged_files[0].read_text())
+            return built_image, []
+
+        client = MagicMock()
+        client.images.get.side_effect = [ImageNotFound("not found"), built_image]
+        client.images.build.side_effect = fake_build
+        backend = DockerBackend(client=client)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        assert result.digest == "sha256:leased-image-id"
+        assert seen_kwargs["dockerfile"] == "Dockerfile"
+        staged_dir = Path(str(seen_kwargs["path"]))
+        assert staged_dir != Path(".")
+        assert staged_bytes == ["print('leased-ok')\n"]
+        assert not staged_dir.exists()
 
 
 class TestBuildMultiStageDigestPinning:

@@ -124,14 +124,16 @@ build artifacts or caches from both content hashing and build-context staging:
 
 - Slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at
   any depth.
-- Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
-  POSIX paths with segment-aware `*` and recursive `**`.
-- Patterns ending with a trailing `/` like `"build/"` exclude directories only,
-  leaving same-named regular files (for example `scripts/build`) and symlinks
-  intact.
+- Patterns with a leading `/` or `./` (like `"/dist"` or `"./out.txt"`), or
+  containing an internal `/` (like `"sub/*.py"` or `"sub/**/*.py"`), are
+  root-anchored and match relative POSIX paths from the copied root with
+  segment-aware `*` and recursive `**`.
+- Patterns ending with a trailing `/` like `"build/"` or `"/dist/"` exclude
+  directories only, leaving same-named regular files (for example
+  `scripts/build`) and symlinks intact.
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
-- Malformed patterns (for example an invalid range like `[z-a]`) raise
-  `ValueError` at construction time.
+- Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
+  raise `ValueError` at construction time.
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
@@ -218,15 +220,23 @@ print(spec.tag("myapp", buildkit=False))  # distinct hash/tag from buildkit=True
 
 Key portable rendering and user-switching behaviors:
 
-- **`add_python(version)`** installs Python via `uv` into `/opt/venv` (or
-  `{home}/.venv` when called as a non-root user with `buildkit=False`). In
-  `buildkit=False` mode, it downloads a pinned, SHA-256-verified `uv` release
-  tarball (inferring the distro family from the base image when `distro=` is
-  unset; it installs `curl` only when `curl`, `wget`, and `python3` are all
-  absent, so Alpine and `python:*-slim` bases are left untouched; non-root
-  portable mode requires one of those three in the image). BusyBox bases are
-  rejected in both modes: uv-managed Python needs a glibc or musl loader that
-  BusyBox does not provide — use an Alpine or Debian/Ubuntu base.
+- **`add_python(version)`** installs Python via `uv` into `/opt/venv` when
+  running as root, or `{home}/.venv` when a non-root user is active (in both
+  BuildKit and portable modes). In `buildkit=False` mode, it downloads a
+  pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so
+  hosted non-BuildKit remote builders (such as Modal and Beam) that reject
+  external-image `COPY --from` work cleanly (inferring the distro family from
+  the base image when `distro=` is unset; it installs `curl` only when `curl`,
+  `wget`, and `python3` are all absent, so Alpine and `python:*-slim` bases are
+  left untouched; non-root portable mode requires one of those three in the
+  image). BusyBox bases are rejected in both modes: uv-managed Python needs a
+  glibc or musl loader that BusyBox does not provide — use an Alpine or
+  Debian/Ubuntu base.
+- **Installer supply-chain boundary:** `add_python()` pins its `uv` bootstrap
+  by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in portable
+  mode). By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
+  execute upstream installer scripts fetched at build time without content
+  digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
   without creating an account. Named users without a known numeric uid omit
   BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
@@ -304,9 +314,25 @@ When local `copy()` sources were staged, the temporary build context directory
 is cleaned up on exit, so the saved Dockerfile is for inspecting instructions
 rather than running directly without recreating the build context.
 
+`MissingToolError` propagates raw (unwrapped) when `mke2fs` or `buildah` is
+required but not on `PATH`. Pre-build client setup, cache probes, and registry
+digest resolution errors (such as `docker.errors.APIError` or connection
+errors) also propagate raw from the Docker client rather than being wrapped in
+`BuildError`.
+
+Cancelling an in-flight `build()` task terminates and reaps active subprocesses
+and `oci2rootfs` containers, shields teardown and artifact finalization against
+repeat cancellation, and defers removing a leased `docker-py` staged context
+until the worker thread exits. If the process is hard-killed (`SIGKILL` or host
+crash), leftover `containerspec-context-*` (system temp dir) or
+`.containerspec-export-*` (next to the target artifact) directories can be
+removed safely once no build is running.
+
 !!! warning "Do not put secrets in `.env()` or build layers"
     Docker image layers and saved debug Dockerfiles store values in plain text.
-    Never pass secrets or credentials through `.env()` or other build layers.
+    (`containerspec.image_spec` label payloads are redacted in INFO logs and
+    `BuildError` text, but remain baked into the built image.) Never pass
+    secrets or credentials through `.env()` or other build layers.
 
 ## `build()` is async
 

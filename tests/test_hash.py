@@ -127,7 +127,7 @@ class TestImageSpecHash:
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
     def test_distro_collision_with_user_layer(self) -> None:
-        """Regression for issue #6: distro changes .user() rendering, so it must change the hash.
+        """Distro changes .user() rendering, so it must change the hash.
 
         Two specs identical except for distro build different Dockerfiles (Debian
         groupadd/useradd vs Alpine addgroup/adduser) and must not share a cache key.
@@ -144,8 +144,7 @@ class TestImageSpecHash:
     def test_distro_explicit_debian_differs_from_none_inferred(self) -> None:
         """Explicit distro='debian' is a distinct cache key from inferred-None, even though
         both render identically (Debian is the fallback profile). Hashing the declared spec
-        identity future-proofs against later .user() calls that would diverge; this is
-        intentional — see issue #6.
+        identity future-proofs against later .user() calls that would diverge.
         """
         a = ImageSpec.from_registry("base", pin_digest=False, distro="debian").user(
             uid=1000, gid=1000, name="app"
@@ -261,6 +260,24 @@ class TestImageSpecHash:
         h2 = spec.content_hash(client=client)
         assert h1 != h2
 
+    def test_nvm_version_change_updates_dockerfile_and_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bumping NVM_VERSION must invalidate the cache key and update rendered output."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).nvm_install("22")
+        df_before = spec.to_dockerfile()
+        hash_before = spec.content_hash(client=None)
+
+        monkeypatch.setattr(renderers, "NVM_VERSION", "0.40.99")
+
+        df_after = spec.to_dockerfile()
+        hash_after = spec.content_hash(client=None)
+        assert "nvm/v0.40.99/install.sh" in df_after
+        assert df_after != df_before
+        assert hash_after != hash_before
+
     def test_arg_expand_flag_changes_content_hash(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         literal = base.arg("TOKEN", "abc$def", expand=False)
@@ -317,9 +334,6 @@ class TestGoldenHash:
         )
 
     def test_golden_hash_stable(self) -> None:
-        if self._GOLDEN_HASH == "REPLACE_ME_WITH_ACTUAL_HASH":
-            actual = self._GOLDEN_SPEC.content_hash(client=None)[:16]
-            pytest.fail(f"Replace _GOLDEN_HASH with: {actual}")
         actual = self._GOLDEN_SPEC.content_hash(client=None)[:16]
         assert actual == self._GOLDEN_HASH, (
             f"Hash drift. Expected: {self._GOLDEN_HASH}, Actual: {actual}"

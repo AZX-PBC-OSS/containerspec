@@ -21,19 +21,20 @@ uv sync --group dev
 The [`Makefile`](Makefile) exposes the common workflows:
 
 ```bash
-make lint        # ruff check
-make format      # ruff format + auto-fix
-make type-check  # pyright on src/
-make test        # pytest (skips Docker E2E tests by default)
-make e2e         # real Docker integration tests (CONTAINERSPEC_E2E=1)
+make check         # full non-mutating local CI gate (lint, format-check, type-check, docs-check, test)
+make lint          # ruff check
+make format        # ruff format + auto-fix
+make format-check  # ruff format --check (non-mutating)
+make type-check    # pyright on src/
+make docs-check    # mkdocs build --strict
+make test          # pytest (skips Docker E2E tests by default)
+make e2e           # real Docker integration tests (CONTAINERSPEC_E2E=1)
 ```
 
-Before opening a PR, make sure all of these pass:
+Before opening a PR, run the non-mutating local CI gate:
 
 ```bash
-make lint
-make type-check
-make test
+make check
 ```
 
 ### Running Docker E2E tests
@@ -44,7 +45,7 @@ make test
 ```bash
 make e2e
 # equivalent to:
-CONTAINERSPEC_E2E=1 uv run --no-sync pytest tests/test_integration.py -v -rs
+CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
 ```
 
 Prerequisites for `make e2e`:
@@ -74,7 +75,7 @@ Common types: `feat`, `fix`, `perf`, `refactor`, `docs`, `build`, `ci`,
 
 1. Fork the repository and create a branch from `main`.
 2. Make your changes, keeping files small and focused.
-3. Run `make lint`, `make type-check`, and `make test` locally.
+3. Run `make check` locally (and `make e2e` when changing backends, rendering, staging, or targets).
 4. Open a pull request against `main` using the PR template.
 5. Ensure CI passes on all matrix jobs (lint, typecheck, test, security, integration, build).
 

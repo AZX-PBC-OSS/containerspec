@@ -18,9 +18,38 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
+from containerspec._process import wait_absorbing_cancel
+
 logger = logging.getLogger("containerspec")
 
 HASH_CHUNK_SIZE: Final[int] = 65536
+TREE_CLEANUP_TIMEOUT_SECONDS: float = 30.0
+_abandoned_workers: set[asyncio.Task[Any]] = set()
+
+
+def file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 of a file in streaming 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(HASH_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_and_hash_artifact(artifact_path: Path) -> tuple[int, str]:
+    """Return ``(size, sha256)`` for a non-empty regular artifact file.
+
+    Publishing must fail rather than record integrity metadata that cannot be
+    verified, so a missing path raises ``FileNotFoundError`` and a non-regular or
+    empty path raises ``ValueError``. Symlinks are rejected: the recorded digest
+    describes the published artifact itself, never whatever a link resolves to.
+    """
+    st = os.lstat(artifact_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"artifact is not a regular file: {artifact_path}")
+    if st.st_size == 0:
+        raise ValueError(f"artifact is empty: {artifact_path}")
+    return st.st_size, file_sha256(artifact_path)
 
 
 class Hasher(Protocol):
@@ -77,30 +106,35 @@ def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result)
     raise ValueError(f"Unsupported file type for copy() hashing: {full_path}")
 
 
-def normalize_glob_pattern(pattern: str) -> tuple[str, bool]:
-    """Normalize an ignore pattern and detect trailing-slash directory-only semantics.
+def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool]:
+    """Normalize an ignore pattern into ``(clean_pattern, dir_only, root_anchored)``.
 
-    Returns ``(clean_pattern, dir_only)`` after rejecting empty, whitespace-only,
-    negation, and degenerate (empty after stripping ``./`` and ``/``) patterns.
+    Rejects empty, whitespace-only, negation, and degenerate (empty after
+    stripping leading ``./`` or ``/`` and trailing ``/``) patterns. A leading
+    ``/``, leading ``./``, or internal ``/`` anchors matching to the relative
+    path from the copied root instead of matching basenames at any depth.
     """
     if not pattern or not pattern.strip():
         raise ValueError("copy() ignore patterns cannot be empty or whitespace-only")
     if pattern.startswith("!"):
         raise ValueError("copy() ignore does not support negation patterns starting with '!'")
     pat = pattern
-    while pat.startswith("./"):
-        pat = pat[2:]
+    had_anchor = False
+    while pat.startswith(("./", "/")):
+        had_anchor = True
+        pat = pat[2:] if pat.startswith("./") else pat.lstrip("/")
     dir_only = pat.endswith("/")
     clean_pat = pat.rstrip("/")
     if not clean_pat:
         raise ValueError(f"Invalid ignore pattern {pattern!r}: pattern cannot be empty")
-    return clean_pat, dir_only
+    root_anchored = had_anchor or ("/" in clean_pat)
+    return clean_pat, dir_only, root_anchored
 
 
 @functools.lru_cache(maxsize=256)
-def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
-    """Compile a segment-aware glob pattern into an anchored regular expression."""
-    clean_pat, _ = normalize_glob_pattern(pattern)
+def _compile_ignore_rule(pattern: str) -> tuple[re.Pattern[str], bool, bool]:
+    """Compile and cache an ignore pattern into ``(regex, dir_only, root_anchored)``."""
+    clean_pat, dir_only, root_anchored = normalize_glob_pattern(pattern)
     i = 0
     n = len(clean_pat)
     parts: list[str] = ["^"]
@@ -151,9 +185,14 @@ def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
             i += 1
     parts.append("$")
     try:
-        return re.compile("".join(parts))
+        return re.compile("".join(parts)), dir_only, root_anchored
     except re.error as exc:
         raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+
+
+def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a segment-aware glob pattern into an anchored regular expression."""
+    return _compile_ignore_rule(pattern)[0]
 
 
 def is_ignored(
@@ -165,19 +204,19 @@ def is_ignored(
 ) -> bool:
     """Return True if an entry matches any segment-aware ignore pattern.
 
-    Patterns containing ``/`` (after stripping leading ``./`` and trailing ``/``)
-    match against ``rel_posix`` only, where ``*`` and ``?`` do not cross ``/``
-    and ``**`` matches across path segments. Patterns without ``/`` match the
-    entry basename at any depth. Patterns ending with ``/`` match directories only.
+    Patterns with a leading ``/`` or ``./``, or containing an internal ``/``
+    (after stripping trailing ``/``), match against ``rel_posix`` only, where
+    ``*`` and ``?`` do not cross ``/`` and ``**`` matches across path segments.
+    Unanchored patterns without ``/`` match the entry basename at any depth.
+    Patterns ending with ``/`` match directories only.
     """
     if not patterns:
         return False
     for raw in patterns:
-        clean_pat, dir_only = normalize_glob_pattern(raw)
+        regex, dir_only, root_anchored = _compile_ignore_rule(raw)
         if dir_only and not is_dir:
             continue
-        regex = compile_glob_pattern(raw)
-        target = rel_posix if "/" in clean_pat else name
+        target = rel_posix if root_anchored else name
         if regex.match(target) is not None:
             return True
     return False
@@ -470,24 +509,52 @@ def remove_tree(path: str, *, event_prefix: str = "containerspec.context") -> No
     logger.debug(f"{event_prefix}.cleaned", extra={"path": path})
 
 
-async def await_uninterruptible[T](task: asyncio.Task[T]) -> T:
-    """Await ``task`` to completion even across repeated caller cancellations."""
-    cancelled_exc: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            cancelled_exc = exc
-    result = task.result()
-    if cancelled_exc is not None:
-        raise cancelled_exc
-    return result
+async def remove_tree_async(
+    path: str,
+    *,
+    event_prefix: str = "containerspec.context",
+    timeout: float | None = None,
+) -> None:
+    """Remove ``path`` on a worker thread with a bounded caller wait.
 
-
-async def remove_tree_async(path: str, *, event_prefix: str = "containerspec.context") -> None:
-    """Remove ``path`` on a worker thread without blocking the event loop or losing cleanup."""
+    Absorbs repeated caller cancellation up to ``timeout`` so cleanup completes
+    before returning in the common case. If a large or stalled filesystem takes
+    longer than ``timeout``, logs ``{event_prefix}.cleanup_slow`` and hands the
+    running worker task off to background tracking so the caller is never hung
+    indefinitely; only invoked once exclusive ownership of ``path`` has passed
+    to teardown (zero active borrowers).
+    """
+    effective_timeout = TREE_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     task = asyncio.create_task(asyncio.to_thread(remove_tree, path, event_prefix=event_prefix))
-    await await_uninterruptible(task)
+    completed, was_cancelled = await wait_absorbing_cancel(
+        task, deadline=started + effective_timeout
+    )
+    if completed:
+        task.result()
+    else:
+        elapsed = round(loop.time() - started, 3)
+        logger.warning(
+            f"{event_prefix}.cleanup_slow",
+            extra={"path": path, "elapsed_seconds": elapsed},
+        )
+
+        def _on_cleanup_done(done_task: asyncio.Task[None]) -> None:
+            _abandoned_workers.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning(
+                    f"{event_prefix}.cleanup_failed",
+                    extra={"path": path, "error": str(exc)},
+                )
+
+        _abandoned_workers.add(task)
+        task.add_done_callback(_on_cleanup_done)
+    if was_cancelled:
+        raise asyncio.CancelledError
 
 
 class StagingHandoff:
@@ -554,8 +621,6 @@ class StagingHandoff:
 _current_handoff: ContextVar[StagingHandoff | None] = ContextVar(
     "containerspec_staging_handoff", default=None
 )
-
-_abandoned_workers: set[asyncio.Task[Any]] = set()
 
 
 @contextlib.contextmanager

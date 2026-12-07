@@ -132,10 +132,13 @@ class TestNewLayerPayload:
         }
 
     def test_nvm_install_payload(self) -> None:
+        from containerspec.renderers import NVM_VERSION
+
         spec = ImageSpec.from_registry("base", pin_digest=False).nvm_install("20")
         assert _layer_payload(spec, "nvm_install") == {
             "type": "nvm_install",
             "version": "20",
+            "nvm_version": NVM_VERSION,
         }
 
     def test_npm_install_payload(self) -> None:

@@ -260,6 +260,27 @@ class TestMultiStageBuild:
         ]
         assert len(pin_warnings) == 1
 
+    def test_deep_linear_stage_chain_with_client_hashes_each_stage_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stage_count = 15
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).workdir("/s0")
+        for i in range(1, stage_count + 1):
+            stage = spec.with_stage(f"stage_{i - 1}")
+            spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
+
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id="sha256:aaa111")
+        payload_builds = _count_payload_builds(monkeypatch)
+
+        digest = spec.content_hash(client=client)
+
+        assert len(digest) == 64
+        # Digest resolution walks stage names structurally without pre-hashing
+        # the stage graph, so each distinct spec still builds its payload once.
+        assert payload_builds() == stage_count + 1
+        client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
+
     def test_stage_shared_by_sibling_branches_is_hashed_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

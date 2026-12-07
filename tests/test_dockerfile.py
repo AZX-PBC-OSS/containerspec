@@ -856,6 +856,23 @@ class TestNonBuildKitRendering:
         assert "apk add --no-cache curl ca-certificates" in df
         assert "apt-get" not in df
 
+    def test_add_python_buildkit_non_root_installs_in_user_home(self) -> None:
+        from containerspec.renderers import UV_IMAGE
+
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .add_python("3.12")
+        )
+        df = spec.to_dockerfile(buildkit=True)
+        assert f"COPY --from={UV_IMAGE} /uv /uvx /bin/" in df
+        assert "ENV UV_PYTHON_INSTALL_DIR=/home/warden/.local/share/uv/python" in df
+        assert "RUN uv python install 3.12 && uv venv --python 3.12 /home/warden/.venv" in df
+        assert "ENV PATH=/home/warden/.venv/bin:$PATH" in df
+        assert "ENV VIRTUAL_ENV=/home/warden/.venv" in df
+        assert "/opt/uv-python" not in df
+        assert "/opt/venv" not in df
+
     def test_add_python_non_buildkit_non_root_installs_in_user_home_with_downloader_fallbacks(
         self,
     ) -> None:
@@ -925,6 +942,18 @@ class TestEnvExpansionAndEscaping:
         assert "ENV PATH=/app/.venv/bin:$PATH" in df
         assert 'ENV GREETING="hello $USER"' in df
 
+    def test_env_double_quotes_apostrophes_without_escaping_single_quote(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"ODD": "don't", "BALANCED": "a'b'c", "MIXED_LIT": "don't$HOME"})
+            .env({"MIXED_EXP": "don't$HOME"}, expand=True)
+        )
+        df = spec.to_dockerfile()
+        assert 'ENV ODD="don\'t"\n' in df
+        assert "ENV BALANCED=\"a'b'c\"\n" in df
+        assert 'ENV MIXED_LIT="don\'t\\$HOME"\n' in df
+        assert 'ENV MIXED_EXP="don\'t$HOME"\n' in df
+
 
 class TestDockerfileExpressiveness:
     def test_arg_variants(self) -> None:
@@ -968,6 +997,32 @@ class TestDockerfileExpressiveness:
         assert 'ARG QUOTED="say \\"$USER\\""\n' in df
         assert 'ARG BS="a\\\\$BASE"\n' in df
         assert 'ARG EMPTY=""\n' in df
+
+    def test_arg_double_quotes_apostrophes_without_escaping_single_quote(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("ODD", "don't")
+            .arg("BALANCED", "a'b'c")
+            .arg("MIXED_LIT", "don't$HOME")
+            .arg("MIXED_EXP", "don't$HOME", expand=True)
+        )
+        df = spec.to_dockerfile()
+        assert 'ARG ODD="don\'t"\n' in df
+        assert "ARG BALANCED=\"a'b'c\"\n" in df
+        assert 'ARG MIXED_LIT="don\'t\\$HOME"\n' in df
+        assert 'ARG MIXED_EXP="don\'t$HOME"\n' in df
+
+    def test_user_creation_preserves_failures_without_swallowing_stderr(self) -> None:
+        from containerspec.distros import DISTRO_PROFILES
+
+        for distro_name, profile in DISTRO_PROFILES.items():
+            assert "|| true" not in profile.group_add, distro_name
+            assert "|| true" not in profile.user_add, distro_name
+            assert "groupadd" in profile.group_add or "addgroup" in profile.group_add
+            assert "useradd" in profile.user_add or "adduser" in profile.user_add
+            assert " | " not in profile.group_add, distro_name
+            assert " | " not in profile.user_add, distro_name
+            assert "[ -d /home/{name} ]" in profile.user_add, distro_name
 
     def test_arg_rejects_invalid_name_and_default(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

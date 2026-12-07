@@ -233,9 +233,10 @@ def layer_payload(
 ) -> dict[str, Any]:
     """Serialize a layer to its canonical dict for hashing.
 
-    ``AddPython`` returns only the layer's base fields here; its bootstrap
-    identity (``uv_image`` or portable ``uv_version``/``bootstrap_sha256``) is
-    merged by ``ImageSpec._build_canonical_payload``.
+    ``AddPython`` and ``NvmInstall`` return only their base fields here; their
+    bootstrap identities (``uv_image`` / portable ``uv_version`` +
+    ``bootstrap_sha256``, and ``nvm_version``) are merged by
+    ``ImageSpec._build_canonical_payload``.
     """
     if isinstance(layer, AddPython):
         return {"type": "add_python", "version": layer.version}

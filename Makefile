@@ -1,13 +1,16 @@
-.PHONY: help install test e2e lint format type-check clean build publish
+.PHONY: help install test e2e lint format format-check type-check docs-check check clean build publish
 
 help:
 	@echo "Available commands:"
 	@echo "  make install      - Install package and dev dependencies"
-	@echo "  make test         - Run tests with coverage"
+	@echo "  make check        - Run full non-mutating local CI gate (lint, format-check, type-check, docs-check, test)"
+	@echo "  make test         - Run unit tests (skips Docker E2E tests by default)"
 	@echo "  make e2e          - Run Docker integration tests (requires Docker, buildx, mke2fs)"
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
+	@echo "  make format-check - Verify ruff formatting without modifying files"
 	@echo "  make type-check   - Run pyright type checker"
+	@echo "  make docs-check   - Verify MkDocs documentation builds cleanly (--strict)"
 	@echo "  make clean        - Clean build artifacts"
 	@echo "  make build        - Build package"
 	@echo "  make publish      - Publish to PyPI"
@@ -19,7 +22,7 @@ test:
 	uv run pytest
 
 e2e:
-	CONTAINERSPEC_E2E=1 uv run --no-sync pytest tests/test_integration.py -v -rs
+	CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
 
 lint:
 	uv run ruff check .
@@ -28,8 +31,16 @@ format:
 	uv run ruff format .
 	uv run ruff check --fix .
 
+format-check:
+	uv run ruff format --check .
+
 type-check:
 	uv run pyright src
+
+docs-check:
+	uv run mkdocs build --strict
+
+check: lint format-check type-check docs-check test
 
 clean:
 	rm -rf build/

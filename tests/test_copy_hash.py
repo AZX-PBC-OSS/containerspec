@@ -487,6 +487,10 @@ class TestCopyIgnoreHashing:
             pytest.param("**", "a/b/c.txt", True, id="standalone-double-star-matches-all"),
             pytest.param("sub/", "sub/nested.txt", True, id="trailing-slash-matches-directory"),
             pytest.param("./sub/*.py", "sub/a.py", True, id="leading-dot-slash-normalised"),
+            pytest.param("/dist", "dist", True, id="leading-slash-matches-root"),
+            pytest.param("/dist", "sub/dist", False, id="leading-slash-spares-nested"),
+            pytest.param("./dist", "dist", True, id="leading-dot-slash-matches-root"),
+            pytest.param("./dist", "sub/dist", False, id="leading-dot-slash-spares-nested"),
             pytest.param("*.py", "deep/a.py", True, id="slash-free-matches-any-depth"),
             pytest.param("a\\b.txt", "a\\b.txt", True, id="backslash-is-literal"),
             pytest.param("(a)+$^", "(a)+$^", True, id="metacharacters-match-literally"),
@@ -499,7 +503,7 @@ class TestCopyIgnoreHashing:
         """Every documented glob branch excludes exactly the entries it should."""
         assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
 
-    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/"])
+    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//"])
     def test_malformed_glob_pattern_raises_at_construction(
         self, tmp_path: Path, pattern: str
     ) -> None:
@@ -575,3 +579,29 @@ class TestCopyIgnoreHashing:
         (link_tree / "sub" / "build").unlink()
         (link_tree / "sub" / "build").symlink_to("../alt_dir")
         assert hash_path(str(link_tree), ignore=("sub/build/",)) != h_link_before
+
+    def test_leading_slash_trailing_slash_ignores_root_dir_only(self, tmp_path: Path) -> None:
+        """``/dist/`` excludes root directory ``dist/`` while sparing root file ``dist`` and ``sub/dist/``."""
+        from containerspec._staging import hash_path
+
+        dir_tree = tmp_path / "with_dirs"
+        (dir_tree / "dist").mkdir(parents=True)
+        (dir_tree / "sub" / "dist").mkdir(parents=True)
+        (dir_tree / "dist" / "out.bin").write_bytes(b"v1")
+        (dir_tree / "sub" / "dist" / "keep.bin").write_bytes(b"k1")
+
+        h_before = hash_path(str(dir_tree), ignore=("/dist/",))
+        # Mutating root dist/ is ignored.
+        (dir_tree / "dist" / "out.bin").write_bytes(b"v2")
+        assert hash_path(str(dir_tree), ignore=("/dist/",)) == h_before
+        # Mutating nested sub/dist/ busts the hash.
+        (dir_tree / "sub" / "dist" / "keep.bin").write_bytes(b"k2")
+        assert hash_path(str(dir_tree), ignore=("/dist/",)) != h_before
+
+        # A regular file named `dist` at root is NOT ignored by `/dist/`.
+        file_tree = tmp_path / "with_root_file"
+        file_tree.mkdir()
+        (file_tree / "dist").write_text("file-v1\n")
+        h_file = hash_path(str(file_tree), ignore=("/dist/",))
+        (file_tree / "dist").write_text("file-v2\n")
+        assert hash_path(str(file_tree), ignore=("/dist/",)) != h_file

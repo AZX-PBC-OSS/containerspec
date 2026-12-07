@@ -146,6 +146,20 @@ def _docker_rmi(tag: str) -> None:
     )
 
 
+class _FailOnRebuildBackend:
+    """Backend double that fails immediately if a warm cache triggers a rebuild."""
+
+    def __init__(self, *, supports_buildkit: bool = True) -> None:
+        self._supports_buildkit = supports_buildkit
+
+    @property
+    def supports_buildkit(self) -> bool:
+        return self._supports_buildkit
+
+    async def solve_and_export(self, **kwargs: object) -> None:
+        pytest.fail(f"Expected cache hit, but solve_and_export was invoked with {kwargs!r}")
+
+
 def _make_backend(backend_name: str) -> BuildBackend:
     from containerspec import BuildKitBackend, DockerBackend
 
@@ -245,17 +259,24 @@ class TestDockerTargetBuild:
             .pip_install("httpx")
             .entrypoint([])
         )
-        built = await spec.build("containerspec-test-pip")
-        assert built.tag.startswith("containerspec-test-pip:sha-")
+        tag: str | None = None
+        try:
+            built = await spec.build("containerspec-test-pip")
+            tag = built.tag
+            assert tag.startswith("containerspec-test-pip:sha-")
 
-        result = _docker_run(built.tag, "python", "-c", "import httpx; print('ok')")
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"ok" in result.stdout
+            result = _docker_run(tag, "python", "-c", "import httpx; print('ok')")
+            assert result.returncode == 0, result.stderr.decode()
+            assert b"ok" in result.stdout
 
-        built_again = await spec.build("containerspec-test-pip")
-        assert built_again.tag == built.tag
-
-        subprocess.run(["docker", "rmi", built.tag], check=False, timeout=30)  # noqa: S603, S607
+            built_again = await spec.build(
+                "containerspec-test-pip",
+                backend=_FailOnRebuildBackend(supports_buildkit=True),
+            )
+            assert built_again.tag == built.tag
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
     @pytest.mark.asyncio
     async def test_python_uv_pip_build_and_run(self) -> None:
@@ -416,9 +437,11 @@ class TestFirecrackerRootfsBuild:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs")
         first = await spec.build(target, backend=BuildKitBackend())
-        second = await spec.build(target, backend=BuildKitBackend())
+        first_inode = os.stat(rootfs_path).st_ino
+        second = await spec.build(target, backend=_FailOnRebuildBackend(supports_buildkit=True))
         assert first.hash == second.hash
         assert first.path == second.path
+        assert os.stat(rootfs_path).st_ino == first_inode
 
 
 class TestConcurrentBuilds:
@@ -664,7 +687,7 @@ class TestAlpineBuild:
 class TestCacheConsistency:
     @pytest.mark.asyncio
     async def test_same_spec_different_instance_same_tag(self) -> None:
-        """Two independently constructed specs with same layers produce same tag."""
+        """Two independently constructed specs with same layers produce same tag and hit cache."""
         from containerspec import ImageSpec
 
         spec_a = (
@@ -679,11 +702,18 @@ class TestCacheConsistency:
         )
         assert spec_a.tag("test", client=None) == spec_b.tag("test", client=None)
 
-        built_a = await spec_a.build("containerspec-test-cache")
-        built_b = await spec_b.build("containerspec-test-cache")
-        assert built_a.tag == built_b.tag
-
-        subprocess.run(["docker", "rmi", built_a.tag], check=False, timeout=30)  # noqa: S603, S607
+        tag: str | None = None
+        try:
+            built_a = await spec_a.build("containerspec-test-cache")
+            tag = built_a.tag
+            built_b = await spec_b.build(
+                "containerspec-test-cache",
+                backend=_FailOnRebuildBackend(supports_buildkit=True),
+            )
+            assert built_a.tag == built_b.tag
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
 
 
 class TestMultiStageBuild:
@@ -822,8 +852,9 @@ class TestPortableAndExpressiveBuilds:
                 _docker_rmi(tag)
 
     @pytest.mark.asyncio
-    async def test_non_root_portable_add_python(self) -> None:
-        from containerspec import DockerBackend, ImageSpec
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_non_root_add_python(self, backend_name: str) -> None:
+        from containerspec import ImageSpec
 
         spec = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
@@ -835,8 +866,8 @@ class TestPortableAndExpressiveBuilds:
         tag: str | None = None
         try:
             built = await spec.build(
-                "containerspec-test-nonroot-python",
-                backend=DockerBackend(),
+                f"containerspec-test-nonroot-python-{backend_name}",
+                backend=_make_backend(backend_name),
             )
             tag = built.tag
 
@@ -848,11 +879,11 @@ class TestPortableAndExpressiveBuilds:
                 tag,
                 "python",
                 "-c",
-                "import packaging; print(packaging.__name__)",
+                "import packaging, sys; print(sys.prefix, packaging.__name__)",
                 timeout=60,
             )
             assert pkg_result.returncode == 0, pkg_result.stderr.decode()
-            assert pkg_result.stdout.decode().strip() == "packaging"
+            assert pkg_result.stdout.decode().strip() == "/home/app/.venv packaging"
         finally:
             if tag is not None:
                 _docker_rmi(tag)
@@ -890,7 +921,7 @@ class TestPortableAndExpressiveBuilds:
         extra2.write_text("extra2\n")
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
             .user(uid=1000, gid=1000, name="app")
             .copy(
                 str(src_dir),
@@ -981,3 +1012,117 @@ class TestPortableAndExpressiveBuilds:
         finally:
             if tag is not None:
                 _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_env_and_arg_apostrophes_survive_real_build(self, backend_name: str) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .arg("BASE", "ok")
+            .arg("ARG_ODD", "don't")
+            .arg("ARG_BAL", "a'b'c")
+            .arg("ARG_LIT", "it's$BASE")
+            .arg("ARG_EXP", "it's$BASE", expand=True)
+            .env(
+                {
+                    "ENV_ODD": "don't",
+                    "ENV_BAL": "a'b'c",
+                    "ENV_LIT": "it's$BASE",
+                }
+            )
+            .env(
+                {
+                    "ENV_EXP": "it's$BASE",
+                    "FROM_ARG_ODD": "$ARG_ODD",
+                    "FROM_ARG_BAL": "$ARG_BAL",
+                    "FROM_ARG_LIT": "$ARG_LIT",
+                    "FROM_ARG_EXP": "$ARG_EXP",
+                },
+                expand=True,
+            )
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await spec.build(
+                f"containerspec-test-apostrophes-{backend_name}",
+                backend=_make_backend(backend_name),
+            )
+            tag = built.tag
+
+            env_result = _docker_run(tag, "env", timeout=30)
+            assert env_result.returncode == 0, env_result.stderr.decode()
+            env_map = dict(
+                line.split("=", 1)
+                for line in env_result.stdout.decode().splitlines()
+                if "=" in line
+            )
+            assert env_map.get("ENV_ODD") == "don't"
+            assert env_map.get("ENV_BAL") == "a'b'c"
+            assert env_map.get("ENV_LIT") == "it's$BASE"
+            assert env_map.get("ENV_EXP") == "it'sok"
+            assert env_map.get("FROM_ARG_ODD") == "don't"
+            assert env_map.get("FROM_ARG_BAL") == "a'b'c"
+            assert env_map.get("FROM_ARG_LIT") == "it's$BASE"
+            assert env_map.get("FROM_ARG_EXP") == "it'sok"
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro"),
+        [
+            pytest.param("debian:bookworm-slim", "debian", id="debian"),
+            pytest.param("alpine:3.20", "alpine", id="alpine"),
+        ],
+    )
+    async def test_user_creation_is_idempotent_and_fails_loudly_on_uid_conflict(
+        self, base: str, distro: str
+    ) -> None:
+        from containerspec import BuildError, BuildKitBackend, ImageSpec
+
+        idempotent_spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .user(uid=1050, gid=1050, name="app")
+            .switch_user("root")
+            .user(uid=1050, gid=1050, name="app")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        try:
+            built = await idempotent_spec.build(
+                f"containerspec-test-user-idem-{distro}",
+                backend=BuildKitBackend(),
+            )
+            tag = built.tag
+            id_result = _docker_run(tag, "sh", "-c", "id -u && id -g && test -d /home/app")
+            assert id_result.returncode == 0, id_result.stderr.decode()
+            assert id_result.stdout.decode().splitlines() == ["1050", "1050"]
+        finally:
+            if tag is not None:
+                _docker_rmi(tag)
+
+        conflict_spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .user(uid=1050, gid=1050, name="first")
+            .switch_user("root")
+            .user(uid=1050, gid=1050, name="second")
+            .entrypoint([])
+        )
+        saved_path: str | None = None
+        try:
+            with pytest.raises(BuildError) as exc_info:
+                await conflict_spec.build(
+                    f"containerspec-test-user-conflict-{distro}",
+                    backend=BuildKitBackend(),
+                )
+            saved_path = exc_info.value.dockerfile_path
+            cause = exc_info.value.__cause__
+            assert isinstance(cause, BuildError)
+            assert cause.stderr and "1050" in cause.stderr
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)

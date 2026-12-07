@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shutil
@@ -71,6 +72,15 @@ def _run_with_seed(script: str, args: list[str], seed: str) -> str:
 
 def _stage_with_seed(src: str, seed: str) -> str:
     return _run_with_seed(_STAGE_SCRIPT, [src], seed)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tempdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Scope ``tempfile.gettempdir()`` to a per-test directory for xdist isolation."""
+    isolated = tmp_path / "_tmp"
+    isolated.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated))
+    return isolated
 
 
 def _leaked_context_dirs() -> set[Path]:
@@ -418,10 +428,10 @@ class TestStagedContextSymlinksAndIntegrity:
         def _interrupt(*args: object, **kwargs: object) -> None:
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(shutil, "copytree", _interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            spec._prepare_build_context(spec.to_dockerfile())
-        monkeypatch.undo()
+        with monkeypatch.context() as mp:
+            mp.setattr(shutil, "copytree", _interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                spec._prepare_build_context(spec.to_dockerfile())
 
         leaked = _leaked_context_dirs() - before
         for path in leaked:
@@ -743,6 +753,30 @@ class TestStagedContextIgnore:
         finally:
             shutil.rmtree(ctx2, ignore_errors=True)
 
+    def test_staged_context_leading_slash_and_dot_slash_ignore_are_root_anchored(
+        self, tmp_path: Path
+    ) -> None:
+        src = tmp_path / "app"
+        (src / "dist").mkdir(parents=True)
+        (src / "sub" / "dist").mkdir(parents=True)
+        (src / "dist" / "root.bin").write_bytes(b"root")
+        (src / "sub" / "dist" / "nested.bin").write_bytes(b"nested")
+        (src / "out.txt").write_text("root-out\n")
+        (src / "sub" / "out.txt").write_text("nested-out\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", ignore=["/dist/", "./out.txt"]
+        )
+        ctx, df = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            staged_root = Path(ctx) / _copy_targets(df)["/app"]
+            assert not (staged_root / "dist").exists()
+            assert (staged_root / "sub" / "dist" / "nested.bin").read_bytes() == b"nested"
+            assert not (staged_root / "out.txt").exists()
+            assert (staged_root / "sub" / "out.txt").read_text() == "nested-out\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
 
 class TestRemoveTreeAndContextLease:
     @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
@@ -893,3 +927,152 @@ class TestRemoveTreeAndContextLease:
 
         assert worker_saw_file == [True]
         assert not staged.exists()
+
+    @pytest.mark.asyncio
+    async def test_remove_tree_async_timeout_logs_cleanup_slow_and_tracks_worker(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A stalled removal bounds caller wait, logs cleanup_slow, tracks the worker, and finishes."""
+        from containerspec import _staging
+
+        target = tmp_path / "slow-tree"
+        target.mkdir()
+        (target / "a.txt").write_text("a\n")
+
+        started = threading.Event()
+        allow_finish = threading.Event()
+        finished = threading.Event()
+        real_remove = _staging.remove_tree
+
+        def slow_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            started.set()
+            assert allow_finish.wait(timeout=5)
+            try:
+                real_remove(path, event_prefix=event_prefix)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(_staging, "remove_tree", slow_remove)
+        before_workers = set(_staging._abandoned_workers)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                await _staging.remove_tree_async(str(target), timeout=0.05)
+
+            assert started.is_set()
+            (slow_log,) = [
+                r for r in caplog.records if r.message == "containerspec.context.cleanup_slow"
+            ]
+            assert getattr(slow_log, "path", None) == str(target)
+            assert isinstance(getattr(slow_log, "elapsed_seconds", None), float)
+
+            new_workers = _staging._abandoned_workers - before_workers
+            assert len(new_workers) == 1
+        finally:
+            allow_finish.set()
+
+        assert await asyncio.to_thread(finished.wait, 5)
+        await asyncio.gather(*new_workers, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert not (new_workers & _staging._abandoned_workers)
+        assert not target.exists()
+
+    @pytest.mark.asyncio
+    async def test_abandoned_worker_failure_logs_warning_and_cleans_up_context(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An abandoned leased worker that raises logs a warning and still removes the context."""
+        from containerspec import _staging
+
+        staged = tmp_path / "ctx-fail"
+        staged.mkdir()
+        (staged / "app.py").write_text("print(1)\n")
+
+        handoff = _staging.StagingHandoff()
+        handoff.stage(lambda: (str(staged), "FROM scratch\n"))
+
+        worker_entered = threading.Event()
+        worker_release = threading.Event()
+        cleanup_done = threading.Event()
+        real_remove = _staging.remove_tree
+
+        def tracked_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            try:
+                real_remove(path, event_prefix=event_prefix)
+            finally:
+                cleanup_done.set()
+
+        monkeypatch.setattr(_staging, "remove_tree", tracked_remove)
+        before_workers = set(_staging._abandoned_workers)
+
+        def failing_export() -> str:
+            worker_entered.set()
+            assert worker_release.wait(timeout=5)
+            raise RuntimeError("daemon stream broke")
+
+        async def run_export() -> str:
+            with _staging.bind_staging_handoff(handoff):
+                return await _staging.run_with_context_lease(str(staged), failing_export)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            task = asyncio.create_task(run_export())
+            assert await asyncio.to_thread(worker_entered.wait, 5)
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert handoff.release() is None
+            new_workers = _staging._abandoned_workers - before_workers
+            assert len(new_workers) == 1
+
+            worker_release.set()
+            assert await asyncio.to_thread(cleanup_done.wait, 5)
+            await asyncio.gather(*new_workers, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        assert not (new_workers & _staging._abandoned_workers)
+        assert not staged.exists()
+        (failure,) = [
+            r for r in caplog.records if r.message == "containerspec.build.abandoned_worker_failed"
+        ]
+        assert getattr(failure, "context_path", None) == str(staged)
+        assert "daemon stream broke" in getattr(failure, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_task_creation_failure_releases_context_lease(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If scheduling the worker task fails, the borrow lease is released immediately."""
+        from containerspec import _staging
+
+        staged = tmp_path / "ctx-create-fail"
+        staged.mkdir()
+
+        handoff = _staging.StagingHandoff()
+        handoff.stage(lambda: (str(staged), "FROM scratch\n"))
+
+        def failing_create_task(coro: object, *args: object, **kwargs: object) -> object:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            raise RuntimeError("event loop refusing new tasks")
+
+        monkeypatch.setattr(asyncio, "create_task", failing_create_task)
+
+        with (
+            _staging.bind_staging_handoff(handoff),
+            pytest.raises(RuntimeError, match="event loop refusing new tasks"),
+        ):
+            await _staging.run_with_context_lease(str(staged), lambda: "never")
+
+        # Borrow count returned to zero, so caller release reclaims ownership.
+        assert handoff.release() == str(staged)

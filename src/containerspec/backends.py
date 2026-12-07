@@ -12,10 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from containerspec._process import redact_cmd, run_bounded_cleanup, terminate_process
 from containerspec._staging import run_with_context_lease
-from containerspec.rootfs import (
-    _terminate_process,  # pyright: ignore[reportPrivateUsage]  # internal package helper
-)
 
 logger = logging.getLogger("containerspec")
 
@@ -33,12 +31,13 @@ class BuildError(RuntimeError):
         stderr: str | None = None,
         dockerfile_path: str | None = None,
     ) -> None:
-        self.cmd = cmd
+        safe_cmd = redact_cmd(cmd) if cmd is not None else None
+        self.cmd = safe_cmd
         self.stderr = stderr
         self.dockerfile_path = dockerfile_path
         parts = [message]
-        if cmd:
-            parts.append(f"Command: {' '.join(cmd)}")
+        if safe_cmd:
+            parts.append(f"Command: {' '.join(safe_cmd)}")
         if stderr:
             parts.append(f"stderr:\n{stderr}")
         super().__init__("\n".join(parts))
@@ -73,9 +72,15 @@ def _write_dockerfile_temp(dockerfile: str) -> str:
     return path
 
 
-async def _run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
+async def _run_command(
+    cmd: list[str],
+    *,
+    label: str,
+    log_failure: bool = True,
+) -> tuple[int, bytes, bytes]:
     """Run a command, log it, return (rc, stdout, stderr)."""
-    logger.info(f"containerspec.{label}.run", extra={"cmd": cmd})
+    safe_cmd = redact_cmd(cmd)
+    logger.info(f"containerspec.{label}.run", extra={"cmd": safe_cmd})
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -86,11 +91,14 @@ async def _run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes
     except BaseException:
         # A cancelled or failed wait leaves the CLI running; reap it before the
         # caller sees the failure, then let the original exception propagate.
-        await _terminate_process(proc)
+        await terminate_process(proc, label=label)
         raise
     if proc.returncode != 0:
         err = stderr.decode() if stderr else "(no stderr)"
-        logger.error(f"containerspec.{label}.failed", extra={"rc": proc.returncode, "stderr": err})
+        if log_failure:
+            logger.error(
+                f"containerspec.{label}.failed", extra={"rc": proc.returncode, "stderr": err}
+            )
         raise BuildError(
             f"{label} failed with exit code {proc.returncode}",
             cmd=cmd,
@@ -112,54 +120,19 @@ async def _run_cleanup_command(
     ``WARNING`` and returned alongside whether the caller was cancelled while waiting.
     """
     effective_timeout = _BUILDAH_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + effective_timeout
-    was_cancelled = False
-    timed_out = False
-    task = asyncio.create_task(_run_command(cmd, label=label))
-
-    while not task.done():
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            timed_out = True
-            break
-        try:
-            done, _ = await asyncio.wait({task}, timeout=remaining)
-            if not done:
-                timed_out = True
-                break
-        except asyncio.CancelledError:
-            was_cancelled = True
-
-    if timed_out and not task.done():
-        task.cancel()
-        while not task.done():
-            try:
-                await asyncio.wait({task})
-            except asyncio.CancelledError:
-                was_cancelled = True
-
-    err: Exception | None = None
-    if task.cancelled():
-        if timed_out:
-            err = BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
-        else:
-            was_cancelled = True
-    else:
-        exc = task.exception()
-        if exc is not None:
-            if not isinstance(exc, Exception):
-                raise exc
-            err = (
-                BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
-                if timed_out
-                else exc
-            )
-
+    timed_out, was_cancelled, raw_err = await run_bounded_cleanup(
+        _run_command(cmd, label=label, log_failure=False),
+        timeout=effective_timeout,
+    )
+    err: Exception | None = (
+        BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
+        if timed_out
+        else raw_err
+    )
     if err is not None:
         logger.warning(
             "containerspec.buildah.cleanup_failed",
-            extra={"label": label, "cmd": cmd, "error": str(err)},
+            extra={"label": label, "cmd": redact_cmd(cmd), "error": str(err)},
         )
     return err, was_cancelled
 

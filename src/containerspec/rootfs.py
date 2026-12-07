@@ -1,82 +1,28 @@
-"""Rootfs creation — ext4 via mke2fs -d, sidecar metadata."""
+"""Rootfs creation — ext4 via mke2fs -d, sidecar metadata, and oci2rootfs conversion."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
 import shutil
-import stat
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
+from containerspec._process import run_bounded_cleanup, terminate_process
 from containerspec._staging import remove_tree_async
 
 logger = logging.getLogger("containerspec")
 
-_HASH_CHUNK_SIZE = 65536
-
-# How long a child gets to honour SIGTERM before teardown escalates to SIGKILL.
-_TERMINATE_GRACE_SECONDS = 5.0
-
-
-def _file_sha256(path: Path) -> str:
-    """Compute hex SHA-256 of a file in streaming 64 KiB chunks."""
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(_HASH_CHUNK_SIZE):
-            digest.update(chunk)
-    return digest.hexdigest()
+_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 
 
 class MissingToolError(RuntimeError):
     """Raised when a required host tool (e.g. mke2fs) is not found."""
-
-
-async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-    """Stop a child process and reap it, escalating to ``kill`` after a grace period.
-
-    Cancellation and failure paths own a child the event loop will never wait on
-    again; without this a cancelled build leaves ``mke2fs``/``tar``/``docker run``
-    running after the caller has gone. A process that already exited is a no-op, so
-    the original failure stays the one that propagates.
-    """
-    cancelled = False
-    waiter = asyncio.create_task(proc.wait())
-    loop = asyncio.get_running_loop()
-
-    async def wait_bounded() -> bool:
-        """Wait without letting repeated caller cancellation abandon the child."""
-        nonlocal cancelled
-        deadline = loop.time() + _TERMINATE_GRACE_SECONDS
-        while True:
-            try:
-                done, _ = await asyncio.wait({waiter}, timeout=max(0.0, deadline - loop.time()))
-                if not done:
-                    return False
-                waiter.result()
-                return True
-            except asyncio.CancelledError:
-                cancelled = True
-
-    with contextlib.suppress(ProcessLookupError):
-        proc.terminate()
-    if not await wait_bounded():
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        if not await wait_bounded():
-            # The child may be stuck in the kernel; do not also leak our waiter.
-            waiter.cancel()
-            logger.warning(
-                "containerspec.process.reap_failed",
-                extra={"pid": proc.pid, "grace_seconds": _TERMINATE_GRACE_SECONDS},
-            )
-    if cancelled:
-        raise asyncio.CancelledError
 
 
 async def _communicate_and_check(proc: asyncio.subprocess.Process, *, failure: str) -> None:
@@ -87,7 +33,7 @@ async def _communicate_and_check(proc: asyncio.subprocess.Process, *, failure: s
     try:
         _, stderr = await proc.communicate()
     except BaseException:
-        await _terminate_process(proc)
+        await terminate_process(proc, label=failure)
         raise
     if proc.returncode != 0:
         raise RuntimeError(
@@ -137,49 +83,23 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
-def _validate_and_hash_artifact(artifact_path: Path) -> tuple[int, str]:
-    """Return ``(size, sha256)`` for a non-empty regular artifact file.
-
-    Publishing must fail rather than record integrity metadata that cannot be
-    verified, so a missing path raises ``FileNotFoundError`` and a non-regular or
-    empty path raises ``ValueError``. Symlinks are rejected: the recorded digest
-    describes the published artifact itself, never whatever a link resolves to.
-    """
-    st = os.lstat(artifact_path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"artifact is not a regular file: {artifact_path}")
-    if st.st_size == 0:
-        raise ValueError(f"artifact is empty: {artifact_path}")
-    return st.st_size, _file_sha256(artifact_path)
-
-
 def write_sidecar(
     path: str,
     *,
     hash_16: str,
     spec_json: str,
-    artifact_path: str | None = None,
     artifact_size: int | None = None,
     artifact_sha256: str | None = None,
     target_params: dict[str, Any] | None = None,
 ) -> None:
     """Write sidecar metadata atomically (unique temp file + rename).
 
-    Artifact integrity metadata comes either from ``artifact_path``, which is
-    validated and hashed here, or from a precomputed ``artifact_size`` and
-    ``artifact_sha256`` pair measured from a private staged file before it was
-    published to its final path.
+    Artifact integrity metadata is supplied as a precomputed ``artifact_size``
+    and ``artifact_sha256`` pair measured from a private staged file before it
+    was published to its final path.
     """
     data: dict[str, Any] = {"hash": hash_16, "spec": json.loads(spec_json)}
-    if artifact_path is not None:
-        if artifact_size is not None or artifact_sha256 is not None:
-            raise ValueError(
-                "artifact_path and precomputed artifact_size/artifact_sha256 are mutually exclusive"
-            )
-        size, digest = _validate_and_hash_artifact(Path(artifact_path))
-        data["artifact_size"] = size
-        data["artifact_sha256"] = digest
-    elif artifact_size is not None or artifact_sha256 is not None:
+    if artifact_size is not None or artifact_sha256 is not None:
         if artifact_size is None or artifact_sha256 is None:
             raise ValueError("artifact_size and artifact_sha256 must be supplied together")
         if artifact_size <= 0:
@@ -209,6 +129,27 @@ def write_sidecar(
     logger.debug("containerspec.sidecar.written", extra={"path": path, "hash": hash_16})
 
 
+async def _remove_docker_container(container_name: str) -> None:
+    """Force-remove a named container, ignoring the already-removed case."""
+    proc = await asyncio.create_subprocess_exec(
+        "docker",
+        "rm",
+        "-f",
+        container_name,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await proc.communicate()
+    except BaseException:
+        await terminate_process(proc, label="oci2rootfs.rm")
+        raise
+    if proc.returncode != 0:
+        err_text = stderr.decode(errors="replace").strip() if stderr else "(no stderr)"
+        if "no such container" not in err_text.lower():
+            raise RuntimeError(f"docker rm -f {container_name} failed: {err_text}")
+
+
 async def convert_oci_to_rootfs(
     *,
     oci_tar_path: str,
@@ -224,6 +165,9 @@ async def convert_oci_to_rootfs(
     """
     size_str = f"{size_mb}M"
     work_dir = tempfile.mkdtemp(prefix="containerspec-oci2rootfs-")
+    container_name = f"containerspec-oci2rootfs-{uuid.uuid4().hex[:12]}"
+    container_started = False
+    container_exited_cleanly = False
     primary_failed = False
     try:
         oci_dir = f"{work_dir}/oci"
@@ -243,6 +187,8 @@ async def convert_oci_to_rootfs(
             "docker",
             "run",
             "--rm",
+            "--name",
+            container_name,
             "-v",
             f"{oci_dir}:/oci:ro",
             "-v",
@@ -254,13 +200,18 @@ async def convert_oci_to_rootfs(
             "--size",
             size_str,
         ]
-        logger.info("containerspec.oci2rootfs.run", extra={"converter_image": converter_image})
+        logger.info(
+            "containerspec.oci2rootfs.run",
+            extra={"converter_image": converter_image, "container": container_name},
+        )
         proc = await asyncio.create_subprocess_exec(
             *convert_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        container_started = True
         await _communicate_and_check(proc, failure="oci2rootfs")
+        container_exited_cleanly = True
 
         shutil.move(f"{output_dir}/rootfs.ext4", dest)
         logger.info("containerspec.oci2rootfs.complete", extra={"dest": dest})
@@ -268,8 +219,42 @@ async def convert_oci_to_rootfs(
         primary_failed = True
         raise
     finally:
-        try:
-            await remove_tree_async(work_dir, event_prefix="containerspec.oci2rootfs")
-        except asyncio.CancelledError:
-            if not primary_failed:
-                raise
+        cancelled_during_cleanup = False
+        container_removed = True
+        if container_started and not container_exited_cleanly:
+            # Remove the daemon-side container before unlinking the bind-mounted
+            # work tree: reaping the `docker run` CLI alone does not stop a
+            # container whose PID 1 ignores SIGTERM. If removal fails or times
+            # out, retain work_dir rather than unlinking beneath a live mount.
+            timed_out, rm_cancelled, rm_err = await run_bounded_cleanup(
+                _remove_docker_container(container_name),
+                timeout=_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+            )
+            cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
+            if timed_out:
+                container_removed = False
+                logger.warning(
+                    "containerspec.oci2rootfs.cleanup_failed",
+                    extra={
+                        "container": container_name,
+                        "work_dir": work_dir,
+                        "error": f"docker rm -f timed out after {_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS:g}s",
+                    },
+                )
+            elif rm_err is not None:
+                container_removed = False
+                logger.warning(
+                    "containerspec.oci2rootfs.cleanup_failed",
+                    extra={
+                        "container": container_name,
+                        "work_dir": work_dir,
+                        "error": str(rm_err),
+                    },
+                )
+        if container_removed:
+            try:
+                await remove_tree_async(work_dir, event_prefix="containerspec.oci2rootfs")
+            except asyncio.CancelledError:
+                cancelled_during_cleanup = True
+        if cancelled_during_cleanup and not primary_failed:
+            raise asyncio.CancelledError

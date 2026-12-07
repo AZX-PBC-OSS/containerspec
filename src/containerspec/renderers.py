@@ -71,7 +71,17 @@ if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
 
 NVM_VERSION = "0.40.6"
-NVM_INSTALL_SCRIPT = f"https://raw.githubusercontent.com/nvm-sh/nvm/v{NVM_VERSION}/install.sh"
+
+
+def _nvm_install_script() -> str:
+    """Build the nvm installer URL dynamically from ``NVM_VERSION``."""
+    return f"https://raw.githubusercontent.com/nvm-sh/nvm/v{NVM_VERSION}/install.sh"
+
+
+def nvm_bootstrap_identity() -> dict[str, str]:
+    """Return the canonical-payload fields that identify an ``NvmInstall`` bootstrap."""
+    return {"nvm_version": NVM_VERSION}
+
 
 UV_VERSION = "0.13.13"
 UV_IMAGE_DIGEST = "sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af"
@@ -108,7 +118,12 @@ _GENERIC_ENSURE_CURL = (
 
 
 def _uv_portable_install_cmd(dest_dir: str, *, ensure_downloader: str | None) -> str:
-    """Render a POSIX ``/bin/sh`` command that downloads, verifies, and extracts uv."""
+    """Render a POSIX ``/bin/sh`` command that downloads, verifies, and extracts uv.
+
+    Portable mode (``buildkit=False``) uses SHA-256-verified release tarballs
+    instead of ``COPY --from=<image>`` because hosted non-BuildKit remote
+    builders (such as Modal and Beam) reject external-image ``COPY --from``.
+    """
     sha_cases = " ".join(f'{target}) sha="{digest}" ;;' for target, digest in UV_SHA256.items())
     parts: list[str] = []
     if ensure_downloader is not None:
@@ -208,11 +223,7 @@ class RenderContext:
     # Distinguishes "root by default" from an explicit .switch_user("root"), since
     # both leave current_user/switched_user unset while ctx.uid/ctx.gid are 0.
     has_selected_user: bool = False
-    current_workdir: str = "/"
-    rust_installed: bool = False
     cargo_home: str | None = None
-    nvm_installed: bool = False
-    brew_installed: bool = False
     package_manager: str | None = None
     distro: str | None = None
     buildkit: bool = True
@@ -303,10 +314,6 @@ class RenderContext:
             return f"{self.current_user.uid}:{self.current_user.gid}"
         return "root"
 
-    @property
-    def is_alpine(self) -> bool:
-        return self.package_manager == "apk"
-
     def uv_cache(self) -> str:
         return f"{self.home}/.cache/uv"
 
@@ -346,15 +353,8 @@ class RenderContext:
                 self.current_user = None
                 self.switched_user = layer.user
                 self.switched_home = layer.home
-        elif isinstance(layer, Workdir):
-            self.current_workdir = layer.path
         elif isinstance(layer, RustInstall):
-            self.rust_installed = True
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
-        elif isinstance(layer, NvmInstall):
-            self.nvm_installed = True
-        elif isinstance(layer, BrewInstall):
-            self.brew_installed = True
         elif isinstance(layer, AptInstall):
             self.package_manager = "apt"
         elif isinstance(layer, ApkInstall):
@@ -406,19 +406,6 @@ def build_render_context(
     for preceding in layers:
         ctx.update(preceding)
     return ctx
-
-
-def render_dockerfile(
-    spec: ImageSpec,
-    layer: Layer,
-    index: int,
-    *,
-    buildkit: bool = True,
-    resolved_digests: Mapping[str, str] | None = None,
-) -> list[str]:
-    """Render a single layer with context from preceding layers."""
-    ctx = build_render_context(spec, up_to=index, buildkit=buildkit)
-    return render_layer(spec, layer, index, ctx, resolved_digests=resolved_digests)
 
 
 def render_layer(
@@ -519,16 +506,19 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
             "glibc or musl loader (BusyBox lacks libdl.so.2). Use an Alpine or "
             "Debian/Ubuntu base instead."
         )
-    if ctx.buildkit:
-        return [
-            f'# add_python("{version}")',
-            f"COPY --from={UV_IMAGE} /uv /uvx /bin/",
-            "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python",
-            f"RUN uv python install {version} && uv venv --python {version} /opt/venv",
-            "ENV PATH=/opt/venv/bin:$PATH",
-            "ENV VIRTUAL_ENV=/opt/venv",
-        ]
     if ctx.is_root:
+        python_dir = "/opt/uv-python"
+        venv_dir = "/opt/venv"
+    else:
+        python_dir = f"{ctx.home}/.local/share/uv/python"
+        venv_dir = f"{ctx.home}/.venv"
+
+    lines = [f'# add_python("{version}")']
+    if ctx.buildkit:
+        # Keep uv/uvx in /bin/ even for non-root users: COPY creates missing
+        # parent directories as root, which would make {home}/.local unwritable.
+        lines.append(f"COPY --from={UV_IMAGE} /uv /uvx /bin/")
+    elif ctx.is_root:
         effective_distro = (
             (ctx.package_manager and distro_from_pm(ctx.package_manager))
             or ctx.distro
@@ -540,27 +530,22 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
             else _GENERIC_ENSURE_CURL
         )
         install_cmd = _uv_portable_install_cmd("/bin", ensure_downloader=ensure_downloader)
-        return [
-            f'# add_python("{version}")',
-            f"RUN {install_cmd}",
-            "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python",
-            f"RUN uv python install {version} && uv venv --python {version} /opt/venv",
-            "ENV PATH=/opt/venv/bin:$PATH",
-            "ENV VIRTUAL_ENV=/opt/venv",
+        lines.append(f"RUN {install_cmd}")
+    else:
+        uv_bin_dir = f"{ctx.home}/.local/bin"
+        install_cmd = _uv_portable_install_cmd(uv_bin_dir, ensure_downloader=None)
+        lines.append(f"RUN {install_cmd}")
+        lines.append(f"ENV PATH={uv_bin_dir}:$PATH")
+
+    lines.extend(
+        [
+            f"ENV UV_PYTHON_INSTALL_DIR={python_dir}",
+            f"RUN uv python install {version} && uv venv --python {version} {venv_dir}",
+            f"ENV PATH={venv_dir}/bin:$PATH",
+            f"ENV VIRTUAL_ENV={venv_dir}",
         ]
-    uv_bin_dir = f"{ctx.home}/.local/bin"
-    python_dir = f"{ctx.home}/.local/share/uv/python"
-    venv_dir = f"{ctx.home}/.venv"
-    install_cmd = _uv_portable_install_cmd(uv_bin_dir, ensure_downloader=None)
-    return [
-        f'# add_python("{version}")',
-        f"RUN {install_cmd}",
-        f"ENV PATH={uv_bin_dir}:$PATH",
-        f"ENV UV_PYTHON_INSTALL_DIR={python_dir}",
-        f"RUN uv python install {version} && uv venv --python {version} {venv_dir}",
-        f"ENV PATH={venv_dir}/bin:$PATH",
-        f"ENV VIRTUAL_ENV={venv_dir}",
-    ]
+    )
+    return lines
 
 
 def add_python_bootstrap_identity(
@@ -655,6 +640,30 @@ def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
+def _format_directive_value(value: str, *, expand: bool, quote_empty: bool = False) -> str:
+    """Format an ``ENV`` or ``ARG`` value, double-quoting when Dockerfile parsing needs it.
+
+    Route values containing whitespace, double or single quotes, backslashes, or
+    literal dollar signs (when ``expand=False``) through the double-quoted branch.
+    Docker's Dockerfile parser treats unquoted ``'`` as a quoting delimiter, so
+    double-quoting preserves apostrophes literally without escaping them.
+    """
+    needs_quote = (
+        (quote_empty and value == "")
+        or " " in value
+        or '"' in value
+        or "'" in value
+        or "\\" in value
+        or (not expand and "$" in value)
+    )
+    if not needs_quote:
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    if not expand:
+        escaped = escaped.replace("$", "\\$")
+    return f'"{escaped}"'
+
+
 def _render_env(layer: Env) -> list[str]:
     lines = [f"# env({json.dumps(dict(layer.vars))})"]
     for k, v in layer.vars.items():
@@ -664,16 +673,8 @@ def _render_env(layer: Env) -> list[str]:
         # the next directive).
         validate_env_key(k, field="env key")
         validate_directive_value(v, field=f"env value for {k!r}")
-        # Route values containing whitespace, quotes, backslashes, or literal
-        # dollar signs (when expand=False) through the double-quoted branch so
-        # BuildKit/Docker does not mangle backslashes or expand $VAR references.
-        if " " in v or '"' in v or "\\" in v or (not layer.expand and "$" in v):
-            escaped = v.replace("\\", "\\\\").replace('"', '\\"')
-            if not layer.expand:
-                escaped = escaped.replace("$", "\\$")
-            lines.append(f'ENV {k}="{escaped}"')
-        else:
-            lines.append(f"ENV {k}={v}")
+        formatted = _format_directive_value(v, expand=layer.expand)
+        lines.append(f"ENV {k}={formatted}")
     return lines
 
 
@@ -683,18 +684,8 @@ def _render_arg(layer: Arg) -> list[str]:
         return [f'# arg("{name}")', f"ARG {name}"]
     default = validate_directive_value(layer.default, field=f"arg default for {name!r}")
     comment = f'# arg("{name}", {json.dumps(default)})'
-    if (
-        default == ""
-        or " " in default
-        or '"' in default
-        or "\\" in default
-        or (not layer.expand and "$" in default)
-    ):
-        escaped = default.replace("\\", "\\\\").replace('"', '\\"')
-        if not layer.expand:
-            escaped = escaped.replace("$", "\\$")
-        return [comment, f'ARG {name}="{escaped}"']
-    return [comment, f"ARG {name}={default}"]
+    formatted = _format_directive_value(default, expand=layer.expand, quote_empty=True)
+    return [comment, f"ARG {name}={formatted}"]
 
 
 def _render_run_commands(layer: RunCommands) -> list[str]:
@@ -938,7 +929,7 @@ def _render_nvm_install(layer: NvmInstall, ctx: RenderContext) -> list[str]:
         f'# nvm_install("{version}")',
         'SHELL ["/bin/bash", "-o", "pipefail", "-c"]',
         f'RUN mkdir -p "{nvm_dir}" "{bin_dir}" && export NVM_DIR="{nvm_dir}" \\\n'
-        f"    && curl -o- {NVM_INSTALL_SCRIPT} | bash \\\n"
+        f"    && curl -o- {_nvm_install_script()} | bash \\\n"
         f'    && . "$NVM_DIR/nvm.sh" \\\n'
         f"    && nvm install {version} \\\n"
         f"    && nvm alias default {version} \\\n"

@@ -74,6 +74,7 @@ from containerspec.layers import (
 from containerspec.renderers import (
     add_python_bootstrap_identity,
     build_render_context,
+    nvm_bootstrap_identity,
     render_layer,
 )
 from containerspec.rootfs import MissingToolError
@@ -209,8 +210,8 @@ class ImageSpec:
     def add_python(self, version: str) -> ImageSpec:
         """Install Python via uv and create a virtual environment.
 
-        The environment is created at ``/opt/venv``, except non-root portable
-        rendering uses ``{home}/.venv``.
+        The environment is created at ``/opt/venv`` when running as root, or
+        ``{home}/.venv`` when a non-root user is active.
 
         ``version`` must be a single selector like ``"3.12"`` or
         ``"pypy@3.10"``. uv's range-specifier syntax (``">=3.12,<3.13"``) is
@@ -708,6 +709,8 @@ class ImageSpec:
             )
             if isinstance(layer, AddPython):
                 entry.update(add_python_bootstrap_identity(self, layer, index, buildkit=buildkit))
+            elif isinstance(layer, NvmInstall):
+                entry.update(nvm_bootstrap_identity())
             layers.append(entry)
 
         payload: dict[str, Any] = {
@@ -793,14 +796,45 @@ class ImageSpec:
 
         return tuple(ordered)
 
-    def _collect_stages(self) -> tuple[StageSpec, ...]:
+    def _collect_stages(
+        self,
+        *,
+        _memo: dict[int, tuple[StageSpec, ...]] | None = None,
+    ) -> tuple[StageSpec, ...]:
         """Collect all stages transitively in dependency order, deduplicating identical stages.
 
         Raises ``ValueError`` if two stages share a name with different specs.
         """
-        return tuple(
-            stage for stage, _ in self._collect_stages_with_hashes(client=None, _warned_pin=[True])
-        )
+        memo = _memo if _memo is not None else {}
+        ordered: list[StageSpec] = []
+        seen_specs: dict[str, ImageSpec] = {}
+
+        def _add(stage: StageSpec) -> None:
+            existing = seen_specs.get(stage.name)
+            if existing is not None:
+                if existing is not stage.spec and existing != stage.spec:
+                    raise ValueError(
+                        f"Conflicting duplicate stage name {stage.name!r}: "
+                        f"two stages share the name {stage.name!r} with different specs"
+                    )
+                return
+            seen_specs[stage.name] = stage.spec
+            ordered.append(stage)
+
+        def _visit(stage: StageSpec) -> None:
+            spec_id = id(stage.spec)
+            deps = memo.get(spec_id)
+            if deps is None:
+                deps = stage.spec._collect_stages(_memo=memo)
+                memo[spec_id] = deps
+            for dep in deps:
+                _add(dep)
+            _add(stage)
+
+        for stage in self.stages:
+            _visit(stage)
+
+        return tuple(ordered)
 
     def _resolve_all_digests(self, *, client: Any) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
@@ -1027,10 +1061,10 @@ class ImageSpec:
                                 if layer.ignore
                                 else None
                             )
-                            # Validate the source tree, so a rejected link is reported by the
-                            # path the caller wrote. ``copytree(symlinks=True)`` copies link
-                            # targets verbatim, and the staged re-hash below re-checks
-                            # containment as a backstop against a staging defect.
+                            # Validate every copied tree before staging so a rejected link
+                            # is reported by the path the caller wrote. ``copytree(symlinks=True)``
+                            # preserves link targets verbatim; for auto-hashed copies, the
+                            # staged re-hash below additionally re-checks containment.
                             validate_tree_symlinks(src_path, layer.ignore)
                             shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
                         else:
@@ -1186,7 +1220,12 @@ class ImageSpec:
             },
         )
 
-        if await asyncio.to_thread(target.exists, hash=hash_16, client=client):
+        if isinstance(target, DockerTarget):
+            cached = await asyncio.to_thread(target.lookup_cache, hash=hash_16, client=client)
+            if cached is not None:
+                logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                return self._enrich_result(cached)
+        elif await asyncio.to_thread(target.exists, hash=hash_16, client=client):
             logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
             cached = await asyncio.to_thread(target.result_from_cache, hash=hash_16, client=client)
             return self._enrich_result(cached)

@@ -23,10 +23,30 @@ class DistroProfile:
     ensure_curl: str | None
 
 
+# Pure-POSIX, zero-pipe, zero-regex idempotency checks (safe under
+# `SHELL ["/bin/bash", "-o", "pipefail", "-c"]` and BusyBox ash). Exact
+# name+id matches skip creation; conflicts or write failures fail loudly with
+# the underlying tool's stderr and exit code preserved.
+_GROUP_EXISTS_CHECK = (
+    '(while IFS=: read -r n _ g _ || [ -n "$n" ]; do '
+    '[ "$n" = "{name}" ] && [ "$g" = "{gid}" ] && exit 0; '
+    "done < /etc/group; exit 1)"
+)
+_USER_EXISTS_CHECK = (
+    '{{ [ "$(id -u {name} 2>/dev/null)" = "{uid}" ] '
+    '&& [ "$(id -g {name} 2>/dev/null)" = "{gid}" ] '
+    "&& [ -d /home/{name} ]; }}"
+)
+_SHADOW_GROUP_ADD = f"if ! {_GROUP_EXISTS_CHECK}; then groupadd -g {{gid}} {{name}}; fi"
+_SHADOW_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then useradd -u {{uid}} -g {{gid}} -m -d /home/{{name}} {{name}}; fi"
+_BUSYBOX_GROUP_ADD = f"if ! {_GROUP_EXISTS_CHECK}; then addgroup -g {{gid}} {{name}}; fi"
+_BUSYBOX_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then adduser -u {{uid}} -G {{name}} -D -h /home/{{name}} {{name}}; fi"
+
+
 DISTRO_PROFILES: dict[str, DistroProfile] = {
     "debian": DistroProfile(
-        group_add="groupadd -g {gid} {name} 2>/dev/null || true",
-        user_add="useradd -u {uid} -g {gid} -m -d /home/{name} {name} 2>/dev/null || true",
+        group_add=_SHADOW_GROUP_ADD,
+        user_add=_SHADOW_USER_ADD,
         package_update=(
             "DEBIAN_FRONTEND=noninteractive apt-get update && "
             "apt-get dist-upgrade -y --no-install-recommends && "
@@ -40,43 +60,43 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ),
     ),
     "alpine": DistroProfile(
-        group_add="addgroup -g {gid} {name} 2>/dev/null || true",
-        user_add="adduser -u {uid} -G {name} -D -h /home/{name} {name} 2>/dev/null || true",
+        group_add=_BUSYBOX_GROUP_ADD,
+        user_add=_BUSYBOX_USER_ADD,
         package_update="apk update && apk upgrade --no-cache",
         noninteractive_prefix="",
         ensure_curl="apk add --no-cache curl ca-certificates",
     ),
     "rhel": DistroProfile(
-        group_add="groupadd -g {gid} {name} 2>/dev/null || true",
-        user_add="useradd -u {uid} -g {gid} -m -d /home/{name} {name} 2>/dev/null || true",
+        group_add=_SHADOW_GROUP_ADD,
+        user_add=_SHADOW_USER_ADD,
         package_update="dnf upgrade -y && dnf clean all",
         noninteractive_prefix="",
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
     ),
     "fedora": DistroProfile(
-        group_add="groupadd -g {gid} {name} 2>/dev/null || true",
-        user_add="useradd -u {uid} -g {gid} -m -d /home/{name} {name} 2>/dev/null || true",
+        group_add=_SHADOW_GROUP_ADD,
+        user_add=_SHADOW_USER_ADD,
         package_update="dnf upgrade -y && dnf clean all",
         noninteractive_prefix="",
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
     ),
     "arch": DistroProfile(
-        group_add="groupadd -g {gid} {name} 2>/dev/null || true",
-        user_add="useradd -u {uid} -g {gid} -m -d /home/{name} {name} 2>/dev/null || true",
+        group_add=_SHADOW_GROUP_ADD,
+        user_add=_SHADOW_USER_ADD,
         package_update="pacman -Syu --noconfirm",
         noninteractive_prefix="",
         ensure_curl="pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
     ),
     "opensuse": DistroProfile(
-        group_add="groupadd -g {gid} {name} 2>/dev/null || true",
-        user_add="useradd -u {uid} -g {gid} -m -d /home/{name} {name} 2>/dev/null || true",
+        group_add=_SHADOW_GROUP_ADD,
+        user_add=_SHADOW_USER_ADD,
         package_update="zypper update -y",
         noninteractive_prefix="",
         ensure_curl="zypper install -y curl ca-certificates && zypper clean -a",
     ),
     "busybox": DistroProfile(
-        group_add="addgroup -g {gid} {name} 2>/dev/null || true",
-        user_add="adduser -u {uid} -G {name} -D -h /home/{name} {name} 2>/dev/null || true",
+        group_add=_BUSYBOX_GROUP_ADD,
+        user_add=_BUSYBOX_USER_ADD,
         package_update="apk update && apk upgrade --no-cache",
         noninteractive_prefix="",
         ensure_curl=None,

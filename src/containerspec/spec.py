@@ -57,9 +57,14 @@ from containerspec.layers import (
     frozen_mapping,
     layer_payload,
 )
-from containerspec.renderers import build_render_context, render_layer
+from containerspec.renderers import (
+    add_python_bootstrap_identity,
+    build_render_context,
+    render_layer,
+)
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
+    validate_copy_dest,
     validate_fs_path,
     validate_image_ref,
     validate_int,
@@ -312,6 +317,11 @@ def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
     return paths
 
 
+def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
+    """Expand a normalized COPY source into its individual source paths."""
+    return (src,) if isinstance(src, str) else src
+
+
 def _staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:
     """Name a source under the staged build context, deterministically.
 
@@ -425,12 +435,21 @@ class ImageSpec:
         return replace(self, stages=(*self.stages, stage))
 
     def add_python(self, version: str) -> ImageSpec:
-        """Install Python via uv and create a venv at /opt/venv.
+        """Install Python via uv and create a virtual environment.
+
+        The environment is created at ``/opt/venv``, except non-root portable
+        rendering uses ``{home}/.venv``.
 
         ``version`` must be a single selector like ``"3.12"`` or
         ``"pypy@3.10"``. uv's range-specifier syntax (``">=3.12,<3.13"``) is
         intentionally rejected: the version renders into a shell-form ``RUN``
         line, where ``<``/``>`` would be interpreted as redirections.
+
+        BuildKit rendering copies ``uv``/``uvx`` from a digest-pinned
+        ``ghcr.io/astral-sh/uv`` image; portable rendering downloads a
+        SHA-256-verified ``uv`` release tarball. BusyBox bases are rejected at
+        render time in both modes: uv-managed Python needs a glibc or musl loader
+        that BusyBox does not provide.
         """
         return self._with(AddPython(version=version))
 
@@ -655,6 +674,11 @@ class ImageSpec:
     ) -> ImageSpec:
         """Copy one or more files or directories into the image (COPY).
 
+        A sequence of two or more sources renders ``COPY s1 s2 ... <dest>``,
+        where ``dest`` must be a directory ending in ``/`` — ``docker build``
+        treats any other destination as a single file name and rejects the
+        copy. Single-source destinations have no such rule.
+
         For cache busting, the source content is hashed and included in the
         canonical payload. Two modes:
 
@@ -691,7 +715,8 @@ class ImageSpec:
             ignore_patterns = tuple(sorted(set(cleaned)))
 
         normalized_src = _normalize_copy_src(src)
-        src_paths = (normalized_src,) if isinstance(normalized_src, str) else normalized_src
+        src_paths = _copy_source_paths(normalized_src)
+        validate_copy_dest(dest, field="copy dest", source_count=len(src_paths))
         if content_hash is not None:
             return self._with(
                 Copy(
@@ -733,12 +758,20 @@ class ImageSpec:
     ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
+        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        treats any other destination as a single file name and rejects the copy.
+
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
         deduplicated; reusing a stage name with a different spec raises
         ``ValueError``.
         """
         normalized_src = _normalize_copy_src(src)
+        validate_copy_dest(
+            dest,
+            field="copy_from_stage dest",
+            source_count=len(_copy_source_paths(normalized_src)),
+        )
         collected = self._with_stage(stage)._collect_stages_with_hashes(
             client=None, _warned_pin=[True]
         )
@@ -765,8 +798,17 @@ class ImageSpec:
         *,
         chown: str | None = None,
     ) -> ImageSpec:
-        """Copy files from an external image reference without registering a stage."""
+        """Copy files from an external image reference without registering a stage.
+
+        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        treats any other destination as a single file name and rejects the copy.
+        """
         normalized_src = _normalize_copy_src(src)
+        validate_copy_dest(
+            dest,
+            field="copy_from_image dest",
+            source_count=len(_copy_source_paths(normalized_src)),
+        )
         return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
 
     def with_stage(self, name: str) -> StageSpec:
@@ -853,17 +895,21 @@ class ImageSpec:
                     )
                     break
 
+        layers: list[dict[str, Any]] = []
+        for index, layer in enumerate(self.layers):
+            entry = layer_payload(
+                layer,
+                resolved_digests=resolved_digests,
+                pin_digest=self.pin_digest,
+            )
+            if isinstance(layer, AddPython):
+                entry.update(add_python_bootstrap_identity(self, layer, index, buildkit=buildkit))
+            layers.append(entry)
+
         payload: dict[str, Any] = {
             "base": base_entry,
             "pin_digest": self.pin_digest,
-            "layers": [
-                layer_payload(
-                    layer,
-                    resolved_digests=resolved_digests,
-                    pin_digest=self.pin_digest,
-                )
-                for layer in self.layers
-            ],
+            "layers": layers,
         }
         if not buildkit:
             payload["buildkit"] = False

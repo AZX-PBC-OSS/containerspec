@@ -82,6 +82,24 @@ def validate_path(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_PATH_PATTERN)
 
 
+def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
+    """Validate a COPY destination, requiring a directory form for multiple sources.
+
+    ``COPY a b /dest`` treats ``/dest`` as a single file name, so classic
+    ``docker build`` rejects a multi-source copy whose destination is not a
+    directory. A trailing slash is the only spelling that is unambiguously a
+    directory — ``.`` is not enough — and callers targeting the WORKDIR write
+    ``./``.
+    """
+    validated = validate_path(value, field=field)
+    if source_count > 1 and not validated.endswith("/"):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. A COPY with {source_count} sources requires "
+            f"a directory destination ending in '/' — write {value + '/'!r}"
+        )
+    return validated
+
+
 def validate_fs_path(value: str, *, field: str) -> str:
     """Validate a chown/workdir path — no glob/tilde (renders into shell form)."""
     return _validate(value, field=field, pattern=_FS_PATH_PATTERN)

@@ -240,6 +240,39 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="cannot be empty"):
             base.copy_from_image("img:latest", [], "/app/")
 
+    @pytest.mark.parametrize("dest", ["/app", "."], ids=["file", "workdir-dot"])
+    def test_copy_multi_source_dest_requires_trailing_slash(self, dest: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy dest"):
+            base.copy(["a.txt", "b.txt"], dest, content_hash="sha256:abc")
+
+    def test_copy_from_stage_multi_source_dest_requires_trailing_slash(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy_from_stage dest"):
+            base.copy_from_stage(builder, ["/dist", "/assets"], "/srv")
+
+    def test_copy_from_image_multi_source_dest_requires_trailing_slash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy_from_image dest"):
+            base.copy_from_image("img:1", ["/uv", "/uvx"], "/bin")
+
+    def test_copy_multi_source_dest_validated_before_disk_hashing(self, tmp_path) -> None:
+        """The destination error must fire before a missing source becomes FileNotFoundError."""
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        missing_a = str(tmp_path / "missing-a.txt")
+        missing_b = str(tmp_path / "missing-b.txt")
+        with pytest.raises(ValueError, match="copy dest"):
+            base.copy([missing_a, missing_b], "/app")
+
+    def test_copy_single_element_sequence_keeps_file_destination(self, tmp_path) -> None:
+        """A one-element sequence collapses to a single source, so a file dest stays legal."""
+        src = tmp_path / "a.txt"
+        src.write_text("a")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy([str(src)], "/app/a.txt")
+        assert isinstance(spec.layers[0], Copy)
+        assert spec.layers[0].dest == "/app/a.txt"
+
     def test_new_fluent_layer_methods(self, tmp_path) -> None:
         f1 = tmp_path / "a.txt"
         f2 = tmp_path / "b.txt"

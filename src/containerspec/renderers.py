@@ -7,6 +7,7 @@ so each layer renders with correct paths, cache mounts, and user switches.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from containerspec.layers import (
 )
 from containerspec.validation import (
     validate_chown,
+    validate_copy_dest,
     validate_directive_value,
     validate_duration,
     validate_env_key,
@@ -72,6 +74,8 @@ NVM_VERSION = "0.40.6"
 NVM_INSTALL_SCRIPT = f"https://raw.githubusercontent.com/nvm-sh/nvm/v{NVM_VERSION}/install.sh"
 
 UV_VERSION = "0.13.13"
+UV_IMAGE_DIGEST = "sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af"
+UV_IMAGE = f"ghcr.io/astral-sh/uv:{UV_VERSION}@{UV_IMAGE_DIGEST}"
 UV_SHA256: dict[str, str] = {
     "x86_64-unknown-linux-gnu": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
     "aarch64-unknown-linux-gnu": "0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e",
@@ -79,13 +83,27 @@ UV_SHA256: dict[str, str] = {
     "aarch64-unknown-linux-musl": "f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe",
 }
 
+
+def _curl_installer(distro: str) -> str:
+    """Return a distro's curl installer, which every distro in the generic fallback defines.
+
+    ``DistroProfile.ensure_curl`` is optional only for BusyBox, which is rejected
+    for ``add_python()`` before rendering; a ``None`` here would silently emit the
+    word ``None`` into a shell command, so it fails loudly instead.
+    """
+    command = get_profile(distro).ensure_curl
+    if command is None:
+        raise ValueError(f"distro {distro!r} does not define a curl installer")
+    return command
+
+
 _GENERIC_ENSURE_CURL = (
-    f"if command -v apt-get >/dev/null 2>&1; then {get_profile('debian').ensure_curl}; "
-    f"elif command -v apk >/dev/null 2>&1; then {get_profile('alpine').ensure_curl}; "
-    f"elif command -v dnf >/dev/null 2>&1; then {get_profile('rhel').ensure_curl}; "
-    f"elif command -v pacman >/dev/null 2>&1; then {get_profile('arch').ensure_curl}; "
-    f"elif command -v zypper >/dev/null 2>&1; then {get_profile('opensuse').ensure_curl}; "
-    "else echo 'containerspec: portable add_python() requires curl, wget, or a supported package manager' >&2; exit 1; fi"
+    f"if command -v apt-get >/dev/null 2>&1; then {_curl_installer('debian')}; "
+    f"elif command -v apk >/dev/null 2>&1; then {_curl_installer('alpine')}; "
+    f"elif command -v dnf >/dev/null 2>&1; then {_curl_installer('rhel')}; "
+    f"elif command -v pacman >/dev/null 2>&1; then {_curl_installer('arch')}; "
+    f"elif command -v zypper >/dev/null 2>&1; then {_curl_installer('opensuse')}; "
+    "else echo 'containerspec: portable add_python() requires curl, wget, python3, or a supported package manager' >&2; exit 1; fi"
 )
 
 
@@ -94,7 +112,12 @@ def _uv_portable_install_cmd(dest_dir: str, *, ensure_downloader: str | None) ->
     sha_cases = " ".join(f'{target}) sha="{digest}" ;;' for target, digest in UV_SHA256.items())
     parts: list[str] = []
     if ensure_downloader is not None:
-        parts.append(f"(command -v curl >/dev/null 2>&1 || ({ensure_downloader}))")
+        # Alpine ships wget and python:*-slim ships python3, so a package-manager
+        # install of curl must be the last resort after probing all three.
+        parts.append(
+            "(command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 "
+            f"|| command -v python3 >/dev/null 2>&1 || ({ensure_downloader}))"
+        )
     parts.extend(
         [
             'arch="$(uname -m)"',
@@ -338,7 +361,6 @@ _DISTRO_TO_PM = {
     "fedora": "dnf",
     "arch": "pacman",
     "opensuse": "zypper",
-    "busybox": "apk",
 }
 
 
@@ -466,12 +488,28 @@ def render_layer(
     raise TypeError(f"Unknown layer type: {type(layer).__name__}")
 
 
+def _add_python_distro(spec: ImageSpec, ctx: RenderContext) -> str | None:
+    """Identify the distro whose toolchain runs uv, preferring an explicit ``distro=``.
+
+    ``distro_from_pm("apk")`` reports Alpine, so a package-manager-derived distro
+    cannot distinguish BusyBox; an explicit ``distro=`` or the root base image
+    reference can.
+    """
+    return ctx.distro or infer_distro_from_base(_root_base_image(spec))
+
+
 def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) -> list[str]:
     version = validate_version(layer.version, field="add_python version")
+    if _add_python_distro(spec, ctx) == "busybox":
+        raise ValueError(
+            "add_python() is not supported on BusyBox bases: uv-managed Python needs a "
+            "glibc or musl loader (BusyBox lacks libdl.so.2). Use an Alpine or "
+            "Debian/Ubuntu base instead."
+        )
     if ctx.buildkit:
         return [
             f'# add_python("{version}")',
-            "COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/",
+            f"COPY --from={UV_IMAGE} /uv /uvx /bin/",
             "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python",
             f"RUN uv python install {version} && uv venv --python {version} /opt/venv",
             "ENV PATH=/opt/venv/bin:$PATH",
@@ -510,6 +548,25 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
         f"ENV PATH={venv_dir}/bin:$PATH",
         f"ENV VIRTUAL_ENV={venv_dir}",
     ]
+
+
+def add_python_bootstrap_identity(
+    spec: ImageSpec, layer: AddPython, index: int, *, buildkit: bool
+) -> dict[str, str]:
+    """Return the canonical-payload fields that identify an ``AddPython`` bootstrap.
+
+    BuildKit copies a digest-pinned ``uv`` image, so its reference alone identifies
+    the bootstrap. Portable mode downloads a release tarball and runs a rendered
+    script whose inputs (``UV_VERSION``, ``UV_SHA256``, distro commands, installer
+    text) are spread across modules — folding the rendered lines into a digest keeps
+    the cache key in step with every one of them without enumerating them here.
+    """
+    if buildkit:
+        return {"uv_image": UV_IMAGE}
+    ctx = build_render_context(spec, up_to=index, buildkit=False)
+    rendered = _render_add_python(spec, layer, ctx)
+    digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()
+    return {"uv_version": UV_VERSION, "bootstrap_sha256": digest}
 
 
 def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
@@ -767,7 +824,7 @@ def _format_copy_parts(
     """Validate and format COPY sources, destination, optional chown flag, and comment args."""
     raw_srcs = (src,) if isinstance(src, str) else src
     validated_srcs = [validate_path(s, field=f"{prefix} src") for s in raw_srcs]
-    validated_dest = validate_path(dest, field=f"{prefix} dest")
+    validated_dest = validate_copy_dest(dest, field=f"{prefix} dest", source_count=len(raw_srcs))
     srcs_str = " ".join(validated_srcs)
     src_repr = f'"{validated_srcs[0]}"' if isinstance(src, str) else json.dumps(validated_srcs)
     if chown is not None:

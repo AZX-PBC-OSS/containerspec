@@ -207,6 +207,38 @@ class TestImageSpecHash:
             "app", client=None, buildkit=False
         )
 
+    def test_add_python_portable_hash_tracks_installer_script(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to the rendered bootstrap must invalidate the portable cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        before = spec.content_hash(client=None, buildkit=False)
+
+        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+
+        assert spec.content_hash(client=None, buildkit=False) != before
+
+    def test_add_python_portable_hash_tracks_installer_in_copied_stage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import renderers
+
+        builder = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .add_python("3.12")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            builder, "/opt/venv", "/opt/venv"
+        )
+        before = spec.content_hash(client=None, buildkit=False)
+
+        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+
+        assert spec.content_hash(client=None, buildkit=False) != before
+
     def test_copy_from_image_pins_digest_in_payload_and_hash(self) -> None:
         digests = {
             "python:3.12-slim": "sha256:base1111",
@@ -248,7 +280,9 @@ class TestGoldenHash:
     _GOLDEN_CANONICAL_JSON = (
         '{"base": {"ref": "nvidia/cuda:13.3.0-devel-ubuntu24.04"}, '
         '"layers": ['
-        '{"type": "add_python", "version": "3.12"}, '
+        '{"type": "add_python", '
+        '"uv_image": "ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af", '
+        '"version": "3.12"}, '
         '{"packages": ["build-essential", "git"], "type": "apt_install"}, '
         '{"packages": ["flashinfer==0.2.0", "vllm"], "type": "uv_pip_install"}, '
         '{"type": "env", "vars": {"HF_HOME": "/home/warden/.cache/huggingface", '
@@ -260,7 +294,7 @@ class TestGoldenHash:
         '], "pin_digest": false}'
     )
 
-    _GOLDEN_HASH = "21b504478c60739f"
+    _GOLDEN_HASH = "1a80b41b2d1c7852"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

@@ -18,7 +18,9 @@ class DistroProfile:
     user_add: str
     package_update: str
     noninteractive_prefix: str
-    ensure_curl: str
+    # ``None`` means the distro ships no supported curl installer; portable
+    # rendering must not emit a package-manager command for it.
+    ensure_curl: str | None
 
 
 DISTRO_PROFILES: dict[str, DistroProfile] = {
@@ -77,7 +79,7 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         user_add="adduser -u {uid} -G {name} -D -h /home/{name} {name} 2>/dev/null || true",
         package_update="apk update && apk upgrade --no-cache",
         noninteractive_prefix="",
-        ensure_curl="apk add --no-cache curl ca-certificates",
+        ensure_curl=None,
     ),
 }
 

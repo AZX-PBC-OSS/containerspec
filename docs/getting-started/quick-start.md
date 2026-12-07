@@ -171,7 +171,8 @@ print(spec.tag("warden/vllm"))  # warden/vllm:sha-<16 hex chars>
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
-BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:latest`
+BuildKit `--mount=type=cache` flags, and a digest-pinned
+`COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`
 for `add_python()`. When targeting non-BuildKit builders (such as Modal, Beam,
 or legacy Docker), pass `buildkit=False` to render a plain portable Dockerfile:
 
@@ -198,8 +199,11 @@ Key portable rendering and user-switching behaviors:
   `{home}/.venv` when called as a non-root user with `buildkit=False`). In
   `buildkit=False` mode, it downloads a pinned, SHA-256-verified `uv` release
   tarball (inferring the distro family from the base image when `distro=` is
-  unset; non-root portable mode requires `curl`, `wget`, or `python3` in the
-  image).
+  unset; it installs `curl` only when `curl`, `wget`, and `python3` are all
+  absent, so Alpine and `python:*-slim` bases are left untouched; non-root
+  portable mode requires one of those three in the image). BusyBox bases are
+  rejected in both modes: uv-managed Python needs a glibc or musl loader that
+  BusyBox does not provide — use an Alpine or Debian/Ubuntu base.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
   without creating an account. Named users without a known numeric uid omit
   BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric

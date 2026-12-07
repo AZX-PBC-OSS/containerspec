@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from containerspec import ImageSpec
+from containerspec.layers import Copy, CopyFromImage, CopyFromStage, Layer
 
 
 class TestDockerfile:
@@ -51,13 +52,46 @@ class TestDockerfile:
         assert actual == expected, f"Expected:\n{expected}\nActual:\n{actual}"
 
     def test_add_python_lines(self) -> None:
+        from containerspec.renderers import UV_IMAGE
+
         spec = ImageSpec.from_registry("base", pin_digest=False).add_python("3.12")
         df = spec.to_dockerfile()
-        assert "COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/" in df
+        assert f"COPY --from={UV_IMAGE} /uv /uvx /bin/" in df
         assert "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python" in df
         assert "uv python install 3.12" in df
         assert "uv venv --python 3.12 /opt/venv" in df
         assert "ENV PATH=/opt/venv/bin:$PATH" in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_rejects_busybox_base(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry("busybox:1.36", pin_digest=False).add_python("3.12")
+        with pytest.raises(ValueError, match="not supported on BusyBox"):
+            spec.to_dockerfile(buildkit=buildkit)
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_rejects_explicit_busybox_distro(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry(
+            "custom/rootfs:1.0", pin_digest=False, distro="busybox"
+        ).add_python("3.12")
+        with pytest.raises(ValueError, match="not supported on BusyBox"):
+            spec.to_dockerfile(buildkit=buildkit)
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_rejects_busybox_inherited_from_stage(self, buildkit: bool) -> None:
+        base = ImageSpec.from_registry("busybox:1.36", pin_digest=False).with_stage("base")
+        spec = ImageSpec.from_stage(base).add_python("3.12")
+
+        with pytest.raises(ValueError, match="not supported on BusyBox"):
+            spec.to_dockerfile(buildkit=buildkit)
+
+    def test_busybox_user_creation_still_renders(self) -> None:
+        spec = ImageSpec.from_registry("busybox:1.36", pin_digest=False, distro="busybox").user(
+            uid=1000, gid=1000, name="app"
+        )
+        df = spec.to_dockerfile()
+        assert "addgroup -g 1000 app" in df
+        assert "adduser -u 1000 -G app -D -h /home/app app" in df
+        assert "groupadd" not in df
 
     def test_no_python_when_not_added(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
@@ -174,17 +208,27 @@ class TestDockerfile:
 
     def test_copy_dest_rejects_newline_injection(self) -> None:
         """A copy dest with a newline must not inject a Dockerfile directive."""
-        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
-            "app.py", "/app\nUSER root", content_hash="sha256:abc"
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(Copy(src="app.py", dest="/app\nUSER root", content_hash="sha256:abc"),),
         )
         with pytest.raises(ValueError):
             spec.to_dockerfile()
 
     def test_copy_from_stage_rejects_newline_injection(self) -> None:
         """copy_from_stage src/dest must be guarded like copy (same directive sink)."""
-        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
-        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
-            builder, "/dist", "/out\nUSER root"
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(
+                CopyFromStage(
+                    stage_name="builder",
+                    stage_hash="abc",
+                    src="/dist",
+                    dest="/out\nUSER root",
+                ),
+            ),
         )
         with pytest.raises(ValueError):
             spec.to_dockerfile()
@@ -703,7 +747,6 @@ class TestNonBuildKitRendering:
         ("distro", "expected_curl"),
         [
             ("alpine", "apk add --no-cache curl ca-certificates"),
-            ("busybox", "apk add --no-cache curl ca-certificates"),
             ("rhel", "dnf install -y curl ca-certificates && dnf clean all"),
             ("fedora", "dnf install -y curl ca-certificates && dnf clean all"),
             (
@@ -713,12 +756,18 @@ class TestNonBuildKitRendering:
             ("opensuse", "zypper install -y curl ca-certificates && zypper clean -a"),
         ],
     )
-    def test_add_python_non_buildkit_uses_distro_curl_installer(
+    def test_add_python_non_buildkit_installs_curl_only_without_a_downloader(
         self, distro: str, expected_curl: str
     ) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).add_python("3.12")
         df = spec.to_dockerfile(buildkit=False)
         assert expected_curl in df
+        # The package-manager install must be the last-resort branch: Alpine ships
+        # wget and python:*-slim ships python3, so neither should be mutated.
+        assert (
+            "(command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 "
+            f"|| command -v python3 >/dev/null 2>&1 || ({expected_curl}))"
+        ) in df
 
     @pytest.mark.parametrize(
         ("base", "expected_curl"),
@@ -755,6 +804,7 @@ class TestNonBuildKitRendering:
         assert "command -v dnf" in df
         assert "command -v pacman" in df
         assert "command -v zypper" in df
+        assert "requires curl, wget, python3, or a supported package manager" in df
 
     def test_infer_distro_from_base_handles_digests_ports_and_unknown_bases(self) -> None:
         from containerspec.distros import infer_distro_from_base
@@ -895,6 +945,30 @@ class TestDockerfileExpressiveness:
         ):
             with pytest.raises(ValueError):
                 bad.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "layer",
+        [
+            Copy(src=("a.txt", "b.txt"), dest="/app"),
+            CopyFromStage(stage_name="builder", stage_hash="abc", src=("/a", "/b"), dest="/srv"),
+            CopyFromImage(image="img:1", src=("/a", "/b"), dest="/srv"),
+        ],
+        ids=["copy", "copy_from_stage", "copy_from_image"],
+    )
+    def test_multi_source_copy_requires_directory_destination_at_render(self, layer: Layer) -> None:
+        """A directly constructed layer cannot bypass the multi-source dest rule."""
+        spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+        with pytest.raises(ValueError, match="requires a directory destination"):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize("dest", ["/app/", "./"], ids=["absolute", "workdir-relative"])
+    def test_multi_source_copy_with_directory_destination_renders(self, dest: str) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(Copy(src=("a.txt", "b.txt"), dest=dest),),
+        )
+        assert f"COPY a.txt b.txt {dest}" in spec.to_dockerfile()
 
     def test_copy_chown_and_multi_source(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(

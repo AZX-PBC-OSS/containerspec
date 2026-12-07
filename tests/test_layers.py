@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,6 +42,39 @@ class TestLayerPayload:
     def test_volume_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).volume("/data")
         assert _layer_payload(spec, "volume") == {"type": "volume", "paths": ["/data"]}
+
+    def test_add_python_payload_pins_uv_image_for_buildkit(self) -> None:
+        from containerspec.renderers import UV_IMAGE
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python("3.12")
+        assert _layer_payload(spec, "add_python") == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_image": UV_IMAGE,
+        }
+
+    @pytest.mark.parametrize("non_root", [False, True], ids=["root", "non-root"])
+    def test_add_python_payload_records_portable_bootstrap(self, non_root: bool) -> None:
+        from containerspec.renderers import UV_VERSION
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+        if non_root:
+            spec = spec.user(uid=1000, gid=1000, name="app")
+        spec = spec.add_python("3.12")
+        payload = spec._canonical_payload(client=None, buildkit=False)
+        layer = next(entry for entry in payload["layers"] if entry["type"] == "add_python")
+        bootstrap = next(
+            block.rstrip("\n")
+            for block in spec.to_dockerfile(buildkit=False).split("\n\n")
+            if block.startswith('# add_python("3.12")')
+        )
+
+        assert layer == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": UV_VERSION,
+            "bootstrap_sha256": hashlib.sha256(bootstrap.encode("utf-8")).hexdigest(),
+        }
 
     def test_copy_payload(self, tmp_path) -> None:
         src = tmp_path / "file.py"

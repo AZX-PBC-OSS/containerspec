@@ -261,6 +261,20 @@ class TestImageSpecHash:
         h2 = spec.content_hash(client=client)
         assert h1 != h2
 
+    def test_arg_expand_flag_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        literal = base.arg("TOKEN", "abc$def", expand=False)
+        expanded = base.arg("TOKEN", "abc$def", expand=True)
+        assert literal.content_hash(client=None) != expanded.content_hash(client=None)
+
+        plain_default = base.arg("VER", "1.0")
+        arg_layer = next(
+            layer
+            for layer in plain_default._canonical_payload(client=None)["layers"]
+            if layer["type"] == "arg"
+        )
+        assert "expand" not in arg_layer
+
 
 class TestGoldenHash:
     """Locks the cache contract. See spec for full rationale."""

@@ -131,10 +131,10 @@ def validate_duration(value: str, *, field: str) -> str:
 
 
 def validate_directive_value(value: str, *, field: str) -> str:
-    """Validate an ENV/ARG value against control characters and line continuation."""
+    """Validate a Dockerfile directive value against control characters and line continuation."""
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
         raise ValueError(f"Invalid {field}: control characters are not allowed")
-    if value.endswith("\\"):
+    if value.rstrip(" ").endswith("\\"):
         raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
     return value
 

@@ -123,7 +123,7 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `arg(name, default=None)` | `ImageSpec` | `ARG` build argument (`ARG <name>` or `ARG <name>=<default>`). |
+| `arg(name, default=None, *, expand=False)` | `ImageSpec` | `ARG` build argument (`ARG <name>` or `ARG <name>=<default>`). `$` in `default` is escaped as `\$` by default so literal values survive Docker build-time expansion; pass `expand=True` to opt in to build-time variable expansion such as `arg("SUB", "$BASE/app", expand=True)`. |
 | `env(vars, *, expand=False)` | `ImageSpec` | `ENV`. Keys sorted for hash stability. `$` is escaped as `\$` by default so literal values survive Docker build-time expansion; pass `expand=True` to allow intentional build-time expansion such as `PATH=/app/.venv/bin:$PATH`. Do not put secrets in `.env()` — Docker layers and saved debug Dockerfiles store values in plain text. |
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
@@ -135,7 +135,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative POSIX paths with segment-aware `*` and recursive `**`; `!` negation and malformed patterns raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` exclude directories only, leaving same-named regular files like `scripts/build` intact; `!` negation and malformed patterns raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Pins external image digests when `pin_digest=True` and a Docker client is available. |
 
@@ -328,7 +328,7 @@ from containerspec import ImageSpec
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
     "./app.py", "/app/app.py"
 )
-print(spec.layers[0].content_hash)  # sha256 hex of ./app.py contents
+print(spec.layers[0].content_hash)  # sha256 hex of framed kind, path, mode, size, and contents
 ```
 
 Editing `./app.py` and rebuilding produces a different hash, so `build()`
@@ -341,13 +341,16 @@ files or directories from both content hashing and build-context staging:
   any depth.
 - Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
   POSIX paths with segment-aware `*` and recursive `**`.
+- Patterns ending with a trailing `/` like `"build/"` exclude directories only,
+  leaving same-named regular files (for example `scripts/build`) and symlinks
+  intact.
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
 - Malformed patterns (for example an invalid range like `[z-a]`) raise
   `ValueError` at construction time.
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app", "/app", ignore=("__pycache__", "*.pyc", "sub/**/*.log")
+    "./app", "/app", ignore=("__pycache__", "*.pyc", "build/", "sub/**/*.log")
 )
 ```
 

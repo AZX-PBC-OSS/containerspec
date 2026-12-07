@@ -683,19 +683,29 @@ def _render_arg(layer: Arg) -> list[str]:
         return [f'# arg("{name}")', f"ARG {name}"]
     default = validate_directive_value(layer.default, field=f"arg default for {name!r}")
     comment = f'# arg("{name}", {json.dumps(default)})'
-    if default == "":
-        return [comment, f'ARG {name}=""']
-    if " " in default or '"' in default or "\\" in default:
+    if (
+        default == ""
+        or " " in default
+        or '"' in default
+        or "\\" in default
+        or (not layer.expand and "$" in default)
+    ):
         escaped = default.replace("\\", "\\\\").replace('"', '\\"')
+        if not layer.expand:
+            escaped = escaped.replace("$", "\\$")
         return [comment, f'ARG {name}="{escaped}"']
     return [comment, f"ARG {name}={default}"]
 
 
 def _render_run_commands(layer: RunCommands) -> list[str]:
-    cmds_repr = ", ".join(f'"{c}"' for c in layer.commands)
-    if len(layer.commands) == 1:
-        return [f"# run_commands({cmds_repr})", f"RUN {layer.commands[0]}"]
-    chained = " && ".join(layer.commands)
+    validated = [
+        validate_directive_value(cmd, field=f"run_commands command {idx}")
+        for idx, cmd in enumerate(layer.commands)
+    ]
+    cmds_repr = ", ".join(json.dumps(cmd) for cmd in validated)
+    if len(validated) == 1:
+        return [f"# run_commands({cmds_repr})", f"RUN {validated[0]}"]
+    chained = " && ".join(validated)
     return [f"# run_commands({cmds_repr})", f"RUN {chained}"]
 
 

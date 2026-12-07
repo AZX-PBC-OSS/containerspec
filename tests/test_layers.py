@@ -209,8 +209,16 @@ class TestExpressiveLayerPayloads:
     def test_arg_payload_and_hash(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         spec_no_default = base.arg("VERSION")
+        spec_no_default_expand = base.arg("VERSION", expand=True)
         spec_with_default = base.arg("VERSION", "1.0")
+        spec_literal_dollar = base.arg("TOKEN", "abc$def")
+        spec_expanded_dollar = base.arg("TOKEN", "abc$def", expand=True)
+        spec_expanded_plain = base.arg("VERSION", "1.0", expand=True)
         assert _layer_payload(spec_no_default, "arg") == {
+            "type": "arg",
+            "name": "VERSION",
+        }
+        assert _layer_payload(spec_no_default_expand, "arg") == {
             "type": "arg",
             "name": "VERSION",
         }
@@ -219,7 +227,28 @@ class TestExpressiveLayerPayloads:
             "name": "VERSION",
             "default": "1.0",
         }
+        assert _layer_payload(spec_literal_dollar, "arg") == {
+            "type": "arg",
+            "name": "TOKEN",
+            "default": "abc$def",
+            "expand": False,
+        }
+        assert _layer_payload(spec_expanded_dollar, "arg") == {
+            "type": "arg",
+            "name": "TOKEN",
+            "default": "abc$def",
+            "expand": True,
+        }
+        assert _layer_payload(spec_expanded_plain, "arg") == {
+            "type": "arg",
+            "name": "VERSION",
+            "default": "1.0",
+            "expand": True,
+        }
         assert spec_no_default.content_hash(client=None) != spec_with_default.content_hash(
+            client=None
+        )
+        assert spec_literal_dollar.content_hash(client=None) != spec_expanded_dollar.content_hash(
             client=None
         )
 
@@ -286,10 +315,21 @@ class TestExpressiveLayerPayloads:
         chowned = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
             stage, ["/dist", "/assets"], "/srv/", chown="1000:1000"
         )
-        assert "chown" not in _layer_payload(plain, "copy_from_stage")
+        plain_payload = _layer_payload(plain, "copy_from_stage")
+        assert plain_payload == {
+            "type": "copy_from_stage",
+            "stage_name": "builder",
+            "src": "/dist",
+            "dest": "/srv",
+        }
         chowned_payload = _layer_payload(chowned, "copy_from_stage")
-        assert chowned_payload["chown"] == "1000:1000"
-        assert chowned_payload["src"] == ["/dist", "/assets"]
+        assert chowned_payload == {
+            "type": "copy_from_stage",
+            "stage_name": "builder",
+            "src": ["/dist", "/assets"],
+            "dest": "/srv/",
+            "chown": "1000:1000",
+        }
 
     def test_env_expand_flag_in_payload(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

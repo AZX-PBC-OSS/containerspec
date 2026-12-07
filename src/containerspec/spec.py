@@ -31,6 +31,7 @@ from containerspec._staging import (
     validate_tree_symlinks,
 )
 from containerspec.backends import BuildError
+from containerspec.distros import validate_distro
 from containerspec.layers import (
     AddPython,
     ApkInstall,
@@ -98,7 +99,14 @@ class StageSpec:
     spec: ImageSpec
 
 
-_VALID_DISTROS = ("debian", "alpine", "rhel", "fedora", "arch", "opensuse", "busybox")
+def _serialize_canonical_payload(payload: dict[str, Any]) -> str:
+    """Serialize a canonical payload dict deterministically for hashing and metadata."""
+    return json.dumps(payload, sort_keys=True)
+
+
+def _hash_canonical_json(canonical_json: str) -> str:
+    """Return the SHA-256 hex digest of a canonical JSON payload string."""
+    return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
 def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
@@ -162,17 +170,13 @@ class ImageSpec:
         """
         if not base or not base.strip():
             raise ValueError("from_registry requires a non-empty base image reference")
-        if distro is not None and distro not in _VALID_DISTROS:
-            raise ValueError(
-                f"distro must be one of 'debian', 'alpine', 'rhel', 'fedora', "
-                f"'arch', 'opensuse', 'busybox' — got {distro!r}"
-            )
+        validated_distro = validate_distro(distro)
         return cls(
             base=base,
             pin_digest=pin_digest,
             layers=(),
             stages=(),
-            distro=distro,
+            distro=validated_distro,
             stage_name=stage_name,
         )
 
@@ -185,12 +189,8 @@ class ImageSpec:
         distro: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage."""
-        if distro is not None and distro not in _VALID_DISTROS:
-            raise ValueError(
-                f"distro must be one of 'debian', 'alpine', 'rhel', 'fedora', "
-                f"'arch', 'opensuse', 'busybox' — got {distro!r}"
-            )
-        effective_distro = distro if distro is not None else stage.spec.distro
+        validated_distro = validate_distro(distro)
+        effective_distro = validated_distro if validated_distro is not None else stage.spec.distro
         return cls(
             base=stage.name,
             pin_digest=False,
@@ -331,9 +331,21 @@ class ImageSpec:
         sorted_vars = {k: vars[k] for k in sorted(vars)}
         return self._with(Env(vars=frozen_mapping(sorted_vars), expand=expand))
 
-    def arg(self, name: str, default: str | None = None) -> ImageSpec:
-        """Declare a build argument (ARG)."""
-        return self._with(Arg(name=name, default=default))
+    def arg(
+        self,
+        name: str,
+        default: str | None = None,
+        *,
+        expand: bool = False,
+    ) -> ImageSpec:
+        """Declare a build argument (ARG).
+
+        By default (``expand=False``), ``$`` characters in ``default`` are
+        escaped so literal values survive Docker build-time substitution intact.
+        Pass ``expand=True`` to allow intentional build-time variable expansion
+        such as ``arg("SUB", "$BASE/app", expand=True)``.
+        """
+        return self._with(Arg(name=name, default=default, expand=expand))
 
     def run_commands(self, *commands: str) -> ImageSpec:
         if not commands:
@@ -568,15 +580,11 @@ class ImageSpec:
             field="copy_from_stage dest",
             source_count=len(_copy_source_paths(normalized_src)),
         )
-        collected = self._with_stage(stage)._collect_stages_with_hashes(
-            client=None, _warned_pin=[True]
-        )
-        stage_hash = next(h for s, h in collected if s.name == stage.name)
+        self._with_stage(stage)._collect_stages()
 
         with_layer = self._with(
             CopyFromStage(
                 stage_name=stage.name,
-                stage_hash=stage_hash,
                 src=normalized_src,
                 dest=dest,
                 chown=chown,
@@ -776,7 +784,7 @@ class ImageSpec:
                 stages_with_hashes=dep_entries,
                 warned_pin=warned_pin,
             )
-            stage_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
             memo[spec_id] = (stage_hash, dep_entries)
             _add(stage, stage_hash)
 
@@ -853,11 +861,10 @@ class ImageSpec:
         resolved_digests: dict[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return json.dumps(
+        return _serialize_canonical_payload(
             self._canonical_payload(
                 client=client, resolved_digests=resolved_digests, buildkit=buildkit
-            ),
-            sort_keys=True,
+            )
         )
 
     def _content_hash(
@@ -867,11 +874,11 @@ class ImageSpec:
         resolved_digests: dict[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return hashlib.sha256(
+        return _hash_canonical_json(
             self._canonical_json(
                 client=client, resolved_digests=resolved_digests, buildkit=buildkit
-            ).encode()
-        ).hexdigest()
+            )
+        )
 
     def content_hash(self, *, client: Any = None, buildkit: bool = True) -> str:
         return self._content_hash(client=client, buildkit=buildkit)
@@ -1162,9 +1169,10 @@ class ImageSpec:
 
         use_buildkit = bool(getattr(backend, "supports_buildkit", True))
         resolved_digests = await asyncio.to_thread(self._resolve_all_digests, client=client)
-        hash_str = self._content_hash(
+        canonical = self._canonical_json(
             client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
         )
+        hash_str = _hash_canonical_json(canonical)
         hash_16 = hash_str[:16]
 
         logger.info(
@@ -1186,9 +1194,6 @@ class ImageSpec:
         logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 
         tag = f"{target.name}:sha-{hash_16}"
-        canonical = self._canonical_json(
-            client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
-        )
         dockerfile = self._to_build_dockerfile(
             client=client,
             buildkit=use_buildkit,

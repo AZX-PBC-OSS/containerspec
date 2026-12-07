@@ -68,6 +68,7 @@ class Env(Layer):
 class Arg(Layer):
     name: str
     default: str | None = None
+    expand: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,7 +199,6 @@ class GoInstall(Layer):
 @dataclass(frozen=True)
 class CopyFromStage(Layer):
     stage_name: str
-    stage_hash: str
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
@@ -231,7 +231,12 @@ def layer_payload(
     resolved_digests: Mapping[str, str] | None = None,
     pin_digest: bool = False,
 ) -> dict[str, Any]:
-    """Serialize a layer to its canonical dict for hashing."""
+    """Serialize a layer to its canonical dict for hashing.
+
+    ``AddPython`` returns only the layer's base fields here; its bootstrap
+    identity (``uv_image`` or portable ``uv_version``/``bootstrap_sha256``) is
+    merged by ``ImageSpec._build_canonical_payload``.
+    """
     if isinstance(layer, AddPython):
         return {"type": "add_python", "version": layer.version}
     if isinstance(layer, AptInstall):
@@ -261,6 +266,10 @@ def layer_payload(
         arg_payload: dict[str, Any] = {"type": "arg", "name": layer.name}
         if layer.default is not None:
             arg_payload["default"] = layer.default
+            if layer.expand:
+                arg_payload["expand"] = True
+            elif "$" in layer.default:
+                arg_payload["expand"] = False
         return arg_payload
     if isinstance(layer, RunCommands):
         return {"type": "run_commands", "commands": list(layer.commands)}
@@ -336,6 +345,8 @@ def layer_payload(
     if isinstance(layer, CargoInstall):
         return {"type": "cargo_install", "packages": list(layer.packages)}
     if isinstance(layer, UvxInstall):
+        # Intentional cache-version marker preserving compatibility across the
+        # `uvx --system` -> `uv tool install` rendering change.
         return {"type": "uvx_install", "packages": list(layer.packages), "mode": "tool_install"}
     if isinstance(layer, YarnInstall):
         return {"type": "yarn_install", "packages": list(layer.packages)}
@@ -347,7 +358,6 @@ def layer_payload(
         stage_copy_payload: dict[str, Any] = {
             "type": "copy_from_stage",
             "stage_name": layer.stage_name,
-            "stage_hash": layer.stage_hash,
             "src": layer.src if isinstance(layer.src, str) else list(layer.src),
             "dest": layer.dest,
         }

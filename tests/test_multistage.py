@@ -276,3 +276,34 @@ class TestMultiStageBuild:
         # shared + left + right + the root spec; the shared sub-tree is memoised
         # across the two branches instead of being hashed once per branch.
         assert payload_builds() == 4
+
+    def test_stage_resolved_digest_change_busts_parent_hash_and_matches_stages_payload(
+        self,
+    ) -> None:
+        digests = {
+            "node:22": "sha256:builder1111",
+            "nginx:alpine": "sha256:runtime1111",
+        }
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        builder = ImageSpec.from_registry("node:22", pin_digest=True).workdir("/app")
+        stage = builder.with_stage("builder")
+        runtime = ImageSpec.from_registry("nginx:alpine", pin_digest=True).copy_from_stage(
+            stage, "/app/dist", "/usr/share/nginx/html"
+        )
+
+        payload_1 = runtime._canonical_payload(client=client)
+        copy_layer = next(
+            layer for layer in payload_1["layers"] if layer["type"] == "copy_from_stage"
+        )
+        assert "stage_hash" not in copy_layer
+        assert payload_1["stages"][0]["hash"] == builder.content_hash(client=client)
+        hash_1 = runtime.content_hash(client=client)
+
+        digests["node:22"] = "sha256:builder2222"
+        payload_2 = runtime._canonical_payload(client=client)
+        assert payload_2["stages"][0]["hash"] == builder.content_hash(client=client)
+        assert payload_2["stages"][0]["hash"] != payload_1["stages"][0]["hash"]
+        hash_2 = runtime.content_hash(client=client)
+        assert hash_1 != hash_2

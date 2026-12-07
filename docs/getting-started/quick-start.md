@@ -126,13 +126,16 @@ build artifacts or caches from both content hashing and build-context staging:
   any depth.
 - Patterns containing `/` like `"sub/*.py"` or `"sub/**/*.py"` match relative
   POSIX paths with segment-aware `*` and recursive `**`.
+- Patterns ending with a trailing `/` like `"build/"` exclude directories only,
+  leaving same-named regular files (for example `scripts/build`) and symlinks
+  intact.
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
 - Malformed patterns (for example an invalid range like `[z-a]`) raise
   `ValueError` at construction time.
 
 ```python
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app", "/app", ignore=("__pycache__", "*.pyc", "sub/**/*.log")
+    "./app", "/app", ignore=("__pycache__", "*.pyc", "build/", "sub/**/*.log")
 )
 ```
 
@@ -181,6 +184,12 @@ spec = (
 print(spec.to_dockerfile())
 print(spec.tag("warden/vllm"))  # warden/vllm:sha-<16 hex chars>
 ```
+
+Both `arg(name, default=None, *, expand=False)` and
+`env(vars, *, expand=False)` escape `$` as `\$` by default so literal values
+survive Docker build-time substitution intact. Pass `expand=True` to opt in to
+build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)`
+or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
 ### Non-BuildKit Dockerfiles
 

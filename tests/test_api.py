@@ -452,3 +452,37 @@ class TestInputValidation:
             base.copy(str(src), "/app", ignore=["*.pyc", "   "])
         with pytest.raises(ValueError, match="not a bare str"):
             base.copy(str(src), "/app", ignore="*.pyc")
+
+    def test_newly_registered_distro_profile_is_accepted_automatically(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        custom_profile = DistroProfile(
+            group_add="custom-groupadd {gid} {name}",
+            user_add="custom-useradd {uid} {gid} {name}",
+            package_update="custom-pm upgrade",
+            noninteractive_prefix="",
+            ensure_curl="custom-pm install curl",
+        )
+        monkeypatch.setitem(DISTRO_PROFILES, "customos", custom_profile)
+
+        base_spec = ImageSpec.from_registry(
+            "customos:1.0", pin_digest=False, distro="customos"
+        ).user(uid=1000, gid=1000, name="app")
+        assert base_spec.distro == "customos"
+        assert (
+            "custom-groupadd 1000 app && custom-useradd 1000 1000 app" in base_spec.to_dockerfile()
+        )
+
+        parent_stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "parent"
+        )
+        derived_spec = ImageSpec.from_stage(parent_stage, distro="customos").user(
+            uid=1000, gid=1000, name="app"
+        )
+        assert derived_spec.distro == "customos"
+        assert "custom-groupadd 1000 app" in derived_spec.to_dockerfile()
+
+        with pytest.raises(ValueError, match="'customos'"):
+            ImageSpec.from_registry("base", pin_digest=False, distro="unknownos")

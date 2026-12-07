@@ -224,7 +224,6 @@ class TestDockerfile:
             layers=(
                 CopyFromStage(
                     stage_name="builder",
-                    stage_hash="abc",
                     src="/dist",
                     dest="/out\nUSER root",
                 ),
@@ -292,10 +291,11 @@ class TestDockerfile:
             spec.to_dockerfile()
 
     def test_env_value_rejects_trailing_backslash(self) -> None:
-        """A trailing backslash is a line-continuation that swallows the next directive."""
-        spec = ImageSpec.from_registry("base", pin_digest=False).env({"A": "x\\"})
-        with pytest.raises(ValueError):
-            spec.to_dockerfile()
+        """A trailing backslash (even with trailing spaces) is a line continuation."""
+        for bad in ("x\\", "x\\   "):
+            spec = ImageSpec.from_registry("base", pin_digest=False).env({"A": bad})
+            with pytest.raises(ValueError):
+                spec.to_dockerfile()
 
     def test_fs_path_allows_plus(self) -> None:
         """'+' is shell-inert, so chown/workdir paths like /opt/c++ must render."""
@@ -541,6 +541,36 @@ class TestDockerfile:
         assert "RUN echo a && echo b && echo c" in df
         run_lines = [line for line in df.split("\n") if line.startswith("RUN ")]
         assert len(run_lines) == 1
+
+    @pytest.mark.parametrize(
+        "bad_cmd",
+        [
+            "echo hi\nUSER root",
+            "echo hi\n",
+            "echo hi \\",
+            "echo hi \\   ",
+        ],
+        ids=["embedded-newline", "trailing-newline", "trailing-backslash", "backslash-spaces"],
+    )
+    def test_run_commands_rejects_directive_injection_and_line_continuation(
+        self, bad_cmd: str
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(bad_cmd)
+        with pytest.raises(ValueError):
+            spec.to_dockerfile()
+
+    def test_run_commands_validates_every_chained_command(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo ok", "echo bad\nUSER root"
+        )
+        with pytest.raises(ValueError, match="run_commands command 1"):
+            spec.to_dockerfile()
+
+    def test_run_commands_quoted_backslash_renders_with_json_escaped_comment(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands('echo "a\\\\"')
+        df = spec.to_dockerfile()
+        assert '# run_commands("echo \\"a\\\\\\\\\\"")\n' in df
+        assert 'RUN echo "a\\\\"\n' in df
 
     def test_invalid_package_name_raises(self) -> None:
         """Package names with shell metacharacters are rejected at render time."""
@@ -911,6 +941,34 @@ class TestDockerfileExpressiveness:
         assert "ARG SIMPLE=1.2.3\n" in df
         assert 'ARG QUOTED="hello \\"world\\" \\\\x"\n' in df
 
+    def test_arg_escapes_dollar_by_default(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("TOKEN", "abc$def")
+            .arg("MSG", "hello $USER")
+            .arg("MIXED", "a\\$b")
+        )
+        df = spec.to_dockerfile()
+        assert 'ARG TOKEN="abc\\$def"\n' in df
+        assert 'ARG MSG="hello \\$USER"\n' in df
+        assert 'ARG MIXED="a\\\\\\$b"\n' in df
+
+    def test_arg_expand_true_preserves_dollar_for_substitution(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("SUB", "$BASE/app", expand=True)
+            .arg("GREETING", "hello $USER", expand=True)
+            .arg("QUOTED", 'say "$USER"', expand=True)
+            .arg("BS", "a\\$BASE", expand=True)
+            .arg("EMPTY", "", expand=True)
+        )
+        df = spec.to_dockerfile()
+        assert "ARG SUB=$BASE/app\n" in df
+        assert 'ARG GREETING="hello $USER"\n' in df
+        assert 'ARG QUOTED="say \\"$USER\\""\n' in df
+        assert 'ARG BS="a\\\\$BASE"\n' in df
+        assert 'ARG EMPTY=""\n' in df
+
     def test_arg_rejects_invalid_name_and_default(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         for bad in (
@@ -919,6 +977,7 @@ class TestDockerfileExpressiveness:
             base.arg("OK", "val\nRUN evil"),
             base.arg("OK", "val\tother"),
             base.arg("OK", "trailing\\"),
+            base.arg("OK", "trailing\\   "),
         ):
             with pytest.raises(ValueError):
                 bad.to_dockerfile()
@@ -950,7 +1009,7 @@ class TestDockerfileExpressiveness:
         "layer",
         [
             Copy(src=("a.txt", "b.txt"), dest="/app"),
-            CopyFromStage(stage_name="builder", stage_hash="abc", src=("/a", "/b"), dest="/srv"),
+            CopyFromStage(stage_name="builder", src=("/a", "/b"), dest="/srv"),
             CopyFromImage(image="img:1", src=("/a", "/b"), dest="/srv"),
         ],
         ids=["copy", "copy_from_stage", "copy_from_image"],

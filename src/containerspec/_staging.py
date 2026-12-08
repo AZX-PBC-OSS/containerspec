@@ -1,4 +1,4 @@
-"""Build-context hashing, ignore matching, symlink validation, staging handoff, and cleanup."""
+"""Build-context hashing, ignore matching, ``.dockerignore`` loading, symlink validation, staging handoff, and cleanup."""
 
 from __future__ import annotations
 
@@ -214,6 +214,133 @@ def _compile_ignore_rule(pattern: str) -> tuple[re.Pattern[str], bool, bool]:
 def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     """Compile a segment-aware glob pattern into an anchored regular expression."""
     return _compile_ignore_rule(pattern)[0]
+
+
+def _validate_bracket_expressions(pattern: str, quoted: str, where: str) -> None:
+    """Reject character-class syntax ``_compile_ignore_rule`` would not reject.
+
+    ``_compile_ignore_rule`` treats an unclosed ``[`` as a literal character, while
+    Docker (Go's ``filepath.Match``) rejects it, so unclosed classes must fail
+    closed here before the pattern is compiled. A class written ``[!...]`` is
+    also rejected: Go matches a literal ``!`` there, but ``_compile_ignore_rule``
+    would silently read it as negation, changing what the rule excludes.
+    """
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i] != "[":
+            i += 1
+            continue
+        j = i + 1
+        if j < n and pattern[j] == "!":
+            raise ValueError(
+                f"{where}: character class in {quoted} starts with '[!'; Docker negates "
+                "character classes with '[^...]' and '[!...' is not supported"
+            )
+        if j < n and pattern[j] == "^":
+            j += 1
+        item_count = 0
+        closed = False
+        while j < n:
+            if pattern[j] == "]" and item_count:
+                closed = True
+                j += 1
+                break
+            # Docker's character-range grammar reserves '-' as the range
+            # separator and ']' as the terminator; neither can start an item.
+            if pattern[j] in "]-":
+                raise ValueError(f"{where}: malformed character class in {quoted}")
+            j += 1
+            if j < n and pattern[j] == "-":
+                j += 1
+                if j >= n or pattern[j] in "]-":
+                    raise ValueError(f"{where}: malformed character class in {quoted}")
+                j += 1
+            item_count += 1
+        if not closed:
+            raise ValueError(f"{where}: character class in {quoted} is never closed")
+        i = j
+
+
+def _translate_dockerignore_rule(rule: str, where: str) -> str:
+    """Validate one ``.dockerignore`` rule and translate it to a pattern for ``ignore=``.
+
+    ``where`` is the ``{path}:{lineno}`` prefix used for every diagnostic.
+    """
+    if rule.startswith("!"):
+        raise ValueError(f"{where}: negation rules starting with '!' are not supported: {rule!r}")
+    if "\\" in rule:
+        raise ValueError(f"{where}: backslash escapes are not supported: {rule!r}")
+
+    segments = [segment for segment in rule.split("/") if segment not in ("", ".")]
+    if ".." in segments:
+        raise ValueError(f"{where}: '..' path segments are not supported: {rule!r}")
+    if not segments:
+        raise ValueError(f"{where}: rule {rule!r} does not name any path after normalization")
+
+    translated = "/".join(segments)
+    # Docker rules without a slash are matched against paths relative to the
+    # context root only, while an unanchored copy() pattern would match the
+    # basename at any depth — anchor them explicitly.
+    if translated != "**" and "/" not in translated:
+        translated = f"/{translated}"
+
+    quoted = repr(rule)
+    _validate_bracket_expressions(translated, quoted, where)
+    try:
+        compile_glob_pattern(translated)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+    return translated
+
+
+def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    """Read a ``.dockerignore`` file into patterns for ``copy(..., ignore=...)``.
+
+    Example:
+
+        spec.copy("./src", "/app", ignore=load_dockerignore("./.dockerignore"))
+
+    Supported Docker semantics:
+
+    - Blank lines and column-1 ``#`` comments are skipped; an indented ``#`` is
+      a literal rule, as in Docker.
+    - Rules match relative to the copied directory's root. A rule without a
+      slash (``*.md``, ``build``) matches the root only — Docker's behaviour,
+      distinct from ``.gitignore`` — while rules containing ``/`` or ``**`` are
+      root-relative, so ``**/*.md`` matches at any depth.
+    - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
+      rule to directories. ``./foo`` normalizes to ``foo`` and redundant
+      slashes collapse.
+    - ``*`` and ``?`` stay within one path segment, ``**`` crosses segments,
+      and ``[^...]`` character classes are supported.
+
+    Args:
+        path: Path to the ``.dockerignore`` file.
+
+    Returns:
+        Translated ignore patterns in file order, ready to pass to ``ImageSpec.copy()``.
+
+    Raises:
+        ValueError: Fail-closed on unsupported Docker syntax — leading ``!``
+            negation, backslash escapes, ``..`` path segments, degenerate rules
+            (``.``, ``/``, or empty after normalization), ``[!...]``
+            character-class negation, and unclosed or malformed character
+            classes. Diagnostics cite ``{path}:{lineno}``.
+
+    File read and decode errors (``FileNotFoundError``, ``UnicodeDecodeError``)
+    propagate unchanged.
+    """
+    file_path = os.fspath(path)
+    patterns: list[str] = []
+    for lineno, raw in enumerate(Path(file_path).read_text(encoding="utf-8-sig").splitlines(), 1):
+        if raw.startswith("#"):
+            continue
+        rule = raw.strip()
+        if not rule:
+            continue
+        patterns.append(_translate_dockerignore_rule(rule, f"{file_path}:{lineno}"))
+    return tuple(patterns)
 
 
 def is_ignored(

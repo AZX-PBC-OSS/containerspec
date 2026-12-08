@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from containerspec import ImageSpec
 
 
 class TestCopyContentHash:
@@ -905,3 +911,190 @@ class TestCopyIgnoreHashing:
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(pipe), "/app/pipe", ignore=["*.tmp"]
             )
+
+
+class TestLoadDockerignore:
+    """load_dockerignore() translates .dockerignore rules into copy() ignore patterns."""
+
+    @staticmethod
+    def _write(tmp_path: Path, text: str) -> Path:
+        path = tmp_path / ".dockerignore"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _staged_relative_files(spec: ImageSpec) -> set[str]:
+        """Files staged under the build context's ``ctx_*`` tree, relative to it."""
+        context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            ctx_root = next(Path(context_dir).glob("ctx_*"))
+            return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    @staticmethod
+    def _project_tree(tmp_path: Path) -> Path:
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "README.md").write_text("root readme\n")
+        (project / "sub" / "NOTES.md").write_text("nested notes\n")
+        return project
+
+    def test_translates_rules_to_root_anchored_patterns_in_file_order(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(
+            tmp_path, "# build artifacts\n*.md\nbuild/\n**\n**/*.md\n./src/gen.py\na//b\n"
+        )
+        assert load_dockerignore(path) == (
+            "/*.md",
+            "/build",
+            "**",
+            "**/*.md",
+            "src/gen.py",
+            "a/b",
+        )
+
+    def test_skips_blank_lines_and_column_one_comments_only(self, tmp_path: Path) -> None:
+        """An indented ``#`` is a literal rule, exactly as Docker parses it."""
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "\n   \n# comment\n   # indented is a rule\n*.log\n")
+        assert load_dockerignore(path) == ("/# indented is a rule", "/*.log")
+
+    def test_strips_utf8_bom(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = tmp_path / ".dockerignore"
+        path.write_bytes(b"\xef\xbb\xbf*.log\n")
+        assert load_dockerignore(path) == ("/*.log",)
+
+    @pytest.mark.parametrize(
+        ("rule", "problem"),
+        [
+            pytest.param("!keep.txt", "negation rules starting with '!'", id="negation"),
+            pytest.param("a\\b.txt", "backslash escapes", id="backslash-escape"),
+            pytest.param("src/../secrets", "'..' path segments", id="parent-segment"),
+            pytest.param(".", "does not name any path", id="bare-dot"),
+            pytest.param("/", "does not name any path", id="bare-slash"),
+            pytest.param("./", "does not name any path", id="dot-slash"),
+            pytest.param("[!a-z]*", "'[!'", id="bang-class-negation"),
+            pytest.param("[a-z", "never closed", id="unclosed-bracket"),
+            pytest.param("[z-a]*", "bad character range", id="reversed-range"),
+            pytest.param("[a-]*", "malformed character class", id="trailing-range-hyphen"),
+            pytest.param("[-a]*", "malformed character class", id="leading-range-hyphen"),
+            pytest.param("[]a]*", "malformed character class", id="leading-closing-bracket"),
+        ],
+    )
+    def test_unsupported_rules_fail_closed_with_path_and_line(
+        self, tmp_path: Path, rule: str, problem: str
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "# header\n\n" + rule + "\n")
+        with pytest.raises(ValueError, match=re.escape(f"{path}:3") + ".*" + re.escape(problem)):
+            load_dockerignore(path)
+
+    def test_root_only_rule_ignores_root_markdown_but_not_nested(self, tmp_path: Path) -> None:
+        """Docker's slash-free ``*.md`` is root-anchored: nested markdown still ships."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = self._project_tree(tmp_path)
+        dockerignore = self._write(tmp_path, "*.md\n")
+
+        def copy_project() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=load_dockerignore(dockerignore)
+            )
+
+        spec_before = copy_project()
+        staged = self._staged_relative_files(spec_before)
+        assert "project/README.md" not in staged
+        assert "project/sub/NOTES.md" in staged
+        assert "project/main.py" in staged
+
+        # Root markdown is out of the hash; nested markdown is still in it.
+        (project / "README.md").write_text("root readme v2\n")
+        assert copy_project().content_hash(client=None) == spec_before.content_hash(client=None)
+        (project / "sub" / "NOTES.md").write_text("nested notes v2\n")
+        assert copy_project().content_hash(client=None) != spec_before.content_hash(client=None)
+
+    def test_double_star_rule_ignores_nested_markdown(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = self._project_tree(tmp_path)
+        dockerignore = self._write(tmp_path, "**/*.md\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = self._staged_relative_files(spec)
+        assert "project/README.md" not in staged
+        assert "project/sub/NOTES.md" not in staged
+        assert "project/main.py" in staged
+
+        (project / "sub" / "NOTES.md").write_text("nested notes v2\n")
+        spec_after = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+        assert spec.content_hash(client=None) == spec_after.content_hash(client=None)
+
+    def test_build_rule_prunes_root_subtree_but_keeps_src_build(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "src" / "build").mkdir(parents=True)
+        (project / "build").mkdir()
+        (project / "build" / "out.js").write_text("root build\n")
+        (project / "src" / "build" / "keep.js").write_text("nested build\n")
+        dockerignore = self._write(tmp_path, "build/\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = self._staged_relative_files(spec)
+        assert "project/build/out.js" not in staged
+        assert "project/src/build/keep.js" in staged
+
+    def test_bom_comments_and_blank_lines_flow_through_copy(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "debug.log").write_text("noisy\n")
+
+        dockerignore = tmp_path / ".dockerignore"
+        dockerignore.write_bytes(b"\xef\xbb\xbf# logs\n\n*.log\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = self._staged_relative_files(spec)
+        assert "project/main.py" in staged
+        assert "project/debug.log" not in staged
+
+    def test_character_class_rules_work_through_copy(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "main.pyc").write_bytes(b"root pyc")
+        (project / "main.pyo").write_bytes(b"root pyo")
+        (project / "Top.txt").write_text("capitalised\n")
+        (project / "sub" / "mod.pyc").write_bytes(b"nested pyc")
+        (project / "sub" / "Mod.txt").write_text("nested capitalised\n")
+        dockerignore = self._write(tmp_path, "*.py[co]\n[^a-z]*\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = self._staged_relative_files(spec)
+        assert staged == {"project/main.py", "project/sub/mod.pyc", "project/sub/Mod.txt"}

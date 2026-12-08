@@ -1015,11 +1015,15 @@ def main(argv: list[str] | None = None) -> int:
                     f"--update --version {target_release.version} to pin an older or "
                     "non-newer release explicitly."
                 )
+            # Re-resolving the already-committed version repairs a stale digest; it
+            # does not adopt a newly published release, so the age cooldown (which
+            # exists to let fresh releases age) must not block the repair.
+            repairing_committed = target_release.version == committed.version
             eligible_at = _release_eligible_at(
                 target_release,
                 min_age_hours=args.min_age_hours,
             )
-            if args.min_age_hours > 0 and now < eligible_at:
+            if not repairing_committed and args.min_age_hours > 0 and now < eligible_at:
                 if args.allow_recent_release:
                     print(
                         f"WARNING: uv {target_release.version} was published at "

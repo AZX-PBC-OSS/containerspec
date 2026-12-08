@@ -251,14 +251,24 @@ def ignore_requires_directory_error() -> ValueError:
     return ValueError("copy() ignore patterns apply only to directory sources, not regular files")
 
 
-def ensure_ignore_has_directory(paths: Sequence[str]) -> None:
-    """Reject ``ignore=`` when every existing non-symlink source is a regular file.
+def require_ignore_directory(stats: Sequence[os.stat_result]) -> None:
+    """Reject ``ignore=`` unless at least one ``copy()`` source is a directory.
 
-    Missing paths, symlinked source roots, and unsupported special files are left
-    to the caller's existing validation so those errors keep their established
-    priority and messages.
+    Shared by construction-time hashing and build-time staging so both entry
+    points reject the same source set with the same error, whatever the file
+    type (regular files, special files, or directories).
     """
-    saw_dir = False
+    if not any(stat.S_ISDIR(st.st_mode) for st in stats):
+        raise ignore_requires_directory_error()
+
+
+def ensure_ignore_has_directory(paths: Sequence[str]) -> None:
+    """Reject ``ignore=`` at construction time when no source path is a directory.
+
+    Missing and symlinked sources are skipped so hashing reports their own, more
+    specific errors.
+    """
+    stats: list[os.stat_result] = []
     for path in paths:
         try:
             st = os.lstat(path)
@@ -266,12 +276,8 @@ def ensure_ignore_has_directory(paths: Sequence[str]) -> None:
             return
         if stat.S_ISLNK(st.st_mode):
             return
-        if stat.S_ISDIR(st.st_mode):
-            saw_dir = True
-        elif not stat.S_ISREG(st.st_mode):
-            return
-    if not saw_dir:
-        raise ignore_requires_directory_error()
+        stats.append(st)
+    require_ignore_directory(stats)
 
 
 def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:

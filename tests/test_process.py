@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
-from containerspec import BuildError
+from containerspec import BuildError, ImageSpec
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
     abandoned_tasks,
@@ -277,6 +277,27 @@ class TestOutputRedaction:
         with bind_output_redaction({"threaded-secret": "<redacted>"}):
             result = await asyncio.to_thread(redact_text, "saw threaded-secret in worker")
         assert result == "saw <redacted> in worker"
+
+    @pytest.mark.asyncio
+    async def test_captured_stderr_is_redacted_exactly_once(self) -> None:
+        """A replacement containing another rule's key must not be rewritten twice.
+
+        ``.env({"PASSWORD": "redacted"})`` produces both an
+        ``ENV PASSWORD=redacted`` rule and a bare ``redacted`` rule, so a second
+        substitution pass over already-redacted stderr would nest the placeholder.
+        """
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"PASSWORD": "redacted"}
+        )
+        proc = make_proc(returncode=1, stderr=b"step failed with ENV PASSWORD=redacted")
+
+        with (
+            bind_output_redaction(spec._collect_output_redactions()),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=["demo"], label="demo")
+
+        assert exc_info.value.stderr == "step failed with ENV PASSWORD=<redacted>"
 
 
 class TestBoundedStreamingCapture:

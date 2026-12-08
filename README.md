@@ -199,8 +199,12 @@ skip only when the artifact file exists with non-zero size and sidecar
 verification passes — cache hits perform a full SHA-256 verification read of the
 artifact, and sidecars fail closed (forcing a rebuild) if `artifact_size`,
 `artifact_sha256`, or required target parameters (`size_mb`, `converter`, and
-`converter_image` for `oci2rootfs`) are missing or mismatched. File-target
-publication locking requires a POSIX platform; do not delete
+`converter_image` for `oci2rootfs`) are missing or mismatched. Cache-hit
+verification logs `containerspec.cache.verify_start` and
+`containerspec.cache.verify_complete` at `DEBUG`, and emits a
+`containerspec.cache.verify_slow` `WARNING` (with `artifact`, `hash`, `size`, and
+`elapsed_seconds`) when the verification read takes 5 seconds or longer.
+File-target publication locking requires a POSIX platform; do not delete
 `.{artifact}.containerspec.lock` during active builds (unlinking breaks `flock`
 exclusion across inode swaps), and ignore `.*.containerspec.lock` /
 `*.containerspec.lock` in `.gitignore` and build contexts.
@@ -370,6 +374,9 @@ files or directories from both content hashing and build-context staging:
 - Patterns ending with a trailing `/` like `"build/"` or `"/dist/"` exclude
   directories only, leaving same-named regular files (for example
   `scripts/build`) and symlinks intact.
+- `ignore=` applies only to directory sources, so passing it when no source is
+  a directory raises `ValueError` (at construction time, or at build time when
+  `content_hash=` skips hashing).
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
 - Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
   raise `ValueError` at construction time.

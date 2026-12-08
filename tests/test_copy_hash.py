@@ -676,3 +676,16 @@ class TestCopyIgnoreHashing:
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(link), "/app/link.pyc", ignore=["*.pyc"]
             )
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_ignore_on_special_file_source_raises_directory_error(self, tmp_path: Path) -> None:
+        """A non-directory special file is rejected by the ignore rule, not by hashing."""
+        from containerspec import ImageSpec
+
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+
+        with pytest.raises(ValueError, match="apply only to directory sources"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(pipe), "/app/pipe", ignore=["*.tmp"]
+            )

@@ -757,6 +757,47 @@ def test_update_implicit_latest_repairs_same_version_digest_mismatch(
 
 
 @pytest.mark.parametrize(
+    "extra_args",
+    [
+        [],
+        ["--version", "0.14.0"],
+    ],
+    ids=["implicit-latest", "explicit-version"],
+)
+def test_update_repairs_committed_version_during_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+) -> None:
+    """Re-resolving the committed release is a repair, so the age cooldown does not block it."""
+    rel_committed = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    stale_digest = "sha256:" + ("0" * 64)
+    assert stale_digest != rel_committed.image_digest
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(
+        _render_sample_renderers(rel_committed).replace(rel_committed.image_digest, stale_digest),
+        encoding="utf-8",
+    )
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.14.0": rel_committed},
+        latest_version="0.14.0",
+        latest_published_at=_FRESH_PUBLISHED_AT,
+    )
+
+    rc = uv_pins.main(["--update", *extra_args, "--renderers", str(renderers)])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    repaired = uv_pins.read_committed_pins(renderers)
+    assert repaired.version == "0.14.0"
+    assert repaired.image_digest == rel_committed.image_digest
+    assert repaired.sha256 == rel_committed.sha256
+
+
+@pytest.mark.parametrize(
     ("payload", "expected_error"),
     [
         (

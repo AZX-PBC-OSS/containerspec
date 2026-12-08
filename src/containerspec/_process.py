@@ -52,13 +52,30 @@ def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
         _output_redactor.reset(token)
 
 
+class RedactedText(str):
+    """Text that has already passed through :func:`redact_text`.
+
+    Redaction is a single-pass literal substitution, so a second pass can rewrite
+    text the first pass produced when one rule's replacement contains another
+    rule's key (``ENV PASSWORD=redacted`` also redacts the bare value
+    ``redacted``). Marking redacted output lets consumers avoid a second pass,
+    while raw text handed to :class:`BuildError` is still redacted exactly once.
+    """
+
+
 def redact_text(text: str) -> str:
-    """Apply active build-scoped output redaction rules in a single pass."""
+    """Apply active build-scoped output redaction rules in a single pass.
+
+    Text marked :class:`RedactedText` is returned unchanged so callers can pass
+    already-redacted output through without transforming it a second time.
+    """
+    if isinstance(text, RedactedText):
+        return text
     state = _output_redactor.get()
     if state is None or not text:
         return text
     pattern, mapping, _ = state
-    return pattern.sub(lambda match: mapping[match.group(0)], text)
+    return RedactedText(pattern.sub(lambda match: mapping[match.group(0)], text))
 
 
 def _trim_utf8_tail(data: bytes, max_bytes: int) -> bytes:
@@ -230,7 +247,11 @@ class BoundedRedactingTail:
             self._append_redacted("".join(out_parts))
 
     def finish(self) -> str:
-        """Flush any pending overlap through redaction and return the bounded tail."""
+        """Flush any pending overlap through redaction and return the bounded tail.
+
+        The result is marked :class:`RedactedText`: redaction already ran while the
+        text was captured, before any truncation cut.
+        """
         if self._pending:
             pending = self._pending
             self._pending = ""
@@ -243,14 +264,14 @@ class BoundedRedactingTail:
             return ""
         data = "".join(self._chunks)
         if not self._truncated:
-            return data
+            return RedactedText(data)
         prefix = self._truncated_prefix
         prefix_size = self._measure(prefix)
         if prefix_size >= self._limit:
-            return self._trim_prefix(prefix, self._limit)
+            return RedactedText(self._trim_prefix(prefix, self._limit))
         tail_budget = self._limit - prefix_size
         tail, _ = self._trim_tail(data, tail_budget)
-        return prefix + tail
+        return RedactedText(prefix + tail)
 
 
 def track_abandoned_task(
@@ -587,26 +608,28 @@ async def communicate_and_check(
         await terminate_process(proc, label=label)
         raise
     rc = proc.returncode
+    if rc == 0:
+        return rc, stdout, stderr
+    # stderr was redacted while ``_read_stream_tail`` drained it; mark the decoded
+    # text so ``BuildError`` does not run a second substitution pass over it.
+    err: str = RedactedText(stderr.decode(errors="replace")) if stderr else "(no stderr)"
     if rc is None:
-        err = redact_text(stderr.decode(errors="replace")) if stderr else "(no stderr)"
         raise BuildError(
             f"{label} exited without a return code",
             cmd=list(cmd),
             stderr=err,
         )
-    if rc != 0:
-        err = redact_text(stderr.decode(errors="replace")) if stderr else "(no stderr)"
-        logger.debug(
-            f"containerspec.{label}.failed",
-            extra={"rc": rc, "stderr": err},
+    logger.debug(
+        f"containerspec.{label}.failed",
+        extra={"rc": rc, "stderr": err},
+    )
+    if check:
+        raise BuildError(
+            f"{label} failed with exit code {rc}",
+            cmd=list(cmd),
+            stderr=err,
+            returncode=rc,
         )
-        if check:
-            raise BuildError(
-                f"{label} failed with exit code {rc}",
-                cmd=list(cmd),
-                stderr=err,
-                returncode=rc,
-            )
     return rc, stdout, stderr
 
 

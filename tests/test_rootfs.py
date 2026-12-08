@@ -521,12 +521,22 @@ class TestConvertOciToRootfs:
         work_dir.mkdir()
         proc_ok = make_proc(returncode=0)
         proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
-        proc_rm = make_proc(returncode=1, stderr=b"permission denied connecting to docker")
+        proc_rm = make_proc(
+            returncode=1,
+            stderr=b"permission denied connecting to docker; ENV PASSWORD=redacted\n",
+        )
         mock_exec.side_effect = [proc_ok, proc_fail, proc_rm]
 
+        from containerspec._process import bind_output_redaction
+
+        rules = {
+            "ENV PASSWORD=redacted": "ENV PASSWORD=<redacted>",
+            "redacted": "<redacted>",
+        }
         try:
             with (
                 caplog.at_level(logging.DEBUG, logger="containerspec"),
+                bind_output_redaction(rules),
                 patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
                 pytest.raises(BuildError, match=r"oci2rootfs\.convert failed") as exc_info,
             ):
@@ -553,7 +563,10 @@ class TestConvertOciToRootfs:
             ]
             assert getattr(warning, "work_dir", None) == str(work_dir)
             assert getattr(warning, "container", "").startswith("containerspec-oci2rootfs-")
-            assert "permission denied" in getattr(warning, "error", "")
+            rm_error = getattr(warning, "error", "")
+            assert "permission denied" in rm_error
+            assert "ENV PASSWORD=<redacted>" in rm_error
+            assert "<<redacted>>" not in rm_error
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 

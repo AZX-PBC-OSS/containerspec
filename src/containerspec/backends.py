@@ -18,6 +18,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
     BoundedRedactingTail,
+    RedactedText,
     redact_cmd,
     redact_text,
     run_bounded_cleanup,
@@ -104,18 +105,21 @@ def _format_docker_build_log(
             elif isinstance(entry, bytes | bytearray) and entry:
                 tail.feed(bytes(entry).decode(errors="replace"))
     except Exception as iter_err:
-        safe_err = redact_text(str(iter_err))
+        raw_err = str(iter_err)
+        safe_err = redact_text(raw_err)
         logger.debug(
             "containerspec.docker.build_log_error",
             extra={"error": safe_err},
         )
         if tail.has_input:
-            tail.feed(f"(build log interrupted: {safe_err})", ensure_newline=True)
+            # The tail owns redaction for its input; feeding the marked log value
+            # through an f-string would drop that marker and transform it twice.
+            tail.feed(f"(build log interrupted: {raw_err})", ensure_newline=True)
 
     if limit == 0 or not tail.has_input:
         return None, returncode
 
-    text = tail.finish().rstrip("\n")
+    text = RedactedText(tail.finish().rstrip("\n"))
     return (text or None), returncode
 
 

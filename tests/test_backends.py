@@ -1717,6 +1717,27 @@ class TestDockerBackend:
         ]
         assert secret not in str(getattr(err_log, "error", ""))
 
+    def test_format_docker_build_log_redacts_iterator_error_exactly_once(self) -> None:
+        from containerspec._process import bind_output_redaction
+        from containerspec.backends import _format_docker_build_log
+
+        rules = {
+            "ENV PASSWORD=redacted": "ENV PASSWORD=<redacted>",
+            "redacted": "<redacted>",
+        }
+
+        def broken_gen() -> Iterator[dict[str, object]]:
+            yield {"stream": "build step\n"}
+            raise OSError("stream failed with ENV PASSWORD=redacted")
+
+        with bind_output_redaction(rules):
+            text, rc = _format_docker_build_log(broken_gen())
+
+        assert rc is None
+        assert text == (
+            "build step\n(build log interrupted: stream failed with ENV PASSWORD=<redacted>)"
+        )
+
     @pytest.mark.parametrize("tail_pad", [5, 25, 50, 71], ids=["pad5", "pad25", "pad50", "pad71"])
     def test_format_docker_build_log_secret_spanning_truncation_boundary_leaks_no_suffix(
         self, tail_pad: int

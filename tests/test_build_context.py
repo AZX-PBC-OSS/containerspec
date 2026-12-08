@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from docker.errors import ImageNotFound
 
+import containerspec.spec as spec_mod
 from containerspec import BuildError, ImageSpec, MissingToolError
 
 _CONTEXT_PREFIX = "containerspec-context-"
@@ -779,6 +780,20 @@ class TestStagedContextIgnore:
 
         assert _leaked_context_dirs() == before
 
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_special_file_with_ignore_fails_at_staging_with_the_same_error(
+        self, tmp_path: Path
+    ) -> None:
+        """Hashing and staging reject a non-directory special file identically."""
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(pipe), "/app/pipe", content_hash="sha256:abc", ignore=["*.tmp"]
+        )
+
+        with pytest.raises(ValueError, match="apply only to directory sources"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
     def test_mixed_directory_and_file_with_ignore_stages_dir_filtered_and_file_verbatim(
         self, tmp_path: Path
     ) -> None:
@@ -805,7 +820,10 @@ class TestStagedContextIgnore:
             shutil.rmtree(context_dir, ignore_errors=True)
 
     def test_prepare_build_context_emits_staging_telemetry(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         src_dir = tmp_path / "pkg"
         src_dir.mkdir()
@@ -818,6 +836,9 @@ class TestStagedContextIgnore:
             .copy([str(src_dir), str(readme)], "/app/")
             .copy(str(src_dir), "/backup")
         )
+
+        ticks = iter([10.0, 10.025])
+        monkeypatch.setattr(spec_mod.time, "monotonic", lambda: next(ticks))
 
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
@@ -838,9 +859,7 @@ class TestStagedContextIgnore:
             complete = complete_records[0]
             assert getattr(complete, "layer_count", None) == 2
             assert getattr(complete, "staged_count", None) == 2
-            duration_s = getattr(complete, "duration_s", None)
-            assert isinstance(duration_s, float)
-            assert duration_s >= 0.0
+            assert getattr(complete, "elapsed_seconds", None) == 0.025
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
 

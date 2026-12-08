@@ -15,6 +15,7 @@ from typing import Any
 
 from containerspec._process import (
     BuildError,
+    RedactedText,
     communicate_and_check,
     run_bounded_cleanup,
     run_command,
@@ -117,7 +118,11 @@ async def _remove_docker_container(container_name: str) -> None:
     )
     rc, _, stderr = await communicate_and_check(proc, cmd=cmd, label="oci2rootfs.rm", check=False)
     if rc != 0:
-        err_text = stderr.decode(errors="replace").strip() if stderr else "(no stderr)"
+        # ``communicate_and_check`` already redacted stderr; mark it so
+        # ``BuildError`` does not run a second substitution pass over it.
+        err_text = (
+            RedactedText(stderr.decode(errors="replace").strip()) if stderr else "(no stderr)"
+        )
         if "no such container" not in err_text.lower():
             raise BuildError(
                 f"oci2rootfs.rm failed with exit code {rc}",

@@ -7,7 +7,6 @@ so each layer renders with correct paths, cache mounts, and user switches.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -116,8 +115,11 @@ def _uv_portable_install_cmd(dest_dir: str, *, ensure_downloader: str | None) ->
     """Render a POSIX ``/bin/sh`` command that downloads, verifies, and extracts uv.
 
     Portable mode (``buildkit=False``) uses SHA-256-verified release tarballs
-    instead of ``COPY --from=<image>`` because hosted non-BuildKit remote
-    builders (such as Modal and Beam) reject external-image ``COPY --from``.
+    instead of ``COPY --from=<image>`` or a named ``FROM ... AS uv-bootstrap``
+    stage because hosted remote builders such as Modal's
+    ``Image.from_dockerfile(..., registry_secret=...)`` explicitly reject
+    multi-stage Dockerfiles (``is_multi_stage_dockerfile``), so portable output
+    must remain single-stage.
     """
     sha_cases = " ".join(f'{target}) sha="{digest}" ;;' for target, digest in UV_SHA256.items())
     parts: list[str] = []
@@ -204,7 +206,7 @@ def _empty_known_users() -> dict[str, tuple[int, int, str]]:
     return {}
 
 
-def _empty_known_uids() -> dict[int, str]:
+def _empty_known_uids() -> dict[int, tuple[int, int, str]]:
     return {}
 
 
@@ -223,7 +225,7 @@ class RenderContext:
     distro: str | None = None
     buildkit: bool = True
     known_users: dict[str, tuple[int, int, str]] = field(default_factory=_empty_known_users)
-    known_uids: dict[int, str] = field(default_factory=_empty_known_uids)
+    known_uids: dict[int, tuple[int, int, str]] = field(default_factory=_empty_known_uids)
 
     @property
     def known_home(self) -> str | None:
@@ -239,7 +241,8 @@ class RenderContext:
         if self.switched_user is not None:
             user_part = self.switched_user.partition(":")[0]
             if user_part.isdigit():
-                return self.known_uids.get(int(user_part))
+                uid_entry = self.known_uids.get(int(user_part))
+                return uid_entry[2] if uid_entry is not None else None
             if user_part in self.known_users:
                 return self.known_users[user_part][2]
             return None
@@ -295,6 +298,9 @@ class RenderContext:
                 return None
             if user_part in ("root", "0"):
                 return 0
+            if user_part.isdigit():
+                uid_entry = self.known_uids.get(int(user_part))
+                return uid_entry[1] if uid_entry is not None else None
             if user_part in self.known_users:
                 return self.known_users[user_part][1]
             return None
@@ -331,8 +337,9 @@ class RenderContext:
         """Update context state after a layer has been rendered."""
         if isinstance(layer, User):
             user_home = f"/home/{layer.name}"
-            self.known_users[layer.name] = (layer.uid, layer.gid, user_home)
-            self.known_uids[layer.uid] = user_home
+            identity = (layer.uid, layer.gid, user_home)
+            self.known_users[layer.name] = identity
+            self.known_uids[layer.uid] = identity
             self.current_user = layer
             self.switched_user = None
             self.switched_home = None
@@ -483,22 +490,6 @@ def render_layer(
     raise TypeError(f"Unknown layer type: {type(layer).__name__}")
 
 
-def render_identity(spec: ImageSpec, layer: Layer, ctx: RenderContext) -> dict[str, str]:
-    """Return render-derived canonical-payload fields for layers whose output depends on renderer inputs.
-
-    Co-located with ``render_layer`` so any layer whose rendered Dockerfile
-    depends on renderer constants, distro profiles, or accumulated build context
-    declares its cache-key identity right beside its renderer.
-    """
-    if isinstance(layer, AddPython):
-        return _add_python_bootstrap_identity(spec, layer, ctx)
-    if isinstance(layer, NvmInstall):
-        return {"nvm_version": NVM_VERSION}
-    if isinstance(layer, User):
-        return _user_render_identity(layer, ctx)
-    return {}
-
-
 def _add_python_distro(spec: ImageSpec, ctx: RenderContext) -> str | None:
     """Identify the distro whose toolchain runs uv, preferring an explicit ``distro=``.
 
@@ -557,31 +548,6 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
         ]
     )
     return lines
-
-
-def _add_python_bootstrap_identity(
-    spec: ImageSpec, layer: AddPython, ctx: RenderContext
-) -> dict[str, str]:
-    """Return the canonical-payload fields that identify an ``AddPython`` bootstrap.
-
-    BuildKit copies a digest-pinned ``uv`` image, so its reference alone identifies
-    the bootstrap. Portable mode downloads a release tarball and runs a rendered
-    script whose inputs (``UV_VERSION``, ``UV_SHA256``, distro commands, installer
-    text) are spread across modules — folding the rendered lines into a digest keeps
-    the cache key in step with every one of them without enumerating them here.
-    """
-    if ctx.buildkit:
-        return {"uv_image": UV_IMAGE}
-    rendered = _render_add_python(spec, layer, ctx)
-    digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()
-    return {"uv_version": UV_VERSION, "bootstrap_sha256": digest}
-
-
-def _user_render_identity(layer: User, ctx: RenderContext) -> dict[str, str]:
-    """Return the canonical-payload fields that identify a ``User`` layer's rendered output."""
-    rendered = _render_user(layer, ctx)
-    digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()
-    return {"render_sha256": digest}
 
 
 def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
@@ -657,7 +623,7 @@ def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
-def _format_directive_value(value: str, *, expand: bool, quote_empty: bool = False) -> str:
+def format_directive_value(value: str, *, expand: bool, quote_empty: bool = False) -> str:
     """Format an ``ENV`` or ``ARG`` value, double-quoting when Dockerfile parsing needs it.
 
     Route values containing whitespace, double or single quotes, backslashes, or
@@ -690,7 +656,7 @@ def _render_env(layer: Env) -> list[str]:
         # the next directive).
         validate_env_key(k, field="env key")
         validate_directive_value(v, field=f"env value for {k!r}")
-        formatted = _format_directive_value(v, expand=layer.expand)
+        formatted = format_directive_value(v, expand=layer.expand)
         lines.append(f"ENV {k}={formatted}")
     return lines
 
@@ -701,7 +667,7 @@ def _render_arg(layer: Arg) -> list[str]:
         return [f'# arg("{name}")', f"ARG {name}"]
     default = validate_directive_value(layer.default, field=f"arg default for {name!r}")
     comment = f'# arg("{name}", {json.dumps(default)})'
-    formatted = _format_directive_value(default, expand=layer.expand, quote_empty=True)
+    formatted = format_directive_value(default, expand=layer.expand, quote_empty=True)
     return [comment, f"ARG {name}={formatted}"]
 
 

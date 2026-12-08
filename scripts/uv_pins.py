@@ -2,7 +2,9 @@
 """Verify and refresh pinned upstream ``uv`` release digests in ``renderers.py``.
 
 Uses only the Python 3.12+ standard library so it can run in minimal CI runners
-without installing project dependencies.
+without installing project dependencies. Literal rewrites use stdlib ``ast`` byte
+spans rather than a third-party CST library (such as ``libcst`` or ``asttokens``)
+to preserve that zero-dependency CI workflow.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import ast
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import stat
@@ -21,6 +24,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol, Self, cast
 
@@ -32,6 +36,9 @@ UV_TARGETS: Final[tuple[str, ...]] = (
     "aarch64-unknown-linux-musl",
 )
 REQUEST_TIMEOUT_SECONDS: Final[int] = 30
+DEFAULT_MIN_RELEASE_AGE_HOURS: Final[float] = 72.0
+MIN_RELEASE_AGE: Final[timedelta] = timedelta(hours=DEFAULT_MIN_RELEASE_AGE_HOURS)
+_MAX_FUTURE_CLOCK_SKEW: Final[timedelta] = timedelta(minutes=5)
 _STREAM_CHUNK_BYTES: Final[int] = 65_536
 _MAX_HTTP_BODY_BYTES: Final[int] = 10 * 1024 * 1024
 _USER_AGENT: Final[str] = "containerspec-uv-pins"
@@ -76,6 +83,14 @@ class UvPins:
 
 
 @dataclass(frozen=True, slots=True)
+class UvRelease:
+    """Upstream ``uv`` release version and publication timestamp from GitHub Releases."""
+
+    version: str
+    published_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedPins:
     """Resolved upstream pins and which targets were cross-checked via GitHub Releases API."""
 
@@ -85,12 +100,13 @@ class ResolvedPins:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _CliArgs:
-    check: bool
     update: bool
     check_latest: bool
     version: str | None
     verify_tarballs: bool
     allow_missing_api_digests: bool
+    min_age_hours: float
+    allow_recent_release: bool
     renderers: Path
 
 
@@ -582,19 +598,94 @@ def fetch_tarball_sha256(
     return digest_hex
 
 
-def fetch_latest_version(
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_published_at(
+    raw: object,
+    *,
+    context: str,
+    now: datetime | None = None,
+) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise PinError(f"GitHub release response from {context} missing valid 'published_at'")
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise PinError(f"Malformed GitHub release 'published_at' from {context}: {raw!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PinError(
+            f"GitHub release 'published_at' from {context} must include a timezone: {raw!r}"
+        )
+    published_at = parsed.astimezone(UTC)
+    current_time = (now if now is not None else _utc_now()).astimezone(UTC)
+    if published_at > current_time + _MAX_FUTURE_CLOCK_SKEW:
+        raise PinError(
+            f"GitHub release 'published_at' from {context} is in the future: "
+            f"{_format_utc(published_at)}"
+        )
+    return published_at
+
+
+def _parse_release(
+    payload: dict[str, object],
+    *,
+    context: str,
+    expected_version: str | None = None,
+    now: datetime | None = None,
+) -> UvRelease:
+    tag_name = payload.get("tag_name")
+    if not isinstance(tag_name, str) or not tag_name.strip():
+        raise PinError(f"GitHub release response from {context} missing 'tag_name'")
+    version = _validate_version(tag_name.strip().lstrip("v"))
+    if expected_version is not None and version != expected_version:
+        raise PinError(
+            f"GitHub release from {context} returned unexpected tag_name {version!r} "
+            f"(expected {expected_version!r})"
+        )
+    published_at = _parse_published_at(
+        payload.get("published_at"),
+        context=context,
+        now=now,
+    )
+    return UvRelease(version=version, published_at=published_at)
+
+
+def fetch_latest_release(
     *,
     github_token: str | None = None,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
-) -> str:
-    """Return the latest stable ``uv`` release version from GitHub Releases."""
+    now: datetime | None = None,
+) -> UvRelease:
+    """Return the latest stable ``uv`` release metadata from GitHub Releases."""
     url = "https://api.github.com/repos/astral-sh/uv/releases/latest"
     body, _ = _http_get(url, headers=_github_api_headers(github_token), timeout=timeout)
     payload = _parse_json_object(body, context=url)
-    tag_name = payload.get("tag_name")
-    if not isinstance(tag_name, str) or not tag_name.strip():
-        raise PinError("GitHub latest release response missing 'tag_name'")
-    return _validate_version(tag_name.strip().lstrip("v"))
+    return _parse_release(payload, context=url, now=now)
+
+
+def fetch_release_by_version(
+    version: str,
+    *,
+    github_token: str | None = None,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+    now: datetime | None = None,
+) -> UvRelease:
+    """Return GitHub Releases metadata for a specific ``uv`` release version."""
+    _validate_version(version)
+    url = f"https://api.github.com/repos/astral-sh/uv/releases/tags/{version}"
+    body, _ = _http_get(url, headers=_github_api_headers(github_token), timeout=timeout)
+    payload = _parse_json_object(body, context=url)
+    return _parse_release(payload, context=url, expected_version=version, now=now)
+
+
+def _release_eligible_at(release: UvRelease, *, min_age_hours: float) -> datetime:
+    return release.published_at + timedelta(hours=min_age_hours)
 
 
 def resolve_upstream_pins(
@@ -758,11 +849,31 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-latest",
         action="store_true",
-        help="With --check, also fail if a newer stable uv release exists upstream.",
+        help=(
+            "With --check, also fail if a newer stable uv release older than "
+            "--min-age-hours exists upstream."
+        ),
     )
     parser.add_argument(
         "--version",
         help="Target uv version for --update (defaults to latest stable release).",
+    )
+    parser.add_argument(
+        "--min-age-hours",
+        type=float,
+        default=DEFAULT_MIN_RELEASE_AGE_HOURS,
+        help=(
+            "Minimum release age in hours before adopting or failing on a newer uv release "
+            f"(default: {DEFAULT_MIN_RELEASE_AGE_HOURS:g})."
+        ),
+    )
+    parser.add_argument(
+        "--allow-recent-release",
+        action="store_true",
+        help=(
+            "With --update, allow adopting a release younger than --min-age-hours "
+            "(for emergency security updates; emits a warning to stderr)."
+        ),
     )
     parser.add_argument(
         "--verify-tarballs",
@@ -792,18 +903,29 @@ def _parse_cli_args(argv: list[str] | None) -> _CliArgs:
     update = bool(ns.update)
     check_latest = bool(ns.check_latest)
     version = ns.version if isinstance(ns.version, str) else None
+    allow_recent_release = bool(ns.allow_recent_release)
+    min_age_hours = float(ns.min_age_hours)
     if update and check_latest:
         parser.error("--check-latest cannot be combined with --update")
     if not update and version is not None:
         parser.error("--version is only valid with --update")
+    if not update and allow_recent_release:
+        parser.error("--allow-recent-release is only valid with --update")
+    if not math.isfinite(min_age_hours) or min_age_hours < 0:
+        parser.error("--min-age-hours must be a finite non-negative number")
+    try:
+        timedelta(hours=min_age_hours)
+    except OverflowError:
+        parser.error("--min-age-hours value is too large")
     renderers = ns.renderers if isinstance(ns.renderers, Path) else Path(str(ns.renderers))
     return _CliArgs(
-        check=bool(ns.check),
         update=update,
         check_latest=check_latest,
         version=version,
         verify_tarballs=bool(ns.verify_tarballs),
         allow_missing_api_digests=bool(ns.allow_missing_api_digests),
+        min_age_hours=min_age_hours,
+        allow_recent_release=allow_recent_release,
         renderers=renderers,
     )
 
@@ -827,13 +949,41 @@ def main(argv: list[str] | None = None) -> int:
         committed = read_committed_pins(args.renderers)
 
         if args.update:
-            target_version = (
-                _validate_version(args.version)
+            now = _utc_now()
+            target_release = (
+                fetch_release_by_version(
+                    _validate_version(args.version),
+                    github_token=github_token,
+                    now=now,
+                )
                 if args.version is not None
-                else fetch_latest_version(github_token=github_token)
+                else fetch_latest_release(github_token=github_token, now=now)
             )
+            eligible_at = _release_eligible_at(
+                target_release,
+                min_age_hours=args.min_age_hours,
+            )
+            if args.min_age_hours > 0 and now < eligible_at:
+                if args.allow_recent_release:
+                    print(
+                        f"WARNING: uv {target_release.version} was published at "
+                        f"{_format_utc(target_release.published_at)} (eligible at "
+                        f"{_format_utc(eligible_at)} under {args.min_age_hours:g}h cooldown); "
+                        "proceeding because --allow-recent-release was specified.",
+                        file=sys.stderr,
+                    )
+                else:
+                    raise PinError(
+                        f"Refusing to pin uv {target_release.version}: release is younger than "
+                        f"minimum age {args.min_age_hours:g}h "
+                        f"(published {_format_utc(target_release.published_at)}; "
+                        f"eligible at {_format_utc(eligible_at)}). "
+                        "Wait for the cooldown to elapse or pass --allow-recent-release for an "
+                        "emergency security update."
+                    )
+
             resolved = resolve_upstream_pins(
-                target_version,
+                target_release.version,
                 github_token=github_token,
                 verify_tarballs=args.verify_tarballs,
                 allow_missing_api_digests=args.allow_missing_api_digests,
@@ -874,15 +1024,29 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {line}", file=sys.stderr)
             return 1
 
+        cooldown_note: str | None = None
         if args.check_latest:
-            latest = fetch_latest_version(github_token=github_token)
-            if latest != committed.version:
-                print(
-                    f"A newer uv release is available: committed={committed.version}, "
-                    f"latest={latest}. Run `python3 scripts/uv_pins.py --update` to refresh pins.",
-                    file=sys.stderr,
+            now = _utc_now()
+            latest = fetch_latest_release(github_token=github_token, now=now)
+            if latest.version != committed.version:
+                eligible_at = _release_eligible_at(
+                    latest,
+                    min_age_hours=args.min_age_hours,
                 )
-                return 1
+                if args.min_age_hours > 0 and now < eligible_at:
+                    cooldown_note = (
+                        f"Note: newer uv release {latest.version} is in cooldown "
+                        f"(published {_format_utc(latest.published_at)}; "
+                        f"eligible at {_format_utc(eligible_at)}, "
+                        f"min age {args.min_age_hours:g}h)."
+                    )
+                else:
+                    print(
+                        f"A newer uv release is available: committed={committed.version}, "
+                        f"latest={latest.version}. Run `python3 scripts/uv_pins.py --update` to refresh pins.",
+                        file=sys.stderr,
+                    )
+                    return 1
 
         api_count = len(resolved.api_verified_targets)
         total_targets = len(UV_TARGETS)
@@ -897,6 +1061,8 @@ def main(argv: list[str] | None = None) -> int:
             f"OK: uv {committed.version} image digest and all {total_targets} "
             f"tarball checksums match upstream ({'; '.join(details)})."
         )
+        if cooldown_note is not None:
+            print(cooldown_note)
         return 0
     except PinError as exc:
         print(f"Error: {exc}", file=sys.stderr)

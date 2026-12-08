@@ -68,6 +68,7 @@ include = ["src", "scripts"]
 strict = ["src", "scripts"]
 
 [tool.pytest.ini_options]
+addopts = ["--strict-markers", "--strict-config"]
 asyncio_mode = "auto"
 faulthandler_timeout = 60
 testpaths = ["tests"]

@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
+from containerspec._process import (
+    MAX_CAPTURED_OUTPUT_BYTES,
+    redact_cmd,
+    redact_text,
+    run_bounded_cleanup,
+    run_command,
+)
 from containerspec._process import BuildError as BuildError
-from containerspec._process import redact_cmd, run_bounded_cleanup, run_command
 from containerspec._staging import run_with_context_lease
 
 logger = logging.getLogger("containerspec")
@@ -30,20 +39,23 @@ _BUILDAH_MISSING_IMAGE_MARKERS = (
     "image is not known",
     "no such image",
 )
-_DOCKER_BUILD_LOG_TRUNCATED_SUFFIX = "\n... (build log truncated)"
+_BUILDAH_NOT_MOUNTED_MARKERS = ("not mounted",)
+_DOCKER_BUILD_LOG_TRUNCATED_PREFIX = "... (build log truncated)\n"
 
 
 def _format_docker_build_log(
     build_log: object,
     *,
-    max_chars: int = 1_048_576,
+    max_chars: int = MAX_CAPTURED_OUTPUT_BYTES,
 ) -> tuple[str | None, int | None]:
     """Consume a docker-py ``build_log`` iterable once into ``(log_text, returncode)``.
 
     Extracts ``stream``, ``error``, and ``errorDetail.message`` entries
     (suppressing only per-entry duplication when ``errorDetail.message == error``),
-    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, bounds output
-    to ``max_chars``, and tolerates broken iterators without masking the build error.
+    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, keeps the
+    trailing ``max_chars`` characters (so terminal failure diagnostics survive),
+    applies active output redaction, and tolerates broken iterators without
+    masking the build error.
     """
     if (
         build_log is None
@@ -52,7 +64,7 @@ def _format_docker_build_log(
     ):
         return None, None
 
-    parts: list[str] = []
+    parts: deque[str] = deque()
     total_chars = 0
     truncated = False
     returncode: int | None = None
@@ -60,20 +72,34 @@ def _format_docker_build_log(
 
     def _append(chunk: str, *, ensure_newline: bool = False) -> None:
         nonlocal total_chars, truncated
-        if not chunk or truncated:
+        if not chunk:
+            return
+        if limit == 0:
+            truncated = True
             return
         if ensure_newline and parts and not parts[-1].endswith("\n"):
-            parts.append("\n")
-            total_chars += 1
-        if total_chars + len(chunk) > limit:
-            remaining = max(0, limit - total_chars)
-            if remaining > 0:
-                parts.append(chunk[:remaining])
-                total_chars += remaining
+            chunk = "\n" + chunk
+        if len(chunk) > limit:
+            parts.clear()
+            parts.append(chunk[-limit:])
+            total_chars = limit
             truncated = True
             return
         parts.append(chunk)
         total_chars += len(chunk)
+        if total_chars > limit:
+            truncated = True
+            overflow = total_chars - limit
+            while overflow > 0 and parts:
+                head = parts[0]
+                if len(head) <= overflow:
+                    parts.popleft()
+                    overflow -= len(head)
+                    total_chars -= len(head)
+                else:
+                    parts[0] = head[overflow:]
+                    total_chars -= overflow
+                    overflow = 0
 
     try:
         for entry in cast(Iterable[object], build_log):
@@ -105,24 +131,28 @@ def _format_docker_build_log(
                 _append(entry)
             elif isinstance(entry, bytes | bytearray) and entry:
                 _append(bytes(entry).decode(errors="replace"))
-
-            if truncated:
-                break
     except Exception as iter_err:
+        safe_err = redact_text(str(iter_err))
         logger.debug(
             "containerspec.docker.build_log_error",
-            extra={"error": str(iter_err)},
+            extra={"error": safe_err},
         )
-        if parts and not truncated:
-            _append(f"(build log interrupted: {iter_err})", ensure_newline=True)
+        if parts or truncated:
+            _append(f"(build log interrupted: {safe_err})", ensure_newline=True)
 
-    if not parts and not truncated:
+    if limit == 0 or (not parts and not truncated):
         return None, returncode
 
-    text = "".join(parts)
+    text = redact_text("".join(parts))
     if truncated:
-        suffix = _DOCKER_BUILD_LOG_TRUNCATED_SUFFIX
-        text = text[: limit - len(suffix)] + suffix if limit >= len(suffix) else suffix[:limit]
+        prefix = _DOCKER_BUILD_LOG_TRUNCATED_PREFIX
+        if limit >= len(prefix):
+            tail_budget = limit - len(prefix)
+            text = prefix + text[-tail_budget:] if tail_budget > 0 else prefix
+        else:
+            text = prefix[:limit]
+    elif len(text) > limit:
+        text = text[-limit:]
     text = text.rstrip("\n")
     return (text or None), returncode
 
@@ -150,8 +180,18 @@ class BuildBackend(Protocol):
 def _write_dockerfile_temp(dockerfile: str) -> str:
     """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
     fd, path = tempfile.mkstemp(suffix="Dockerfile", prefix="containerspec-")
-    with open(fd, "w") as f:
-        f.write(dockerfile)
+    try:
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with f:
+            f.write(dockerfile)
+    except BaseException:
+        Path(path).unlink(missing_ok=True)
+        raise
     logger.debug("containerspec.dockerfile.temp", extra={"path": path})
     return path
 
@@ -218,10 +258,21 @@ class BuildKitBackend:
 
     Dockerfile is written to a temp file and passed via ``-f`` — more robust
     than stdin piping. The temp file is removed after the build.
+
+    To target a remote BuildKit daemon, configure a named ``docker buildx``
+    builder and pass ``builder="<name>"``; ``url`` is not implemented and
+    raises ``NotImplementedError`` on construction.
     """
 
     url: str | None = None
     builder: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.url is not None:
+            raise NotImplementedError(
+                "BuildKitBackend(url=...) is not implemented; "
+                "configure a remote docker buildx builder and pass builder=<name> instead."
+            )
 
     @property
     def supports_buildkit(self) -> bool:
@@ -349,6 +400,7 @@ class BuildahBackend:
         from_attempted = False
         from_completed = False
         mount_attempted = False
+        mount_completed = False
         primary_failed = False
         try:
             # Record acquisition intent before awaiting so cancellation or
@@ -365,6 +417,7 @@ class BuildahBackend:
             mount_attempted = True
             mount_cmd = ["buildah", "mount", container_name]
             _, stdout, _ = await _run_command(mount_cmd, label="buildah.mount")
+            mount_completed = True
             mountpoint = _parse_single_line_output(stdout, label="buildah.mount")
 
             copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
@@ -380,6 +433,7 @@ class BuildahBackend:
                 umount_err, umount_cancelled = await _run_cleanup_command(
                     ["buildah", "umount", container_name],
                     label="buildah.umount",
+                    ignore_stderr_markers=(() if mount_completed else _BUILDAH_NOT_MOUNTED_MARKERS),
                 )
                 cancelled_during_cleanup = cancelled_during_cleanup or umount_cancelled
             if from_attempted:
@@ -481,23 +535,34 @@ class DockerBackend:
 def _probe_docker_buildx() -> tuple[bool, str | None]:
     """Return whether the ``docker`` CLI can build with buildx, and why not.
 
-    The reason is a low-cardinality token suitable as a structured log field, and
-    is only set when buildx is unavailable.
+    Capability absences (``docker`` missing from PATH, or ``docker buildx version``
+    exiting non-zero) return ``(False, reason)`` as a low-cardinality token for
+    structured logging. Liveness or execution failures (timeout or ``OSError``)
+    raise ``BuildError`` rather than silently downgrading to classic builds.
     """
     if shutil.which("docker") is None:
         return False, "docker_not_on_path"
+    probe_cmd = ["docker", "buildx", "version"]
     try:
-        proc = subprocess.run(
-            ["docker", "buildx", "version"],  # noqa: S607 -- docker CLI verified on PATH above
+        proc = subprocess.run(  # noqa: S603 -- fixed docker CLI probe verified on PATH above
+            probe_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
             check=False,
         )
-    except subprocess.TimeoutExpired:
-        return False, "timeout"
-    except OSError:
-        return False, "os_error"
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError(
+            "docker buildx version probe timed out after 5s; "
+            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            cmd=probe_cmd,
+        ) from exc
+    except OSError as exc:
+        raise BuildError(
+            f"docker buildx version probe failed ({exc}); "
+            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            cmd=probe_cmd,
+        ) from exc
     if proc.returncode != 0:
         return False, "nonzero_exit"
     return True, None
@@ -525,12 +590,25 @@ def auto_detect_backend(*, target: Any = None, client: Any = None) -> BuildBacke
             return BuildKitBackend()
         logger.warning(
             "containerspec.backend.buildx_unavailable",
-            extra={"reason": reason, "fallback_backend": "DockerBackend"},
+            extra={
+                "reason": reason,
+                "fallback_backend": "DockerBackend",
+                "target": type(target).__name__,
+            },
         )
         return DockerBackend(client=client)
 
     if shutil.which("buildah") is not None:
         return BuildahBackend()
-    if _probe_docker_buildx()[0]:
+    has_buildx, reason = _probe_docker_buildx()
+    if has_buildx:
         return BuildKitBackend()
+    logger.warning(
+        "containerspec.backend.buildx_unavailable",
+        extra={
+            "reason": reason,
+            "fallback_backend": "none",
+            "target": type(target).__name__,
+        },
+    )
     return DockerBackend(client=client)

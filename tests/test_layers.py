@@ -43,56 +43,49 @@ class TestLayerPayload:
         spec = ImageSpec.from_registry("base", pin_digest=False).volume("/data")
         assert _layer_payload(spec, "volume") == {"type": "volume", "paths": ["/data"]}
 
-    def test_add_python_payload_pins_uv_image_for_buildkit(self) -> None:
-        from containerspec.renderers import UV_IMAGE
-
+    def test_add_python_payload_and_top_level_render_sha256(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).add_python("3.12")
+        payload = spec._canonical_payload(client=None)
         assert _layer_payload(spec, "add_python") == {
             "type": "add_python",
             "version": "3.12",
-            "uv_image": UV_IMAGE,
         }
+        assert (
+            payload["render_sha256"]
+            == hashlib.sha256(spec.to_dockerfile(buildkit=True).encode("utf-8")).hexdigest()
+        )
 
     @pytest.mark.parametrize("non_root", [False, True], ids=["root", "non-root"])
-    def test_add_python_payload_records_portable_bootstrap(self, non_root: bool) -> None:
-        from containerspec.renderers import UV_VERSION
-
+    def test_add_python_portable_payload_records_render_sha256(self, non_root: bool) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
         if non_root:
             spec = spec.user(uid=1000, gid=1000, name="app")
         spec = spec.add_python("3.12")
         payload = spec._canonical_payload(client=None, buildkit=False)
         layer = next(entry for entry in payload["layers"] if entry["type"] == "add_python")
-        bootstrap = next(
-            block.rstrip("\n")
-            for block in spec.to_dockerfile(buildkit=False).split("\n\n")
-            if block.startswith('# add_python("3.12")')
+
+        assert layer == {"type": "add_python", "version": "3.12"}
+        assert (
+            payload["render_sha256"]
+            == hashlib.sha256(spec.to_dockerfile(buildkit=False).encode("utf-8")).hexdigest()
         )
 
-        assert layer == {
-            "type": "add_python",
-            "version": "3.12",
-            "uv_version": UV_VERSION,
-            "bootstrap_sha256": hashlib.sha256(bootstrap.encode("utf-8")).hexdigest(),
-        }
-
-    def test_user_payload_records_render_sha256(self) -> None:
+    def test_user_payload_and_top_level_render_sha256(self) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
             uid=1000, gid=1000, name="app"
         )
-        rendered_block = next(
-            block.rstrip("\n")
-            for block in spec.to_dockerfile().split("\n\n")
-            if block.startswith("# user(")
-        )
+        payload = spec._canonical_payload(client=None)
         assert _layer_payload(spec, "user") == {
             "type": "user",
             "uid": 1000,
             "gid": 1000,
             "name": "app",
             "alpine": False,
-            "render_sha256": hashlib.sha256(rendered_block.encode("utf-8")).hexdigest(),
         }
+        assert (
+            payload["render_sha256"]
+            == hashlib.sha256(spec.to_dockerfile().encode("utf-8")).hexdigest()
+        )
 
     def test_copy_payload(self, tmp_path) -> None:
         src = tmp_path / "file.py"
@@ -150,13 +143,10 @@ class TestNewLayerPayload:
         }
 
     def test_nvm_install_payload(self) -> None:
-        from containerspec.renderers import NVM_VERSION
-
         spec = ImageSpec.from_registry("base", pin_digest=False).nvm_install("20")
         assert _layer_payload(spec, "nvm_install") == {
             "type": "nvm_install",
             "version": "20",
-            "nvm_version": NVM_VERSION,
         }
 
     def test_npm_install_payload(self) -> None:
@@ -288,12 +278,11 @@ class TestExpressiveLayerPayloads:
             client=None
         ) != spec_with_home.content_hash(client=None)
 
-    def test_uvx_install_payload_includes_tool_install_mode(self) -> None:
+    def test_uvx_install_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uvx_install("ruff", "mypy")
         assert _layer_payload(spec, "uvx_install") == {
             "type": "uvx_install",
             "packages": ["mypy", "ruff"],
-            "mode": "tool_install",
         }
 
     def test_copy_from_image_payload_and_chown_omission(self) -> None:

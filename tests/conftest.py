@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Protocol
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 
@@ -55,24 +55,67 @@ def pytest_configure(config: pytest.Config) -> None:
         config.pluginmanager.register(_FailOnSkipPlugin(), name="containerspec_fail_on_skip")
 
 
+def make_proc(
+    *,
+    returncode: int | None = 0,
+    stdout: bytes = b"",
+    stderr: bytes = b"",
+) -> MagicMock:
+    """Create an autospecced ``asyncio.subprocess.Process`` double with real streams."""
+    proc: MagicMock = create_autospec(asyncio.subprocess.Process, instance=True)
+    proc.pid = 12345
+    proc.returncode = returncode
+
+    stdout_reader = asyncio.StreamReader()
+    if stdout:
+        stdout_reader.feed_data(stdout)
+    stdout_reader.feed_eof()
+    proc.stdout = stdout_reader
+
+    stderr_reader = asyncio.StreamReader()
+    if stderr:
+        stderr_reader.feed_data(stderr)
+    stderr_reader.feed_eof()
+    proc.stderr = stderr_reader
+
+    proc.wait = AsyncMock(return_value=returncode)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    return proc
+
+
 @pytest.fixture
-def running_proc() -> tuple[MagicMock, asyncio.Event]:
-    """A subprocess double whose ``communicate()`` blocks until the gate releases.
+async def running_proc() -> tuple[MagicMock, asyncio.Event]:
+    """A subprocess double whose streams and ``wait()`` block until terminated.
 
     ``terminate``/``kill`` stay synchronous, as they are on a real
-    ``asyncio.subprocess.Process``. ``communicate()`` blocks until cancelled
-    (its gate is never set), while ``wait()`` resolves immediately with ``-15``
-    (SIGKILL escalation has its own test). The returned event is set once
-    ``communicate()`` has started.
+    ``asyncio.subprocess.Process``. ``wait()`` sets the returned event and blocks
+    until ``terminate()`` or ``kill()`` transitions the child to exited.
     """
-    proc = MagicMock()
+    proc: MagicMock = create_autospec(asyncio.subprocess.Process, instance=True)
+    proc.pid = 12345
     proc.returncode = None
+    proc.stdout = asyncio.StreamReader()
+    proc.stderr = asyncio.StreamReader()
+
     started = asyncio.Event()
+    exited = asyncio.Event()
 
-    async def communicate() -> tuple[bytes, bytes]:
+    def _terminate() -> None:
+        proc.returncode = -15
+        exited.set()
+
+    def _kill() -> None:
+        proc.returncode = -9
+        exited.set()
+
+    async def _wait() -> int:
         started.set()
-        await asyncio.Event().wait()
+        await exited.wait()
+        assert proc.returncode is not None
+        return proc.returncode
 
-    proc.communicate = AsyncMock(side_effect=communicate)
-    proc.wait = AsyncMock(return_value=-15)
+    proc.terminate = MagicMock(side_effect=_terminate)
+    proc.kill = MagicMock(side_effect=_kill)
+    proc.wait = AsyncMock(side_effect=_wait)
     return proc, started

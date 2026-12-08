@@ -14,12 +14,16 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "uv_pins.py"
+_FIXED_NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+_MATURE_PUBLISHED_AT = "2026-12-01T12:00:00Z"
+_FRESH_PUBLISHED_AT = "2026-12-06T12:00:00Z"
 
 
 def _load_uv_pins_module() -> Any:
@@ -56,6 +60,8 @@ class _UpstreamRelease:
     version: str
     manifest_bytes: bytes
     tarballs: dict[str, bytes]
+    published_at: object = _MATURE_PUBLISHED_AT
+    omit_published_at: bool = False
     manifest_header_override: str | None = None
     omit_manifest_digest_header: bool = False
     manifest_extra_headers: dict[str, str] | None = None
@@ -116,6 +122,8 @@ def _make_oci_index(
 def _make_release(
     version: str,
     *,
+    published_at: object = _MATURE_PUBLISHED_AT,
+    omit_published_at: bool = False,
     manifest_bytes: bytes | None = None,
     manifest_header_override: str | None = None,
     omit_manifest_digest_header: bool = False,
@@ -132,6 +140,8 @@ def _make_release(
         version=version,
         manifest_bytes=manifest,
         tarballs=tarballs,
+        published_at=published_at,
+        omit_published_at=omit_published_at,
         manifest_header_override=manifest_header_override,
         omit_manifest_digest_header=omit_manifest_digest_header,
         manifest_extra_headers=manifest_extra_headers,
@@ -176,6 +186,9 @@ def _install_fake_upstream(
     *,
     releases: dict[str, _UpstreamRelease],
     latest_version: str,
+    latest_published_at: object = _MATURE_PUBLISHED_AT,
+    omit_latest_published_at: bool = False,
+    now: datetime = _FIXED_NOW,
     tarball_byte_overrides: dict[tuple[str, str], bytes] | None = None,
     recorded_requests: list[tuple[str, dict[str, str]]] | None = None,
 ) -> None:
@@ -190,7 +203,18 @@ def _install_fake_upstream(
             return _FakeHTTPResponse(json.dumps({"token": "anon-ghcr-token"}).encode("utf-8"))
 
         if url == "https://api.github.com/repos/astral-sh/uv/releases/latest":
-            return _FakeHTTPResponse(json.dumps({"tag_name": latest_version}).encode("utf-8"))
+            latest_payload: dict[str, object] = {"tag_name": latest_version}
+            latest_rel = releases.get(latest_version)
+            if (
+                latest_rel is not None
+                and latest_published_at == _MATURE_PUBLISHED_AT
+                and not omit_latest_published_at
+            ):
+                if not latest_rel.omit_published_at:
+                    latest_payload["published_at"] = latest_rel.published_at
+            elif not omit_latest_published_at:
+                latest_payload["published_at"] = latest_published_at
+            return _FakeHTTPResponse(json.dumps(latest_payload).encode("utf-8"))
 
         for version, rel in releases.items():
             if url == f"https://ghcr.io/v2/astral-sh/uv/manifests/{version}":
@@ -221,7 +245,10 @@ def _install_fake_upstream(
                         )
                         asset["digest"] = f"sha256:{digest_hex}"
                     assets.append(asset)
-                return _FakeHTTPResponse(json.dumps({"assets": assets}).encode("utf-8"))
+                tag_payload: dict[str, object] = {"tag_name": version, "assets": assets}
+                if not rel.omit_published_at:
+                    tag_payload["published_at"] = rel.published_at
+                return _FakeHTTPResponse(json.dumps(tag_payload).encode("utf-8"))
 
             for target in uv_pins.UV_TARGETS:
                 base = f"https://github.com/astral-sh/uv/releases/download/{version}/uv-{target}.tar.gz"
@@ -239,6 +266,7 @@ def _install_fake_upstream(
         raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=email.message.Message(), fp=None)
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(uv_pins, "_utc_now", lambda: now)
 
 
 def test_check_passes_when_all_upstream_pins_match(
@@ -798,3 +826,249 @@ def test_update_rejects_stale_current_and_cleans_up_on_replace_failure(
     assert renderers.read_bytes() == original_bytes
     assert stat.S_IMODE(renderers.stat().st_mode) == 0o640
     assert list(tmp_path.glob(".uv-pins-*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        [],
+        ["--version", "0.14.0"],
+    ],
+    ids=["implicit-latest", "explicit-version"],
+)
+def test_update_rejects_fresh_release_without_modifying_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_fresh = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    renderers = tmp_path / "renderers.py"
+    original_text = _render_sample_renderers(rel_old)
+    renderers.write_text(original_text, encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_fresh},
+        latest_version="0.14.0",
+    )
+
+    rc = uv_pins.main(["--update", *extra_args, "--renderers", str(renderers)])
+
+    assert rc == 1
+    assert renderers.read_text(encoding="utf-8") == original_text
+    err = capsys.readouterr().err
+    assert "0.14.0" in err
+    assert "2026-12-06T12:00:00Z" in err
+    assert "2026-12-09T12:00:00Z" in err
+    assert "--allow-recent-release" in err
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        [],
+        ["--version", "0.14.0"],
+    ],
+    ids=["implicit-latest", "explicit-version"],
+)
+def test_update_allow_recent_release_succeeds_with_stderr_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_fresh = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel_old), encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_fresh},
+        latest_version="0.14.0",
+    )
+
+    rc = uv_pins.main(
+        ["--update", "--allow-recent-release", *extra_args, "--renderers", str(renderers)]
+    )
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err.startswith("WARNING:")
+    assert "0.14.0" in captured.err
+    assert "--allow-recent-release" in captured.err
+    assert uv_pins.read_committed_pins(renderers).version == "0.14.0"
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["--check", "--allow-recent-release"],
+        ["--check", "--check-latest", "--allow-recent-release"],
+        ["--allow-recent-release"],
+    ],
+    ids=["with-check", "with-check-latest", "implicit-check"],
+)
+def test_allow_recent_release_rejected_outside_update_mode(
+    capsys: pytest.CaptureFixture[str],
+    cli_args: list[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        uv_pins.main(cli_args)
+
+    assert exc_info.value.code == 2
+    assert "--allow-recent-release is only valid with --update" in capsys.readouterr().err
+
+
+def test_check_latest_exits_zero_during_cooldown_and_fails_once_mature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rel_old = _make_release("0.13.13")
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel_old), encoding="utf-8")
+
+    # 24h old (< 72h default): in cooldown -> exits 0 with published + eligible timestamps.
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old},
+        latest_version="0.14.0",
+        latest_published_at=_FRESH_PUBLISHED_AT,
+    )
+    rc_cooldown = uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)])
+    captured_cooldown = capsys.readouterr()
+    assert rc_cooldown == 0
+    assert captured_cooldown.err == ""
+    assert "0.14.0" in captured_cooldown.out
+    assert "cooldown" in captured_cooldown.out
+    assert "2026-12-06T12:00:00Z" in captured_cooldown.out
+    assert "2026-12-09T12:00:00Z" in captured_cooldown.out
+
+    # Exactly 72h old (with non-UTC timezone offset): mature -> exits 1 with update prompt.
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old},
+        latest_version="0.14.0",
+        latest_published_at="2026-12-04T14:00:00+02:00",
+    )
+    rc_mature = uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)])
+    captured_mature = capsys.readouterr()
+    assert rc_mature == 1
+    assert "0.14.0" in captured_mature.err
+    assert "scripts/uv_pins.py --update" in captured_mature.err
+
+
+def test_plain_check_is_not_age_gated_for_fresh_committed_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rel_fresh = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel_fresh), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.14.0": rel_fresh}, latest_version="0.14.0")
+
+    assert uv_pins.main(["--check", "--renderers", str(renderers)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("published_at", "omit", "expected_error"),
+    [
+        (None, True, "missing valid 'published_at'"),
+        (None, False, "missing valid 'published_at'"),
+        (1234567890, False, "missing valid 'published_at'"),
+        ("   ", False, "missing valid 'published_at'"),
+        ("not-a-timestamp", False, "Malformed GitHub release 'published_at'"),
+        ("2026-12-01T12:00:00", False, "must include a timezone"),
+        ("2026-12-01", False, "must include a timezone"),
+        ("2026-12-07T12:10:00Z", False, "is in the future"),
+    ],
+    ids=[
+        "missing-key",
+        "null-value",
+        "non-string",
+        "blank-string",
+        "malformed-iso",
+        "naive-datetime",
+        "date-only-naive",
+        "future-beyond-skew",
+    ],
+)
+def test_invalid_published_at_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    published_at: object,
+    omit: bool,
+    expected_error: str,
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_bad = _make_release("0.14.0", published_at=published_at, omit_published_at=omit)
+    renderers = tmp_path / "renderers.py"
+    original_text = _render_sample_renderers(rel_old)
+    renderers.write_text(original_text, encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_bad},
+        latest_version="0.14.0",
+        latest_published_at=published_at,
+        omit_latest_published_at=omit,
+    )
+
+    rc_check = uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)])
+    assert rc_check == 1
+    assert expected_error in capsys.readouterr().err
+
+    rc_update = uv_pins.main(["--update", "--version", "0.14.0", "--renderers", str(renderers)])
+    assert rc_update == 1
+    assert expected_error in capsys.readouterr().err
+    assert renderers.read_text(encoding="utf-8") == original_text
+
+
+def test_minor_future_clock_skew_within_five_minutes_is_tolerated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_skew = _make_release("0.14.0", published_at="2026-12-07T12:03:00Z")
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel_old), encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_skew},
+        latest_version="0.14.0",
+    )
+
+    # With default 72h cooldown, --check --check-latest treats it as in cooldown (exits 0).
+    assert uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)]) == 0
+    # With --min-age-hours 0, --update adopts it cleanly.
+    assert (
+        uv_pins.main(
+            [
+                "--update",
+                "--version",
+                "0.14.0",
+                "--min-age-hours",
+                "0",
+                "--renderers",
+                str(renderers),
+            ]
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_hours",
+    ["-1", "-0.1", "nan", "inf", "1e20"],
+    ids=["negative-int", "negative-float", "nan", "infinity", "overflow"],
+)
+def test_invalid_min_age_hours_rejected(
+    capsys: pytest.CaptureFixture[str],
+    bad_hours: str,
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        uv_pins.main(["--check", "--min-age-hours", bad_hours])
+
+    assert exc_info.value.code == 2
+    assert "--min-age-hours" in capsys.readouterr().err

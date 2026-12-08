@@ -93,7 +93,7 @@ def write_sidecar(
     )
     try:
         try:
-            f = os.fdopen(fd, "w")
+            f = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
             with contextlib.suppress(OSError):
                 os.close(fd)

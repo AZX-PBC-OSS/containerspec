@@ -231,13 +231,11 @@ def layer_payload(
     resolved_digests: Mapping[str, str] | None = None,
     pin_digest: bool = False,
 ) -> dict[str, Any]:
-    """Serialize a layer to its canonical dict for hashing.
+    """Serialize a layer to its semantic canonical dict for hashing.
 
-    ``AddPython``, ``NvmInstall``, and ``User`` return only their base fields
-    here; their renderer-derived identities (``uv_image`` / portable
-    ``uv_version`` + ``bootstrap_sha256``, ``nvm_version``, and
-    ``render_sha256``) are supplied by ``renderers.render_identity`` and merged
-    by ``ImageSpec._build_canonical_payload``.
+    Renderer-derived output (constants, distro profiles, cache mounts, and
+    expanded directives) is captured systematically by the top-level
+    ``render_sha256`` field added in ``ImageSpec._build_canonical_payload``.
     """
     if isinstance(layer, AddPython):
         return {"type": "add_python", "version": layer.version}
@@ -347,9 +345,7 @@ def layer_payload(
     if isinstance(layer, CargoInstall):
         return {"type": "cargo_install", "packages": list(layer.packages)}
     if isinstance(layer, UvxInstall):
-        # Intentional cache-version marker preserving compatibility across the
-        # `uvx --system` -> `uv tool install` rendering change.
-        return {"type": "uvx_install", "packages": list(layer.packages), "mode": "tool_install"}
+        return {"type": "uvx_install", "packages": list(layer.packages)}
     if isinstance(layer, YarnInstall):
         return {"type": "yarn_install", "packages": list(layer.packages)}
     if isinstance(layer, GemInstall):

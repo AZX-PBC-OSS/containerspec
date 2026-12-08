@@ -31,6 +31,7 @@ from containerspec import (
 )
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
+from tests.conftest import make_proc
 
 
 async def _write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
@@ -314,8 +315,12 @@ class TestBuildStagingCancellation:
         backend.solve_and_export.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_cancelling_export_removes_the_handed_off_context(self, tmp_path: Path) -> None:
-        """Once staging hands over ownership, build() still cleans up on cancellation."""
+    async def test_cancelling_export_removes_the_handed_off_context(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Once staging hands over ownership, build() still cleans up before logging cancel."""
+        from containerspec._staging import remove_tree_async as real_remove_tree_async
+
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
@@ -325,21 +330,101 @@ class TestBuildStagingCancellation:
         client.images.get.side_effect = ImageNotFound("not found")
         backend = AsyncMock()
         export_started = asyncio.Event()
+        events: list[str] = []
 
         async def export(**kwargs: object) -> None:
             export_started.set()
             await asyncio.Event().wait()
 
-        backend.solve_and_export.side_effect = export
-        task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
-        await asyncio.wait_for(export_started.wait(), timeout=5)
-        staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+        async def tracking_remove(
+            path: str, *, event_prefix: str = "containerspec.context"
+        ) -> None:
+            await real_remove_tree_async(path, event_prefix=event_prefix)
+            events.append("cleanup_done")
 
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5)
+        class _EventRecorder(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.cancelled":
+                    events.append("cancelled_logged")
+
+        recorder = _EventRecorder()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(recorder)
+        backend.solve_and_export.side_effect = export
+        try:
+            with (
+                caplog.at_level(logging.INFO, logger="containerspec"),
+                patch("containerspec.spec.remove_tree_async", side_effect=tracking_remove),
+            ):
+                task = asyncio.create_task(
+                    spec.build("warden/test", client=client, backend=backend)
+                )
+                await asyncio.wait_for(export_started.wait(), timeout=5)
+                staged = Path(backend.solve_and_export.call_args.kwargs["context_path"])
+
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+        finally:
+            cs_logger.removeHandler(recorder)
 
         assert not staged.exists()
+        assert events == ["cleanup_done", "cancelled_logged"]
+        (cancelled_log,) = [
+            r for r in caplog.records if r.message == "containerspec.build.cancelled"
+        ]
+        assert getattr(cancelled_log, "hash", None) == spec.content_hash(client=client)[:16]
+        assert getattr(cancelled_log, "tag", None) == spec.tag("warden/test", client=client)
+        assert getattr(cancelled_log, "target", None) == "DockerTarget"
+        assert not [r for r in caplog.records if r.message == "containerspec.build.complete"]
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_cleanup_after_failure_does_not_log_build_cancelled(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from containerspec._staging import remove_tree
+
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = BuildError("boom")
+
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+
+        def gated_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
+            cleanup_started.set()
+            assert release_cleanup.wait(timeout=5)
+            remove_tree(path, event_prefix=event_prefix)
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.INFO, logger="containerspec"),
+                patch("containerspec._staging.remove_tree", side_effect=gated_remove),
+            ):
+                task = asyncio.create_task(
+                    spec.build("warden/test", client=client, backend=backend)
+                )
+                assert await asyncio.to_thread(cleanup_started.wait, 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                release_cleanup.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+
+            (failed_log,) = [r for r in caplog.records if r.message == "containerspec.build.failed"]
+            saved_path = getattr(failed_log, "dockerfile", None)
+            assert not [r for r in caplog.records if r.message == "containerspec.build.cancelled"]
+        finally:
+            release_cleanup.set()
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
 
     @pytest.mark.asyncio
     async def test_cancelling_docker_py_build_keeps_context_until_worker_exits(
@@ -618,13 +703,13 @@ class TestBuildStartLog:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         client = MagicMock()
         client.images.get.side_effect = ImageNotFound("not found")
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
 
         with (
             caplog.at_level(logging.INFO, logger="containerspec"),
-            patch("containerspec.backends.asyncio.create_subprocess_exec", return_value=proc),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                return_value=make_proc(returncode=0),
+            ),
         ):
             await spec.build("warden/test", client=client, backend=BuildKitBackend())
 
@@ -802,9 +887,7 @@ class TestBuildErrorHandling:
         target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
         backend = AsyncMock()
 
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 2
-        proc_fail.communicate.return_value = (b"", b"mke2fs: not enough space")
+        proc_fail = make_proc(returncode=2, stderr=b"mke2fs: not enough space")
 
         saved_path: Path | None = None
         try:
@@ -850,15 +933,9 @@ class TestBuildErrorHandling:
         backend = AsyncMock()
         backend.solve_and_export.side_effect = _write_oci_archive
 
-        proc_tar_ok = AsyncMock()
-        proc_tar_ok.returncode = 0
-        proc_tar_ok.communicate.return_value = (b"", b"")
-        proc_convert_fail = AsyncMock()
-        proc_convert_fail.returncode = 3
-        proc_convert_fail.communicate.return_value = (b"", b"oci2rootfs: corrupt layer")
-        proc_rm_ok = AsyncMock()
-        proc_rm_ok.returncode = 0
-        proc_rm_ok.communicate.return_value = (b"", b"")
+        proc_tar_ok = make_proc(returncode=0)
+        proc_convert_fail = make_proc(returncode=3, stderr=b"oci2rootfs: corrupt layer")
+        proc_rm_ok = make_proc(returncode=0)
 
         saved_path: Path | None = None
         try:
@@ -964,24 +1041,11 @@ class TestBuildErrorHandling:
         release_publish = threading.Event()
         publish_done = threading.Event()
 
-        def slow_publish(
-            staged: Path,
-            final_path: Path,
-            *,
-            hash_16: str,
-            spec_json: str,
-            target_params: dict[str, object] | None,
-        ) -> None:
+        def slow_publish(*args: object, **kwargs: object) -> None:
             publish_started.set()
             assert release_publish.wait(timeout=5)
             try:
-                real_publish(
-                    staged,
-                    final_path,
-                    hash_16=hash_16,
-                    spec_json=spec_json,
-                    target_params=target_params,
-                )
+                real_publish(*args, **kwargs)  # type: ignore[arg-type]
             finally:
                 publish_done.set()
 
@@ -1074,6 +1138,156 @@ class TestBuildErrorHandling:
 
         assert exc_info.value is err
         assert list(isolated_tmp.glob("containerspec-failed-*.Dockerfile")) == []
+
+
+class TestBuildSecretRedaction:
+    @pytest.mark.asyncio
+    async def test_buildkit_redacts_env_arg_escaped_short_and_stage_secrets_from_logs_and_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        env_secret = "super-secret-env-token-998877"  # noqa: S105
+        dollar_secret = "tok$1234"  # noqa: S105
+        arg_secret = "super-secret-arg-default-665544"  # noqa: S105
+        stage_secret = "stage-only-secret-443322"  # noqa: S105
+
+        builder_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"STAGE_TOKEN": stage_secret})
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder_stage, "/out", "/out")
+            .env({"API_TOKEN": env_secret, "DOLLAR_SECRET": dollar_secret, "SHORT": "ab"})
+            .arg("BUILD_TOKEN", arg_secret)
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+
+        echoed_stderr = (
+            f"ENV SHORT=ab\n"
+            f"echoed {env_secret} and {dollar_secret} and tok\\$1234\n"
+            f"arg={arg_secret} stage={stage_secret}\n"
+            "process exited with exit code 1 on linux/amd64"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ) as mock_exec,
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            outer = exc_info.value
+            saved_path = outer.dockerfile_path
+            # Subprocess still receives the real canonical JSON label.
+            raw_argv = list(mock_exec.call_args.args)
+            assert any(env_secret in tok and arg_secret in tok for tok in raw_argv)
+
+            cause = outer.__cause__
+            assert isinstance(cause, BuildError)
+            assert cause.cmd is not None
+            assert outer.cmd == cause.cmd
+            assert outer.returncode == cause.returncode == 1
+            assert outer.stderr == cause.stderr
+            assert outer.stderr is not None
+            assert "ENV SHORT=<redacted>" in outer.stderr
+            assert "exit code 1 on linux/amd64" in outer.stderr
+
+            forbidden = (
+                env_secret,
+                dollar_secret,
+                "tok\\$1234",
+                arg_secret,
+                stage_secret,
+                "ENV SHORT=ab",
+            )
+            for text in (str(outer), str(cause), outer.stderr, " ".join(outer.cmd)):
+                for secret in forbidden:
+                    assert secret not in text
+
+            error_records = [rec for rec in caplog.records if rec.levelno == logging.ERROR]
+            assert len(error_records) == 1
+            assert error_records[0].message == "containerspec.build.failed"
+            assert getattr(error_records[0], "cmd", None) == cause.cmd
+            assert getattr(error_records[0], "rc", None) == 1
+            assert getattr(error_records[0], "stderr", None) == outer.stderr
+
+            for rec in caplog.records:
+                for secret in forbidden:
+                    assert secret not in rec.getMessage()
+                    for field in ("cmd", "error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_redacts_echoed_secrets_across_worker_thread(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from collections.abc import Iterator
+
+        from docker.errors import BuildError as DockerBuildError
+
+        env_secret = "docker-env-secret-112233"  # noqa: S105
+        arg_secret = "docker-arg-secret-445566"  # noqa: S105
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"API_KEY": env_secret})
+            .arg("ARG_KEY", arg_secret)
+            .run_commands("exit 9")
+        )
+
+        def build_log() -> Iterator[dict[str, object]]:
+            yield {"stream": f"Step 2/4 : ENV API_KEY={env_secret}\n"}
+            yield {"stream": f"Step 3/4 : ARG ARG_KEY={arg_secret}\n"}
+            yield {
+                "error": f"command failed with {env_secret}",
+                "errorDetail": {"code": 9, "message": f"detail {arg_secret}"},
+            }
+
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        client.images.build.side_effect = DockerBuildError(
+            f"build failed leaking {env_secret}", build_log()
+        )
+        backend = DockerBackend(client=client)
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=backend)
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.returncode == 9
+            assert err.stderr is not None
+            assert "<redacted>" in err.stderr
+            for secret in (env_secret, arg_secret):
+                assert secret not in err.reason
+                assert secret not in err.stderr
+                assert secret not in str(err)
+                for rec in caplog.records:
+                    assert secret not in rec.getMessage()
+                    for field in ("error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
 
 
 class TestBuildDaemonlessPinDigestDefault:

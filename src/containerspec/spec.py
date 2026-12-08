@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from containerspec._process import bind_output_redaction, redact_text
 from containerspec._staging import (
     StagingHandoff,
     bind_staging_handoff,
@@ -74,7 +75,7 @@ from containerspec.layers import (
 from containerspec.renderers import (
     RenderContext,
     build_render_context,
-    render_identity,
+    format_directive_value,
     render_layer,
 )
 from containerspec.rootfs import MissingToolError
@@ -707,22 +708,34 @@ class ImageSpec:
                     )
                     break
 
-        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
-        layers: list[dict[str, Any]] = []
-        for layer in self.layers:
-            entry = layer_payload(
+        from_ref = self.base
+        if self.pin_digest and self.base in resolved_digests:
+            from_ref = f"{self.base}@{resolved_digests[self.base]}"
+
+        layers = [
+            layer_payload(
                 layer,
                 resolved_digests=resolved_digests,
                 pin_digest=self.pin_digest,
             )
-            entry.update(render_identity(self, layer, ctx))
-            layers.append(entry)
-            ctx.update(layer)
+            for layer in self.layers
+        ]
+        rendered_lines = self._render_stage_body(
+            from_ref=from_ref,
+            buildkit=buildkit,
+            include_header=True,
+            stage_as=self.stage_name,
+            resolved_digests=resolved_digests,
+        )
+        render_sha256 = hashlib.sha256(
+            ("\n".join(rendered_lines) + "\n").encode("utf-8")
+        ).hexdigest()
 
         payload: dict[str, Any] = {
             "base": base_entry,
             "pin_digest": self.pin_digest,
             "layers": layers,
+            "render_sha256": render_sha256,
         }
         if not buildkit:
             payload["buildkit"] = False
@@ -962,6 +975,34 @@ class ImageSpec:
             resolved_digests=digests,
         )
 
+    def _render_stage_body(
+        self,
+        *,
+        from_ref: str,
+        buildkit: bool,
+        include_header: bool,
+        stage_as: str | None,
+        resolved_digests: Mapping[str, str],
+    ) -> list[str]:
+        """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
+        lines: list[str] = []
+        if include_header and buildkit:
+            lines.append("# syntax=docker/dockerfile:1.7")
+
+        validated_from = validate_image_ref(from_ref, field="base image")
+        if stage_as is not None:
+            validated_as = validate_name(stage_as, field="stage name")
+            lines.append(f"FROM {validated_from} AS {validated_as}")
+        else:
+            lines.append(f"FROM {validated_from}")
+
+        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
+        for i, layer in enumerate(self.layers):
+            lines.append("")
+            lines.extend(render_layer(self, layer, i, ctx, resolved_digests=resolved_digests))
+            ctx.update(layer)
+        return lines
+
     def _render_dockerfile(
         self,
         *,
@@ -972,49 +1013,82 @@ class ImageSpec:
         resolved_digests: dict[str, str] | None = None,
         include_stages: bool = True,
     ) -> str:
+        digests = resolved_digests or {}
+        collected_stages: tuple[StageSpec, ...] = self._collect_stages() if include_stages else ()
+        effective_stage_as = stage_as if stage_as is not None else self.stage_name
+        if effective_stage_as is not None and include_stages:
+            validated_as = validate_name(effective_stage_as, field="stage name")
+            if any(s.name == validated_as for s in collected_stages):
+                raise ValueError(
+                    f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
+                )
+
+        if not collected_stages:
+            lines = self._render_stage_body(
+                from_ref=from_ref,
+                buildkit=buildkit,
+                include_header=include_header,
+                stage_as=effective_stage_as,
+                resolved_digests=digests,
+            )
+            return "\n".join(lines) + "\n"
+
         lines: list[str] = []
         if include_header and buildkit:
             lines.append("# syntax=docker/dockerfile:1.7")
 
-        digests = resolved_digests or {}
-        collected_stages: tuple[StageSpec, ...] = ()
-        if include_stages:
-            collected_stages = self._collect_stages()
-            for stage in collected_stages:
-                stage_from = stage.spec.base
-                if stage.spec.pin_digest and stage_from in digests:
-                    stage_from = f"{stage_from}@{digests[stage_from]}"
-                stage_df = stage.spec._render_dockerfile(
+        for stage in collected_stages:
+            stage_from = stage.spec.base
+            if stage.spec.pin_digest and stage_from in digests:
+                stage_from = f"{stage_from}@{digests[stage_from]}"
+            lines.extend(
+                stage.spec._render_stage_body(
                     from_ref=stage_from,
                     buildkit=buildkit,
                     include_header=False,
                     stage_as=stage.name,
                     resolved_digests=digests,
-                    include_stages=False,
                 )
-                lines.extend(stage_df.rstrip("\n").split("\n"))
-                lines.append("")
-
-        effective_stage_as = stage_as if stage_as is not None else self.stage_name
-        if effective_stage_as is not None:
-            validated_as = validate_name(effective_stage_as, field="stage name")
-            if include_stages and any(s.name == validated_as for s in collected_stages):
-                raise ValueError(
-                    f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
-                )
-            field = "stage base image" if stage_as is not None else "base image"
-            validated_from = validate_image_ref(from_ref, field=field)
-            lines.append(f"FROM {validated_from} AS {validated_as}")
-        else:
-            validated_from = validate_image_ref(from_ref, field="base image")
-            lines.append(f"FROM {validated_from}")
-
-        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
-        for i, layer in enumerate(self.layers):
+            )
             lines.append("")
-            lines.extend(render_layer(self, layer, i, ctx, resolved_digests=digests))
-            ctx.update(layer)
+
+        lines.extend(
+            self._render_stage_body(
+                from_ref=from_ref,
+                buildkit=buildkit,
+                include_header=False,
+                stage_as=effective_stage_as,
+                resolved_digests=digests,
+            )
+        )
         return "\n".join(lines) + "\n"
+
+    def _collect_output_redactions(self) -> dict[str, str]:
+        """Collect build-scoped output redaction rules from ``ENV`` and ``ARG`` directives."""
+        replacements: dict[str, str] = {}
+
+        def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
+            replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"
+            if len(raw) >= 4:
+                replacements[raw] = "<redacted>"
+                if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
+                    unquoted_escaped = formatted[1:-1]
+                    if unquoted_escaped != raw:
+                        replacements[unquoted_escaped] = "<redacted>"
+
+        for spec in (*(s.spec for s in self._collect_stages()), self):
+            for layer in spec.layers:
+                if isinstance(layer, Env):
+                    for k, v in layer.vars.items():
+                        if v:
+                            formatted = format_directive_value(v, expand=layer.expand)
+                            _add_value("ENV", k, v, formatted=formatted)
+                elif isinstance(layer, Arg) and layer.default:
+                    formatted = format_directive_value(
+                        layer.default, expand=layer.expand, quote_empty=True
+                    )
+                    _add_value("ARG", layer.name, layer.default, formatted=formatted)
+        return replacements
 
     def _prepare_build_context(self, dockerfile: str) -> tuple[str, str]:
         """Create a build context directory from Copy layers across all stages.
@@ -1138,7 +1212,7 @@ class ImageSpec:
                 "\n" if dockerfile.endswith("\n") else ""
             )
             df_path = Path(context_dir) / "Dockerfile"
-            df_path.write_text(rewritten_dockerfile)
+            df_path.write_text(rewritten_dockerfile, encoding="utf-8")
         except BaseException:
             remove_tree(context_dir)
             raise
@@ -1187,9 +1261,15 @@ class ImageSpec:
                 f"explicitly."
             )
         if active_ctx.uid is None or active_ctx.gid is None:
+            if active_ctx.uid is None and active_ctx.gid is None:
+                unknown = "uid and gid"
+            elif active_ctx.uid is None:
+                unknown = "uid"
+            else:
+                unknown = "gid"
             raise ValueError(
                 f'chown("{chown.path}"): the active user {active_ctx.user_directive!r} has no '
-                f"statically known numeric uid and gid. Pass uid= and gid= to .chown(), "
+                f"statically known numeric {unknown}. Pass uid= and gid= to .chown(), "
                 f"or switch with a numeric uid:gid."
             )
         return (
@@ -1264,92 +1344,105 @@ class ImageSpec:
         pull = not self.pin_digest
 
         staging = StagingHandoff()
-        try:
-            context_path, dockerfile = await asyncio.to_thread(
-                staging.stage, functools.partial(self._prepare_build_context, dockerfile)
-            )
+        failed_logged = False
+        with bind_output_redaction(self._collect_output_redactions()):
             try:
-                with bind_staging_handoff(staging):
-                    result = await target.export(
-                        dockerfile=dockerfile,
-                        tag=tag,
-                        canonical_json=canonical,
-                        client=client,
-                        backend=backend,
-                        pull=pull,
-                        context_path=context_path,
-                    )
-            except MissingToolError:
-                raise
-            except Exception as e:
-                dockerfile_debug_path: str | None = None
-                write_err: OSError | None = None
-                fd: int | None = None
-                candidate_path: str | None = None
                 try:
-                    fd, candidate_path = tempfile.mkstemp(
-                        suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
+                    context_path, dockerfile = await asyncio.to_thread(
+                        staging.stage, functools.partial(self._prepare_build_context, dockerfile)
                     )
-                    with os.fdopen(fd, "w") as f:
-                        fd = None
-                        f.write(dockerfile)
-                    dockerfile_debug_path = candidate_path
-                except OSError as err:
-                    write_err = err
-                    if fd is not None:
-                        with contextlib.suppress(OSError):
-                            os.close(fd)
-                    if candidate_path is not None:
-                        with contextlib.suppress(OSError):
-                            Path(candidate_path).unlink(missing_ok=True)
+                    try:
+                        with bind_staging_handoff(staging):
+                            result = await target.export(
+                                dockerfile=dockerfile,
+                                tag=tag,
+                                canonical_json=canonical,
+                                client=client,
+                                backend=backend,
+                                pull=pull,
+                                context_path=context_path,
+                            )
+                    except MissingToolError:
+                        raise
+                    except Exception as e:
+                        dockerfile_debug_path: str | None = None
+                        write_err: OSError | None = None
+                        fd: int | None = None
+                        candidate_path: str | None = None
+                        try:
+                            fd, candidate_path = tempfile.mkstemp(
+                                suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
+                            )
+                            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                                fd = None
+                                f.write(dockerfile)
+                            dockerfile_debug_path = candidate_path
+                        except OSError as err:
+                            write_err = err
+                            if fd is not None:
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                            if candidate_path is not None:
+                                with contextlib.suppress(OSError):
+                                    Path(candidate_path).unlink(missing_ok=True)
 
-                cause_summary = (
-                    e.reason
-                    if isinstance(e, BuildError)
-                    else (f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
-                )
-                cmd = e.cmd if isinstance(e, BuildError) else None
-                stderr = e.stderr if isinstance(e, BuildError) else None
-                returncode = e.returncode if isinstance(e, BuildError) else None
-                error_extra: dict[str, Any] = {
-                    "hash": hash_16,
-                    "dockerfile": dockerfile_debug_path,
-                    "error": cause_summary,
-                }
-                if cmd is not None:
-                    error_extra["cmd"] = cmd
-                if returncode is not None:
-                    error_extra["rc"] = returncode
-                if stderr is not None:
-                    error_extra["stderr"] = stderr
+                        raw_cause_summary = (
+                            e.reason
+                            if isinstance(e, BuildError)
+                            else (f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+                        )
+                        cause_summary = redact_text(raw_cause_summary)
+                        cmd = e.cmd if isinstance(e, BuildError) else None
+                        raw_stderr = e.stderr if isinstance(e, BuildError) else None
+                        stderr = redact_text(raw_stderr) if raw_stderr is not None else None
+                        returncode = e.returncode if isinstance(e, BuildError) else None
+                        error_extra: dict[str, Any] = {
+                            "hash": hash_16,
+                            "dockerfile": dockerfile_debug_path,
+                            "error": cause_summary,
+                        }
+                        if cmd is not None:
+                            error_extra["cmd"] = cmd
+                        if returncode is not None:
+                            error_extra["rc"] = returncode
+                        if stderr is not None:
+                            error_extra["stderr"] = stderr
 
-                logger.error("containerspec.build.failed", extra=error_extra)
-                if dockerfile_debug_path is not None:
-                    message = (
-                        f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
-                        f"Failed Dockerfile saved to {dockerfile_debug_path}"
+                        logger.error("containerspec.build.failed", extra=error_extra)
+                        failed_logged = True
+                        if dockerfile_debug_path is not None:
+                            message = (
+                                f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
+                                f"Failed Dockerfile saved to {dockerfile_debug_path}"
+                            )
+                        else:
+                            message = (
+                                f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
+                                f"Failed to save debug Dockerfile ({write_err})"
+                            )
+                        raise BuildError(
+                            message,
+                            cmd=cmd,
+                            stderr=stderr,
+                            returncode=returncode,
+                            dockerfile_path=dockerfile_debug_path,
+                        ) from e
+                finally:
+                    # The staged context holds a full copy of the user's sources; it must
+                    # not survive the build, success or failure. When a staging or export
+                    # worker still holds a lease, that worker owns removal instead (see
+                    # StagingHandoff). Removal runs off the event loop shielded against
+                    # repeat cancellation so large trees neither stall nor leak.
+                    staged_dir = staging.release()
+                    if staged_dir is not None:
+                        await remove_tree_async(staged_dir)
+            except asyncio.CancelledError:
+                if not failed_logged:
+                    logger.info(
+                        "containerspec.build.cancelled",
+                        extra={"hash": hash_16, "tag": tag, "target": type(target).__name__},
                     )
-                else:
-                    message = (
-                        f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
-                        f"Failed to save debug Dockerfile ({write_err})"
-                    )
-                raise BuildError(
-                    message,
-                    cmd=cmd,
-                    stderr=stderr,
-                    returncode=returncode,
-                    dockerfile_path=dockerfile_debug_path,
-                ) from e
-        finally:
-            # The staged context holds a full copy of the user's sources; it must
-            # not survive the build, success or failure. When a staging or export
-            # worker still holds a lease, that worker owns removal instead (see
-            # StagingHandoff). Removal runs off the event loop shielded against
-            # repeat cancellation so large trees neither stall nor leak.
-            staged_dir = staging.release()
-            if staged_dir is not None:
-                await remove_tree_async(staged_dir)
+                raise
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)
 

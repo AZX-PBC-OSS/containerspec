@@ -89,11 +89,20 @@ refresh them:
 
 ```bash
 python3 scripts/uv_pins.py --check                   # verify all 5 pins for the committed UV_VERSION
-python3 scripts/uv_pins.py --check --check-latest    # also fail if a newer uv release is available
+python3 scripts/uv_pins.py --check --check-latest    # also fail if an eligible newer uv release is available
 python3 scripts/uv_pins.py --check --verify-tarballs # also stream and hash each .tar.gz release archive
 python3 scripts/uv_pins.py --update                  # update to latest stable uv release atomically
 python3 scripts/uv_pins.py --update --version X.Y.Z  # update to a specific uv release atomically
 ```
+
+New upstream `uv` releases are held behind a **72-hour minimum release-age
+cooldown** by default (`--min-age-hours 72`) so fresh releases can age before
+adoption. During the cooldown window, `--check --check-latest` prints the
+release's publication and eligibility timestamps and exits `0`, while
+`--update` (both implicit latest and explicit `--version`) fails closed without
+modifying `renderers.py`. For an emergency security update that cannot wait for
+the 72-hour cooldown, pass `--allow-recent-release` with `--update` (this emits
+a `WARNING:` to `stderr` and is rejected in `--check` mode).
 
 By default, `scripts/uv_pins.py` fails closed unless the GitHub Releases API
 returns asset digests for all four Linux targets to cross-check against the

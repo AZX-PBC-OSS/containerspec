@@ -372,7 +372,7 @@ class TestImageSpecHash:
     def test_user_render_identity_tracks_preceding_package_manager_context(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Context-inferred distro switches User rendering and its render_sha256 identity."""
+        """Context-inferred distro switches User rendering and top-level render_sha256."""
         from dataclasses import replace
 
         from containerspec import distros
@@ -388,17 +388,10 @@ class TestImageSpecHash:
             .user(uid=1000, gid=1000, name="app")
         )
 
-        alpine_user = next(
-            layer
-            for layer in alpine_via_apk._canonical_payload(client=None)["layers"]
-            if layer["type"] == "user"
+        assert (
+            alpine_via_apk._canonical_payload(client=None)["render_sha256"]
+            != debian_via_apt._canonical_payload(client=None)["render_sha256"]
         )
-        debian_user = next(
-            layer
-            for layer in debian_via_apt._canonical_payload(client=None)["layers"]
-            if layer["type"] == "user"
-        )
-        assert alpine_user["render_sha256"] != debian_user["render_sha256"]
 
         hash_before = alpine_via_apk.content_hash(client=None)
         updated_alpine = replace(
@@ -408,9 +401,84 @@ class TestImageSpecHash:
         monkeypatch.setitem(distros.DISTRO_PROFILES, "alpine", updated_alpine)
         assert alpine_via_apk.content_hash(client=None) != hash_before
 
+    def test_uvx_install_render_change_updates_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to _render_uvx_install output must invalidate the cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uvx_install("ruff")
+        hash_before = spec.content_hash(client=None)
+        real_render = renderers._render_uvx_install
+
+        def patched_render(layer: object, ctx: object) -> list[str]:
+            return [*real_render(layer, ctx), "# uvx-render-bump"]  # type: ignore[arg-type]
+
+        monkeypatch.setattr(renderers, "_render_uvx_install", patched_render)
+        assert spec.content_hash(client=None) != hash_before
+
+    def test_cache_mount_render_change_updates_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to _cache_mount flags must invalidate the cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uv_pip_install(
+            "httpx"
+        )
+        hash_before = spec.content_hash(client=None)
+        real_cache_mount = renderers._cache_mount
+
+        def patched_cache_mount(
+            target: str,
+            ctx: object,
+            *,
+            sharing: str = "locked",
+            root_only: bool = False,
+        ) -> str:
+            return real_cache_mount(
+                target,
+                ctx,  # type: ignore[arg-type]
+                sharing="shared",
+                root_only=root_only,
+            )
+
+        monkeypatch.setattr(renderers, "_cache_mount", patched_cache_mount)
+        assert spec.content_hash(client=None) != hash_before
+
+    @pytest.mark.parametrize(
+        ("spec", "match"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("busybox:1.36", pin_digest=False).add_python("3.12"),
+                "BusyBox",
+                id="busybox-add-python",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("alpine:3.20", pin_digest=False).chown("/data"),
+                "no preceding",
+                id="chown-without-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+                .switch_user("1000:1000")
+                .uv_pip_install("httpx"),
+                "Cannot determine home directory",
+                id="numeric-user-without-home",
+            ),
+        ],
+    )
+    def test_render_time_value_error_propagates_from_content_hash_and_tag(
+        self, spec: ImageSpec, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            spec.content_hash(client=None)
+        with pytest.raises(ValueError, match=match):
+            spec.tag("myapp", client=None)
+
 
 class TestGoldenHash:
-    """Locks the cache contract. See spec for full rationale."""
+    """Locks the cache contract. Top-level render_sha256 incorporates all rendered output."""
 
     _GOLDEN_SPEC = (
         ImageSpec.from_registry("nvidia/cuda:13.3.0-devel-ubuntu24.04", pin_digest=False)
@@ -427,23 +495,20 @@ class TestGoldenHash:
     _GOLDEN_CANONICAL_JSON = (
         '{"base": {"ref": "nvidia/cuda:13.3.0-devel-ubuntu24.04"}, '
         '"layers": ['
-        '{"type": "add_python", '
-        '"uv_image": "ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af", '
-        '"version": "3.12"}, '
+        '{"type": "add_python", "version": "3.12"}, '
         '{"packages": ["build-essential", "git"], "type": "apt_install"}, '
         '{"packages": ["flashinfer==0.2.0", "vllm"], "type": "uv_pip_install"}, '
         '{"type": "env", "vars": {"HF_HOME": "/home/warden/.cache/huggingface", '
         '"HF_HUB_ENABLE_HF_TRANSFER": "1"}}, '
         '{"path": "/app", "type": "workdir"}, '
-        '{"alpine": false, "gid": 1000, "name": "warden", '
-        '"render_sha256": "fee27ce8e36084372710fdf30f490265702aba42c73ba4cb83789c5efe85a7da", '
-        '"type": "user", "uid": 1000}, '
+        '{"alpine": false, "gid": 1000, "name": "warden", "type": "user", "uid": 1000}, '
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
-        '], "pin_digest": false}'
+        '], "pin_digest": false, '
+        '"render_sha256": "ecf3e7aa97d60c323fea3949799d373123e0c058f52e5840e5576761fad5174e"}'
     )
 
-    _GOLDEN_HASH = "155e4813e0c018cb"
+    _GOLDEN_HASH = "6c7cce45f83ae55c"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

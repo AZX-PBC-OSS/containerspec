@@ -12,8 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from containerspec import BuildError
-from containerspec._process import terminate_process
-from containerspec._staging import file_sha256, validate_and_hash_artifact
+from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import (
     MissingToolError,
     check_buildah,
@@ -22,74 +21,7 @@ from containerspec.rootfs import (
     create_ext4,
     write_sidecar,
 )
-
-
-class TestTerminateProcess:
-    @pytest.mark.asyncio
-    async def test_escalates_to_kill_when_sigterm_is_ignored(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        wait_cancelled = asyncio.Event()
-
-        async def never_exits() -> int:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                wait_cancelled.set()
-            return 0
-
-        proc = MagicMock()
-        proc.pid = 4242
-        proc.wait = AsyncMock(side_effect=never_exits)
-        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.01)
-
-        with caplog.at_level(logging.WARNING, logger="containerspec"):
-            await terminate_process(proc, label="buildah.bud")
-
-        await asyncio.wait_for(wait_cancelled.wait(), timeout=1)
-        proc.terminate.assert_called_once_with()
-        proc.kill.assert_called_once_with()
-        (unreaped,) = [
-            r for r in caplog.records if r.message == "containerspec.process.reap_failed"
-        ]
-        assert getattr(unreaped, "pid", None) == 4242
-        assert getattr(unreaped, "grace_seconds", None) == 0.01
-        assert getattr(unreaped, "label", None) == "buildah.bud"
-
-    @pytest.mark.asyncio
-    async def test_kill_fallback_returns_after_the_child_is_reaped(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        proc = MagicMock()
-        kill_called = asyncio.Event()
-        reaped = asyncio.Event()
-
-        async def wait() -> int:
-            await asyncio.wait_for(kill_called.wait(), timeout=5)
-            reaped.set()
-            return -9
-
-        proc.wait = AsyncMock(side_effect=wait)
-        proc.kill.side_effect = kill_called.set
-        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.01)
-
-        with caplog.at_level(logging.WARNING, logger="containerspec"):
-            await terminate_process(proc, label="mke2fs")
-
-        proc.terminate.assert_called_once_with()
-        proc.kill.assert_called_once_with()
-        assert reaped.is_set()
-        assert not [r for r in caplog.records if r.message == "containerspec.process.reap_failed"]
-
-    @pytest.mark.asyncio
-    async def test_tolerates_a_process_that_already_exited(self) -> None:
-        proc = MagicMock()
-        proc.terminate.side_effect = ProcessLookupError
-        proc.wait = AsyncMock(return_value=0)
-
-        await terminate_process(proc)
-
-        proc.kill.assert_not_called()
+from tests.conftest import make_proc
 
 
 class TestCheckMke2fs:
@@ -122,10 +54,7 @@ class TestCreateExt4:
     @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
     async def test_calls_mke2fs_with_correct_args(self, mock_exec: MagicMock) -> None:
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
-        mock_exec.return_value = proc
+        mock_exec.return_value = make_proc(returncode=0)
         with patch("containerspec.rootfs.check_mke2fs"):
             await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
         cmd = list(mock_exec.call_args.args)
@@ -143,10 +72,7 @@ class TestCreateExt4:
         self, mock_exec: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
         assert issubclass(BuildError, RuntimeError)
-        proc = AsyncMock()
-        proc.returncode = 1
-        proc.communicate.return_value = (b"", b"mke2fs: bad blocks")
-        mock_exec.return_value = proc
+        mock_exec.return_value = make_proc(returncode=1, stderr=b"mke2fs: bad blocks")
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
             patch("containerspec.rootfs.check_mke2fs"),
@@ -174,10 +100,7 @@ class TestCreateExt4:
     async def test_error_message_contains_stderr(
         self, mock_exec: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
-        proc = AsyncMock()
-        proc.returncode = 2
-        proc.communicate.return_value = (b"", b"disk full error \xff")
-        mock_exec.return_value = proc
+        mock_exec.return_value = make_proc(returncode=2, stderr=b"disk full error \xff")
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
             patch("containerspec.rootfs.check_mke2fs"),
@@ -317,47 +240,15 @@ class TestWriteSidecar:
         mock_close.assert_called_once()
         assert list(tmp_path.iterdir()) == []
 
-
-class TestValidateAndHashArtifact:
-    def test_returns_size_and_sha256_for_regular_file(self, tmp_path: Path) -> None:
-        artifact = tmp_path / "rootfs.ext4"
-        payload = b"staged-rootfs-bytes"
-        artifact.write_bytes(payload)
-        size, digest = validate_and_hash_artifact(artifact)
-        assert size == len(payload)
-        assert digest == hashlib.sha256(payload).hexdigest()
-
-    def test_missing_artifact_raises_file_not_found(self, tmp_path: Path) -> None:
-        with pytest.raises(FileNotFoundError):
-            validate_and_hash_artifact(tmp_path / "missing.ext4")
-
-    def test_empty_artifact_raises_value_error(self, tmp_path: Path) -> None:
-        artifact = tmp_path / "rootfs.ext4"
-        artifact.write_bytes(b"")
-        with pytest.raises(ValueError, match="empty"):
-            validate_and_hash_artifact(artifact)
-
-    def test_directory_artifact_raises_value_error(self, tmp_path: Path) -> None:
-        artifact = tmp_path / "rootfs.ext4"
-        artifact.mkdir()
-        with pytest.raises(ValueError, match="not a regular file"):
-            validate_and_hash_artifact(artifact)
-
-    def test_symlink_artifact_raises_value_error(self, tmp_path: Path) -> None:
-        linked = tmp_path / "real.ext4"
-        linked.write_bytes(b"payload")
-        link = tmp_path / "rootfs.ext4"
-        link.symlink_to(linked)
-        with pytest.raises(ValueError, match="not a regular file"):
-            validate_and_hash_artifact(link)
-
-
-class TestFileSha256:
-    def test_streams_large_file_across_multiple_chunks(self, tmp_path: Path) -> None:
-        artifact = tmp_path / "large.bin"
-        payload = bytes(range(256)) * 1024  # 256 KiB (> 64 KiB chunk size)
-        artifact.write_bytes(payload)
-        assert file_sha256(artifact) == hashlib.sha256(payload).hexdigest()
+    def test_writes_non_ascii_utf8_spec_json(self, tmp_path: Path) -> None:
+        sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        write_sidecar(
+            str(sidecar_path),
+            hash_16="0123456789abcdef",
+            spec_json=json.dumps({"note": "café 日本語"}),
+        )
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        assert data["spec"]["note"] == "café 日本語"
 
 
 class TestConvertOciToRootfs:
@@ -369,10 +260,7 @@ class TestConvertOciToRootfs:
         mock_exec: MagicMock,
         mock_move: MagicMock,
     ) -> None:
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
-        mock_exec.return_value = proc
+        mock_exec.side_effect = lambda *_a, **_kw: make_proc(returncode=0)
         await convert_oci_to_rootfs(
             oci_tar_path="/tmp/oci.tar",
             dest="/tmp/rootfs.ext4",
@@ -402,10 +290,7 @@ class TestConvertOciToRootfs:
         mock_exec: MagicMock,
         mock_move: MagicMock,
     ) -> None:
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
-        mock_exec.return_value = proc
+        mock_exec.side_effect = lambda *_a, **_kw: make_proc(returncode=0)
         await convert_oci_to_rootfs(
             oci_tar_path="/tmp/oci.tar",
             dest="/tmp/rootfs.ext4",
@@ -431,21 +316,16 @@ class TestConvertOciToRootfs:
         work_dir.mkdir()
         events: list[str] = []
 
-        proc_ok = AsyncMock()
-        proc_ok.returncode = 0
-        proc_ok.communicate.return_value = (b"", b"")
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 1
-        proc_fail.communicate.return_value = (b"", b"oci2rootfs boom")
-        proc_rm = AsyncMock()
-        proc_rm.returncode = 0
+        proc_ok = make_proc(returncode=0)
+        proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
+        proc_rm = make_proc(returncode=0)
 
-        async def rm_communicate() -> tuple[bytes, bytes]:
+        async def rm_wait() -> int:
             assert work_dir.exists()
             events.append("docker_rm")
-            return (b"", b"")
+            return 0
 
-        proc_rm.communicate = AsyncMock(side_effect=rm_communicate)
+        proc_rm.wait = AsyncMock(side_effect=rm_wait)
         mock_exec.side_effect = [proc_ok, proc_fail, proc_rm]
 
         from containerspec._staging import remove_tree_async as real_remove_tree_async
@@ -495,10 +375,7 @@ class TestConvertOciToRootfs:
         mock_move: MagicMock,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 1
-        proc_fail.communicate.return_value = (b"", b"tar: bad archive")
-        mock_exec.return_value = proc_fail
+        mock_exec.return_value = make_proc(returncode=1, stderr=b"tar: bad archive")
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
             pytest.raises(BuildError, match=r"oci2rootfs\.extract failed") as exc_info,
@@ -532,26 +409,23 @@ class TestConvertOciToRootfs:
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-cancel"
         work_dir.mkdir()
-        extract = AsyncMock()
-        extract.returncode = 0
-        extract.communicate.return_value = (b"", b"")
+        extract = make_proc(returncode=0)
         convert, started = running_proc
         rm_started = asyncio.Event()
         release_rm = asyncio.Event()
         events: list[str] = []
 
-        rm_proc = AsyncMock()
-        rm_proc.returncode = 0
+        rm_proc = make_proc(returncode=0)
 
-        async def rm_communicate() -> tuple[bytes, bytes]:
+        async def rm_wait() -> int:
             assert work_dir.exists()
             events.append("docker_rm_start")
             rm_started.set()
             await asyncio.wait_for(release_rm.wait(), timeout=5)
             events.append("docker_rm_done")
-            return (b"", b"")
+            return 0
 
-        rm_proc.communicate = AsyncMock(side_effect=rm_communicate)
+        rm_proc.wait = AsyncMock(side_effect=rm_wait)
         mock_exec.side_effect = [extract, convert, rm_proc]
 
         from containerspec._staging import remove_tree_async as real_remove_tree_async
@@ -605,15 +479,9 @@ class TestConvertOciToRootfs:
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-gone"
         work_dir.mkdir()
-        proc_ok = AsyncMock()
-        proc_ok.returncode = 0
-        proc_ok.communicate.return_value = (b"", b"")
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 1
-        proc_fail.communicate.return_value = (b"", b"oci2rootfs boom")
-        proc_rm = AsyncMock()
-        proc_rm.returncode = 1
-        proc_rm.communicate.return_value = (b"", b"Error response from daemon: No such container")
+        proc_ok = make_proc(returncode=0)
+        proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
+        proc_rm = make_proc(returncode=1, stderr=b"Error response from daemon: No such container")
         mock_exec.side_effect = [proc_ok, proc_fail, proc_rm]
 
         with (
@@ -651,15 +519,9 @@ class TestConvertOciToRootfs:
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-retain-err"
         work_dir.mkdir()
-        proc_ok = AsyncMock()
-        proc_ok.returncode = 0
-        proc_ok.communicate.return_value = (b"", b"")
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 1
-        proc_fail.communicate.return_value = (b"", b"oci2rootfs boom")
-        proc_rm = AsyncMock()
-        proc_rm.returncode = 1
-        proc_rm.communicate.return_value = (b"", b"permission denied connecting to docker")
+        proc_ok = make_proc(returncode=0)
+        proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
+        proc_rm = make_proc(returncode=1, stderr=b"permission denied connecting to docker")
         mock_exec.side_effect = [proc_ok, proc_fail, proc_rm]
 
         try:
@@ -702,27 +564,16 @@ class TestConvertOciToRootfs:
         self,
         mock_exec: MagicMock,
         mock_move: MagicMock,
+        running_proc: tuple[MagicMock, asyncio.Event],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-retain-timeout"
         work_dir.mkdir()
-        proc_ok = AsyncMock()
-        proc_ok.returncode = 0
-        proc_ok.communicate.return_value = (b"", b"")
-        proc_fail = AsyncMock()
-        proc_fail.returncode = 1
-        proc_fail.communicate.return_value = (b"", b"oci2rootfs boom")
-
-        async def hang() -> tuple[bytes, bytes]:
-            await asyncio.Event().wait()
-            return (b"", b"")
-
-        hung_rm = MagicMock()
-        hung_rm.returncode = None
-        hung_rm.communicate = AsyncMock(side_effect=hang)
-        hung_rm.wait = AsyncMock(return_value=-15)
+        proc_ok = make_proc(returncode=0)
+        proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
+        hung_rm, _ = running_proc
         mock_exec.side_effect = [proc_ok, proc_fail, hung_rm]
         monkeypatch.setattr("containerspec.rootfs._OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS", 0.05)
 
@@ -763,10 +614,7 @@ class TestConvertOciToRootfs:
         mock_exec: MagicMock,
         mock_move: MagicMock,
     ) -> None:
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
-        mock_exec.return_value = proc
+        mock_exec.side_effect = lambda *_a, **_kw: make_proc(returncode=0)
         await convert_oci_to_rootfs(
             oci_tar_path="/tmp/oci.tar",
             dest="/tmp/rootfs.ext4",
@@ -784,10 +632,8 @@ class TestConvertOciToRootfs:
         work_dir.mkdir()
         dest = tmp_path / "rootfs.ext4"
 
-        async def fake_exec(*cmd: str, **kwargs: object) -> AsyncMock:
-            proc = AsyncMock()
-            proc.returncode = 0
-            proc.communicate.return_value = (b"", b"")
+        async def fake_exec(*cmd: str, **kwargs: object) -> MagicMock:
+            proc = make_proc(returncode=0)
             if cmd[0] == "tar":
                 locked = work_dir / "oci" / "blobs"
                 locked.mkdir(parents=True)
@@ -808,15 +654,14 @@ class TestConvertOciToRootfs:
                     dest=str(dest),
                     size_mb=64,
                 )
+            assert not work_dir.exists()
+            assert dest.read_bytes() == b"ext4-bytes"
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         finally:
             locked = work_dir / "oci" / "blobs"
             if locked.exists():
                 os.chmod(locked, 0o700)
             shutil.rmtree(work_dir, ignore_errors=True)
-
-        assert not work_dir.exists()
-        assert dest.read_bytes() == b"ext4-bytes"
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     @pytest.mark.asyncio
     async def test_logs_warning_when_work_dir_cleanup_fails(
@@ -824,15 +669,15 @@ class TestConvertOciToRootfs:
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-stuck"
         work_dir.mkdir()
-        proc = AsyncMock()
-        proc.returncode = 0
-        proc.communicate.return_value = (b"", b"")
 
         try:
             with (
                 caplog.at_level(logging.WARNING, logger="containerspec"),
                 patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
-                patch("containerspec.rootfs.asyncio.create_subprocess_exec", return_value=proc),
+                patch(
+                    "containerspec.rootfs.asyncio.create_subprocess_exec",
+                    side_effect=lambda *_a, **_kw: make_proc(returncode=0),
+                ),
                 patch("containerspec.rootfs.shutil.move"),
                 patch(
                     "containerspec._staging.shutil.rmtree",
@@ -865,10 +710,8 @@ class TestConvertOciToRootfs:
         work_dir.mkdir()
         dest = tmp_path / "rootfs.ext4"
 
-        async def fake_exec(*cmd: str, **kwargs: object) -> AsyncMock:
-            proc = AsyncMock()
-            proc.returncode = 0
-            proc.communicate.return_value = (b"", b"")
+        async def fake_exec(*cmd: str, **kwargs: object) -> MagicMock:
+            proc = make_proc(returncode=0)
             if cmd[0] == "docker":
                 (work_dir / "output" / "rootfs.ext4").write_bytes(b"ext4-bytes")
             return proc

@@ -1,4 +1,4 @@
-"""Shared subprocess lifecycle, bounded shielded waits, and argv redaction."""
+"""Shared subprocess lifecycle, bounded shielded waits, and output redaction."""
 
 from __future__ import annotations
 
@@ -7,19 +7,53 @@ import contextlib
 import hashlib
 import logging
 import re
-from collections.abc import Coroutine, Sequence
-from typing import Any
+from collections import deque
+from collections.abc import Coroutine, Generator, Mapping, Sequence
+from contextvars import ContextVar
+from typing import Any, Final
 
 logger = logging.getLogger("containerspec")
 
 # How long a child gets to honour SIGTERM before teardown escalates to SIGKILL.
 TERMINATE_GRACE_SECONDS: float = 5.0
+MAX_CAPTURED_OUTPUT_BYTES: Final[int] = 1_048_576
+_STREAM_READ_CHUNK_BYTES: Final[int] = 65536
+_OUTPUT_TRUNCATED_PREFIX: Final[bytes] = b"... (output truncated)\n"
 
 _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
+_output_redactor: ContextVar[tuple[re.Pattern[str], dict[str, str]] | None] = ContextVar(
+    "containerspec_output_redactor", default=None
+)
+
 abandoned_tasks: set[asyncio.Task[Any]] = set()
+
+
+@contextlib.contextmanager
+def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
+    """Bind build-scoped literal replacement rules to the active async context."""
+    filtered = {k: v for k, v in replacements.items() if k}
+    state: tuple[re.Pattern[str], dict[str, str]] | None = None
+    if filtered:
+        ordered = sorted(filtered, key=len, reverse=True)
+        pattern = re.compile("|".join(re.escape(key) for key in ordered))
+        state = (pattern, filtered)
+    token = _output_redactor.set(state)
+    try:
+        yield
+    finally:
+        _output_redactor.reset(token)
+
+
+def redact_text(text: str) -> str:
+    """Apply active build-scoped output redaction rules in a single pass."""
+    state = _output_redactor.get()
+    if state is None or not text:
+        return text
+    pattern, mapping = state
+    return pattern.sub(lambda match: mapping[match.group(0)], text)
 
 
 def track_abandoned_task(
@@ -92,17 +126,19 @@ class BuildError(RuntimeError):
         returncode: int | None = None,
         dockerfile_path: str | None = None,
     ) -> None:
+        safe_message = redact_text(message)
         safe_cmd = redact_cmd(cmd) if cmd is not None else None
-        self.reason: str = message
+        safe_stderr = redact_text(stderr) if stderr is not None else None
+        self.reason: str = safe_message
         self.cmd: list[str] | None = safe_cmd
-        self.stderr: str | None = stderr
+        self.stderr: str | None = safe_stderr
         self.returncode: int | None = returncode
         self.dockerfile_path: str | None = dockerfile_path
-        parts = [message]
+        parts = [safe_message]
         if safe_cmd:
             parts.append(f"Command: {' '.join(safe_cmd)}")
-        if stderr:
-            parts.append(f"stderr:\n{stderr}")
+        if safe_stderr:
+            parts.append(f"stderr:\n{safe_stderr}")
         super().__init__("\n".join(parts))
 
 
@@ -233,36 +269,105 @@ async def terminate_process(
         raise asyncio.CancelledError
 
 
+async def _read_stream_tail(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes."""
+    if stream is None:
+        return b""
+    limit = max(0, max_bytes)
+    chunks: deque[bytes] = deque()
+    buffered = 0
+    truncated = False
+
+    while True:
+        chunk = await stream.read(_STREAM_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if limit == 0:
+            truncated = True
+            continue
+        if len(chunk) > limit:
+            chunks.clear()
+            chunks.append(chunk[-limit:])
+            buffered = limit
+            truncated = True
+            continue
+        chunks.append(chunk)
+        buffered += len(chunk)
+        if buffered > limit:
+            truncated = True
+            overflow = buffered - limit
+            while overflow > 0 and chunks:
+                head = chunks[0]
+                if len(head) <= overflow:
+                    chunks.popleft()
+                    overflow -= len(head)
+                    buffered -= len(head)
+                else:
+                    chunks[0] = head[overflow:]
+                    buffered -= overflow
+                    overflow = 0
+
+    if limit == 0:
+        return b""
+    data = b"".join(chunks)
+    if not truncated:
+        return data
+    prefix = _OUTPUT_TRUNCATED_PREFIX
+    if len(prefix) >= limit:
+        return prefix[:limit]
+    tail_budget = limit - len(prefix)
+    return prefix + data[-tail_budget:]
+
+
 async def communicate_and_check(
     proc: asyncio.subprocess.Process,
     *,
     cmd: Sequence[str],
     label: str,
     check: bool = True,
+    max_output_bytes: int = MAX_CAPTURED_OUTPUT_BYTES,
 ) -> tuple[int, bytes, bytes]:
-    """Wait for ``proc`` to finish, reaping it on interruption and checking exit status.
+    """Wait for ``proc`` to finish, capturing bounded trailing output and checking exit status.
 
-    Decodes stderr with ``errors="replace"``. On a non-zero exit code, logs
-    ``containerspec.{label}.failed`` at ``DEBUG`` and, when ``check`` is True,
-    raises ``BuildError`` carrying the redacted command, decoded stderr, and
-    return code.
+    Drains stdout and stderr concurrently with ``proc.wait()`` while bounding
+    buffered output to ``max_output_bytes``. Reaps the child on cancellation or
+    interruption, applies active output redaction to decoded stderr, logs
+    ``containerspec.{label}.failed`` at ``DEBUG`` on non-zero exit, and raises
+    ``BuildError`` when ``check`` is True.
     """
+    stdout_task = asyncio.create_task(_read_stream_tail(proc.stdout, max_bytes=max_output_bytes))
+    stderr_task = asyncio.create_task(_read_stream_tail(proc.stderr, max_bytes=max_output_bytes))
+    wait_task = asyncio.create_task(proc.wait())
+    tasks: tuple[asyncio.Task[Any], ...] = (stdout_task, stderr_task, wait_task)
     try:
-        stdout, stderr = await proc.communicate()
+        stdout, stderr, _ = await asyncio.gather(stdout_task, stderr_task, wait_task)
     except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            if not task.done():
+                await wait_absorbing_cancel(task)
+            with contextlib.suppress(BaseException):
+                task.result()
         # A cancelled or failed wait leaves the child running; reap it before
         # the caller sees the failure, then let the original exception propagate.
         await terminate_process(proc, label=label)
         raise
     rc = proc.returncode
     if rc is None:
+        err = redact_text(stderr.decode(errors="replace")) if stderr else "(no stderr)"
         raise BuildError(
             f"{label} exited without a return code",
             cmd=list(cmd),
-            stderr=stderr.decode(errors="replace") if stderr else "(no stderr)",
+            stderr=err,
         )
     if rc != 0:
-        err = stderr.decode(errors="replace") if stderr else "(no stderr)"
+        err = redact_text(stderr.decode(errors="replace")) if stderr else "(no stderr)"
         logger.debug(
             f"containerspec.{label}.failed",
             extra={"rc": rc, "stderr": err},

@@ -17,11 +17,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -1359,6 +1361,52 @@ class TestPortableAndExpressiveBuilds:
             if saved_path is not None:
                 Path(saved_path).unlink(missing_ok=True)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_failed_build_redacts_echoed_env_and_arg_secrets(
+        self, backend_name: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from containerspec import BuildError, ImageSpec
+
+        env_secret = f"docker-e2e-env-secret-{uuid.uuid4().hex[:10]}"
+        arg_secret = f"docker-e2e-arg-secret-{uuid.uuid4().hex[:10]}"
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"ENV_SECRET": env_secret})
+            .arg("ARG_SECRET", arg_secret)
+            .run_commands('echo "leak=$ENV_SECRET:$ARG_SECRET" >&2; exit 19')
+        )
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build(
+                    f"containerspec-test-redact-{backend_name}",
+                    backend=_make_backend(backend_name),
+                )
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            cause = err.__cause__
+            assert isinstance(cause, BuildError)
+            for secret in (env_secret, arg_secret):
+                assert secret not in str(err)
+                assert secret not in str(cause)
+                assert secret not in (err.stderr or "")
+                assert secret not in (cause.stderr or "")
+                for rec in caplog.records:
+                    assert secret not in rec.getMessage()
+                    for field in ("cmd", "error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
 
 @pytest.mark.buildah_e2e
 class TestBuildahIntegration:
@@ -1478,3 +1526,189 @@ class TestBuildahIntegration:
                 _buildah_cleanup_container(name)
             for img in sorted(_list_buildah_temp_images() - temp_images_before):
                 _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_failed_bud_redacts_secrets_and_leaves_no_artifacts(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from containerspec import BuildahBackend, BuildError, ImageSpec, OciTarget
+
+        env_secret = f"buildah-e2e-env-secret-{uuid.uuid4().hex[:10]}"
+        arg_secret = f"buildah-e2e-arg-secret-{uuid.uuid4().hex[:10]}"
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .env({"ENV_SECRET": env_secret})
+            .arg("ARG_SECRET", arg_secret)
+            .run_commands('echo "leak=$ENV_SECRET:$ARG_SECRET" >&2; exit 17')
+        )
+        target = OciTarget(path=str(tmp_path / "fail.tar"))
+        temp_images_before = _list_buildah_temp_images()
+        containers_before = _buildah_container_names()
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build(target, backend=BuildahBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            cause = err.__cause__
+            assert isinstance(cause, BuildError)
+            for secret in (env_secret, arg_secret):
+                assert secret not in str(err)
+                assert secret not in str(cause)
+                assert secret not in (err.stderr or "")
+                assert secret not in (cause.stderr or "")
+                for rec in caplog.records:
+                    assert secret not in rec.getMessage()
+                    for field in ("cmd", "error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+
+            assert not [
+                r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
+            ]
+            assert not sorted(_list_buildah_temp_images() - temp_images_before)
+            leaked_export = sorted(
+                name
+                for name in (_buildah_container_names() - containers_before)
+                if name.startswith("containerspec-export-")
+            )
+            assert not leaked_export
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+            for name in sorted(_buildah_container_names() - containers_before):
+                _buildah_cleanup_container(name)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_cancelled_bud_logs_cancelled_and_leaves_no_artifacts(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        spec = ImageSpec.from_registry(
+            "docker.io/library/alpine:3.20", pin_digest=False
+        ).run_commands("sleep 60")
+        target = OciTarget(path=str(tmp_path / "cancel.tar"))
+        temp_images_before = _list_buildah_temp_images()
+        containers_before = _buildah_container_names()
+
+        bud_started = asyncio.Event()
+
+        class _BudStartObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.buildah.bud.run":
+                    bud_started.set()
+
+        observer = _BudStartObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with caplog.at_level(logging.INFO, logger="containerspec"):
+                task = asyncio.create_task(spec.build(target, backend=BuildahBackend()))
+                await asyncio.wait_for(bud_started.wait(), timeout=30)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=60)
+
+            assert [r for r in caplog.records if r.message == "containerspec.build.cancelled"]
+            assert not sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not sorted(_buildah_container_names() - containers_before)
+        finally:
+            cs_logger.removeHandler(observer)
+            for name in sorted(_buildah_container_names() - containers_before):
+                _buildah_cleanup_container(name)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_cancelled_rootfs_export_cleans_up_mount_container_and_temp_image(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from containerspec import BuildahBackend, FirecrackerRootfsTarget, ImageSpec
+
+        if shutil.which("mke2fs") is None:
+            pytest.fail(
+                "CONTAINERSPEC_BUILDAH_E2E=1 but `mke2fs` not found on PATH (install e2fsprogs)"
+            )
+
+        cp_started = tmp_path / "cp_started"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        cp_wrapper = bindir / "cp"
+        cp_wrapper.write_text(f"#!/bin/sh\ntouch {cp_started}\nexec sleep 60\n", encoding="utf-8")
+        cp_wrapper.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+        spec = ImageSpec.from_registry(
+            "docker.io/library/alpine:3.20", pin_digest=False
+        ).entrypoint([])
+        target = FirecrackerRootfsTarget(
+            path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="mke2fs"
+        )
+        temp_images_before = _list_buildah_temp_images()
+        containers_before = _buildah_container_names()
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                task = asyncio.create_task(spec.build(target, backend=BuildahBackend()))
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 60.0
+                while not cp_started.exists():
+                    if task.done():
+                        await task
+                    if loop.time() >= deadline:
+                        task.cancel()
+                        pytest.fail("cp wrapper was not invoked within 60s")
+                    await asyncio.sleep(0.05)
+
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=60)
+
+            assert not [
+                r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
+            ]
+            assert not sorted(_list_buildah_temp_images() - temp_images_before)
+            leaked_export = sorted(
+                name
+                for name in (_buildah_container_names() - containers_before)
+                if name.startswith("containerspec-export-")
+            )
+            assert not leaked_export
+        finally:
+            for name in sorted(_buildah_container_names() - containers_before):
+                _buildah_cleanup_container(name)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    def test_buildah_umount_without_mount_contract(self) -> None:
+        container_name = f"containerspec-contract-{uuid.uuid4().hex[:12]}"
+        try:
+            created = subprocess.run(  # noqa: S603
+                ["buildah", "from", "--name", container_name, "docker.io/library/alpine:3.20"],  # noqa: S607
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            assert created.returncode == 0, created.stderr.decode(errors="replace")
+
+            umounted = subprocess.run(  # noqa: S603
+                ["buildah", "umount", container_name],  # noqa: S607
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if umounted.returncode != 0:
+                stderr_text = umounted.stderr.decode(errors="replace").lower()
+                assert "not mounted" in stderr_text, stderr_text
+        finally:
+            _buildah_cleanup_container(container_name)

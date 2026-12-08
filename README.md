@@ -104,7 +104,7 @@ take packages raise `ValueError` if called with no arguments.
 | `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted. Uses a dnf cache mount. |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
-| `add_python(version)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. With `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so hosted non-BuildKit remote builders (such as Modal and Beam) that reject external-image `COPY --from` work cleanly (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
+| `add_python(version)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. With `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy` and a uv cache mount. Packages sorted. |
 | `pip_install(*packages)` | `ImageSpec` | Standard `pip install`. Packages sorted. |
 
@@ -143,7 +143,7 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives and implicit external-image `COPY --from`). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
+| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and multi-stage `FROM` blocks for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
 | `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Target-agnostic. Resolves the base digest via `client` when `pin_digest=True` (degrades to the tag string if `client=None`). `buildkit=False` produces a distinct content hash from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting (`True` by default for third-party `BuildBackend` implementations). |
 | `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. `buildkit=False` produces a distinct tag from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting. |
 | `build(target, *, client=None, backend=None)` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
@@ -202,11 +202,11 @@ or required target parameters (`size_mb`, `converter`, and `converter_image` for
 Custom output targets can implement the `BuildTarget` protocol (`name`,
 `needs_client`, `exists`, `export`, `result_from_cache`). Prefer implementing
 `AtomicCacheTarget` (which adds `lookup_cache(*, hash, client) -> result | None`)
-so cache detection and result materialization happen in a single atomic lookup
-without a check-then-read race between `exists()` and `result_from_cache()`.
-All built-in targets implement `AtomicCacheTarget`; legacy `BuildTarget`
-implementations without `lookup_cache()` continue to work via `exists()` +
-`result_from_cache()`.
+so cache lookup and result construction are race-free without a check-then-read
+race between `exists()` and `result_from_cache()` (returned filesystem paths
+remain mutable on disk after return). All built-in targets implement
+`AtomicCacheTarget`; legacy `BuildTarget` implementations without
+`lookup_cache()` continue to work via `exists()` + `result_from_cache()`.
 
 ## Build backends
 
@@ -217,7 +217,7 @@ when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Notes |
 |---------|---------------|-------------|-------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`). Constructor: `BuildKitBackend(url=None, builder=None)`. |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`). Constructor: `BuildKitBackend(builder=None)`. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`. |
 
@@ -630,10 +630,11 @@ When local `copy()` sources were staged, the temporary build context directory
 is cleaned up on exit, so the saved Dockerfile is for inspecting the generated
 instructions rather than running directly without recreating the build context.
 
-> **Security note:** Do not put secrets or credentials in `.env()` or other
-> build layers. Docker image layers and saved debug Dockerfiles store values in
-> plain text. (`containerspec.image_spec` label payloads are redacted in INFO
-> logs and `BuildError` strings, but remain present inside the built image.)
+> **Security note:** Do not put secrets or credentials in `.env()`, `.arg()`, or
+> other build layers. Known `ENV`/`ARG` directive values and
+> `containerspec.image_spec` label payloads are redacted from captured backend
+> output on `BuildError` and build logs, while values remain stored verbatim in
+> image layers, image metadata labels, and saved debug Dockerfiles.
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a
@@ -648,17 +649,22 @@ being wrapped in `BuildError`.
 Cancelling an in-flight `ImageSpec.build()` task terminates and reaps active
 build subprocesses (`docker buildx`, `buildah`, `mke2fs`, `tar`, and
 `oci2rootfs` containers via bounded `docker rm -f`), shields in-flight teardown
-and artifact finalization against repeat cancellation, and removes staged build
-contexts and export staging directories. For blocking `docker-py` thread
+and artifact publication against repeat cancellation, removes staged build
+contexts and export staging directories, and emits `containerspec.build.cancelled`
+after cleanup completes. For blocking `docker-py` thread
 workers, `build()` returns `CancelledError` promptly while a lease defers
 removing the staged context until the worker finishes (logging
 `containerspec.build.abandoned_worker_failed` if the abandoned worker errors);
 similarly, slow tree removals log `*.cleanup_slow` after their wait budget and
 finish in the background.
 
-For `FirecrackerRootfsTarget` and `OciTarget`, artifact finalization (hashing
-the staged artifact, atomically publishing it via `os.replace`, and writing its
-sidecar) waits up to 60 seconds (`ARTIFACT_FINALIZATION_TIMEOUT_SECONDS`). If
+For `FirecrackerRootfsTarget` and `OciTarget`, artifact hashing runs before
+publication: cancelling during hashing cancels promptly without publishing the
+artifact while deferring `.containerspec-export-*` directory cleanup until the
+in-flight hashing worker finishes. Once artifact hashing completes,
+`ARTIFACT_FINALIZATION_TIMEOUT_SECONDS` (60 seconds) bounds the shielded
+publication critical section (atomically publishing the artifact via
+`os.replace` and writing its sidecar). If
 finalization does not finish within that bound, `build()` logs
 `containerspec.export.finalization_slow` (with `operation`, `path`,
 `export_dir`, and `elapsed_seconds`), raises `CancelledError` (if cancelled) or

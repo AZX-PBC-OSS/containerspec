@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,12 @@ PRODUCER_OUTPUT_FAULTS = [
     pytest.param("missing", FileNotFoundError, id="missing"),
     pytest.param("empty", ValueError, id="empty"),
     pytest.param("directory", ValueError, id="directory"),
+]
+
+OPERATIONAL_OSERROR_CODES = [
+    pytest.param(errno.EACCES, id="eacces"),
+    pytest.param(errno.EIO, id="eio"),
+    pytest.param(errno.ESTALE, id="estale"),
 ]
 
 
@@ -110,6 +120,26 @@ def _assert_published_artifact_untouched(path: Path, sidecar_before: str) -> Non
     assert list(path.parent.glob(".containerspec-export-*")) == []
 
 
+def _publish_staged_file(
+    staged: Path,
+    final_path: Path,
+    *,
+    hash_16: str,
+    spec_json: str = "{}",
+    target_params: dict[str, Any] | None = None,
+) -> None:
+    artifact_size, artifact_sha256 = validate_and_hash_artifact(staged)
+    targets_mod._publish_staged_artifact(
+        staged,
+        final_path,
+        hash_16=hash_16,
+        spec_json=spec_json,
+        artifact_size=artifact_size,
+        artifact_sha256=artifact_sha256,
+        target_params=target_params,
+    )
+
+
 def _assert_mid_hash_replacement_fails_closed(
     *,
     target: AtomicCacheTarget,
@@ -125,7 +155,7 @@ def _assert_mid_hash_replacement_fails_closed(
     staged_b = artifact_path.parent / "staged-b.bin"
     staged_a.write_bytes(b"generation-a-payload")
     staged_b.write_bytes(b"generation-b-payload-v2")
-    targets_mod._publish_staged_artifact(
+    _publish_staged_file(
         staged_a,
         artifact_path,
         hash_16=hash_a,
@@ -160,7 +190,7 @@ def _assert_mid_hash_replacement_fails_closed(
         reader_future = pool.submit(target.lookup_cache, hash=hash_a, client=None)
         try:
             assert entered_hash.wait(timeout=5), "lookup did not enter file_sha256"
-            targets_mod._publish_staged_artifact(
+            _publish_staged_file(
                 staged_b,
                 artifact_path,
                 hash_16=hash_b,
@@ -193,7 +223,7 @@ def _assert_mid_publication_window_fails_closed(
     staged_b = artifact_path.parent / "staged-b.bin"
     staged_a.write_bytes(b"generation-a-payload")
     staged_b.write_bytes(bytes_b)
-    targets_mod._publish_staged_artifact(
+    _publish_staged_file(
         staged_a,
         artifact_path,
         hash_16=hash_a,
@@ -216,7 +246,7 @@ def _assert_mid_publication_window_fails_closed(
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         publish_future = pool.submit(
-            targets_mod._publish_staged_artifact,
+            _publish_staged_file,
             staged_b,
             artifact_path,
             hash_16=hash_b,
@@ -249,7 +279,7 @@ def _assert_static_tampering_emits_integrity_failed(
     hash_a = "aaaaaaaaaaaaaaaa"
     staged_a = artifact_path.parent / "staged-a.bin"
     staged_a.write_bytes(b"AAAA-original-payload")
-    targets_mod._publish_staged_artifact(
+    _publish_staged_file(
         staged_a,
         artifact_path,
         hash_16=hash_a,
@@ -1323,6 +1353,213 @@ class TestSidecarCacheIntegrity:
         assert getattr(failed, "reason", "") == "artifact_sha256_mismatch"
         assert failed.levelno == logging.WARNING
 
+    @pytest.mark.parametrize("err_no", OPERATIONAL_OSERROR_CODES)
+    def test_artifact_stat_operational_oserror_logs_error_and_errno(
+        self, tmp_path: Path, err_no: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        real_stat = os.stat
+        message = os.strerror(err_no)
+
+        def failing_stat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+            if Path(path) == oci_path:
+                raise OSError(err_no, message, str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            patch("containerspec.targets.os.stat", side_effect=failing_stat),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        assert _miss_reasons(caplog) == []
+        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        assert failed.levelno == logging.WARNING
+        assert getattr(failed, "reason", None) == "artifact_read_error"
+        assert getattr(failed, "errno", None) == err_no
+        assert message in getattr(failed, "error", "")
+
+    @pytest.mark.parametrize("err_no", OPERATIONAL_OSERROR_CODES)
+    def test_artifact_read_operational_oserror_logs_error_and_errno(
+        self, tmp_path: Path, err_no: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        message = os.strerror(err_no)
+
+        with (
+            patch(
+                "containerspec.targets.file_sha256",
+                side_effect=OSError(err_no, message, str(oci_path)),
+            ),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        assert _miss_reasons(caplog) == []
+        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        assert failed.levelno == logging.WARNING
+        assert getattr(failed, "reason", None) == "artifact_read_error"
+        assert getattr(failed, "errno", None) == err_no
+        assert message in getattr(failed, "error", "")
+
+    @pytest.mark.parametrize("err_no", OPERATIONAL_OSERROR_CODES)
+    def test_sidecar_read_operational_oserror_logs_error_and_errno(
+        self, tmp_path: Path, err_no: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        real_open = Path.open
+        message = os.strerror(err_no)
+
+        def failing_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == sidecar_path:
+                raise OSError(err_no, message, str(self))
+            return real_open(self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "open", failing_open),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        assert _miss_reasons(caplog) == []
+        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        assert failed.levelno == logging.WARNING
+        assert getattr(failed, "reason", None) == "sidecar_read_error"
+        assert getattr(failed, "errno", None) == err_no
+        assert message in getattr(failed, "error", "")
+
+    @pytest.mark.parametrize("err_no", OPERATIONAL_OSERROR_CODES)
+    def test_post_hash_stat_operational_oserror_logs_error_and_errno(
+        self, tmp_path: Path, err_no: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        real_stat = os.stat
+        message = os.strerror(err_no)
+        artifact_stat_calls = 0
+
+        def fail_second_artifact_stat(
+            path: os.PathLike[str] | str, *args: Any, **kwargs: Any
+        ) -> os.stat_result:
+            nonlocal artifact_stat_calls
+            if Path(path) == oci_path:
+                artifact_stat_calls += 1
+                if artifact_stat_calls == 2:
+                    raise OSError(err_no, message, str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            patch("containerspec.targets.os.stat", side_effect=fail_second_artifact_stat),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        assert _miss_reasons(caplog) == []
+        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        assert failed.levelno == logging.WARNING
+        assert getattr(failed, "reason", None) == "artifact_read_error"
+        assert getattr(failed, "errno", None) == err_no
+        assert message in getattr(failed, "error", "")
+
+    def test_concurrent_file_not_found_during_hashing_is_routine_miss(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+
+        with (
+            patch(
+                "containerspec.targets.file_sha256",
+                side_effect=FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), str(oci_path)
+                ),
+            ),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        (miss,) = _log_records(caplog, "containerspec.cache.miss")
+        assert miss.levelno == logging.DEBUG
+        assert getattr(miss, "reason", None) == "concurrent_update"
+        assert _integrity_reasons(caplog) == []
+
+    def test_artifact_and_sidecar_vanishing_before_stat_is_routine_miss(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        oci_path.write_bytes(b"valid payload")
+        sidecar_path = tmp_path / "image.tar.containerspec.json"
+        _write_artifact_sidecar(
+            sidecar_path,
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        real_stat = os.stat
+
+        def vanish_then_stat(
+            path: os.PathLike[str] | str, *args: Any, **kwargs: Any
+        ) -> os.stat_result:
+            if Path(path) == oci_path:
+                oci_path.unlink(missing_ok=True)
+                sidecar_path.unlink(missing_ok=True)
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            patch("containerspec.targets.os.stat", side_effect=vanish_then_stat),
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+        ):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
+            )
+
+        (miss,) = _log_records(caplog, "containerspec.cache.miss")
+        assert miss.levelno == logging.DEBUG
+        assert getattr(miss, "reason", None) == "concurrent_update"
+        assert _integrity_reasons(caplog) == []
+
 
 class TestExportPublicationFailures:
     @pytest.mark.parametrize(("fault", "expected_error"), PRODUCER_OUTPUT_FAULTS)
@@ -1650,6 +1887,116 @@ class TestExportPublicationFailures:
         )
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
+    @pytest.mark.asyncio
+    async def test_slow_hashing_beyond_finalization_timeout_succeeds_without_warning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        hash_16 = "abc123def4567890"
+        target = OciTarget(path=str(oci_path))
+        hash_started = threading.Event()
+        release_hash = threading.Event()
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = _write_oci_archive
+
+        def slow_hash(staged: Path) -> tuple[int, str]:
+            hash_started.set()
+            assert release_hash.wait(timeout=5), "test did not release slow hash"
+            return validate_and_hash_artifact(staged)
+
+        monkeypatch.setattr("containerspec.targets.ARTIFACT_FINALIZATION_TIMEOUT_SECONDS", 0.05)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("containerspec.targets.validate_and_hash_artifact", side_effect=slow_hash),
+        ):
+            task = asyncio.create_task(
+                target.export(
+                    dockerfile="FROM base\n",
+                    tag=f"containerspec-oci:sha-{hash_16}",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=backend,
+                    pull=False,
+                )
+            )
+            try:
+                assert await asyncio.to_thread(hash_started.wait, 5)
+                # Hold hashing longer than ARTIFACT_FINALIZATION_TIMEOUT_SECONDS to prove
+                # hashing runs before the finalization timer begins.
+                await asyncio.sleep(0.12)
+            finally:
+                release_hash.set()
+            result = await asyncio.wait_for(task, timeout=5)
+
+        assert result == OciArtifact(path=str(oci_path), hash=hash_16)
+        assert target.exists(hash=hash_16, client=None) is True
+        assert _log_records(caplog, "containerspec.export.finalization_slow") == []
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_hashing_aborts_publish_and_defers_export_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec._process import abandoned_tasks
+
+        oci_path = tmp_path / "image.tar"
+        sidecar_before = _publish_existing_artifact(oci_path)
+        hash_16 = "abc123def4567890"
+        target = OciTarget(path=str(oci_path))
+        hash_started = threading.Event()
+        release_hash = threading.Event()
+        hash_finished = threading.Event()
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = _write_oci_archive
+
+        def gated_hash(staged: Path) -> tuple[int, str]:
+            hash_started.set()
+            assert release_hash.wait(timeout=5), "test did not release hashing worker"
+            try:
+                return validate_and_hash_artifact(staged)
+            finally:
+                hash_finished.set()
+
+        before_tasks = set(abandoned_tasks)
+        tracked: set[asyncio.Task[Any]] = set()
+        try:
+            with patch("containerspec.targets.validate_and_hash_artifact", side_effect=gated_hash):
+                task = asyncio.create_task(
+                    target.export(
+                        dockerfile="FROM base\n",
+                        tag=f"containerspec-oci:sha-{hash_16}",
+                        canonical_json='{"base": {}}',
+                        client=None,
+                        backend=backend,
+                        pull=False,
+                    )
+                )
+                assert await asyncio.to_thread(hash_started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1)
+
+            assert not hash_finished.is_set()
+            assert len(list(tmp_path.glob(".containerspec-export-*"))) == 1
+            tracked = abandoned_tasks - before_tasks
+            assert len(tracked) == 1
+            assert oci_path.read_bytes() == PUBLISHED_BYTES
+            assert Path(f"{oci_path}.containerspec.json").read_text() == sidecar_before
+        finally:
+            release_hash.set()
+            if hash_started.is_set():
+                assert await asyncio.to_thread(hash_finished.wait, 5)
+            if tracked:
+                await asyncio.gather(*tracked, return_exceptions=True)
+                await asyncio.sleep(0)
+
+        assert not (tracked & abandoned_tasks)
+        _assert_published_artifact_untouched(oci_path, sidecar_before)
+
 
 class TestExportStagingCleanup:
     @pytest.mark.asyncio
@@ -1692,6 +2039,9 @@ class TestExportStagingCleanup:
                     backend=backend,
                     pull=False,
                 )
+
+            leftovers = sorted(tmp_path.glob(".containerspec-export-*"))
+            assert leftovers == []
         finally:
             for leftover in tmp_path.glob(".containerspec-export-*"):
                 locked = leftover / "rootfs" / "proc"
@@ -1699,9 +2049,7 @@ class TestExportStagingCleanup:
                     os.chmod(locked, 0o755)  # noqa: S103  # test cleanup
                 shutil.rmtree(leftover, ignore_errors=True)
 
-        leftovers = sorted(tmp_path.glob(".containerspec-export-*"))
         warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert leftovers == []
         assert warnings == []
         assert len(cleanup_threads) == 1
         assert cleanup_threads[0] != loop_thread
@@ -1878,17 +2226,227 @@ class TestConcurrentPublication:
 
         sidecar = json.loads((tmp_path / "image.tar.containerspec.json").read_text())
         sidecar_gen = sidecar["hash"]
-        assert sidecar_gen in {hash_a, hash_b}
+        assert sidecar_gen == artifact_gen
 
         target = OciTarget(path=str(oci_path))
-        if sidecar_gen == artifact_gen:
-            assert target.exists(hash=artifact_gen, client=None) is True
-            assert target.exists(hash=other_gen, client=None) is False
-        else:
-            assert target.exists(hash=hash_a, client=None) is False
-            assert target.exists(hash=hash_b, client=None) is False
+        assert target.exists(hash=artifact_gen, client=None) is True
+        assert target.exists(hash=other_gen, client=None) is False
 
         assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+    @pytest.mark.asyncio
+    async def test_paused_publisher_cannot_overwrite_newer_sidecar(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        hash_a = "aaaaaaaaaaaaaaaa"
+        hash_b = "bbbbbbbbbbbbbbbb"
+        bytes_a = b"artifact-a-bytes"
+        bytes_b = b"artifact-b-bytes"
+        a_in_sidecar = threading.Event()
+        release_a_sidecar = threading.Event()
+        b_entered_publish = threading.Event()
+        b_entered_sidecar = threading.Event()
+        real_publish = targets_mod._publish_staged_artifact
+        backend = AsyncMock()
+
+        async def produce_for_tag(**kwargs: object) -> None:
+            output_path = kwargs["output_path"]
+            tag = kwargs["tag"]
+            assert isinstance(output_path, str)
+            assert isinstance(tag, str)
+            Path(output_path).write_bytes(bytes_a if hash_a in tag else bytes_b)
+
+        backend.solve_and_export.side_effect = produce_for_tag
+
+        def gated_publish(
+            staged: Path,
+            final_path: Path,
+            *,
+            hash_16: str,
+            spec_json: str,
+            artifact_size: int,
+            artifact_sha256: str,
+            target_params: dict[str, Any] | None,
+        ) -> None:
+            if hash_16 == hash_b:
+                b_entered_publish.set()
+            real_publish(
+                staged,
+                final_path,
+                hash_16=hash_16,
+                spec_json=spec_json,
+                artifact_size=artifact_size,
+                artifact_sha256=artifact_sha256,
+                target_params=target_params,
+            )
+
+        def gated_write_sidecar(path: str, **kwargs: Any) -> None:
+            if kwargs.get("hash_16") == hash_a:
+                a_in_sidecar.set()
+                assert release_a_sidecar.wait(timeout=5), "test did not release publisher A"
+            elif kwargs.get("hash_16") == hash_b:
+                b_entered_sidecar.set()
+            write_sidecar(path, **kwargs)
+
+        async def export(hash_16: str) -> None:
+            await OciTarget(path=str(oci_path)).export(
+                dockerfile="FROM base\n",
+                tag=f"containerspec-oci:sha-{hash_16}",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("containerspec.targets._publish_staged_artifact", side_effect=gated_publish),
+            patch("containerspec.targets.write_sidecar", side_effect=gated_write_sidecar),
+        ):
+            task_a = asyncio.create_task(export(hash_a))
+            task_b: asyncio.Task[None] | None = None
+            try:
+                assert await asyncio.to_thread(a_in_sidecar.wait, 5)
+                task_b = asyncio.create_task(export(hash_b))
+                assert await asyncio.to_thread(b_entered_publish.wait, 5)
+                await asyncio.sleep(0.05)
+                assert not b_entered_sidecar.is_set()
+                assert oci_path.read_bytes() == bytes_a
+            finally:
+                release_a_sidecar.set()
+            await asyncio.wait_for(task_a, timeout=5)
+            assert task_b is not None
+            await asyncio.wait_for(task_b, timeout=5)
+
+            target = OciTarget(path=str(oci_path))
+            assert oci_path.read_bytes() == bytes_b
+            sidecar = json.loads((tmp_path / "image.tar.containerspec.json").read_text())
+            assert sidecar["hash"] == hash_b
+            assert target.exists(hash=hash_b, client=None) is True
+            assert target.exists(hash=hash_a, client=None) is False
+
+        assert _integrity_reasons(caplog) == []
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+    def test_cross_process_publications_leave_coherent_artifact_and_sidecar(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        hash_a = "aaaaaaaaaaaaaaaa"
+        hash_b = "bbbbbbbbbbbbbbbb"
+        bytes_a = b"process-a-artifact-bytes"
+        bytes_b = b"process-b-artifact-bytes"
+        staged_a = tmp_path / "staged-a.tar"
+        staged_b = tmp_path / "staged-b.tar"
+        staged_a.write_bytes(bytes_a)
+        staged_b.write_bytes(bytes_b)
+
+        a_in_sidecar = tmp_path / "a_in_sidecar"
+        b_entered = tmp_path / "b_entered"
+        release_a = tmp_path / "release_a"
+
+        worker_script = "\n".join(
+            [
+                "import sys, time",
+                "from pathlib import Path",
+                "import containerspec.targets as t",
+                "from containerspec._staging import validate_and_hash_artifact",
+                "from containerspec.rootfs import write_sidecar as real_write",
+                "mode, staged_s, final_s, hash_16, marker_s, release_s = sys.argv[1:7]",
+                "staged, final_path = Path(staged_s), Path(final_s)",
+                "marker, release = Path(marker_s), Path(release_s)",
+                "size, sha = validate_and_hash_artifact(staged)",
+                "if mode == 'pause':",
+                "    def gated(path, **kw):",
+                "        marker.write_text('ready')",
+                "        deadline = time.monotonic() + 5.0",
+                "        while not release.exists():",
+                "            if time.monotonic() > deadline:",
+                "                raise TimeoutError('release signal never arrived')",
+                "            time.sleep(0.01)",
+                "        real_write(path, **kw)",
+                "    t.write_sidecar = gated",
+                "else:",
+                "    marker.write_text('entered')",
+                "t._publish_staged_artifact(",
+                "    staged, final_path,",
+                "    hash_16=hash_16, spec_json='{}',",
+                "    artifact_size=size, artifact_sha256=sha, target_params=None,",
+                ")",
+            ]
+        )
+
+        def _wait_for_path(path: Path, *, timeout: float = 5.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not path.exists():
+                assert time.monotonic() < deadline, f"timed out waiting for {path.name}"
+                time.sleep(0.01)
+
+        proc_a = subprocess.Popen(  # noqa: S603  # fixed test script with current Python interpreter
+            [
+                sys.executable,
+                "-c",
+                worker_script,
+                "pause",
+                str(staged_a),
+                str(oci_path),
+                hash_a,
+                str(a_in_sidecar),
+                str(release_a),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc_b: subprocess.Popen[str] | None = None
+        try:
+            _wait_for_path(a_in_sidecar)
+            proc_b = subprocess.Popen(  # noqa: S603  # fixed test script with current Python interpreter
+                [
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                    "contend",
+                    str(staged_b),
+                    str(oci_path),
+                    hash_b,
+                    str(b_entered),
+                    str(release_a),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _wait_for_path(b_entered)
+            time.sleep(0.05)
+            assert proc_b.poll() is None, "second process bypassed cross-process publication lock"
+            assert oci_path.read_bytes() == bytes_a
+        finally:
+            release_a.write_text("go")
+            for proc in (proc_a, proc_b):
+                if proc is None:
+                    continue
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+        out_a, err_a = proc_a.communicate(timeout=5)
+        assert proc_b is not None
+        out_b, err_b = proc_b.communicate(timeout=5)
+        assert proc_a.returncode == 0, f"proc_a failed: stdout={out_a!r} stderr={err_a!r}"
+        assert proc_b.returncode == 0, f"proc_b failed: stdout={out_b!r} stderr={err_b!r}"
+
+        target = OciTarget(path=str(oci_path))
+        with caplog.at_level(logging.DEBUG, logger="containerspec"):
+            assert oci_path.read_bytes() == bytes_b
+            sidecar = json.loads((tmp_path / "image.tar.containerspec.json").read_text())
+            assert sidecar["hash"] == hash_b
+            assert target.exists(hash=hash_b, client=None) is True
+            assert target.exists(hash=hash_a, client=None) is False
+        assert _integrity_reasons(caplog) == []
 
     @pytest.mark.asyncio
     async def test_mixed_artifact_and_sidecar_generations_fail_closed(

@@ -51,10 +51,12 @@ build-check:
 		tmpdir="$$(mktemp -d)"; \
 		trap '\''rm -rf "$$tmpdir"'\'' EXIT; \
 		uv build --out-dir "$$tmpdir"; \
-		uv run --no-project python -m tarfile -l "$$tmpdir"/*.tar.gz; \
-		listing="$$(uv run --no-project python -m zipfile -l "$$tmpdir"/*.whl)"; \
-		printf "%s\n" "$$listing"; \
-		grep -q "containerspec/py.typed" <<< "$$listing"; \
+		sdist_listing="$$(uv run --no-project python -m tarfile -l "$$tmpdir"/*.tar.gz)"; \
+		printf "%s\n" "$$sdist_listing"; \
+		grep -q "containerspec/py.typed" <<< "$$sdist_listing"; \
+		wheel_listing="$$(uv run --no-project python -m zipfile -l "$$tmpdir"/*.whl)"; \
+		printf "%s\n" "$$wheel_listing"; \
+		grep -q "containerspec/py.typed" <<< "$$wheel_listing"; \
 		uv venv "$$tmpdir/wheel-env"; \
 		uv pip install --python "$$tmpdir/wheel-env/bin/python" "$$tmpdir"/*.whl; \
 		(cd "$$tmpdir" && "$$tmpdir/wheel-env/bin/python" -c "import containerspec; assert containerspec.__version__"); \

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.1.7...v0.2.0) (2026-12-08)
+
+
+### Features
+
+* add portable buildkit=False rendering, Dockerfile expressiveness, and cache/lifecycle hardening ([#38](https://github.com/AZX-PBC-OSS/containerspec/issues/38)) ([1d216b0](https://github.com/AZX-PBC-OSS/containerspec/commit/1d216b09e95d8e16f84b666633b3c8ff41ef54f6))
+
+
+### Bug Fixes
+
+* derive staged build-context names from sha256, not salted hash() ([#29](https://github.com/AZX-PBC-OSS/containerspec/issues/29)) ([8a8e0cf](https://github.com/AZX-PBC-OSS/containerspec/commit/8a8e0cf3f775b717baa22824721dcdf015e3cb74))
+* harden log redaction, target preflight, staging, and pin tooling ([#39](https://github.com/AZX-PBC-OSS/containerspec/issues/39)) ([bcf1f89](https://github.com/AZX-PBC-OSS/containerspec/commit/bcf1f89c8e1ff7f4d48a6614a18a6c42f9d6ab54))
+
 ## [0.1.7](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.1.6...v0.1.7) (2026-07-22)
 
 

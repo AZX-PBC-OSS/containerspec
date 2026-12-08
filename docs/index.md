@@ -33,8 +33,15 @@ content-hashed so the same configuration never rebuilds from scratch.
   toolchains: nvm/npm/pnpm (Node), rustup/cargo (Rust), uvx (Python tools).
 - **Context-aware rendering** — cache mounts follow the active `USER`; `chown`
   gets a `USER root` sandwich under non-root users.
-- **Content-hash caching** — same spec, same hash, no rebuild. The hash is the
-  cache key across all targets.
+- **Content-hash caching** — same spec, same hash, no rebuild. Each target
+  caches on the spec's content hash, and hashes match across targets whenever
+  `pin_digest` / `client` digest resolution and `buildkit` mode match (with
+  default `pin_digest=True`, `DockerTarget` resolves base digests via the Docker
+  client unlike daemonless file targets or a bare `spec.tag()` without `client`,
+  and `build()` derives `buildkit` from the selected backend whereas
+  `tag()`/`content_hash()` default to `buildkit=True` — pass the same `client`
+  and `buildkit` mode as `build()`, or read `BuiltImage.tag` directly, for an
+  exact tag match).
 - **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in
   `BuildError`, including a concise failure reason in the message alongside
   `.dockerfile_path` (when written) and chaining the underlying exception on

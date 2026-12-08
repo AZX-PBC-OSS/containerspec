@@ -16,8 +16,17 @@ See [Installation](installation.md) for the full runtime requirements matrix
 ## One spec, three targets
 
 `ImageSpec` is target-agnostic: the same spec can be built as a Docker image, a
-Firecracker rootfs, or an OCI tarball. The content hash is identical across all
-three, so each target caches independently.
+Firecracker rootfs, or an OCI tarball, and each target caches independently.
+The content hash is identical across targets whenever `pin_digest` / `client`
+digest resolution and `buildkit` mode match (for example, with
+`pin_digest=False` below when every target uses a BuildKit-capable backend).
+With the default `pin_digest=True`, `DockerTarget` resolves the base image
+digest via the Docker client (unlike daemonless file targets or a bare
+`spec.tag()` without `client`, which hash the tag string), and `build()`
+derives `buildkit` from the selected backend (`DockerBackend` sets
+`buildkit=False`) whereas `tag()` and `content_hash()` default to
+`buildkit=True`. When you need an exact tag match, pass the same `client` and
+`buildkit` mode as `build()`, or read `BuiltImage.tag` directly.
 
 ```python
 import asyncio
@@ -256,15 +265,18 @@ Key portable rendering and user-switching behaviors:
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
 - **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True)`
-  and `tag(name, *, client=None, buildkit=True)` default to `buildkit=True`;
-  `buildkit=False` produces a distinct content hash and tag matching
+  and `tag(name, *, client=None, buildkit=True)` depend on both `client` and
+  `buildkit`. With default `pin_digest=True`, passing a Docker `client` resolves
+  the base digest (matching `DockerTarget`), whereas `client=None` hashes the
+  tag string (matching daemonless targets); `buildkit=True` is the default,
+  while `buildkit=False` produces a distinct content hash and tag matching
   `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes
   the backend's `supports_buildkit` setting (`True` by default for third-party
-  `BuildBackend` implementations; `False` for `DockerBackend`), so callers
-  matching a `DockerBackend` build should pass `buildkit=False` or use
-  `BuiltImage.tag` returned by `build()`. `auto_detect_backend()` checks
-  `docker buildx version` and falls back to `DockerBackend` when `docker` or
-  `buildx` is unavailable.
+  `BuildBackend` implementations; `False` for `DockerBackend`). Callers needing
+  an exact tag match should pass the same `client` and `buildkit` mode as
+  `build()`, or read `BuiltImage.tag` returned by `build()`.
+  `auto_detect_backend()` checks `docker buildx version` and falls back to
+  `DockerBackend` when `docker` or `buildx` is unavailable.
 
 ## Caching
 
@@ -322,7 +334,7 @@ try:
 except BuildError as e:
     print(e)                  # Build failed for myapp:sha-<hash>: buildx failed with
                               # exit code 1. Failed Dockerfile saved to
-                              # /tmp/containerspec-failed-<hash>.Dockerfile
+                              # /tmp/containerspec-failed-<hash>-<random>.Dockerfile
     print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
     print(e.cmd)              # redacted command list, e.g. ["docker", "buildx", ...]
     print(e.returncode)       # subprocess / errorDetail code (or None)
@@ -334,7 +346,7 @@ The saved Dockerfile lets you inspect the exact generated instructions. When no
 local `copy()` sources were staged, you can reproduce the build directly:
 
 ```bash
-docker buildx build -f /tmp/containerspec-failed-<hash>.Dockerfile .
+docker buildx build -f /tmp/containerspec-failed-<hash>-<random>.Dockerfile .
 ```
 
 When local `copy()` sources were staged, the temporary build context directory
@@ -387,3 +399,27 @@ spec_b = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_insta
 a, b = asyncio.run(asyncio.gather(spec_a.build("myapp"), spec_b.build("myapp")))
 assert a.tag != b.tag
 ```
+
+## Upgrading from 0.1.x to 0.2.0
+
+If you are upgrading from `0.1.x`, note these intentional changes (see also
+[Upgrading from 0.1.x to 0.2.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-01x-to-020)
+in the README):
+
+- **Content-hash / tag recalculation:** Canonical payloads now include
+  `render_sha256`, so existing `:sha-...` tags recalculate and trigger a
+  one-time rebuild.
+- **File-target sidecar integrity:** Pre-`0.2.0` `{artifact}.containerspec.json`
+  sidecars lacking artifact size/SHA-256 metadata are treated as cache misses
+  and rebuilt once to record verified checksums.
+- **Persistent publication lockfile:** File targets (`OciTarget`,
+  `FirecrackerRootfsTarget`) create a persistent sibling lockfile
+  `.{artifact}.containerspec.lock`; add `*.containerspec.lock` to `.gitignore`
+  if exporting into a repository.
+- **Stricter `.user()` conflict checks:** `.user()` now fails on conflicting
+  existing uid/gid/name/home (for example Ubuntu 24.04's `ubuntu` user at
+  `1000:1000`). Use `.switch_user("1000:1000")` for an existing account, pick a
+  non-conflicting uid/gid, or pass `alpine=True` / `from_registry(..., distro=...)`
+  when explicit distro selection is needed.
+- **Unified build errors:** Failed builds raise `BuildError` (a `RuntimeError`
+  subclass) across backends rather than backend-specific exceptions.

@@ -59,10 +59,10 @@ build-check:
 		grep -q "containerspec/py.typed" <<< "$$wheel_listing"; \
 		uv venv "$$tmpdir/wheel-env"; \
 		uv pip install --python "$$tmpdir/wheel-env/bin/python" "$$tmpdir"/*.whl; \
-		(cd "$$tmpdir" && "$$tmpdir/wheel-env/bin/python" -c "import containerspec; assert containerspec.__version__"); \
+		(cd "$$tmpdir" && "$$tmpdir/wheel-env/bin/python" -c "import importlib.metadata, containerspec; assert containerspec.__version__ == importlib.metadata.version(\"containerspec\")"); \
 		uv venv "$$tmpdir/sdist-env"; \
 		uv pip install --python "$$tmpdir/sdist-env/bin/python" "$$tmpdir"/*.tar.gz; \
-		(cd "$$tmpdir" && "$$tmpdir/sdist-env/bin/python" -c "import containerspec; assert containerspec.__version__"); \
+		(cd "$$tmpdir" && "$$tmpdir/sdist-env/bin/python" -c "import importlib.metadata, containerspec; assert containerspec.__version__ == importlib.metadata.version(\"containerspec\")"); \
 	'
 
 security:

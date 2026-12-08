@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,8 +23,10 @@ from containerspec._staging import (
     StagingHandoff,
     bind_staging_handoff,
     compile_glob_pattern,
+    ensure_ignore_has_directory,
     hash_paths,
     hash_staged_paths,
+    ignore_requires_directory_error,
     make_copytree_ignore,
     remove_tree,
     remove_tree_async,
@@ -505,8 +508,14 @@ class ImageSpec:
            time, but ``build()`` still stages every source, so each path must exist
            locally when the spec is built.
 
-        Optional ``ignore`` accepts segment-aware glob patterns (e.g.
+        Optional ``ignore`` filters entries inside copied directories using
+        segment-aware glob patterns (e.g.
         ``["__pycache__", "*.pyc", "node_modules/", "sub/*.tmp", "dist/**"]``).
+        ``ignore`` applies only to directory sources and raises ``ValueError``
+        when passed for regular-file-only sources (at construction time when
+        auto-hashing, or at build-context staging time when ``content_hash=`` is
+        supplied). Multi-source copies that mix directories and regular files
+        filter the directories and copy explicitly named files verbatim.
         Patterns without ``/`` match the entry basename at any depth; patterns
         containing ``/`` match the relative POSIX path from the copied directory
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
@@ -553,6 +562,8 @@ class ImageSpec:
                     auto_hashed=False,
                 )
             )
+        if ignore_patterns:
+            ensure_ignore_has_directory(src_paths)
         try:
             computed = hash_paths(src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
@@ -951,22 +962,44 @@ class ImageSpec:
     def content_hash(self, *, client: Any = None, buildkit: bool = True) -> str:
         """Return the SHA-256 content hash for this spec.
 
-        Defaults to ``buildkit=True`` (matching BuildKit and Buildah backends).
-        ``buildkit=False`` produces a distinct hash matching ``DockerBackend``
-        (``supports_buildkit=False``); callers matching a ``DockerBackend`` build
-        should pass ``buildkit=False`` or use the ``BuiltImage.tag`` returned by
-        ``build()``.
+        Two inputs affect the computed hash and must match how ``build()`` runs
+        if you precompute a hash ahead of time:
+
+        1. ``client`` and base digest pinning: when ``pin_digest=True`` (the
+           default), ``build()`` resolves registry manifest digests through
+           ``client`` for Docker-client targets (such as ``DockerTarget``),
+           whereas daemonless targets or calling ``content_hash()`` with
+           ``client=None`` hash the raw image tag string without pinning.
+        2. ``buildkit`` mode: ``build()`` derives ``buildkit`` from
+           ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
+           ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
+           to ``buildkit=True``.
+
+        To match a build's exact hash, pass the same ``client`` and ``buildkit``
+        mode that ``build()`` will use, or consume the hash/tag on the artifact
+        returned by ``build()`` (for example ``BuiltImage.tag``) directly.
         """
         return self._content_hash(client=client, buildkit=buildkit)
 
     def tag(self, name: str, *, client: Any = None, buildkit: bool = True) -> str:
         """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
 
-        Defaults to ``buildkit=True`` (matching BuildKit and Buildah backends).
-        ``buildkit=False`` produces a distinct tag matching ``DockerBackend``
-        (``supports_buildkit=False``); callers matching a ``DockerBackend`` build
-        should pass ``buildkit=False`` or use the ``BuiltImage.tag`` returned by
-        ``build()``.
+        Two inputs affect the computed tag and must match how ``build()`` runs
+        if you precompute a tag ahead of time:
+
+        1. ``client`` and base digest pinning: when ``pin_digest=True`` (the
+           default), ``build()`` resolves registry manifest digests through
+           ``client`` for Docker-client targets (such as ``DockerTarget``),
+           whereas daemonless targets or calling ``tag()`` with ``client=None``
+           hash the raw image tag string without pinning.
+        2. ``buildkit`` mode: ``build()`` derives ``buildkit`` from
+           ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
+           ``False`` for ``DockerBackend``), while ``tag()`` defaults to
+           ``buildkit=True``.
+
+        To match a build's exact tag, pass the same ``client`` and ``buildkit``
+        mode that ``build()`` will use, or consume ``BuiltImage.tag`` directly
+        from the result of ``build()``.
         """
         return f"{name}:sha-{self.content_hash(client=client, buildkit=buildkit)[:16]}"
 
@@ -1039,16 +1072,12 @@ class ImageSpec:
         *,
         from_ref: str,
         buildkit: bool = True,
-        include_header: bool = True,
-        stage_as: str | None = None,
         resolved_digests: dict[str, str] | None = None,
-        include_stages: bool = True,
     ) -> str:
         digests = resolved_digests or {}
-        collected_stages: tuple[StageSpec, ...] = self._collect_stages() if include_stages else ()
-        effective_stage_as = stage_as if stage_as is not None else self.stage_name
-        if effective_stage_as is not None and include_stages:
-            validated_as = validate_name(effective_stage_as, field="stage name")
+        collected_stages = self._collect_stages()
+        if self.stage_name is not None:
+            validated_as = validate_name(self.stage_name, field="stage name")
             if any(s.name == validated_as for s in collected_stages):
                 raise ValueError(
                     f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
@@ -1058,14 +1087,14 @@ class ImageSpec:
             lines = self._render_stage_body(
                 from_ref=from_ref,
                 buildkit=buildkit,
-                include_header=include_header,
-                stage_as=effective_stage_as,
+                include_header=True,
+                stage_as=self.stage_name,
                 resolved_digests=digests,
             )
             return "\n".join(lines) + "\n"
 
         lines: list[str] = []
-        if include_header and buildkit:
+        if buildkit:
             lines.append("# syntax=docker/dockerfile:1.7")
 
         for stage in collected_stages:
@@ -1088,7 +1117,7 @@ class ImageSpec:
                 from_ref=from_ref,
                 buildkit=buildkit,
                 include_header=False,
-                stage_as=effective_stage_as,
+                stage_as=self.stage_name,
                 resolved_digests=digests,
             )
         )
@@ -1154,13 +1183,23 @@ class ImageSpec:
         if not copy_layers_in_order:
             return ".", dockerfile
 
+        started = time.monotonic()
+        logger.debug(
+            "containerspec.staging.start",
+            extra={
+                "layer_count": len(copy_layers_in_order),
+                "source_count": sum(len(layer.src_paths) for layer in copy_layers_in_order),
+            },
+        )
+
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
         staged: set[str] = set()
         layer_maps: list[dict[str, str]] = []
+        staged_hashes: dict[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], str] = {}
 
         try:
             for layer in copy_layers_in_order:
-                layer_map: dict[str, str] = {}
+                src_stats: list[tuple[str, Path, os.stat_result]] = []
                 for src in layer.src_paths:
                     src_path = Path(src)
                     try:
@@ -1175,6 +1214,13 @@ class ImageSpec:
                         ) from None
                     if stat.S_ISLNK(st.st_mode):
                         raise symlinked_source_error(src)
+                    src_stats.append((src, src_path, st))
+
+                if layer.ignore and not any(stat.S_ISDIR(st.st_mode) for _, _, st in src_stats):
+                    raise ignore_requires_directory_error()
+
+                layer_map: dict[str, str] = {}
+                for src, src_path, st in src_stats:
                     dest_name = staged_name(src, basename=src_path.name, ignore=layer.ignore)
                     layer_map[src] = dest_name
                     # The same (source, ignore) pair may be copied to several destinations;
@@ -1199,10 +1245,17 @@ class ImageSpec:
                             shutil.copy2(src_path, ctx_dest)
 
                 if layer.auto_hashed:
-                    staged_pairs = [
-                        (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
-                    ]
-                    staged_hash = hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                    hash_key = (
+                        tuple((src, layer_map[src]) for src in layer.src_paths),
+                        layer.ignore,
+                    )
+                    staged_hash = staged_hashes.get(hash_key)
+                    if staged_hash is None:
+                        staged_pairs = [
+                            (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
+                        ]
+                        staged_hash = hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                        staged_hashes[hash_key] = staged_hash
                     if staged_hash != layer.content_hash:
                         raise ValueError(
                             f"copy() source {layer.src!r} changed after spec construction "
@@ -1254,6 +1307,14 @@ class ImageSpec:
             remove_tree(context_dir)
             raise
 
+        logger.debug(
+            "containerspec.staging.complete",
+            extra={
+                "layer_count": len(copy_layers_in_order),
+                "staged_count": len(staged),
+                "duration_s": round(time.monotonic() - started, 3),
+            },
+        )
         return context_dir, rewritten_dockerfile
 
     def _enrich_result(self, result: Any) -> Any:
@@ -1323,6 +1384,21 @@ class ImageSpec:
     ) -> Any:
         """Build an artifact for the given target.
 
+        The build's content hash and tag depend on two runtime inputs:
+
+        1. ``client`` and base digest pinning: when ``pin_digest=True``, targets
+           with ``needs_client=True`` (such as ``DockerTarget``) resolve base and
+           ``copy_from_image()`` registry digests via ``client`` and fold them
+           into the hash, whereas daemonless targets (with ``client=None``) hash
+           the raw image tag strings.
+        2. ``buildkit`` mode: derived from ``backend.supports_buildkit`` (``True``
+           for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
+           ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
+
+        Callers that need the exact built tag should consume ``BuiltImage.tag``
+        (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /
+        ``content_hash()``).
+
         Blocking Docker client, digest lookup, cache check, and build-context
         staging operations are offloaded to worker threads via
         ``asyncio.to_thread`` so concurrent builds do not block the event loop.
@@ -1330,7 +1406,7 @@ class ImageSpec:
         and the staging worker finishes second owns that removal.
         """
         from containerspec.backends import auto_detect_backend
-        from containerspec.targets import AtomicCacheTarget, DockerTarget
+        from containerspec.targets import AtomicCacheTarget, DockerTarget, PreflightTarget
 
         if isinstance(target, str):
             target = DockerTarget(name=target)
@@ -1421,6 +1497,26 @@ class ImageSpec:
                     return self._enrich_result(cached)
 
                 logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
+
+                if isinstance(target, PreflightTarget):
+                    try:
+                        target.preflight_export()
+                    except MissingToolError as e:
+                        _emit_build_failed(e)
+                        raise
+                    except Exception as e:
+                        cause_summary = _summarize_error(e)
+                        cmd = e.cmd if isinstance(e, BuildError) else None
+                        raw_stderr = e.stderr if isinstance(e, BuildError) else None
+                        stderr = redact_text(raw_stderr) if raw_stderr is not None else None
+                        returncode = e.returncode if isinstance(e, BuildError) else None
+                        _emit_build_failed(e, cause_summary=cause_summary, stderr=stderr)
+                        raise BuildError(
+                            f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}",
+                            cmd=cmd,
+                            stderr=stderr,
+                            returncode=returncode,
+                        ) from e
 
                 dockerfile = self._to_build_dockerfile(
                     client=client,

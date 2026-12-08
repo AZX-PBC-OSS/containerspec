@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
 import logging
@@ -10,7 +11,7 @@ import re
 from collections import deque
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from contextvars import ContextVar
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 logger = logging.getLogger("containerspec")
 
@@ -18,13 +19,16 @@ logger = logging.getLogger("containerspec")
 TERMINATE_GRACE_SECONDS: float = 5.0
 MAX_CAPTURED_OUTPUT_BYTES: Final[int] = 1_048_576
 _STREAM_READ_CHUNK_BYTES: Final[int] = 65536
-_OUTPUT_TRUNCATED_PREFIX: Final[bytes] = b"... (output truncated)\n"
+_OUTPUT_TRUNCATED_PREFIX_STR: Final[str] = "... (output truncated)\n"
+_OUTPUT_TRUNCATED_PREFIX: Final[bytes] = _OUTPUT_TRUNCATED_PREFIX_STR.encode("utf-8")
 
 _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
-_output_redactor: ContextVar[tuple[re.Pattern[str], dict[str, str]] | None] = ContextVar(
+type _RedactorState = tuple[re.Pattern[str], dict[str, str], int]
+
+_output_redactor: ContextVar[_RedactorState | None] = ContextVar(
     "containerspec_output_redactor", default=None
 )
 
@@ -35,11 +39,12 @@ abandoned_tasks: set[asyncio.Task[Any]] = set()
 def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
     """Bind build-scoped literal replacement rules to the active async context."""
     filtered = {k: v for k, v in replacements.items() if k}
-    state: tuple[re.Pattern[str], dict[str, str]] | None = None
+    state: _RedactorState | None = None
     if filtered:
         ordered = sorted(filtered, key=len, reverse=True)
         pattern = re.compile("|".join(re.escape(key) for key in ordered))
-        state = (pattern, filtered)
+        max_key_len = len(ordered[0])
+        state = (pattern, filtered, max_key_len)
     token = _output_redactor.set(state)
     try:
         yield
@@ -52,8 +57,200 @@ def redact_text(text: str) -> str:
     state = _output_redactor.get()
     if state is None or not text:
         return text
-    pattern, mapping = state
+    pattern, mapping, _ = state
     return pattern.sub(lambda match: mapping[match.group(0)], text)
+
+
+def _trim_utf8_tail(data: bytes, max_bytes: int) -> bytes:
+    """Keep at most the trailing ``max_bytes`` of valid UTF-8 without splitting a codepoint."""
+    if max_bytes <= 0:
+        return b""
+    if len(data) <= max_bytes:
+        return data
+    start = len(data) - max_bytes
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:]
+
+
+def _trim_utf8_prefix(data: bytes, max_bytes: int) -> bytes:
+    """Keep at most the leading ``max_bytes`` of valid UTF-8 without splitting a codepoint."""
+    if max_bytes <= 0:
+        return b""
+    if len(data) <= max_bytes:
+        return data
+    end = max_bytes
+    while end > 0 and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return data[:end]
+
+
+class BoundedRedactingTail:
+    """Incrementally redact text and retain at most a bounded trailing window.
+
+    Applies active build-scoped output redaction before any eviction or final
+    truncation, holding back at most ``max_key_len - 1`` trailing characters
+    until subsequent input (or ``finish()``) rules out a split match. Because
+    raw unredacted characters never enter the bounded tail buffer, a secret
+    spanning a read chunk boundary or an eviction/truncation cut cannot leak a
+    surviving suffix.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_size: int,
+        unit: Literal["chars", "utf8_bytes"] = "chars",
+        truncated_prefix: str = _OUTPUT_TRUNCATED_PREFIX_STR,
+    ) -> None:
+        self._limit = max(0, max_size)
+        self._unit: Literal["chars", "utf8_bytes"] = unit
+        self._truncated_prefix = truncated_prefix
+        self._redactor = _output_redactor.get()
+        self._pending: str = ""
+        self._chunks: deque[str] = deque()
+        self._chunk_sizes: deque[int] = deque()
+        self._buffered = 0
+        self._truncated = False
+        self._has_input = False
+
+    @property
+    def has_input(self) -> bool:
+        return self._has_input
+
+    def _measure(self, text: str) -> int:
+        if self._unit == "chars":
+            return len(text)
+        return len(text.encode("utf-8"))
+
+    def _trim_tail(self, text: str, max_units: int) -> tuple[str, int]:
+        if max_units <= 0 or not text:
+            return "", 0
+        if self._unit == "chars":
+            trimmed = text[-max_units:]
+            return trimmed, len(trimmed)
+        trimmed_bytes = _trim_utf8_tail(text.encode("utf-8"), max_units)
+        return trimmed_bytes.decode("utf-8"), len(trimmed_bytes)
+
+    def _trim_prefix(self, text: str, max_units: int) -> str:
+        if max_units <= 0 or not text:
+            return ""
+        if self._unit == "chars":
+            return text[:max_units]
+        return _trim_utf8_prefix(text.encode("utf-8"), max_units).decode("utf-8")
+
+    def _ends_with_newline(self) -> bool:
+        if self._pending:
+            return self._pending.endswith("\n")
+        if self._chunks:
+            return self._chunks[-1].endswith("\n")
+        return False
+
+    def _append_redacted(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self._limit == 0:
+            self._truncated = True
+            return
+        chunk_size = self._measure(chunk)
+        if chunk_size > self._limit:
+            self._chunks.clear()
+            self._chunk_sizes.clear()
+            self._truncated = True
+            trimmed, trimmed_size = self._trim_tail(chunk, self._limit)
+            if trimmed:
+                self._chunks.append(trimmed)
+                self._chunk_sizes.append(trimmed_size)
+            self._buffered = trimmed_size
+            return
+        self._chunks.append(chunk)
+        self._chunk_sizes.append(chunk_size)
+        self._buffered += chunk_size
+        if self._buffered > self._limit:
+            self._truncated = True
+            overflow = self._buffered - self._limit
+            while overflow > 0 and self._chunks:
+                head = self._chunks[0]
+                head_size = self._chunk_sizes[0]
+                if head_size <= overflow:
+                    self._chunks.popleft()
+                    self._chunk_sizes.popleft()
+                    overflow -= head_size
+                    self._buffered -= head_size
+                else:
+                    keep = head_size - overflow
+                    trimmed, new_size = self._trim_tail(head, keep)
+                    if trimmed:
+                        self._chunks[0] = trimmed
+                        self._chunk_sizes[0] = new_size
+                    else:
+                        self._chunks.popleft()
+                        self._chunk_sizes.popleft()
+                    self._buffered -= head_size - new_size
+                    overflow = 0
+
+    def feed(self, text: str, *, ensure_newline: bool = False) -> None:
+        """Ingest a text chunk, redacting safe prefixes before buffering."""
+        if not text:
+            return
+        if ensure_newline and self._has_input and not self._ends_with_newline():
+            text = "\n" + text
+        self._has_input = True
+        if self._limit == 0:
+            self._truncated = True
+            return
+        state = self._redactor
+        if state is None:
+            self._append_redacted(text)
+            return
+
+        pattern, mapping, max_key_len = state
+        buf = self._pending + text
+        overlap = max(0, max_key_len - 1)
+        safe_end = len(buf) - overlap
+        if safe_end <= 0:
+            self._pending = buf
+            return
+
+        out_parts: list[str] = []
+        pos = 0
+        for match in pattern.finditer(buf):
+            start = match.start()
+            if start >= safe_end:
+                break
+            if start > pos:
+                out_parts.append(buf[pos:start])
+            out_parts.append(mapping[match.group(0)])
+            pos = match.end()
+        if pos < safe_end:
+            out_parts.append(buf[pos:safe_end])
+            pos = safe_end
+        self._pending = buf[pos:]
+        if out_parts:
+            self._append_redacted("".join(out_parts))
+
+    def finish(self) -> str:
+        """Flush any pending overlap through redaction and return the bounded tail."""
+        if self._pending:
+            pending = self._pending
+            self._pending = ""
+            state = self._redactor
+            if state is not None:
+                pattern, mapping, _ = state
+                pending = pattern.sub(lambda match: mapping[match.group(0)], pending)
+            self._append_redacted(pending)
+        if self._limit == 0:
+            return ""
+        data = "".join(self._chunks)
+        if not self._truncated:
+            return data
+        prefix = self._truncated_prefix
+        prefix_size = self._measure(prefix)
+        if prefix_size >= self._limit:
+            return self._trim_prefix(prefix, self._limit)
+        tail_budget = self._limit - prefix_size
+        tail, _ = self._trim_tail(data, tail_budget)
+        return prefix + tail
 
 
 def track_abandoned_task(
@@ -273,11 +470,38 @@ async def _read_stream_tail(
     stream: asyncio.StreamReader | None,
     *,
     max_bytes: int,
+    redact: bool = True,
 ) -> bytes:
-    """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes."""
+    """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes.
+
+    When ``redact`` is True (stderr), decodes incrementally and applies active
+    output redaction before bounding so secrets spanning chunk or truncation
+    boundaries cannot leak suffixes. When False (stdout), preserves raw bytes
+    so machine-parsed subprocess output (such as Buildah container IDs and
+    mountpoints) is never altered by redaction rules.
+    """
     if stream is None:
         return b""
     limit = max(0, max_bytes)
+    if redact:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        tail = BoundedRedactingTail(
+            max_size=limit,
+            unit="utf8_bytes",
+            truncated_prefix=_OUTPUT_TRUNCATED_PREFIX_STR,
+        )
+        while True:
+            chunk = await stream.read(_STREAM_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            decoded = decoder.decode(chunk, final=False)
+            if decoded:
+                tail.feed(decoded)
+        final_text = decoder.decode(b"", final=True)
+        if final_text:
+            tail.feed(final_text)
+        return tail.finish().encode("utf-8")
+
     chunks: deque[bytes] = deque()
     buffered = 0
     truncated = False
@@ -335,12 +559,16 @@ async def communicate_and_check(
 
     Drains stdout and stderr concurrently with ``proc.wait()`` while bounding
     buffered output to ``max_output_bytes``. Reaps the child on cancellation or
-    interruption, applies active output redaction to decoded stderr, logs
-    ``containerspec.{label}.failed`` at ``DEBUG`` on non-zero exit, and raises
-    ``BuildError`` when ``check`` is True.
+    interruption, applies active output redaction while draining stderr before
+    bounding, logs ``containerspec.{label}.failed`` at ``DEBUG`` on non-zero
+    exit, and raises ``BuildError`` when ``check`` is True.
     """
-    stdout_task = asyncio.create_task(_read_stream_tail(proc.stdout, max_bytes=max_output_bytes))
-    stderr_task = asyncio.create_task(_read_stream_tail(proc.stderr, max_bytes=max_output_bytes))
+    stdout_task = asyncio.create_task(
+        _read_stream_tail(proc.stdout, max_bytes=max_output_bytes, redact=False)
+    )
+    stderr_task = asyncio.create_task(
+        _read_stream_tail(proc.stderr, max_bytes=max_output_bytes, redact=True)
+    )
     wait_task = asyncio.create_task(proc.wait())
     tasks: tuple[asyncio.Task[Any], ...] = (stdout_task, stderr_task, wait_task)
     try:

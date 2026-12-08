@@ -347,10 +347,169 @@ class TestBoundedStreamingCapture:
 
         assert rc == 7
         assert stdout == b"ok"
-        assert stderr == b"bad token-9988"
+        assert stderr == b"bad <redacted>"
         (failed_log,) = [r for r in caplog.records if r.message == "containerspec.demo.failed"]
         assert getattr(failed_log, "rc", None) == 7
         assert getattr(failed_log, "stderr", None) == "bad <redacted>"
+
+    @pytest.mark.asyncio
+    async def test_oversized_stdout_is_bounded_truncated_and_left_unredacted(self) -> None:
+        marker = "buildah-id-token-7788"
+        payload = (
+            b"FIRST_STDOUT_HEAD\n"
+            + (b"padding-" * 50)
+            + marker.encode("utf-8")
+            + b":TERMINAL_STDOUT_SENTINEL"
+        )
+        proc = make_proc(returncode=0, stdout=payload, stderr=payload)
+
+        with bind_output_redaction({marker: "<redacted>"}):
+            rc, stdout, stderr = await communicate_and_check(
+                proc, cmd=["demo"], label="demo", check=False, max_output_bytes=80
+            )
+
+        assert rc == 0
+        assert len(stdout) <= 80
+        assert stdout.startswith(b"... (output truncated)\n")
+        assert b"TERMINAL_STDOUT_SENTINEL" in stdout
+        assert b"FIRST_STDOUT_HEAD" not in stdout
+        assert marker.encode("utf-8") in stdout
+        assert b"<redacted>" not in stdout
+
+        assert len(stderr) <= 80
+        assert stderr.startswith(b"... (output truncated)\n")
+        assert b"TERMINAL_STDOUT_SENTINEL" in stderr
+        assert b"<redacted>" in stderr
+        assert marker.encode("utf-8") not in stderr
+
+    @pytest.mark.parametrize("tail_pad", [5, 25, 50, 74], ids=["pad5", "pad25", "pad50", "pad74"])
+    @pytest.mark.asyncio
+    async def test_secret_spanning_truncation_boundary_leaks_no_suffix(
+        self, caplog: pytest.LogCaptureFixture, tail_pad: int
+    ) -> None:
+        secret = "".join(f"S{i:02d}K" for i in range(25))  # 100-char unique segments
+        assert len(secret) == 100
+        payload = (("HEAD_NOISE_" * 15) + secret + ("p" * tail_pad) + "TRAILING_DIAG").encode(
+            "utf-8"
+        )
+        proc = make_proc(returncode=1, stderr=payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            bind_output_redaction({secret: "<redacted>"}),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=["demo"], label="demo", max_output_bytes=120)
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 120
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert "TRAILING_DIAG" in err.stderr
+        assert "<redacted>" in err.stderr
+
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.demo.failed"]
+        log_stderr = str(getattr(failed_log, "stderr", ""))
+        for i in range(0, len(secret) - 9):
+            fragment = secret[i : i + 10]
+            assert fragment not in err.stderr
+            assert fragment not in str(err)
+            assert fragment not in log_stderr
+
+    @pytest.mark.asyncio
+    async def test_secret_longer_than_budget_leaks_no_suffix(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "".join(f"L{i:02d}X" for i in range(50))  # 200-char secret > 80-byte budget
+        assert len(secret) == 200
+        payload = (("HEAD_" * 20) + secret + " TRAILING_DIAG").encode("utf-8")
+        proc = make_proc(returncode=1, stderr=payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            bind_output_redaction({secret: "<redacted>"}),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=["demo"], label="demo", max_output_bytes=80)
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 80
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert "<redacted> TRAILING_DIAG" in err.stderr
+
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.demo.failed"]
+        log_stderr = str(getattr(failed_log, "stderr", ""))
+        for i in range(0, len(secret) - 9):
+            fragment = secret[i : i + 10]
+            assert fragment not in err.stderr
+            assert fragment not in str(err)
+            assert fragment not in log_stderr
+
+    @pytest.mark.asyncio
+    async def test_secret_split_across_stream_read_chunks_leaks_no_suffix(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "".join(f"Q{i:02d}Z" for i in range(25))  # 100-char secret
+        short_prefix = secret[:12]
+        full_payload = (("NOISE-" * 30) + secret + " AFTER_SECRET_DIAG\n").encode("utf-8")
+
+        proc: MagicMock = create_autospec(asyncio.subprocess.Process, instance=True)
+        proc.pid = 54321
+        proc.returncode = 1
+        stdout_reader = asyncio.StreamReader()
+        stdout_reader.feed_eof()
+        stderr_reader = asyncio.StreamReader()
+        proc.stdout = stdout_reader
+        proc.stderr = stderr_reader
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+
+        async def feed_chunks() -> None:
+            for offset in range(0, len(full_payload), 13):
+                stderr_reader.feed_data(full_payload[offset : offset + 13])
+                await asyncio.sleep(0)
+            stderr_reader.feed_eof()
+
+        feeder = asyncio.create_task(feed_chunks())
+
+        async def _wait() -> int:
+            await feeder
+            return 1
+
+        proc.wait = AsyncMock(side_effect=_wait)
+
+        rules = {short_prefix: "<short>", secret: "<redacted>"}
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            bind_output_redaction(rules),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=["demo"], label="demo", max_output_bytes=120)
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 120
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert "<redacted> AFTER_SECRET_DIAG\n" in err.stderr
+        assert "<short>" not in err.stderr
+        for i in range(0, len(secret) - 9):
+            assert secret[i : i + 10] not in err.stderr
+
+    @pytest.mark.asyncio
+    async def test_multibyte_utf8_truncation_stays_valid_within_byte_budget(self) -> None:
+        payload = ("é" * 80 + "TAIL_OK").encode("utf-8")
+        proc = make_proc(returncode=1, stderr=payload)
+
+        with pytest.raises(BuildError) as exc_info:
+            await communicate_and_check(proc, cmd=["demo"], label="demo", max_output_bytes=60)
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 60
+        assert "\ufffd" not in err.stderr
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert err.stderr.endswith("TAIL_OK")
 
     @pytest.mark.asyncio
     async def test_real_subprocess_large_output_is_bounded_and_preserves_failing_tail(

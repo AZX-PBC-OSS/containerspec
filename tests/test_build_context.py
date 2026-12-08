@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -685,6 +686,161 @@ class TestStagedContextIgnore:
             assert targets["/a"] == staged[0]
             assert targets["/b"] == staged[0]
             assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_same_source_copied_to_multiple_destinations_hashes_staged_tree_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import containerspec.spec as spec_module
+
+        src = tmp_path / "pkg"
+        src.mkdir()
+        (src / "keep.py").write_text("keep = 1\n")
+        (src / "skip.pyc").write_bytes(b"pyc")
+
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(src), "/a", ignore=["*.pyc"])
+            .copy(str(src), "/b", ignore=["*.pyc"])
+            .copy(str(src), "/c", ignore=["*.pyc"])
+        )
+
+        real_hash_staged_paths = spec_module.hash_staged_paths
+        call_count = 0
+
+        def _spy_hash_staged_paths(
+            pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
+        ) -> str:
+            nonlocal call_count
+            call_count += 1
+            return real_hash_staged_paths(pairs, ignore=ignore)
+
+        monkeypatch.setattr(spec_module, "hash_staged_paths", _spy_hash_staged_paths)
+
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            assert call_count == 1
+            targets = _copy_targets(dockerfile)
+            assert targets["/a"] == targets["/b"] == targets["/c"]
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_cached_staged_hash_still_rejects_mismatched_second_layer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cached staged hash must still be checked against every layer's expected hash."""
+        import containerspec.spec as spec_module
+
+        src = tmp_path / "pkg"
+        src.mkdir()
+        mod = src / "mod.py"
+        mod.write_text("v = 1\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/a", ignore=["*.pyc"]
+        )
+        # Mutate between the two copy() calls so layer 2 records a distinct expected hash.
+        mod.write_text("v = 2\n")
+        spec = spec.copy(str(src), "/b", ignore=["*.pyc"])
+        # Restore v1 on disk so layer 1 succeeds and populates the staged-hash cache,
+        # forcing layer 2 to validate its expected hash against the cached digest.
+        mod.write_text("v = 1\n")
+
+        real_hash_staged_paths = spec_module.hash_staged_paths
+        call_count = 0
+
+        def _spy_hash_staged_paths(
+            pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
+        ) -> str:
+            nonlocal call_count
+            call_count += 1
+            return real_hash_staged_paths(pairs, ignore=ignore)
+
+        monkeypatch.setattr(spec_module, "hash_staged_paths", _spy_hash_staged_paths)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert call_count == 1
+        assert _leaked_context_dirs() == before
+
+    def test_explicit_hash_single_file_with_ignore_fails_at_staging(self, tmp_path: Path) -> None:
+        pyc = tmp_path / "cache.pyc"
+        pyc.write_bytes(b"pyc")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(pyc), "/app/cache.pyc", content_hash="sha256:abc", ignore=["*.pyc"]
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="apply only to directory sources"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+    def test_mixed_directory_and_file_with_ignore_stages_dir_filtered_and_file_verbatim(
+        self, tmp_path: Path
+    ) -> None:
+        src_dir = tmp_path / "src_dir"
+        src_dir.mkdir()
+        (src_dir / "keep.py").write_text("x = 1\n")
+        (src_dir / "drop.pyc").write_bytes(b"pyc")
+        readme = tmp_path / "README.md"
+        readme.write_text("# docs\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(src_dir), str(readme)], "/app/", ignore=["*.pyc"]
+        )
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            copy_line = next(line for line in dockerfile.splitlines() if line.startswith("COPY "))
+            _, staged_dir_rel, staged_readme_rel, dest = copy_line.split(" ")
+            assert dest == "/app/"
+            staged_dir = Path(context_dir) / staged_dir_rel
+            assert (staged_dir / "keep.py").read_text() == "x = 1\n"
+            assert not (staged_dir / "drop.pyc").exists()
+            assert (Path(context_dir) / staged_readme_rel).read_text() == "# docs\n"
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_prepare_build_context_emits_staging_telemetry(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        src_dir = tmp_path / "pkg"
+        src_dir.mkdir()
+        (src_dir / "mod.py").write_text("x = 1\n")
+        readme = tmp_path / "README.md"
+        readme.write_text("# hi\n")
+
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy([str(src_dir), str(readme)], "/app/")
+            .copy(str(src_dir), "/backup")
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="containerspec"):
+            context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            start_records = [
+                rec for rec in caplog.records if rec.message == "containerspec.staging.start"
+            ]
+            complete_records = [
+                rec for rec in caplog.records if rec.message == "containerspec.staging.complete"
+            ]
+            assert len(start_records) == 1
+            assert len(complete_records) == 1
+
+            start = start_records[0]
+            assert getattr(start, "layer_count", None) == 2
+            assert getattr(start, "source_count", None) == 3
+
+            complete = complete_records[0]
+            assert getattr(complete, "layer_count", None) == 2
+            assert getattr(complete, "staged_count", None) == 2
+            duration_s = getattr(complete, "duration_s", None)
+            assert isinstance(duration_s, float)
+            assert duration_s >= 0.0
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
 

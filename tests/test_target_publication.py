@@ -18,12 +18,25 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import containerspec.targets as targets_mod
-from containerspec import FirecrackerRootfsTarget, OciArtifact, OciTarget
+from containerspec import (
+    BuildError,
+    DockerTarget,
+    FirecrackerRootfsTarget,
+    ImageSpec,
+    OciArtifact,
+    OciTarget,
+)
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
+from containerspec.targets import PreflightTarget
+from tests.conftest import (
+    integrity_reasons,
+    log_records,
+    write_artifact_sidecar,
+    write_ext4_image,
+    write_oci_archive,
+)
 
-EXT4_IMAGE_BYTES = b"ext4-image-bytes"
-OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
 PUBLISHED_BYTES = b"previously published artifact"
 
 PRODUCER_OUTPUT_FAULTS = [
@@ -31,18 +44,6 @@ PRODUCER_OUTPUT_FAULTS = [
     pytest.param("empty", ValueError, id="empty"),
     pytest.param("directory", ValueError, id="directory"),
 ]
-
-
-async def _write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
-    assert not Path(dest).exists()
-    Path(dest).write_bytes(EXT4_IMAGE_BYTES)
-
-
-async def _write_oci_archive(**kwargs: object) -> None:
-    output_path = kwargs["output_path"]
-    assert isinstance(output_path, str)
-    assert not Path(output_path).exists()
-    Path(output_path).write_bytes(OCI_ARCHIVE_BYTES)
 
 
 def _materialize_fault(fault: str, dest: str) -> None:
@@ -53,29 +54,10 @@ def _materialize_fault(fault: str, dest: str) -> None:
         Path(dest).mkdir()
 
 
-def _write_artifact_sidecar(
-    sidecar_path: Path,
-    *,
-    artifact_path: Path,
-    hash_16: str,
-    spec_json: str = "{}",
-    target_params: dict[str, Any] | None = None,
-) -> None:
-    artifact_size, artifact_sha256 = validate_and_hash_artifact(artifact_path)
-    write_sidecar(
-        str(sidecar_path),
-        hash_16=hash_16,
-        spec_json=spec_json,
-        artifact_size=artifact_size,
-        artifact_sha256=artifact_sha256,
-        target_params=target_params,
-    )
-
-
 def _publish_existing_artifact(path: Path, *, target_params: dict[str, Any] | None = None) -> str:
     path.write_bytes(PUBLISHED_BYTES)
     sidecar_path = Path(f"{path}.containerspec.json")
-    _write_artifact_sidecar(
+    write_artifact_sidecar(
         sidecar_path,
         artifact_path=path,
         hash_16="previoushash1234",
@@ -95,17 +77,6 @@ def _assert_published_artifact_untouched(path: Path, sidecar_before: str) -> Non
     assert path.read_bytes() == PUBLISHED_BYTES
     assert Path(f"{path}.containerspec.json").read_text() == sidecar_before
     assert list(path.parent.glob(".containerspec-export-*")) == []
-
-
-def _log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
-    return [rec for rec in caplog.records if rec.message == event]
-
-
-def _integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        getattr(rec, "reason", "")
-        for rec in _log_records(caplog, "containerspec.cache.integrity_failed")
-    ]
 
 
 class TestExportPublicationFailures:
@@ -148,7 +119,7 @@ class TestExportPublicationFailures:
             _materialize_fault(fault, dest)
 
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
         with (
             patch("containerspec.targets.convert_oci_to_rootfs", side_effect=produce_invalid),
             pytest.raises(expected_error),
@@ -252,7 +223,7 @@ class TestExportPublicationFailures:
         finish_sidecar = threading.Event()
         sidecar_finished = threading.Event()
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         def finish_in_background(path: str, **kwargs: Any) -> None:
             sidecar_started.set()
@@ -305,7 +276,7 @@ class TestExportPublicationFailures:
         release_sidecar = threading.Event()
         sidecar_finished = threading.Event()
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         def stalled_write_sidecar(path: str, **kwargs: Any) -> None:
             sidecar_started.set()
@@ -334,7 +305,7 @@ class TestExportPublicationFailures:
                 )
 
             assert sidecar_started.is_set()
-            (slow_log,) = _log_records(caplog, "containerspec.export.finalization_slow")
+            (slow_log,) = log_records(caplog, "containerspec.export.finalization_slow")
             assert getattr(slow_log, "operation", None) == "publish_artifact"
             assert getattr(slow_log, "path", None) == str(oci_path)
             retained_dirs = list(tmp_path.glob(".containerspec-export-*"))
@@ -376,7 +347,7 @@ class TestExportPublicationFailures:
         release_sidecar = threading.Event()
         sidecar_finished = threading.Event()
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         def stalled_write_sidecar(path: str, **kwargs: Any) -> None:
             sidecar_started.set()
@@ -409,7 +380,7 @@ class TestExportPublicationFailures:
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=5)
 
-            (slow_log,) = _log_records(caplog, "containerspec.export.finalization_slow")
+            (slow_log,) = log_records(caplog, "containerspec.export.finalization_slow")
             assert getattr(slow_log, "operation", None) == "publish_artifact"
             assert getattr(slow_log, "path", None) == str(oci_path)
             retained_dirs = list(tmp_path.glob(".containerspec-export-*"))
@@ -447,7 +418,7 @@ class TestExportPublicationFailures:
         hash_started = threading.Event()
         release_hash = threading.Event()
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         def slow_hash(staged: Path) -> tuple[int, str]:
             hash_started.set()
@@ -481,7 +452,7 @@ class TestExportPublicationFailures:
 
         assert result == OciArtifact(path=str(oci_path), hash=hash_16)
         assert target.exists(hash=hash_16, client=None) is True
-        assert _log_records(caplog, "containerspec.export.finalization_slow") == []
+        assert log_records(caplog, "containerspec.export.finalization_slow") == []
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
     @pytest.mark.asyncio
@@ -498,7 +469,7 @@ class TestExportPublicationFailures:
         release_hash = threading.Event()
         hash_finished = threading.Event()
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         def gated_hash(staged: Path) -> tuple[int, str]:
             hash_started.set()
@@ -575,7 +546,7 @@ class TestExportStagingCleanup:
             with (
                 caplog.at_level(logging.DEBUG, logger="containerspec"),
                 patch("containerspec.targets.check_mke2fs"),
-                patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+                patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
                 patch("containerspec._staging.remove_tree", side_effect=tracked_remove),
             ):
                 await FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64).export(
@@ -607,7 +578,7 @@ class TestExportStagingCleanup:
     ) -> None:
         oci_path = tmp_path / "image.tar"
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         try:
             with (
@@ -627,11 +598,11 @@ class TestExportStagingCleanup:
                 )
 
             (leftover,) = list(tmp_path.glob(".containerspec-export-*"))
-            (failure,) = _log_records(caplog, "containerspec.export.cleanup_failed")
+            (failure,) = log_records(caplog, "containerspec.export.cleanup_failed")
             assert failure.levelno == logging.WARNING
             assert getattr(failure, "path", None) == str(leftover)
             assert "denied" in getattr(failure, "error", "")
-            assert not _log_records(caplog, "containerspec.export.cleaned")
+            assert not log_records(caplog, "containerspec.export.cleaned")
         finally:
             for leftover in tmp_path.glob(".containerspec-export-*"):
                 shutil.rmtree(leftover, ignore_errors=True)
@@ -646,7 +617,7 @@ class TestExportStagingCleanup:
         hash_16 = "abc123def4567890"
         target = OciTarget(path=str(oci_path))
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         cleanup_started = threading.Event()
         release_cleanup = threading.Event()
@@ -883,7 +854,7 @@ class TestConcurrentPublication:
             assert target.exists(hash=hash_b, client=None) is True
             assert target.exists(hash=hash_a, client=None) is False
 
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
     def test_cross_process_publications_leave_coherent_artifact_and_sidecar(
@@ -1003,7 +974,7 @@ class TestConcurrentPublication:
             assert sidecar["hash"] == hash_b
             assert target.exists(hash=hash_b, client=None) is True
             assert target.exists(hash=hash_a, client=None) is False
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     @pytest.mark.asyncio
     async def test_mixed_artifact_and_sidecar_generations_fail_closed(
@@ -1050,5 +1021,254 @@ class TestConcurrentPublication:
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert target.exists(hash=hash_a, client=None) is False
             assert target.exists(hash=hash_b, client=None) is False
-        assert "artifact_sha256_mismatch" in _integrity_reasons(caplog)
+        assert "artifact_sha256_mismatch" in integrity_reasons(caplog)
         assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+    def test_file_targets_implement_preflight_protocol(self, tmp_path: Path) -> None:
+        assert isinstance(OciTarget(path=str(tmp_path / "image.tar")), PreflightTarget)
+        assert isinstance(
+            FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4")), PreflightTarget
+        )
+        assert not isinstance(DockerTarget(name="example/app"), PreflightTarget)
+
+    @pytest.mark.parametrize(
+        "target_kind",
+        ["oci", "rootfs_mke2fs", "rootfs_oci2rootfs"],
+        ids=["oci", "rootfs-mke2fs", "rootfs-oci2rootfs"],
+    )
+    @pytest.mark.asyncio
+    async def test_direct_export_fails_fast_without_posix_flock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_kind: str
+    ) -> None:
+        monkeypatch.setattr(targets_mod, "_fcntl", None)
+        backend = AsyncMock()
+        target: OciTarget | FirecrackerRootfsTarget
+        if target_kind == "oci":
+            artifact_path = tmp_path / "nested" / "image.tar"
+            target = OciTarget(path=str(artifact_path))
+            tag = "containerspec-oci:sha-abc123def4567890"
+        elif target_kind == "rootfs_mke2fs":
+            artifact_path = tmp_path / "nested" / "rootfs.ext4"
+            target = FirecrackerRootfsTarget(path=str(artifact_path), size_mb=64)
+            tag = "containerspec-rootfs:sha-abc123def4567890"
+        else:
+            artifact_path = tmp_path / "nested" / "rootfs.ext4"
+            target = FirecrackerRootfsTarget(
+                path=str(artifact_path), size_mb=64, converter="oci2rootfs"
+            )
+            tag = "containerspec-rootfs:sha-abc123def4567890"
+
+        with (
+            patch("containerspec.targets.check_mke2fs") as mock_check_mke2fs,
+            patch("containerspec.targets.create_ext4", new_callable=AsyncMock) as mock_create_ext4,
+            patch(
+                "containerspec.targets.convert_oci_to_rootfs", new_callable=AsyncMock
+            ) as mock_convert,
+            pytest.raises(RuntimeError, match=r"POSIX fcntl\.flock"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        backend.solve_and_export.assert_not_awaited()
+        mock_check_mke2fs.assert_not_called()
+        mock_create_ext4.assert_not_awaited()
+        mock_convert.assert_not_awaited()
+        assert not artifact_path.parent.exists()
+
+    @pytest.mark.parametrize("target_kind", ["oci", "rootfs"], ids=["oci", "rootfs"])
+    @pytest.mark.asyncio
+    async def test_image_spec_build_fails_fast_without_posix_flock(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        target_kind: str,
+    ) -> None:
+        monkeypatch.setattr(targets_mod, "_fcntl", None)
+        src = tmp_path / "app.py"
+        src.write_text("print('hello')\n")
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        target: OciTarget | FirecrackerRootfsTarget = (
+            OciTarget(path=str(tmp_path / "image.tar"))
+            if target_kind == "oci"
+            else FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+        )
+        backend = AsyncMock()
+
+        with (
+            caplog.at_level(logging.ERROR, logger="containerspec"),
+            patch.object(ImageSpec, "_prepare_build_context") as mock_stage,
+            patch("containerspec.targets.check_mke2fs") as mock_check_mke2fs,
+            patch("containerspec.targets.create_ext4", new_callable=AsyncMock) as mock_create_ext4,
+            pytest.raises(BuildError, match=r"POSIX fcntl\.flock") as exc_info,
+        ):
+            await spec.build(target, client=None, backend=backend)
+
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert "POSIX fcntl.flock" in str(exc_info.value.__cause__)
+        assert len(log_records(caplog, "containerspec.build.failed")) == 1
+        mock_stage.assert_not_called()
+        backend.solve_and_export.assert_not_awaited()
+        mock_check_mke2fs.assert_not_called()
+        mock_create_ext4.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_image_spec_build_returns_cached_artifact_without_posix_flock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = OciTarget(path=str(oci_path))
+
+        backend = AsyncMock()
+        backend.supports_buildkit = True
+
+        async def produce_oci(**kwargs: object) -> None:
+            output_path = kwargs["output_path"]
+            assert isinstance(output_path, str)
+            Path(output_path).write_bytes(b"cached-oci-bytes")
+
+        backend.solve_and_export.side_effect = produce_oci
+
+        first = await spec.build(target, client=None, backend=backend)
+        assert first.path == str(oci_path)
+        assert oci_path.read_bytes() == b"cached-oci-bytes"
+        backend.solve_and_export.assert_awaited_once()
+
+        monkeypatch.setattr(targets_mod, "_fcntl", None)
+        backend.solve_and_export.reset_mock()
+        with patch.object(ImageSpec, "_prepare_build_context") as mock_stage:
+            second = await spec.build(target, client=None, backend=backend)
+
+        assert second == OciArtifact(path=str(oci_path), hash=first.hash)
+        mock_stage.assert_not_called()
+        backend.solve_and_export.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_publication_retains_sibling_lockfile_with_stable_inode(
+        self, tmp_path: Path
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        lock_path = tmp_path / f".{oci_path.name}.containerspec.lock"
+        hash_a = "aaaaaaaaaaaaaaaa"
+        hash_b = "bbbbbbbbbbbbbbbb"
+        backend = AsyncMock()
+
+        async def produce_for_tag(**kwargs: object) -> None:
+            output_path = kwargs["output_path"]
+            tag = kwargs["tag"]
+            assert isinstance(output_path, str)
+            assert isinstance(tag, str)
+            payload = b"first-publication" if hash_a in tag else b"second-publication"
+            Path(output_path).write_bytes(payload)
+
+        backend.solve_and_export.side_effect = produce_for_tag
+        target = OciTarget(path=str(oci_path))
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag=f"containerspec-oci:sha-{hash_a}",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+        assert lock_path.is_file()
+        first_stat = lock_path.stat()
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag=f"containerspec-oci:sha-{hash_b}",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+        assert lock_path.is_file()
+        second_stat = lock_path.stat()
+        assert (second_stat.st_dev, second_stat.st_ino) == (first_stat.st_dev, first_stat.st_ino)
+        assert oci_path.read_bytes() == b"second-publication"
+        assert target.exists(hash=hash_b, client=None) is True
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
+
+
+class TestCacheVerificationTelemetry:
+    @pytest.mark.parametrize("tamper", [False, True], ids=["matched", "mismatched"])
+    def test_cache_verification_emits_start_and_complete_events(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        tamper: bool,
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        payload = b"original-payload-bytes"
+        oci_path.write_bytes(payload)
+        write_artifact_sidecar(
+            tmp_path / "image.tar.containerspec.json",
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+        if tamper:
+            oci_path.write_bytes(b"tampered-payload-bytes")
+
+        ticks = iter([10.0, 10.025])
+        monkeypatch.setattr(targets_mod.time, "monotonic", lambda: next(ticks))
+
+        with caplog.at_level(logging.DEBUG, logger="containerspec"):
+            exists = OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None)
+
+        assert exists is (not tamper)
+        (start_rec,) = log_records(caplog, "containerspec.cache.verify_start")
+        assert start_rec.levelno == logging.DEBUG
+        assert getattr(start_rec, "artifact", None) == str(oci_path)
+        assert getattr(start_rec, "hash", None) == "abc123def4567890"
+        assert getattr(start_rec, "expected_size", None) == len(payload)
+
+        (complete_rec,) = log_records(caplog, "containerspec.cache.verify_complete")
+        assert complete_rec.levelno == logging.DEBUG
+        assert getattr(complete_rec, "artifact", None) == str(oci_path)
+        assert getattr(complete_rec, "hash", None) == "abc123def4567890"
+        assert getattr(complete_rec, "size", None) == len(payload)
+        assert getattr(complete_rec, "duration_s", None) == 0.025
+        assert getattr(complete_rec, "matched", None) is (not tamper)
+        assert log_records(caplog, "containerspec.cache.verify_slow") == []
+
+    def test_slow_cache_verification_emits_warning_when_threshold_exceeded(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        payload = b"large-artifact-payload"
+        oci_path.write_bytes(payload)
+        write_artifact_sidecar(
+            tmp_path / "image.tar.containerspec.json",
+            artifact_path=oci_path,
+            hash_16="abc123def4567890",
+        )
+
+        monkeypatch.setattr(targets_mod, "_SLOW_VERIFY_SECONDS", 0.5)
+        ticks = iter([20.0, 20.75])
+        monkeypatch.setattr(targets_mod.time, "monotonic", lambda: next(ticks))
+
+        with caplog.at_level(logging.DEBUG, logger="containerspec"):
+            assert (
+                OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is True
+            )
+
+        (slow_rec,) = log_records(caplog, "containerspec.cache.verify_slow")
+        assert slow_rec.levelno == logging.WARNING
+        assert getattr(slow_rec, "artifact", None) == str(oci_path)
+        assert getattr(slow_rec, "hash", None) == "abc123def4567890"
+        assert getattr(slow_rec, "size", None) == len(payload)
+        assert getattr(slow_rec, "duration_s", None) == 0.75

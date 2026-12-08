@@ -26,9 +26,15 @@ from containerspec import (
 )
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
-
-EXT4_IMAGE_BYTES = b"ext4-image-bytes"
-OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
+from tests.conftest import (
+    EXT4_IMAGE_BYTES,
+    OCI_ARCHIVE_BYTES,
+    integrity_reasons,
+    log_records,
+    write_artifact_sidecar,
+    write_ext4_image,
+    write_oci_archive,
+)
 
 OPERATIONAL_OSERROR_CODES = [
     pytest.param(errno.EACCES, id="eacces"),
@@ -37,42 +43,11 @@ OPERATIONAL_OSERROR_CODES = [
 ]
 
 
-async def _write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
-    assert not Path(dest).exists()
-    Path(dest).write_bytes(EXT4_IMAGE_BYTES)
-
-
 async def _write_oci2rootfs_image(
     *, oci_tar_path: str, dest: str, size_mb: int, converter_image: str
 ) -> None:
     assert not Path(dest).exists()
     Path(dest).write_bytes(EXT4_IMAGE_BYTES)
-
-
-async def _write_oci_archive(**kwargs: object) -> None:
-    output_path = kwargs["output_path"]
-    assert isinstance(output_path, str)
-    assert not Path(output_path).exists()
-    Path(output_path).write_bytes(OCI_ARCHIVE_BYTES)
-
-
-def _write_artifact_sidecar(
-    sidecar_path: Path,
-    *,
-    artifact_path: Path,
-    hash_16: str,
-    spec_json: str = "{}",
-    target_params: dict[str, Any] | None = None,
-) -> None:
-    artifact_size, artifact_sha256 = validate_and_hash_artifact(artifact_path)
-    write_sidecar(
-        str(sidecar_path),
-        hash_16=hash_16,
-        spec_json=spec_json,
-        artifact_size=artifact_size,
-        artifact_sha256=artifact_sha256,
-        target_params=target_params,
-    )
 
 
 def _publish_staged_file(
@@ -158,9 +133,9 @@ def _assert_mid_hash_replacement_fails_closed(
 
     assert result_a is None
     assert _miss_reasons(caplog) == ["concurrent_update"]
-    assert _integrity_reasons(caplog) == []
+    assert integrity_reasons(caplog) == []
     assert target.lookup_cache(hash=hash_b, client=None) == expected_hit_b
-    assert _integrity_reasons(caplog) == []
+    assert integrity_reasons(caplog) == []
 
 
 def _assert_mid_publication_window_fails_closed(
@@ -219,9 +194,9 @@ def _assert_mid_publication_window_fails_closed(
         publish_future.result(timeout=5)
 
     assert _miss_reasons(caplog) == ["sidecar_missing", "sidecar_missing"]
-    assert _integrity_reasons(caplog) == []
+    assert integrity_reasons(caplog) == []
     assert target.lookup_cache(hash=hash_b, client=None) == expected_hit_b
-    assert _integrity_reasons(caplog) == []
+    assert integrity_reasons(caplog) == []
 
 
 def _assert_static_tampering_emits_integrity_failed(
@@ -248,7 +223,7 @@ def _assert_static_tampering_emits_integrity_failed(
         artifact_path.write_bytes(b"short")
         assert target.lookup_cache(hash=hash_a, client=None) is None
 
-    assert _integrity_reasons(caplog) == ["artifact_sha256_mismatch", "artifact_size_mismatch"]
+    assert integrity_reasons(caplog) == ["artifact_sha256_mismatch", "artifact_size_mismatch"]
     assert _miss_reasons(caplog) == []
 
 
@@ -398,7 +373,7 @@ class TestDockerTarget:
             )
 
         assert result.digest is None
-        records = _log_records(caplog, "containerspec.docker.digest_unavailable")
+        records = log_records(caplog, "containerspec.docker.digest_unavailable")
         assert len(records) == 1
         assert getattr(records[0], "tag", None) == "warden/test:sha-abc123def4567890"
         assert "image vanished" in getattr(records[0], "error", "")
@@ -420,7 +395,7 @@ class TestFirecrackerRootfsTarget:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"fake ext4")
         sidecar = tmp_path / "rootfs.ext4.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar,
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -454,7 +429,7 @@ class TestFirecrackerRootfsTarget:
         assert target.lookup_cache(hash="abc123def4567890", client=None) is None
 
         rootfs_path.write_bytes(b"fake ext4")
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             tmp_path / "rootfs.ext4.containerspec.json",
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -545,7 +520,7 @@ class TestFirecrackerRootfsExport:
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image) as create,
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image) as create,
         ):
             result = await target.export(
                 dockerfile="FROM base\n",
@@ -591,7 +566,7 @@ class TestFirecrackerRootfsExport:
         backend = AsyncMock()
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
         ):
             await target.export(
                 dockerfile="FROM base\n",
@@ -618,7 +593,7 @@ class TestFirecrackerRootfsExport:
             converter_image="myreg/oci2rootfs:v2",
         )
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         with patch(
             "containerspec.targets.convert_oci_to_rootfs",
@@ -669,7 +644,7 @@ class TestFirecrackerRootfsExport:
             converter="oci2rootfs",
         )
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
         with patch(
             "containerspec.targets.convert_oci_to_rootfs",
             side_effect=_write_oci2rootfs_image,
@@ -701,7 +676,7 @@ class TestFirecrackerRootfsExport:
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
             patch("containerspec.targets.write_sidecar", side_effect=record_thread),
         ):
             await target.export(
@@ -729,7 +704,7 @@ class TestOciTarget:
         oci_path = tmp_path / "tar.tar"
         oci_path.write_bytes(b"fake tar")
         sidecar = tmp_path / "tar.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -753,7 +728,7 @@ class TestOciTarget:
         assert target.lookup_cache(hash="abc123def4567890", client=None) is None
 
         oci_path.write_bytes(b"fake tar")
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             tmp_path / "tar.tar.containerspec.json",
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -809,7 +784,7 @@ class TestOciExport:
         oci_path = tmp_path / "tar.tar"
         target = OciTarget(path=str(oci_path))
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         result = await target.export(
             dockerfile="FROM base\n",
@@ -844,7 +819,7 @@ class TestOciExport:
     async def test_export_creates_missing_parent_directories(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "nested" / "artifacts" / "image.tar"
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         await OciTarget(path=str(oci_path)).export(
             dockerfile="FROM base\n",
@@ -863,7 +838,7 @@ class TestOciExport:
         oci_path = tmp_path / "tar.tar"
         target = OciTarget(path=str(oci_path))
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
         loop_thread = threading.get_ident()
         sidecar_threads: list[int] = []
 
@@ -885,19 +860,8 @@ class TestOciExport:
         assert (tmp_path / "tar.tar.containerspec.json").is_file()
 
 
-def _log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
-    return [rec for rec in caplog.records if rec.message == event]
-
-
-def _integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        getattr(rec, "reason", "")
-        for rec in _log_records(caplog, "containerspec.cache.integrity_failed")
-    ]
-
-
 def _miss_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [getattr(rec, "reason", "") for rec in _log_records(caplog, "containerspec.cache.miss")]
+    return [getattr(rec, "reason", "") for rec in log_records(caplog, "containerspec.cache.miss")]
 
 
 class TestSidecarCacheIntegrity:
@@ -916,7 +880,7 @@ class TestSidecarCacheIntegrity:
                 is False
             )
         assert _miss_reasons(caplog) == []
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_missing_artifact_with_matching_sidecar_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -934,7 +898,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == [
+        assert integrity_reasons(caplog) == [
             "artifact_missing_or_not_file",
             "artifact_missing_or_not_file",
         ]
@@ -950,7 +914,7 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
         assert _miss_reasons(caplog) == ["sidecar_missing"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_zero_byte_artifact_with_matching_sidecar_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -958,7 +922,7 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(EXT4_IMAGE_BYTES)
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -967,7 +931,7 @@ class TestSidecarCacheIntegrity:
         target = FirecrackerRootfsTarget(path=str(rootfs_path))
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert target.exists(hash="abc123def4567890", client=None) is False
-        assert _integrity_reasons(caplog) == ["artifact_empty"]
+        assert integrity_reasons(caplog) == ["artifact_empty"]
         assert _miss_reasons(caplog) == []
 
     def test_directory_at_artifact_path_returns_false(
@@ -980,7 +944,7 @@ class TestSidecarCacheIntegrity:
         target = FirecrackerRootfsTarget(path=str(artifact_dir))
         with caplog.at_level(logging.WARNING, logger="containerspec"):
             assert target.exists(hash="abc123def4567890", client=None) is False
-        assert _integrity_reasons(caplog) == ["artifact_missing_or_not_file"]
+        assert integrity_reasons(caplog) == ["artifact_missing_or_not_file"]
 
     def test_valid_untouched_artifact_returns_true(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -988,7 +952,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid oci archive payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -997,7 +961,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is True
             )
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_legacy_sidecar_missing_integrity_fields_fails_closed(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1023,7 +987,7 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
         assert _miss_reasons(caplog) == ["missing_target_params", "missing_artifact_size"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_sidecar_missing_sha256_fails_closed(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1046,7 +1010,7 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
         assert _miss_reasons(caplog) == ["missing_artifact_sha256"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_sidecar_non_string_sha256_fails_closed(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1069,7 +1033,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["artifact_sha256_mismatch"]
+        assert integrity_reasons(caplog) == ["artifact_sha256_mismatch"]
 
     def test_sidecar_bool_artifact_size_fails_closed(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1091,7 +1055,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["artifact_size_mismatch"]
+        assert integrity_reasons(caplog) == ["artifact_size_mismatch"]
 
     def test_modified_size_artifact_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1099,7 +1063,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"original artifact content")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1109,7 +1073,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["artifact_size_mismatch"]
+        assert integrity_reasons(caplog) == ["artifact_size_mismatch"]
 
     def test_same_size_tampered_bytes_artifact_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1117,7 +1081,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"AAAA-original-payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1127,7 +1091,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["artifact_sha256_mismatch"]
+        assert integrity_reasons(caplog) == ["artifact_sha256_mismatch"]
 
     def test_artifact_read_error_logs_reason_and_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1135,7 +1099,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1147,7 +1111,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["artifact_read_error"]
+        assert integrity_reasons(caplog) == ["artifact_read_error"]
 
     def test_rootfs_changed_size_mb_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1155,7 +1119,7 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -1168,7 +1132,7 @@ class TestSidecarCacheIntegrity:
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert different_size.exists(hash="abc123def4567890", client=None) is False
         assert _miss_reasons(caplog) == ["target_params_mismatch"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_rootfs_changed_converter_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1176,7 +1140,7 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -1193,7 +1157,7 @@ class TestSidecarCacheIntegrity:
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert oci2rootfs_target.exists(hash="abc123def4567890", client=None) is False
         assert _miss_reasons(caplog) == ["target_params_mismatch"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_rootfs_changed_converter_image_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1201,7 +1165,7 @@ class TestSidecarCacheIntegrity:
         rootfs_path = tmp_path / "rootfs.ext4"
         rootfs_path.write_bytes(b"ext4-bytes")
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=rootfs_path,
             hash_16="abc123def4567890",
@@ -1228,7 +1192,7 @@ class TestSidecarCacheIntegrity:
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             assert v2_target.exists(hash="abc123def4567890", client=None) is False
         assert _miss_reasons(caplog) == ["target_params_mismatch"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     @pytest.mark.parametrize("raw_content", ["not valid json", "[]", '"abc123def4567890"', "42"])
     def test_corrupt_or_non_dict_sidecar_returns_false(
@@ -1242,7 +1206,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["sidecar_corrupt"]
+        assert integrity_reasons(caplog) == ["sidecar_corrupt"]
 
     def test_hash_mismatch_logs_miss_and_returns_false(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1250,7 +1214,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="differenthash1234",
@@ -1260,7 +1224,7 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
         assert _miss_reasons(caplog) == ["hash_mismatch"]
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_unreadable_sidecar_is_an_integrity_failure(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1272,7 +1236,7 @@ class TestSidecarCacheIntegrity:
             assert (
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
-        assert _integrity_reasons(caplog) == ["sidecar_read_error"]
+        assert integrity_reasons(caplog) == ["sidecar_read_error"]
         assert _miss_reasons(caplog) == []
 
     def test_cache_rejection_logs_carry_artifact_hash_and_reason(
@@ -1281,7 +1245,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"original payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1293,8 +1257,8 @@ class TestSidecarCacheIntegrity:
             oci_path.write_bytes(b"modified payload")
             assert target.exists(hash="abc123def4567890", client=None) is False
 
-        (miss,) = _log_records(caplog, "containerspec.cache.miss")
-        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        (miss,) = log_records(caplog, "containerspec.cache.miss")
+        (failed,) = log_records(caplog, "containerspec.cache.integrity_failed")
         assert (getattr(miss, "artifact", ""), getattr(miss, "hash", "")) == (
             str(oci_path),
             "0000000000000000",
@@ -1315,7 +1279,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1337,7 +1301,7 @@ class TestSidecarCacheIntegrity:
             )
 
         assert _miss_reasons(caplog) == []
-        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        (failed,) = log_records(caplog, "containerspec.cache.integrity_failed")
         assert failed.levelno == logging.WARNING
         assert getattr(failed, "reason", None) == "artifact_read_error"
         assert getattr(failed, "errno", None) == err_no
@@ -1350,7 +1314,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1369,7 +1333,7 @@ class TestSidecarCacheIntegrity:
             )
 
         assert _miss_reasons(caplog) == []
-        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        (failed,) = log_records(caplog, "containerspec.cache.integrity_failed")
         assert failed.levelno == logging.WARNING
         assert getattr(failed, "reason", None) == "artifact_read_error"
         assert getattr(failed, "errno", None) == err_no
@@ -1382,7 +1346,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1404,7 +1368,7 @@ class TestSidecarCacheIntegrity:
             )
 
         assert _miss_reasons(caplog) == []
-        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        (failed,) = log_records(caplog, "containerspec.cache.integrity_failed")
         assert failed.levelno == logging.WARNING
         assert getattr(failed, "reason", None) == "sidecar_read_error"
         assert getattr(failed, "errno", None) == err_no
@@ -1417,7 +1381,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1445,7 +1409,7 @@ class TestSidecarCacheIntegrity:
             )
 
         assert _miss_reasons(caplog) == []
-        (failed,) = _log_records(caplog, "containerspec.cache.integrity_failed")
+        (failed,) = log_records(caplog, "containerspec.cache.integrity_failed")
         assert failed.levelno == logging.WARNING
         assert getattr(failed, "reason", None) == "artifact_read_error"
         assert getattr(failed, "errno", None) == err_no
@@ -1457,7 +1421,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1476,10 +1440,10 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
 
-        (miss,) = _log_records(caplog, "containerspec.cache.miss")
+        (miss,) = log_records(caplog, "containerspec.cache.miss")
         assert miss.levelno == logging.DEBUG
         assert getattr(miss, "reason", None) == "concurrent_update"
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
     def test_artifact_and_sidecar_vanishing_before_stat_is_routine_miss(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1487,7 +1451,7 @@ class TestSidecarCacheIntegrity:
         oci_path = tmp_path / "image.tar"
         oci_path.write_bytes(b"valid payload")
         sidecar_path = tmp_path / "image.tar.containerspec.json"
-        _write_artifact_sidecar(
+        write_artifact_sidecar(
             sidecar_path,
             artifact_path=oci_path,
             hash_16="abc123def4567890",
@@ -1510,10 +1474,10 @@ class TestSidecarCacheIntegrity:
                 OciTarget(path=str(oci_path)).exists(hash="abc123def4567890", client=None) is False
             )
 
-        (miss,) = _log_records(caplog, "containerspec.cache.miss")
+        (miss,) = log_records(caplog, "containerspec.cache.miss")
         assert miss.levelno == logging.DEBUG
         assert getattr(miss, "reason", None) == "concurrent_update"
-        assert _integrity_reasons(caplog) == []
+        assert integrity_reasons(caplog) == []
 
 
 class TestResultTypes:

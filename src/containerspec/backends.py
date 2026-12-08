@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
+    BoundedRedactingTail,
     redact_cmd,
     redact_text,
     run_bounded_cleanup,
@@ -52,9 +52,10 @@ def _format_docker_build_log(
 
     Extracts ``stream``, ``error``, and ``errorDetail.message`` entries
     (suppressing only per-entry duplication when ``errorDetail.message == error``),
-    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, keeps the
-    trailing ``max_chars`` characters (so terminal failure diagnostics survive),
-    applies active output redaction, and tolerates broken iterators without
+    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, applies
+    active output redaction before retaining the trailing ``max_chars``
+    characters (so terminal failure diagnostics survive without leaking secret
+    suffixes across truncation cuts), and tolerates broken iterators without
     masking the build error.
     """
     if (
@@ -64,42 +65,13 @@ def _format_docker_build_log(
     ):
         return None, None
 
-    parts: deque[str] = deque()
-    total_chars = 0
-    truncated = False
-    returncode: int | None = None
     limit = max(0, max_chars)
-
-    def _append(chunk: str, *, ensure_newline: bool = False) -> None:
-        nonlocal total_chars, truncated
-        if not chunk:
-            return
-        if limit == 0:
-            truncated = True
-            return
-        if ensure_newline and parts and not parts[-1].endswith("\n"):
-            chunk = "\n" + chunk
-        if len(chunk) > limit:
-            parts.clear()
-            parts.append(chunk[-limit:])
-            total_chars = limit
-            truncated = True
-            return
-        parts.append(chunk)
-        total_chars += len(chunk)
-        if total_chars > limit:
-            truncated = True
-            overflow = total_chars - limit
-            while overflow > 0 and parts:
-                head = parts[0]
-                if len(head) <= overflow:
-                    parts.popleft()
-                    overflow -= len(head)
-                    total_chars -= len(head)
-                else:
-                    parts[0] = head[overflow:]
-                    total_chars -= overflow
-                    overflow = 0
+    tail = BoundedRedactingTail(
+        max_size=limit,
+        unit="chars",
+        truncated_prefix=_DOCKER_BUILD_LOG_TRUNCATED_PREFIX,
+    )
+    returncode: int | None = None
 
     try:
         for entry in cast(Iterable[object], build_log):
@@ -107,7 +79,7 @@ def _format_docker_build_log(
                 entry_map = cast(Mapping[object, object], entry)
                 stream = entry_map.get("stream")
                 if isinstance(stream, str) and stream:
-                    _append(stream)
+                    tail.feed(stream)
 
                 raw_error = entry_map.get("error")
                 error_str = raw_error if isinstance(raw_error, str) and raw_error else None
@@ -124,36 +96,26 @@ def _format_docker_build_log(
                         detail_msg = raw_msg
 
                 if error_str is not None:
-                    _append(error_str, ensure_newline=True)
+                    tail.feed(error_str, ensure_newline=True)
                 if detail_msg is not None and detail_msg != error_str:
-                    _append(detail_msg, ensure_newline=True)
+                    tail.feed(detail_msg, ensure_newline=True)
             elif isinstance(entry, str) and entry:
-                _append(entry)
+                tail.feed(entry)
             elif isinstance(entry, bytes | bytearray) and entry:
-                _append(bytes(entry).decode(errors="replace"))
+                tail.feed(bytes(entry).decode(errors="replace"))
     except Exception as iter_err:
         safe_err = redact_text(str(iter_err))
         logger.debug(
             "containerspec.docker.build_log_error",
             extra={"error": safe_err},
         )
-        if parts or truncated:
-            _append(f"(build log interrupted: {safe_err})", ensure_newline=True)
+        if tail.has_input:
+            tail.feed(f"(build log interrupted: {safe_err})", ensure_newline=True)
 
-    if limit == 0 or (not parts and not truncated):
+    if limit == 0 or not tail.has_input:
         return None, returncode
 
-    text = redact_text("".join(parts))
-    if truncated:
-        prefix = _DOCKER_BUILD_LOG_TRUNCATED_PREFIX
-        if limit >= len(prefix):
-            tail_budget = limit - len(prefix)
-            text = prefix + text[-tail_budget:] if tail_budget > 0 else prefix
-        else:
-            text = prefix[:limit]
-    elif len(text) > limit:
-        text = text[-limit:]
-    text = text.rstrip("\n")
+    text = tail.finish().rstrip("\n")
     return (text or None), returncode
 
 

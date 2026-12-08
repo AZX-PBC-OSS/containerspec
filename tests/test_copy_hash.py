@@ -605,3 +605,74 @@ class TestCopyIgnoreHashing:
         h_file = hash_path(str(file_tree), ignore=("/dist/",))
         (file_tree / "dist").write_text("file-v2\n")
         assert hash_path(str(file_tree), ignore=("/dist/",)) != h_file
+
+    def test_ignore_on_single_regular_file_raises_value_error(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        pyc = tmp_path / "cache.pyc"
+        pyc.write_bytes(b"pyc")
+
+        with pytest.raises(ValueError, match="apply only to directory sources"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(pyc), "/app/cache.pyc", ignore=["*.pyc"]
+            )
+
+    def test_ignore_on_multiple_regular_files_only_raises_value_error(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        a = tmp_path / "a.txt"
+        b = tmp_path / "b.pyc"
+        a.write_text("a\n")
+        b.write_bytes(b"pyc")
+
+        with pytest.raises(ValueError, match="apply only to directory sources"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                [str(a), str(b)], "/app/", ignore=["*.pyc"]
+            )
+
+    def test_ignore_on_mixed_directory_and_regular_file_succeeds(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        src_dir = tmp_path / "src_dir"
+        src_dir.mkdir()
+        (src_dir / "keep.py").write_text("x = 1\n")
+        (src_dir / "skip.pyc").write_bytes(b"v1")
+        readme = tmp_path / "README.md"
+        readme.write_text("# v1\n")
+
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            [str(src_dir), str(readme)], "/app/", ignore=["*.pyc"]
+        )
+        # Mutating an ignored file inside src_dir does not change the hash.
+        (src_dir / "skip.pyc").write_bytes(b"v2")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            [str(src_dir), str(readme)], "/app/", ignore=["*.pyc"]
+        )
+        assert spec1.content_hash(client=None) == spec2.content_hash(client=None)
+
+        # Mutating the explicitly named regular file busts the hash.
+        readme.write_text("# v2\n")
+        spec3 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            [str(src_dir), str(readme)], "/app/", ignore=["*.pyc"]
+        )
+        assert spec2.content_hash(client=None) != spec3.content_hash(client=None)
+
+    def test_ignore_preserves_missing_and_symlink_errors_for_non_directory_sources(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import ImageSpec
+
+        missing = tmp_path / "missing.pyc"
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(missing), "/app/missing.pyc", ignore=["*.pyc"]
+            )
+
+        target = tmp_path / "real.pyc"
+        target.write_bytes(b"pyc")
+        link = tmp_path / "link.pyc"
+        link.symlink_to("real.pyc")
+        with pytest.raises(ValueError, match="is a symlink"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(link), "/app/link.pyc", ignore=["*.pyc"]
+            )

@@ -257,7 +257,7 @@ def _buildah_rmi(tag: str) -> None:
 
 def _list_buildah_temp_images() -> set[str]:
     result = subprocess.run(
-        ["buildah", "images", "--format", "{{.Repository}}:{{.Tag}}"],  # noqa: S607
+        ["buildah", "images", "--format", "{{.Name}}:{{.Tag}}"],  # noqa: S607
         capture_output=True,
         timeout=30,
         check=False,

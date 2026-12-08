@@ -1,0 +1,112 @@
+# Local development toolchain. The [tasks] below mirror the Makefile targets
+# one-to-one; prefer `mise run <task>` (or the equivalent `make <target>`).
+# UV_NO_SYNC = "1" means `uv run` never implicitly syncs the environment, so
+# run `mise run install` (or `uv sync --locked --all-extras`) after pulling
+# dependency changes — before `mise run check`.
+
+[tools]
+python = "3.14"
+uv = "latest"
+
+[env]
+UV_NO_SYNC = "1"
+UV_PYTHON = "3.14"
+
+[tasks.install]
+description = "Install package and dev dependencies"
+run = "uv sync --locked --all-extras"
+
+[tasks.test]
+description = "Run unit tests (skips Docker and Buildah E2E tests by default)"
+run = "uv run --locked pytest"
+
+[tasks.e2e]
+description = "Run Docker integration tests (requires Docker, buildx docker-container, e2fsprogs)"
+run = 'CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs'
+
+[tasks.e2e-buildah]
+description = "Run Buildah integration tests (requires Linux Buildah and e2fsprogs)"
+run = 'CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs'
+
+[tasks.lint]
+description = "Run ruff linter"
+run = "uv run --locked ruff check ."
+
+[tasks.format]
+description = "Format code with ruff"
+run = """
+set -e
+uv run --locked ruff format .
+uv run --locked ruff check --fix .
+"""
+
+[tasks.format-check]
+description = "Verify ruff formatting without modifying files"
+run = "uv run --locked ruff format --check ."
+
+[tasks.type-check]
+description = "Run pyright type checker"
+run = "uv run --locked pyright"
+
+[tasks.docs-check]
+description = "Verify MkDocs documentation builds cleanly (--strict)"
+run = "uv run --locked mkdocs build --strict"
+
+[tasks.build-check]
+description = "Verify sdist/wheel contents and isolated installs in a temp dir"
+# Delegates to make so the build script lives in exactly one place.
+run = "make build-check"
+
+[tasks.security]
+description = "Run pip-audit dependency vulnerability scan (requires network)"
+run = "uv run --locked pip-audit"
+
+[tasks.lock-check]
+description = "Assert uv.lock matches pyproject.toml (non-mutating)"
+# `uv run --locked` only asserts uv.lock as part of the implicit sync that
+# UV_NO_SYNC disables, so every other task's `--locked` is inert here.
+run = "uv lock --check"
+
+[tasks.check]
+description = "Run non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)"
+run = """
+set -e
+mise run lock-check
+mise run lint
+mise run format-check
+mise run type-check
+mise run docs-check
+mise run test
+mise run build-check
+"""
+
+[tasks.clean]
+description = "Clean build artifacts"
+run = """
+set -e
+rm -rf build/
+rm -rf dist/
+rm -rf *.egg-info
+rm -rf .pytest_cache
+rm -rf .mypy_cache
+rm -rf .ruff_cache
+rm -rf htmlcov
+find . -type d -name __pycache__ -exec rm -rf {} +
+find . -type f -name "*.pyc" -delete
+"""
+
+[tasks.build]
+description = "Build package"
+run = """
+set -e
+mise run clean
+uv build
+"""
+
+[tasks.publish]
+description = "Publish to PyPI"
+run = """
+set -e
+mise run build
+uv publish
+"""

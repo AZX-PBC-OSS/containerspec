@@ -359,7 +359,10 @@ def track_abandoned_task(
             return
         exc = done_task.exception()
         if exc is not None:
-            logger.warning(event, extra={**extra, "error": str(exc)})
+            # BuildError.reason retains RedactedText; str(exc) would discard that
+            # marker and can redact an already-safe message a second time.
+            error = exc.reason if isinstance(exc, BuildError) else str(exc)
+            logger.warning(event, extra={**extra, "error": redact_text(error)})
 
     abandoned_tasks.add(task)
     task.add_done_callback(_on_done)

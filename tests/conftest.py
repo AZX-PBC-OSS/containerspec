@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
+
+if TYPE_CHECKING:
+    from containerspec import ImageSpec
 
 EXT4_IMAGE_BYTES = b"ext4-image-bytes"
 OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
@@ -166,6 +170,16 @@ def write_artifact_sidecar(
 def log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
     """Return all captured log records matching ``event``."""
     return [rec for rec in caplog.records if rec.message == event]
+
+
+def staged_relative_files(spec: ImageSpec) -> set[str]:
+    """Files staged under the build context's ``ctx_*`` tree, relative to it."""
+    context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
+    try:
+        ctx_root = next(Path(context_dir).glob("ctx_*"))
+        return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}
+    finally:
+        shutil.rmtree(context_dir, ignore_errors=True)
 
 
 def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:

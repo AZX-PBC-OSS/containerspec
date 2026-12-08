@@ -143,7 +143,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` at build time when `pin_digest=True` and a Docker client resolves the digest). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -356,7 +356,9 @@ from containerspec import ImageSpec
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
     "./app.py", "/app/app.py"
 )
-print(spec.layers[0].content_hash)  # sha256 hex of framed kind, path, mode, size, and contents
+# The layer digest covers framed kind, mode, size, and contents; the spec's
+# canonical payload separately includes the image-facing source name.
+print(spec.layers[0].content_hash)
 ```
 
 Editing `./app.py` and rebuilding produces a different hash, so `build()`
@@ -421,6 +423,56 @@ except FileNotFoundError as e:
     # that exists, or pass content_hash= explicitly: copy('/nonexistent',
     # '/app/x', content_hash='sha256:...')
 ```
+
+### Host-path-independent source identity
+
+The canonical payload records what each source contributes to the image, never
+where it lives on the host: an auto-hashed directory source's identity is the
+literal `"."` (Docker `COPY <dir> <dest>` copies contents only, never the
+directory's own name) and a file source keeps its basename. Two specs built
+from identical inputs staged from different scratch directories —
+`/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
+`./build-b/out.whl` — share one content hash, tag, and Docker cache key.
+Moving a source between host directories (including relative subdirectories)
+therefore does not recalculate the cache key; only changed content, mode
+bits, or a different image-facing basename do.
+
+A source passed with an explicit `content_hash=` is never statted, so it
+canonicalises as a file: a directory keeps its basename instead of `"."`, and a
+name containing a glob character (`artifact[1].whl`) is treated as a pattern and
+kept verbatim. Literal explicit-hash paths still discard their host parents;
+glob-like spellings retain the full source text, so relocating those can
+recalculate the cache key.
+
+### Loading .dockerignore rules
+
+`load_dockerignore()` translates a Docker-style `.dockerignore` file into
+patterns for `copy(..., ignore=...)`:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+    "./src", "/app", ignore=load_dockerignore("./.dockerignore")
+)
+```
+
+The supported subset mirrors Docker's parser: blank lines and column-1 `#`
+comments are skipped (an indented `#` is a literal rule, as in Docker); rules
+match relative to the copied directory's root, with slash-free rules (`*.md`,
+`build`) matching the root only — Docker's behaviour, distinct from
+`.gitignore` — while rules containing `/` or `**` are root-relative, so
+`**/*.md` matches at any depth; a trailing `/` is dropped (Docker ignores it
+rather than restricting the rule to directories); `*` and `?` stay within one
+path segment, `**` crosses segments, and `[^...]` character classes are
+supported.
+
+Unsupported or ambiguous syntax fails closed with a `ValueError` citing
+`{path}:{lineno}`: leading `!` negation, backslash escapes, `..` path
+segments, degenerate rules (`.`, `/`, or empty after normalization), `[!...]`
+character-class negation, and unclosed or malformed character classes. File
+read and decode errors (`FileNotFoundError`, `UnicodeDecodeError`) propagate
+unchanged.
 
 ### Symlinks in copied directories
 
@@ -742,6 +794,17 @@ changes that may affect existing `0.1.x` specs or build caches:
   subclass) across all backends (`BuildKitBackend`, `BuildahBackend`,
   `DockerBackend`, and file-target exports) rather than backend-specific
   exceptions, with the underlying exception preserved on `__cause__`.
+
+## Development
+
+Local development is standardized on [mise](https://mise.jdx.dev/) with Python
+3.14 (`mise.toml`); `make <target>` and `mise run <target>` mirror each other.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow — in short:
+
+```bash
+mise trust && mise run install   # run install before check: UV_NO_SYNC = "1"
+mise run check                   # lock, lint, format, type-check, docs, tests, build
+```
 
 ## License
 

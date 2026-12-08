@@ -683,6 +683,38 @@ class TestShieldedWaitPrimitives:
         assert "background boom" in getattr(warning, "error", "")
 
     @pytest.mark.asyncio
+    async def test_abandoned_task_failure_log_redacts_external_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "late-worker-secret-7788"  # noqa: S105
+        release = asyncio.Event()
+
+        async def fail_after_caller_leaves() -> None:
+            await release.wait()
+            raise RuntimeError(f"daemon echoed {secret}")
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            bind_output_redaction({secret: "<redacted>"}),
+        ):
+            task = asyncio.create_task(fail_after_caller_leaves())
+            track_abandoned_task(
+                task,
+                event="containerspec.build.abandoned_worker_failed",
+                extra={"context_path": "/tmp/context"},
+            )
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        (warning,) = [
+            rec
+            for rec in caplog.records
+            if rec.message == "containerspec.build.abandoned_worker_failed"
+        ]
+        assert getattr(warning, "error", None) == "daemon echoed <redacted>"
+
+    @pytest.mark.asyncio
     async def test_run_bounded_cleanup_cancels_and_reaps_on_timeout_across_caller_cancel(
         self,
     ) -> None:

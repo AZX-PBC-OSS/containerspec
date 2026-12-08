@@ -1,12 +1,27 @@
 """Scenario tests that do not require Docker.
 
-Covers hash stability and pure Dockerfile generation. Runs in default CI
-without CONTAINERSPEC_E2E=1 and without a Docker daemon.
+Covers hash stability, pure Dockerfile generation, and the post-0.2.0 feature
+slices (custom ``uv`` pinning, host-path-independent ``copy()`` hashing,
+``load_dockerignore()``, and ``tors``-backed output redaction) composed through
+``ImageSpec``'s public entry points. Runs in default CI without
+CONTAINERSPEC_E2E=1 and without a Docker daemon.
 """
 
 from __future__ import annotations
 
-from containerspec import ImageSpec
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from docker.errors import ImageNotFound
+
+from containerspec import (
+    BuildError,
+    BuildKitBackend,
+    ImageSpec,
+    load_dockerignore,
+)
+from tests.conftest import make_proc, staged_relative_files
 
 
 class TestHashStability:
@@ -69,3 +84,113 @@ class TestPureDockerfileGeneration:
         assert len(h) == 64
         tag = spec.tag("myimage", client=None)
         assert tag.startswith("myimage:sha-")
+
+
+class TestComposedFeatureSlices:
+    """Custom uv pinning, host-path-independent copy() hashing,
+    load_dockerignore(), and output redaction compose through one spec."""
+
+    _UV_DIGEST = "sha256:" + "ab" * 32
+    _TOKEN = "hf-secret-token-value"  # noqa: S105
+
+    @staticmethod
+    def _write_project(run: Path) -> Path:
+        """A project tree whose .dockerignore excludes markdown and logs."""
+        app = run / "app"
+        (app / "sub").mkdir(parents=True)
+        (app / "main.py").write_text("print('hi')\n")
+        (app / "sub" / "mod.py").write_text("x = 1\n")
+        (app / "README.md").write_text("root readme\n")
+        (app / "sub" / "NOTES.md").write_text("nested notes\n")
+        (app / "debug.log").write_text("log\n")
+        (app / ".dockerignore").write_text("# generated docs\n*.md\ndebug.log\n")
+        return app
+
+    def _spec(self, app: Path) -> ImageSpec:
+        return (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12", uv_version="0.14.0", uv_digest=self._UV_DIGEST)
+            .env({"HF_TOKEN": self._TOKEN, "TOKENIZER_PARALLELISM": "false"})
+            .copy(str(app), "/app", ignore=load_dockerignore(app / ".dockerignore"))
+            .entrypoint([])
+        )
+
+    def test_explicit_uv_digest_renders_pinned_without_digest_resolution(
+        self, tmp_path: Path
+    ) -> None:
+        """pin_digest=False stays offline; the explicit uv_digest still pins the image."""
+        spec = self._spec(self._write_project(tmp_path / "run-1"))
+
+        df = spec.to_dockerfile()
+        assert f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{self._UV_DIGEST} /uv /uvx /bin/" in df
+        assert len(spec.content_hash(client=None)) == 64
+
+    def test_relocated_project_shares_hash_tag_and_staged_context(self, tmp_path: Path) -> None:
+        """Identical trees in different scratch dirs are one cache key, staged alike."""
+        spec_1 = self._spec(self._write_project(tmp_path / "run-1"))
+        spec_2 = self._spec(self._write_project(tmp_path / "run-2"))
+
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+        assert staged_relative_files(spec_1) == staged_relative_files(spec_2)
+
+    def test_staged_context_applies_dockerignore_and_reverifies_sources(
+        self, tmp_path: Path
+    ) -> None:
+        """load_dockerignore() rules prune staging, and mutated sources fail re-verification.
+
+        Docker's slash-free ``*.md`` matches the root only, so the nested
+        ``sub/NOTES.md`` still ships while ``README.md`` and ``debug.log``
+        (``*.md`` / ``debug.log``, root-anchored) are pruned.
+        """
+        app = self._write_project(tmp_path / "run-1")
+        spec = self._spec(app)
+
+        staged = staged_relative_files(spec)
+        assert staged == {
+            "app/.dockerignore",
+            "app/main.py",
+            "app/sub/NOTES.md",
+            "app/sub/mod.py",
+        }
+
+        app.joinpath("main.py").write_text("print('mutated')\n")
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            staged_relative_files(spec)
+
+    @pytest.mark.asyncio
+    async def test_failing_build_redacts_credentials_but_not_tokenizer_parallelism(
+        self, tmp_path: Path
+    ) -> None:
+        """A real build() failure redacts the token while leaving unrelated env intact."""
+        app = self._write_project(tmp_path / "run-1")
+        spec = self._spec(app)
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        proc_fail = make_proc(
+            returncode=1,
+            stderr=(
+                f"step failed with ENV HF_TOKEN={self._TOKEN} TOKENIZER_PARALLELISM=false"
+            ).encode(),
+        )
+
+        saved_path: str | None = None
+        try:
+            with (
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr == (
+                "step failed with ENV HF_TOKEN=<redacted> TOKENIZER_PARALLELISM=false"
+            )
+            assert self._TOKEN not in str(err)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)

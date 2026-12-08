@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
+from tests.conftest import staged_relative_files
 
 if TYPE_CHECKING:
     from containerspec import ImageSpec
@@ -923,16 +924,6 @@ class TestLoadDockerignore:
         return path
 
     @staticmethod
-    def _staged_relative_files(spec: ImageSpec) -> set[str]:
-        """Files staged under the build context's ``ctx_*`` tree, relative to it."""
-        context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
-        try:
-            ctx_root = next(Path(context_dir).glob("ctx_*"))
-            return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}
-        finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
-
-    @staticmethod
     def _project_tree(tmp_path: Path) -> Path:
         project = tmp_path / "project"
         (project / "sub").mkdir(parents=True)
@@ -1010,7 +1001,7 @@ class TestLoadDockerignore:
             )
 
         spec_before = copy_project()
-        staged = self._staged_relative_files(spec_before)
+        staged = staged_relative_files(spec_before)
         assert "project/README.md" not in staged
         assert "project/sub/NOTES.md" in staged
         assert "project/main.py" in staged
@@ -1031,7 +1022,7 @@ class TestLoadDockerignore:
             str(project), "/app", ignore=load_dockerignore(dockerignore)
         )
 
-        staged = self._staged_relative_files(spec)
+        staged = staged_relative_files(spec)
         assert "project/README.md" not in staged
         assert "project/sub/NOTES.md" not in staged
         assert "project/main.py" in staged
@@ -1056,7 +1047,7 @@ class TestLoadDockerignore:
             str(project), "/app", ignore=load_dockerignore(dockerignore)
         )
 
-        staged = self._staged_relative_files(spec)
+        staged = staged_relative_files(spec)
         assert "project/build/out.js" not in staged
         assert "project/src/build/keep.js" in staged
 
@@ -1075,7 +1066,7 @@ class TestLoadDockerignore:
             str(project), "/app", ignore=load_dockerignore(dockerignore)
         )
 
-        staged = self._staged_relative_files(spec)
+        staged = staged_relative_files(spec)
         assert "project/main.py" in staged
         assert "project/debug.log" not in staged
 
@@ -1096,5 +1087,5 @@ class TestLoadDockerignore:
             str(project), "/app", ignore=load_dockerignore(dockerignore)
         )
 
-        staged = self._staged_relative_files(spec)
+        staged = staged_relative_files(spec)
         assert staged == {"project/main.py", "project/sub/mod.pyc", "project/sub/Mod.txt"}

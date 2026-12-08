@@ -176,6 +176,44 @@ target that stays inside the copied tree (`link -> target.txt`). Absolute
 targets, targets that escape the tree, and symlinked copy sources raise
 `ValueError`; pass the resolved target path instead of a symlink.
 
+### Host-path-independent source identity
+
+The canonical payload records what each source contributes to the image, never
+where it lives on the host: an auto-hashed directory source's identity is the
+literal `"."` (Docker `COPY <dir> <dest>` copies contents only) and a file
+source keeps its basename. Identical inputs staged from different scratch
+directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
+content hash, tag, and Docker cache key; moving a source between host
+directories (including relative subdirectories) does not recalculate the
+cache key — only changed content, mode bits, or a different image-facing
+basename do. A source passed with an explicit `content_hash=` is never statted,
+so it canonicalises as a file: a directory keeps its basename instead of `"."`,
+and a glob-like name keeps its full source text. Literal explicit-hash paths
+still discard their host parents.
+
+### Loading .dockerignore rules
+
+`load_dockerignore()` translates a Docker-style `.dockerignore` file into
+patterns for `copy(..., ignore=...)`:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+    "./src", "/app", ignore=load_dockerignore("./.dockerignore")
+)
+```
+
+The supported subset mirrors Docker's parser: blank lines and column-1 `#`
+comments are skipped (an indented `#` is a literal rule); slash-free rules
+(`*.md`, `build`) match the copied root only — Docker's behaviour, distinct
+from `.gitignore` — while rules containing `/` or `**` are root-relative; a
+trailing `/` is dropped; `*` and `?` stay within one path segment, `**`
+crosses segments, and `[^...]` character classes are supported. Unsupported
+or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
+segments, degenerate rules, `[!...]` negation, unclosed or malformed
+character classes) fails closed with a `ValueError` citing `{path}:{lineno}`.
+
 ## Render a Dockerfile without Docker
 
 `to_dockerfile()`, `content_hash()`, and `tag()` run locally in memory — no
@@ -415,6 +453,15 @@ spec_b = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_insta
 a, b = asyncio.run(asyncio.gather(spec_a.build("myapp"), spec_b.build("myapp")))
 assert a.tag != b.tag
 ```
+
+## Developing containerspec
+
+Local development is standardized on [mise](https://mise.jdx.dev/) with Python
+3.14. Run `mise trust` once per checkout, then `mise run install` — before
+`mise run check`, because `UV_NO_SYNC = "1"` means `uv run` never syncs
+implicitly. See
+[CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
+for the full workflow.
 
 ## Upgrading from 0.1.x to 0.2.0
 

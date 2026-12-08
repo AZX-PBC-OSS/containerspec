@@ -68,6 +68,10 @@ ignore = ["E501"]
 [tool.pyright]
 include = ["src", "scripts"]
 strict = ["src", "scripts"]
+# Local dev runs on 3.14 (mise); the package supports 3.12+. Type-check
+# against the oldest supported interpreter so 3.14 stdlib/syntax drift
+# surfaces locally instead of in the 3.12 CI leg.
+pythonVersion = "3.12"
 
 [tool.pytest.ini_options]
 addopts = ["--strict-markers", "--strict-config"]

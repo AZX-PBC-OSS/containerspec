@@ -5,23 +5,41 @@ getting set up and landing a change.
 
 ## Prerequisites
 
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) (the project's package manager)
+- [mise](https://mise.jdx.dev/) — `mise.toml` pins Python 3.14 and uv and
+  installs both automatically on first `mise run`
+- [make](https://www.gnu.org/software/make/) — every `mise` task mirrors a
+  `Makefile` target and runs the same commands
 
 ## Setup
 
 ```bash
 git clone https://github.com/AZX-PBC-OSS/containerspec.git
 cd containerspec
-uv sync --locked --group dev
+mise trust          # trust mise.toml (once per checkout)
+mise run install    # uv sync --locked --all-extras
 ```
+
+`mise.toml` sets `UV_NO_SYNC = "1"`, so `uv run` never implicitly syncs the
+environment — and never asserts `uv.lock` either, because `--locked` is checked
+as part of that sync. `mise activate` exports it into your shell, where it
+disables `--locked` for the `make` targets too. Run `mise run install` after
+switching branches or pulling dependency changes — before `mise run check` — or
+the gate will run against a stale environment; both `make check` and
+`mise run check` open with `lock-check`, so a stale lockfile still fails locally.
+
+Note that local development runs on Python 3.14 via `mise`, while the package
+itself supports Python 3.12+: pyright is configured with
+`pythonVersion = "3.12"` so 3.14-only stdlib/syntax drift is caught locally,
+and CI still tests 3.12, 3.13, and 3.14.
 
 ## Development commands
 
-The [`Makefile`](Makefile) exposes the common workflows:
+The [`Makefile`](Makefile) exposes the common workflows (each is also a `mise`
+task — `mise run check` runs the same gate as `make check`):
 
 ```bash
 make check         # non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)
+make lock-check    # assert uv.lock matches pyproject.toml (non-mutating)
 make security      # pip-audit vulnerability scan (network-dependent; matches CI security job)
 make lint          # ruff check
 make format        # ruff format + auto-fix
@@ -33,6 +51,25 @@ make test          # pytest (skips Docker and Buildah E2E tests by default)
 make e2e           # real Docker integration tests (CONTAINERSPEC_E2E=1; zero-skip enforced)
 make e2e-buildah   # real Buildah integration tests (CONTAINERSPEC_BUILDAH_E2E=1; Linux; zero-skip enforced)
 ```
+
+### Behaviour contracts worth knowing when changing specs or hashing
+
+The README documents these in full; keep them intact when touching layers,
+hashing, or rendering:
+
+- `add_python(version, uv_version=..., uv_digest=...)` pins a custom `uv`
+  release: tag-only `uv_version` is digest-pinned at build time when
+  `pin_digest=True` resolves its manifest (or always with an explicit
+  `uv_digest=`, which requires `uv_version=`), and any explicit `uv_version=`
+  is refused under `buildkit=False`, whose portable tarball path can only
+  verify the built-in release pins.
+- `copy()` source identity is host-path independent: the canonical payload
+  covers content, kind, mode bits, and the basename each source contributes to
+  the image — never the host parent directory. A directory passed with an explicit
+  `content_hash=` is never statted, so it canonicalises as a file (keeps its
+  basename) unless `copy()` auto-hashes it.
+- `load_dockerignore()` translates a Docker-style `.dockerignore` file into
+  `copy(..., ignore=...)` patterns and fails closed on unsupported syntax.
 
 Before opening a PR, run the locked local CI gate and the advisory scan:
 

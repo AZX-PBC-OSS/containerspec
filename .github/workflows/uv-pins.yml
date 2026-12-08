@@ -5,6 +5,10 @@ on:
     paths:
       - src/containerspec/renderers.py
       - scripts/uv_pins.py
+      - mise.toml
+      - .github/workflows/ci.yml
+      - .github/workflows/docs.yml
+      - .github/workflows/publish.yml
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:

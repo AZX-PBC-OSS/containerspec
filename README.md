@@ -432,12 +432,14 @@ literal `"."` (Docker `COPY <dir> <dest>` copies contents only, never the
 directory's own name) and a file source keeps its basename. Two specs built
 from identical inputs staged from different scratch directories —
 `/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
-`./build-b/out.whl` — share one content hash and tag. With BuildKit they also
-share one layer cache entry; the classic builder keys on the staged `COPY`
-source path, which still names the host directory, so it rebuilds that layer.
-For an otherwise unchanged copy layer, moving a source between host directories
-(including relative subdirectories) therefore does not recalculate the content
-hash.
+`./build-b/out.whl` — share one content hash and tag, so for an otherwise
+unchanged copy layer, moving a source between host directories (including
+relative subdirectories) does not recalculate the content hash. A build whose
+tag already exists therefore returns that image after canonical rendering but
+without staging a build context or exporting an image. When the tag is missing
+and a build does run, the rendered `COPY` names a host-derived staged path
+(`ctx_<source-hash>/…`), so that run's build context is specific to where the
+source lived on the host.
 For an auto-hashed source, changing its content, kind, mode bits, or image-facing
 basename does.
 
@@ -473,17 +475,18 @@ match relative to the copied directory's root, with slash-free rules (`*.md`,
 `.gitignore` — while rules containing `/` or `**` are root-relative, so
 `**/*.md` matches at any depth; a trailing `/` is dropped (Docker ignores it
 rather than restricting the rule to directories); `*` and `?` stay within one
-path segment, `**` crosses segments, and `[^...]` character classes are
-supported. A slash-free pattern passed straight to `copy(ignore=...)` instead
+path segment, `**` crosses segments only when it is a whole path segment
+(`**/foo`, `foo/**`, `a/**/b`), and `[^...]` character classes are supported. A
+slash-free pattern passed straight to `copy(ignore=...)` instead
 matches entry basenames at any depth (see the `copy()` row above), so moving a
 rule between the two APIs can change what is excluded and hashed.
 
 Unsupported or ambiguous syntax fails closed with a `ValueError` citing
 `{path}:{lineno}`: leading `!` negation, backslash escapes, `..` path
-segments, degenerate rules (`.`, `/`, or empty after normalization), `[!...]`
-character-class negation, and unclosed or malformed character classes. File
-read and decode errors (`FileNotFoundError`, `UnicodeDecodeError`) propagate
-unchanged.
+segments, `**` embedded in a path segment (`a**b.txt`), degenerate rules (`.`,
+`/`, or empty after normalization), `[!...]` character-class negation, and
+unclosed or malformed character classes. File read and decode errors
+(`FileNotFoundError`, `UnicodeDecodeError`) propagate unchanged.
 
 ### Symlinks in copied directories
 

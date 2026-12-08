@@ -126,16 +126,23 @@ Prerequisites for `make e2e-buildah`:
 
 `src/containerspec/renderers.py` pins the upstream `uv` version, GHCR image
 digest (`UV_IMAGE_DIGEST`), and all four Linux release tarball SHA-256 digests
-(`UV_SHA256`). Use `scripts/uv_pins.py` (Python 3.12+ stdlib only) to verify or
-refresh them:
+(`UV_SHA256`). The same version is pinned again in `mise.toml` and in every
+`astral-sh/setup-uv` step under `.github/workflows/`. Use `scripts/uv_pins.py`
+(Python 3.12+ stdlib only) to verify or refresh the whole set together:
 
 ```bash
-python3 scripts/uv_pins.py --check                   # verify all 5 pins for the committed UV_VERSION
+python3 scripts/uv_pins.py --check                   # verify all 5 pins plus every companion version
 python3 scripts/uv_pins.py --check --check-latest    # also fail if an eligible newer uv release is available
 python3 scripts/uv_pins.py --check --verify-tarballs # also stream and hash each .tar.gz release archive
 python3 scripts/uv_pins.py --update                  # update to latest stable uv release atomically
 python3 scripts/uv_pins.py --update --version X.Y.Z  # update to a specific uv release atomically
 ```
+
+`--check` reports each companion pin that disagrees with `UV_VERSION` with its
+file and line, and `--update` rewrites `mise.toml` and the workflow `version:`
+entries in the same run as `renderers.py`. Passing `--renderers` explicitly
+verifies or updates only that file; pass `--root` to point the whole pin set at
+another repository tree.
 
 New upstream `uv` releases are held behind a **72-hour minimum release-age
 cooldown** by default (`--min-age-hours 72`) so fresh releases can age before

@@ -360,7 +360,7 @@ class TestStagedContextLiteralGlobSource:
             shutil.rmtree(context_dir, ignore_errors=True)
 
     def test_multi_source_copy_escapes_each_literal_glob_filename(self, tmp_path: Path) -> None:
-        filenames = ("artifact[1].whl", "wheel*.whl", "package?.whl", "uv.lock")
+        filenames = ("artifact[1].whl", "wheel*.whl", "package?.whl", "weird[*]?.txt", "uv.lock")
         sources = [tmp_path / name for name in filenames]
         for source in sources:
             source.write_bytes(b"source-bytes")
@@ -373,8 +373,9 @@ class TestStagedContextLiteralGlobSource:
             referenced = _copy_targets(dockerfile)["/app/"].split(" ")
             assert [Path(token).name for token in referenced] == [
                 "artifact[[]1].whl",
-                "wheel[*].whl",
-                "package[?].whl",
+                "wheel[\\\\*].whl",
+                "package[\\\\?].whl",
+                "weird[[][\\\\*]][\\\\?].txt",
                 "uv.lock",
             ]
             assert sorted(

@@ -74,6 +74,26 @@ class TestCopyCanonicalSourceIdentity:
         assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
         assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
 
+    @pytest.mark.parametrize(
+        "filename",
+        [pytest.param("-app.py", id="dash"), pytest.param("+app.py", id="plus")],
+    )
+    def test_leading_sign_file_basenames_share_relocated_identity(
+        self, tmp_path: Path, filename: str
+    ) -> None:
+        """A valid absolute source must not become invalid when reduced to its basename."""
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            source = run / filename
+            source.write_text("print('hi')\n")
+            specs.append(_copy(str(source), "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == f"./{filename}"
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+        assert specs[0].tag("app", client=None) == specs[1].tag("app", client=None)
+
     def test_relocated_directory_tree_shares_identity_whatever_its_name(
         self, tmp_path: Path
     ) -> None:
@@ -981,6 +1001,11 @@ class TestLoadDockerignore:
             pytest.param("!keep.txt", "negation rules starting with '!'", id="negation"),
             pytest.param("a\\b.txt", "backslash escapes", id="backslash-escape"),
             pytest.param("src/../secrets", "'..' path segments", id="parent-segment"),
+            pytest.param(
+                "a**b.txt", "'**' must be a whole path segment", id="embedded-double-star"
+            ),
+            pytest.param("**.*", "'**' must be a whole path segment", id="double-star-prefix-glob"),
+            pytest.param("foo**", "'**' must be a whole path segment", id="trailing-double-star"),
             pytest.param(".", "does not name any path", id="bare-dot"),
             pytest.param("/", "does not name any path", id="bare-slash"),
             pytest.param("./", "does not name any path", id="dot-slash"),
@@ -1046,6 +1071,49 @@ class TestLoadDockerignore:
             str(project), "/app", ignore=load_dockerignore(dockerignore)
         )
         assert spec.content_hash(client=None) == spec_after.content_hash(client=None)
+
+    def test_whole_segment_double_star_rules_exclude_through_staging_and_hashing(
+        self, tmp_path: Path
+    ) -> None:
+        """``**`` spans directories only as a whole segment, in every position."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "a" / "x" / "y").mkdir(parents=True)
+        (project / "sub").mkdir()
+        for name in (
+            "keep.txt",
+            "skip.txt",
+            "sub/skip.txt",
+            "sub/deep.txt",
+            "a/b.txt",
+            "a/x/b.txt",
+            "a/x/y/b.txt",
+        ):
+            (project / name).write_text(name + "\n")
+        dockerignore = self._write(tmp_path, "**/skip.txt\nsub/**\na/**/b.txt\n")
+        patterns = load_dockerignore(dockerignore)
+
+        def copy_project() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=patterns
+            )
+
+        spec_before = copy_project()
+        staged = staged_relative_files(spec_before)
+        assert "project/keep.txt" in staged
+        assert "project/skip.txt" not in staged
+        assert "project/sub/skip.txt" not in staged
+        assert "project/sub/deep.txt" not in staged
+        assert "project/a/b.txt" not in staged
+        assert "project/a/x/b.txt" not in staged
+        assert "project/a/x/y/b.txt" not in staged
+
+        (project / "a" / "x" / "b.txt").write_text("excluded change\n")
+        assert copy_project().content_hash(client=None) == spec_before.content_hash(client=None)
+        (project / "keep.txt").write_text("included change\n")
+        assert copy_project().content_hash(client=None) != spec_before.content_hash(client=None)
 
     def test_build_rule_prunes_root_subtree_but_keeps_src_build(self, tmp_path: Path) -> None:
         from containerspec import ImageSpec

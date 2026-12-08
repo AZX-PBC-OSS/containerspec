@@ -86,7 +86,12 @@ def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) 
     if is_glob and any(char in src for char in "*?["):
         return src
     name = PurePosixPath(src.rstrip("/")).name
-    return name if name not in ("", ".", "..") else "."
+    if name in ("", ".", ".."):
+        return "."
+    # The discarded absolute parent made a leading sign valid. Restore a safe
+    # relative spelling: ``./`` stops ``-`` becoming a COPY option and keeps
+    # both sign-prefixed basenames inside the source allowlist.
+    return f"./{name}" if name.startswith(("-", "+")) else name
 
 
 def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
@@ -275,6 +280,14 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
     segments = [segment for segment in rule.split("/") if segment not in ("", ".")]
     if ".." in segments:
         raise ValueError(f"{where}: '..' path segments are not supported: {rule!r}")
+    for segment in segments:
+        # Docker's ``**`` wildcard spans directories only as a whole segment
+        # (``**/foo``, ``foo/**``, ``a/**/b``); embedded in a segment it would
+        # compile to a cross-directory run that silently over-excludes.
+        if "**" in segment and segment != "**":
+            raise ValueError(
+                f"{where}: '**' must be a whole path segment, not part of {segment!r}: {rule!r}"
+            )
     if not segments:
         raise ValueError(f"{where}: rule {rule!r} does not name any path after normalization")
 
@@ -312,8 +325,9 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
     - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
       rule to directories. ``./foo`` normalizes to ``foo`` and redundant
       slashes collapse.
-    - ``*`` and ``?`` stay within one path segment, ``**`` crosses segments,
-      and ``[^...]`` character classes are supported.
+    - ``*`` and ``?`` stay within one path segment, ``**`` matches across
+      segments only when it is a whole path segment (``**/foo``, ``foo/**``,
+      ``a/**/b``), and ``[^...]`` character classes are supported.
 
     Args:
         path: Path to the ``.dockerignore`` file.
@@ -323,10 +337,10 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
 
     Raises:
         ValueError: Fail-closed on unsupported Docker syntax — leading ``!``
-            negation, backslash escapes, ``..`` path segments, degenerate rules
-            (``.``, ``/``, or empty after normalization), ``[!...]``
-            character-class negation, and unclosed or malformed character
-            classes. Diagnostics cite ``{path}:{lineno}``.
+            negation, backslash escapes, ``..`` path segments, ``**`` embedded in
+            a path segment, degenerate rules (``.``, ``/``, or empty after
+            normalization), ``[!...]`` character-class negation, and unclosed or
+            malformed character classes. Diagnostics cite ``{path}:{lineno}``.
 
     File read and decode errors (``FileNotFoundError``, ``UnicodeDecodeError``)
     propagate unchanged.

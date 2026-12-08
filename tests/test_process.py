@@ -203,6 +203,17 @@ class TestBuildError:
         assert err.stderr == "echoed <redacted> on stderr"
         assert "secret-token-123" not in str(err)
 
+    def test_redacts_command_arguments_when_redaction_context_active(self) -> None:
+        secret = "command-secret-123"  # noqa: S105
+        with bind_output_redaction({secret: "<redacted>"}):
+            err = BuildError(
+                "build failed",
+                cmd=["docker", "build", f"--build-arg=TOKEN={secret}"],
+            )
+
+        assert err.cmd == ["docker", "build", "--build-arg=TOKEN=<redacted>"]
+        assert secret not in str(err)
+
 
 class TestOutputRedaction:
     def test_redact_cmd_handles_separate_and_equals_label_forms(self) -> None:
@@ -330,11 +341,24 @@ class TestOutputRedaction:
         assert redacted.count("ENV A=<redacted>") == repeats
         assert len(redacted) == len("ENV A=<redacted>") * repeats
 
-    def test_redaction_accepts_output_exactly_at_the_replace_many_ceiling(self) -> None:
-        """The conservative fast-path bound must include the exact 32 MiB boundary."""
-        text = "🙂" * ((32 * 1024 * 1024) // 4)
-        with bind_output_redaction({"secret": ""}):
-            assert redact_text(text) == text
+    def test_redaction_accepts_matching_text_exactly_at_the_fast_path_size_limit(self) -> None:
+        """The conservative fast-path bound must redact a matching text at its limit.
+
+        ``redact_text`` sends at most ``ceiling // (4 + max_replacement_bytes)``
+        characters through a single ``tors.replace_many`` call, so a text of
+        exactly that length with a rule that rewrites it exercises the fast path
+        with real materialised output rather than an unchanged pass-through.
+        """
+        replacement = "<redacted>"
+        limit = (32 * 1024 * 1024) // (4 + len(replacement))
+        text = ("secret" * (limit // len("secret") + 1))[:limit]
+
+        with bind_output_redaction({"secret": replacement}):
+            redacted = redact_text(text)
+
+        assert len(text) == limit
+        assert redacted == text.replace("secret", replacement)
+        assert "secret" not in redacted
 
     def test_windowed_redaction_preserves_leftmost_longest_across_window_boundary(self) -> None:
         # Long replacements lower the conservative fast-path limit, so this input
@@ -763,16 +787,19 @@ class TestShieldedWaitPrimitives:
         """An abandoned task's BuildError log keeps the diagnostics that explain it."""
         secret = "late-build-secret-7788"  # noqa: S105
         release = asyncio.Event()
+        # Built before any redaction binding exists, so its parts stay raw: only
+        # the abandoned-task log composition can redact them. A secret that leaks
+        # here proves that composition stopped redacting.
+        failure = BuildError(
+            f"docker build failed: {secret}",
+            cmd=["docker", "buildx", "build", f"--build-arg=TOKEN={secret}"],
+            stderr=f"compiler detail: {secret}\n",
+            returncode=1,
+        )
 
         async def fail_after_caller_leaves() -> None:
             await release.wait()
-            # Raised after the binding exits, so BuildError redacts nothing itself.
-            raise BuildError(
-                f"docker build failed: {secret}",
-                cmd=["docker", "buildx", "build", f"--build-arg=TOKEN={secret}"],
-                stderr=f"compiler detail: {secret}\n",
-                returncode=1,
-            )
+            raise failure
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),

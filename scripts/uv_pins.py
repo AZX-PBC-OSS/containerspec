@@ -20,6 +20,7 @@ import re
 import stat
 import sys
 import tempfile
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -29,6 +30,15 @@ from pathlib import Path
 from typing import Final, Protocol, Self, cast
 
 DEFAULT_RENDERERS_PATH: Final[Path] = Path("src/containerspec/renderers.py")
+# Every other file that pins the uv version: the mise toolchain and each CI
+# workflow that installs uv through ``astral-sh/setup-uv``. They are resolved
+# relative to the repository root so a fixture tree can exercise them.
+DEFAULT_COMPANION_PIN_PATHS: Final[tuple[Path, ...]] = (
+    Path("mise.toml"),
+    Path(".github/workflows/ci.yml"),
+    Path(".github/workflows/docs.yml"),
+    Path(".github/workflows/publish.yml"),
+)
 UV_TARGETS: Final[tuple[str, ...]] = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -101,6 +111,27 @@ class ResolvedPins:
     api_verified_targets: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class _PinFiles:
+    """The files one run reads and writes: ``renderers.py`` plus its companion pins."""
+
+    renderers: Path
+    companions: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _VersionPin:
+    """One committed uv version literal in a companion pin file."""
+
+    path: Path
+    line: int
+    label: str
+    value: str
+    # Character offsets of the value literal in the file text, used for rewriting.
+    start: int
+    end: int
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _CliArgs:
     update: bool
@@ -110,7 +141,7 @@ class _CliArgs:
     allow_missing_api_digests: bool
     min_age_hours: float
     allow_recent_release: bool
-    renderers: Path
+    pins: _PinFiles
 
 
 type _PreIdentifier = tuple[int, int, str]
@@ -802,6 +833,30 @@ def compare_pins(committed: UvPins, upstream: UvPins) -> list[str]:
     return mismatches
 
 
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` atomically, preserving its file mode."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".uv-pins-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def update_renderers_file(path: Path, current: UvPins, target: UvPins) -> bool:
     """Atomically rewrite the pinned ``uv`` literals in ``path``.
 
@@ -813,7 +868,6 @@ def update_renderers_file(path: Path, current: UvPins, target: UvPins) -> bool:
 
     try:
         original_bytes = path.read_bytes()
-        mode = stat.S_IMODE(path.stat().st_mode)
     except OSError as exc:
         raise PinError(f"Unable to read {path}: {exc}") from exc
 
@@ -854,31 +908,197 @@ def update_renderers_file(path: Path, current: UvPins, target: UvPins) -> bool:
     if updated_bytes == original_bytes:
         return False
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=".uv-pins-",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(updated_bytes)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write(path, updated_bytes)
     return True
 
 
+_TOML_TABLE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[ \t]*\[(?P<name>[^\[\]]+)\][ \t]*(?:#.*)?$"
+)
+_TOML_UV_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[ \t]*uv[ \t]*=[ \t]*(?P<quote>[\"'])(?P<value>[^\"']*)(?P=quote)[ \t]*(?:#.*)?$"
+)
+# There is no YAML parser in the standard library, and this script must run on a
+# bare CI runner without third-party packages, so each workflow's setup-uv pins
+# are located by a line scan that tracks the step's indentation. The result is
+# re-derived from the rewritten text before it is written, so a scan that picked
+# the wrong literal fails closed instead of editing the wrong bytes.
+_SETUP_UV_USES_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<indent>[ ]*)-?[ ]*uses:[ \t]*astral-sh/setup-uv@\S+[ \t]*(?:#.*)?$"
+)
+_YAML_VERSION_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<indent>[ ]*)version:[ \t]*(?P<quote>[\"']?)(?P<value>[^\"'\s#]+)(?P=quote)[ \t]*(?:#.*)?$"
+)
+
+
+def _read_text_file(path: Path) -> str:
+    """Read a UTF-8 pin file verbatim, converting read and decode failures into ``PinError``.
+
+    ``newline=""`` disables universal-newline translation so rewriting a literal
+    keeps the file's original line terminators instead of normalising CRLF to LF.
+    """
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise PinError(f"Unable to read {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise PinError(f"{path} is not valid UTF-8: {exc}") from exc
+
+
+def _read_mise_version_pins(path: Path, text: str) -> list[_VersionPin]:
+    """Locate the ``[tools].uv`` version literal in ``mise.toml``."""
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise PinError(f"Invalid TOML in {path}: {exc}") from exc
+    tools_value = document.get("tools")
+    pinned: object = None
+    if isinstance(tools_value, dict):
+        pinned = cast("dict[str, object]", tools_value).get("uv")
+    if not isinstance(pinned, str):
+        raise PinError(f"{path} does not pin [tools].uv as a string")
+
+    table: str | None = None
+    offset = 0
+    for lineno, line in enumerate(text.splitlines(keepends=True), 1):
+        body = line.rstrip("\r\n")
+        header = _TOML_TABLE_HEADER_RE.match(body)
+        if header is not None:
+            table = header.group("name").strip()
+        elif table == "tools":
+            matched = _TOML_UV_RE.match(body)
+            if matched is not None:
+                value = matched.group("value")
+                if value != pinned:
+                    raise PinError(
+                        f"{path}:{lineno}: [tools].uv literal {value!r} does not match "
+                        f"the parsed value {pinned!r}"
+                    )
+                start = offset + matched.start("value")
+                return [
+                    _VersionPin(
+                        path=path,
+                        line=lineno,
+                        label="[tools].uv",
+                        value=value,
+                        start=start,
+                        end=start + len(value),
+                    )
+                ]
+        offset += len(line)
+    raise PinError(f"Unable to locate the [tools].uv literal in {path}")
+
+
+def _read_workflow_version_pins(path: Path, text: str) -> list[_VersionPin]:
+    """Locate the ``version:`` pin of every ``astral-sh/setup-uv`` step in a workflow."""
+    pins: list[_VersionPin] = []
+    offset = 0
+    step_indent: int | None = None
+    step_line = 0
+    step_pinned = False
+
+    def close_step() -> None:
+        if step_indent is not None and not step_pinned:
+            raise PinError(f"{path}:{step_line}: astral-sh/setup-uv step pins no uv version")
+
+    for lineno, line in enumerate(text.splitlines(keepends=True), 1):
+        body = line.rstrip("\r\n")
+        uses = _SETUP_UV_USES_RE.match(body)
+        if step_indent is not None and body.strip():
+            indent = len(body) - len(body.lstrip(" "))
+            # Sibling keys of a ``uses:`` line stay inside the step; a dedented
+            # line or the next sequence item ends it.
+            if indent < step_indent or (indent == step_indent and body.lstrip().startswith("-")):
+                close_step()
+                step_indent = None
+        if uses is not None:
+            step_indent = len(uses.group("indent"))
+            step_line = lineno
+            step_pinned = False
+        elif step_indent is not None:
+            version = _YAML_VERSION_RE.match(body)
+            if version is not None:
+                start = offset + version.start("value")
+                pins.append(
+                    _VersionPin(
+                        path=path,
+                        line=lineno,
+                        label=f"astral-sh/setup-uv version (step at line {step_line})",
+                        value=version.group("value"),
+                        start=start,
+                        end=start + len(version.group("value")),
+                    )
+                )
+                step_pinned = True
+        offset += len(line)
+    close_step()
+    if not pins:
+        raise PinError(f"{path} pins no astral-sh/setup-uv version")
+    return pins
+
+
+def _locate_companion_version_pins(path: Path, text: str) -> list[_VersionPin]:
+    """Dispatch on the pin file's format: TOML toolchain pin or YAML workflow step."""
+    if path.suffix in (".yml", ".yaml"):
+        return _read_workflow_version_pins(path, text)
+    return _read_mise_version_pins(path, text)
+
+
+def read_companion_version_pins(path: Path) -> tuple[_VersionPin, ...]:
+    """Read every committed uv version literal from a companion pin file."""
+    return tuple(_locate_companion_version_pins(path, _read_text_file(path)))
+
+
+def check_companion_pins(
+    paths: tuple[Path, ...], *, renderers: Path, expected_version: str
+) -> list[str]:
+    """Return one mismatch line for every companion pin that disagrees with ``renderers``."""
+    mismatches: list[str] = []
+    for path in paths:
+        for pin in _locate_companion_version_pins(path, _read_text_file(path)):
+            if pin.value != expected_version:
+                mismatches.append(
+                    f"{pin.path}:{pin.line}: {pin.label}={pin.value!r} does not match "
+                    f"{renderers} UV_VERSION={expected_version!r}"
+                )
+    return mismatches
+
+
+def update_companion_pins(paths: tuple[Path, ...], *, target_version: str) -> list[Path]:
+    """Rewrite every companion uv version literal to ``target_version`` atomically.
+
+    Every file is read and verified before the first write, so a malformed or
+    missing companion cannot leave the pin set half-updated. Returns the paths
+    whose content changed, in input order.
+    """
+    _validate_version(target_version)
+    pending: list[tuple[Path, bytes]] = []
+    for path in paths:
+        text = _read_text_file(path)
+        pins = _locate_companion_version_pins(path, text)
+        if all(pin.value == target_version for pin in pins):
+            continue
+        updated_text = text
+        for pin in sorted(pins, key=lambda item: item.start, reverse=True):
+            updated_text = updated_text[: pin.start] + target_version + updated_text[pin.end :]
+        rewritten = _locate_companion_version_pins(path, updated_text)
+        if any(pin.value != target_version for pin in rewritten):
+            raise PinError(f"Rewritten {path} failed post-update uv version verification")
+        pending.append((path, updated_text.encode("utf-8")))
+    for path, data in pending:
+        _atomic_write(path, data)
+    return [path for path, _ in pending]
+
+
 def _build_parser() -> argparse.ArgumentParser:
+    companion_list = ", ".join(str(path) for path in DEFAULT_COMPANION_PIN_PATHS)
     parser = argparse.ArgumentParser(
-        description="Verify or atomically refresh pinned upstream uv digests in renderers.py."
+        description=(
+            "Verify or atomically refresh the pinned upstream uv version, its digests in "
+            "renderers.py, and every companion uv version pin (mise.toml and the CI "
+            "workflows that use astral-sh/setup-uv)."
+        )
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -889,7 +1109,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--update",
         action="store_true",
-        help="Resolve upstream pins and atomically update renderers.py.",
+        help="Resolve upstream pins and atomically update renderers.py and companion pins.",
     )
     parser.add_argument(
         "--check-latest",
@@ -936,10 +1156,34 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--renderers",
         type=Path,
-        default=DEFAULT_RENDERERS_PATH,
-        help=f"Path to renderers.py (default: {DEFAULT_RENDERERS_PATH}).",
+        default=None,
+        help=(
+            "Path to renderers.py. Passing this flag checks that file alone unless "
+            f"--root is also given (default: <root>/{DEFAULT_RENDERERS_PATH})."
+        ),
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=None,
+        help=(
+            "Repository root whose companion uv version pins are verified and updated "
+            f"with renderers.py: {companion_list} (default: the working directory)."
+        ),
     )
     return parser
+
+
+def _resolve_pin_files(renderers: Path | None, root: Path | None) -> _PinFiles:
+    """Resolve the pin file set, keeping single-file ``--renderers`` runs working."""
+    if root is None:
+        if renderers is not None:
+            return _PinFiles(renderers=renderers)
+        root = Path()
+    return _PinFiles(
+        renderers=renderers if renderers is not None else root / DEFAULT_RENDERERS_PATH,
+        companions=tuple(root / path for path in DEFAULT_COMPANION_PIN_PATHS),
+    )
 
 
 def _parse_cli_args(argv: list[str] | None) -> _CliArgs:
@@ -962,7 +1206,8 @@ def _parse_cli_args(argv: list[str] | None) -> _CliArgs:
         timedelta(hours=min_age_hours)
     except OverflowError:
         parser.error("--min-age-hours value is too large")
-    renderers = ns.renderers if isinstance(ns.renderers, Path) else Path(str(ns.renderers))
+    renderers = ns.renderers if isinstance(ns.renderers, Path) else None
+    root = ns.root if isinstance(ns.root, Path) else None
     return _CliArgs(
         update=update,
         check_latest=check_latest,
@@ -971,7 +1216,7 @@ def _parse_cli_args(argv: list[str] | None) -> _CliArgs:
         allow_missing_api_digests=bool(ns.allow_missing_api_digests),
         min_age_hours=min_age_hours,
         allow_recent_release=allow_recent_release,
-        renderers=renderers,
+        pins=_resolve_pin_files(renderers, root),
     )
 
 
@@ -991,7 +1236,23 @@ def main(argv: list[str] | None = None) -> int:
     github_token = os.environ.get("GITHUB_TOKEN") or None
 
     try:
-        committed = read_committed_pins(args.renderers)
+        committed = read_committed_pins(args.pins.renderers)
+
+        if not args.update:
+            companion_mismatches = check_companion_pins(
+                args.pins.companions,
+                renderers=args.pins.renderers,
+                expected_version=committed.version,
+            )
+            if companion_mismatches:
+                print(
+                    f"uv version pins disagree with {args.pins.renderers} UV_VERSION "
+                    f"{committed.version}:",
+                    file=sys.stderr,
+                )
+                for line in companion_mismatches:
+                    print(f"  - {line}", file=sys.stderr)
+                return 1
 
         if args.update:
             now = _utc_now()
@@ -1050,10 +1311,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             _warn_missing_api_digests(resolved)
             upstream = resolved.pins
-            changed = update_renderers_file(args.renderers, committed, upstream)
-            if changed:
+            # Validate every companion before the first write, so a malformed or
+            # missing file cannot leave a half-applied update behind.
+            for path in args.pins.companions:
+                read_companion_version_pins(path)
+            renderers_changed = update_renderers_file(args.pins.renderers, committed, upstream)
+            companion_changed = update_companion_pins(
+                args.pins.companions, target_version=upstream.version
+            )
+            if renderers_changed:
                 print(
-                    f"Updated {args.renderers} to uv {upstream.version} ({upstream.image_digest})"
+                    f"Updated {args.pins.renderers} to uv {upstream.version} "
+                    f"({upstream.image_digest})"
                 )
                 print(
                     "Reminder: review and update the golden fixtures that embed uv pins:\n"
@@ -1063,7 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
                     "  - tests/golden/rootless_apt_dockerfile.txt"
                 )
             else:
-                print(f"{args.renderers} is already up to date with uv {upstream.version}")
+                print(f"{args.pins.renderers} is already up to date with uv {upstream.version}")
+            for path in companion_changed:
+                print(f"Updated {path} uv version pin to {upstream.version}")
             return 0
 
         resolved = resolve_upstream_pins(

@@ -111,10 +111,13 @@ def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
     return validated
 
 
-# Go ``filepath.Match`` (which Docker uses for COPY sources) reads ``[``, ``*``,
-# and ``?`` as pattern syntax, so a literal filename containing one must be
-# escaped into its single-character-class spelling.
-_COPY_LITERAL_ESCAPES = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
+# Docker evaluates COPY sources as Go glob patterns, and BuildKit resolves a
+# literal ``*`` or ``?`` only from the backslash-escaped character-class form:
+# ``[*]``/``[?]`` match on the classic builder but make BuildKit look for a path
+# that does not exist. Dockerfile parsing consumes one backslash, so the emitted
+# token doubles it (``[\\*]``), which both builders read as a literal
+# character-class member. ``[[]`` needs no backslash and is unambiguous on both.
+_COPY_LITERAL_ESCAPES = str.maketrans({"[": "[[]", "*": "[\\\\*]", "?": "[\\\\?]"})
 
 
 def escape_copy_literal(path: str) -> str:
@@ -122,9 +125,9 @@ def escape_copy_literal(path: str) -> str:
 
     ``COPY artifact[1].whl /app/`` makes Docker copy whatever that pattern
     matches — ``artifact1.whl`` included — instead of the file actually named
-    ``artifact[1].whl``. ``[[]``, ``[*]``, and ``[?]`` are the pattern spellings of
-    a literal ``[``, ``*``, and ``?``; a backslash cannot be used because
-    Dockerfile parsing consumes it before glob evaluation.
+    ``artifact[1].whl``. The pattern spellings of a literal ``[``, ``*``, and ``?``
+    are ``[[]``, ``[\\*]``, and ``[\\?]``; the doubled backslash survives Dockerfile
+    parsing and is understood by BuildKit and the classic builder alike.
     """
     return path.translate(_COPY_LITERAL_ESCAPES)
 

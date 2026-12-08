@@ -402,11 +402,13 @@ def _redact_spec_label_value(raw_value: str) -> str:
 
 
 def redact_cmd(cmd: Sequence[str]) -> list[str]:
-    """Return a copy of ``cmd`` with ``containerspec.image_spec`` label payloads redacted.
+    """Return a copy of ``cmd`` with label payloads and active output rules redacted.
 
     The canonical spec JSON includes ``ENV`` values and ``ARG`` defaults, so
     emitting it verbatim in INFO logs or exception messages risks leaking
-    credentials and producing oversized log records.
+    credentials and producing oversized log records. Other arguments pass
+    through the active output redactor as well, so credentials in command flags
+    cannot bypass the build's redaction boundary.
     """
     redacted: list[str] = []
     # Substituted label arguments are already safe; preserve that marker so a
@@ -434,7 +436,7 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             )
         else:
             redacted.append(arg)
-    return redacted
+    return [redact_text(arg) for arg in redacted]
 
 
 class BuildError(RuntimeError):

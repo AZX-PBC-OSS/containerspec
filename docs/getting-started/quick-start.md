@@ -183,15 +183,16 @@ where it lives on the host: an auto-hashed directory source's identity is the
 literal `"."` (Docker `COPY <dir> <dest>` copies contents only) and a file
 source keeps its basename. Identical inputs staged from different scratch
 directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
-content hash and tag. With BuildKit they also share one layer cache entry; the
-classic builder keys on the staged `COPY` source path, which still names the
-host directory, so it rebuilds that layer.
-For an auto-hashed source in an otherwise unchanged copy layer,
-changing its content, kind, mode bits, or image-facing basename does recalculate
-it. A source passed with an explicit `content_hash=` is never statted,
-so it canonicalises as a file: a directory keeps its basename instead of `"."`,
-and a glob-like name keeps its full source text. Literal explicit-hash paths
-still discard their host parents.
+content hash and tag, so a build whose tag already exists returns that image
+after canonical rendering but without staging a build context or exporting an
+image. When the tag is missing and a build does run, the rendered `COPY` names
+a host-derived staged path (`ctx_<source-hash>/…`), so that run's build context
+is specific to where the source lived on the host. For an auto-hashed source in
+an otherwise unchanged copy layer, changing its content, kind, mode bits, or
+image-facing basename does recalculate it. A source passed with an explicit
+`content_hash=` is never statted, so it canonicalises as a file: a directory
+keeps its basename instead of `"."`, and a glob-like name keeps its full source
+text. Literal explicit-hash paths still discard their host parents.
 
 ### Loading .dockerignore rules
 
@@ -211,10 +212,12 @@ comments are skipped (an indented `#` is a literal rule); slash-free rules
 (`*.md`, `build`) match the copied root only — Docker's behaviour, distinct
 from `.gitignore` — while rules containing `/` or `**` are root-relative; a
 trailing `/` is dropped; `*` and `?` stay within one path segment, `**`
-crosses segments, and `[^...]` character classes are supported. Unsupported
+crosses segments only when it is a whole path segment (`**/foo`, `foo/**`,
+`a/**/b`), and `[^...]` character classes are supported. Unsupported
 or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
-segments, degenerate rules, `[!...]` negation, unclosed or malformed
-character classes) fails closed with a `ValueError` citing `{path}:{lineno}`.
+segments, `**` embedded in a path segment, degenerate rules, `[!...]`
+negation, unclosed or malformed character classes) fails closed with a
+`ValueError` citing `{path}:{lineno}`.
 A slash-free pattern passed straight to `copy(ignore=...)` instead matches
 entry basenames at any depth (see [copy() with content
 hashing](#copy-with-content-hashing)), so moving a rule between the two APIs

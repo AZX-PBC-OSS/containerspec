@@ -8,7 +8,8 @@
 [tools]
 python = "3.14"
 # Keep in step with UV_VERSION in src/containerspec/renderers.py and the
-# setup-uv `version:` in .github/workflows/.
+# setup-uv `version:` entries in .github/workflows/; `scripts/uv_pins.py
+# --check` enforces all of them together.
 uv = "0.13.13"
 
 [env]

@@ -140,8 +140,9 @@ class TestDockerfile:
         ("filename", "escaped"),
         [
             pytest.param("artifact[1].whl", "artifact[[]1].whl", id="bracket"),
-            pytest.param("wheel*.whl", "wheel[*].whl", id="star"),
-            pytest.param("package?.whl", "package[?].whl", id="question-mark"),
+            pytest.param("wheel*.whl", "wheel[\\\\*].whl", id="star"),
+            pytest.param("package?.whl", "package[\\\\?].whl", id="question-mark"),
+            pytest.param("weird[*]?.txt", "weird[[][\\\\*]][\\\\?].txt", id="mixed-metacharacters"),
         ],
     )
     def test_copy_escapes_glob_characters_in_a_literal_source_name(

@@ -1001,12 +1001,33 @@ class TestPortableAndExpressiveBuilds:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
-    async def test_staged_literal_bracket_filename(self, tmp_path: Path, backend_name: str) -> None:
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [
+            pytest.param("artifact[1].whl", b"literal-bracket\n", id="bracket"),
+            pytest.param("wheel*.whl", b"literal-star\n", id="star"),
+            pytest.param("package?.whl", b"literal-question-mark\n", id="question-mark"),
+            pytest.param("weird[*]?.txt", b"literal-mixed\n", id="mixed"),
+        ],
+    )
+    async def test_staged_literal_glob_filename_is_copied_verbatim(
+        self, tmp_path: Path, backend_name: str, filename: str, content: bytes
+    ) -> None:
+        """A real file named with glob syntax must arrive under that exact name.
+
+        Staging gives every ``copy()`` source its own ``ctx_<hash>/`` directory,
+        so no decoy can sit beside the source inside the build context and a
+        glob that over-matches has nothing else to select. The load-bearing
+        assertion is therefore that the image holds exactly the literal file,
+        under its literal name, with its exact bytes: an unresolvable escape
+        fails the BuildKit build outright, while the exact-content assertion
+        catches any classic-builder mismatch. Both builders accept the emitted
+        spelling.
+        """
         from containerspec import BuildError, ImageSpec
 
-        filename = "artifact[1].whl"
         source = tmp_path / filename
-        source.write_bytes(b"literal-name\n")
+        source.write_bytes(content)
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
             .copy(str(source), "/app/")
@@ -1017,7 +1038,7 @@ class TestPortableAndExpressiveBuilds:
         try:
             try:
                 built = await spec.build(
-                    f"containerspec-test-literal-bracket-{backend_name}",
+                    f"containerspec-test-literal-glob-{uuid.uuid4().hex[:8]}",
                     backend=_make_backend(backend_name),
                 )
             except BuildError as exc:
@@ -1025,9 +1046,13 @@ class TestPortableAndExpressiveBuilds:
                 raise
             tag = built.tag
 
+            listing = _docker_run(tag, "ls", "-A", "/app", timeout=30)
+            assert listing.returncode == 0, listing.stderr.decode()
+            assert listing.stdout.decode().splitlines() == [filename]
+
             result = _docker_run(tag, "cat", f"/app/{filename}", timeout=30)
             assert result.returncode == 0, result.stderr.decode()
-            assert result.stdout == b"literal-name\n"
+            assert result.stdout == content
         finally:
             if saved_path is not None:
                 Path(saved_path).unlink(missing_ok=True)

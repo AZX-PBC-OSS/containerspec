@@ -340,6 +340,53 @@ class TestStagedContextDuplicateSources:
             shutil.rmtree(context_dir, ignore_errors=True)
 
 
+class TestStagedContextLiteralGlobSource:
+    def test_bracket_filename_is_staged_verbatim_and_referenced_escaped(
+        self, tmp_path: Path
+    ) -> None:
+        """Docker must read the staged literal filename literally, not as a class."""
+        src = tmp_path / "artifact[1].whl"
+        src.write_bytes(b"wheel-bytes")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(src), "/app/")
+
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            staged = _staged_entries(context_dir)
+            assert len(staged) == 1
+            assert staged[0].endswith("/artifact[1].whl")
+            assert _copy_targets(dockerfile)["/app/"] == staged[0].replace("[", "[[]")
+            assert (Path(context_dir) / staged[0]).read_bytes() == b"wheel-bytes"
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_multi_source_copy_escapes_each_literal_glob_filename(self, tmp_path: Path) -> None:
+        filenames = ("artifact[1].whl", "wheel*.whl", "package?.whl", "uv.lock")
+        sources = [tmp_path / name for name in filenames]
+        for source in sources:
+            source.write_bytes(b"source-bytes")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(source) for source in sources], "/app/"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            referenced = _copy_targets(dockerfile)["/app/"].split(" ")
+            assert [Path(token).name for token in referenced] == [
+                "artifact[[]1].whl",
+                "wheel[*].whl",
+                "package[?].whl",
+                "uv.lock",
+            ]
+            assert sorted(
+                Path(token).parent / name for token, name in zip(referenced, filenames, strict=True)
+            ) == [Path(entry) for entry in _staged_entries(context_dir)]
+            for token, filename in zip(referenced, filenames, strict=True):
+                staged = Path(context_dir) / Path(token).parent / filename
+                assert staged.read_bytes() == b"source-bytes"
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+
 class TestStagedContextSymlinksAndIntegrity:
     def test_intra_tree_symlinks_are_staged_verbatim(self, tmp_path: Path) -> None:
         """Intra-tree relative links stay links: sibling, parent, cycle, dangling, loop."""

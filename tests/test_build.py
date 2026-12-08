@@ -1622,28 +1622,38 @@ class TestBuildSecretRedaction:
                 Path(saved_path).unlink(missing_ok=True)
 
     @pytest.mark.asyncio
-    async def test_bare_values_are_redacted_only_for_sensitive_key_segments(
+    async def test_short_bare_values_are_redacted_for_compound_credential_keys(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """``TOKENIZER_PARALLELISM`` merely contains ``TOKEN``; it is not a credential key."""
-        parallelism = "para42"
+        """A credential marker anywhere in the key scrubs its short bare value too."""
         short_secrets = {
-            "HF_TOKEN": "hftok",
-            "API_KEY": "apik",
-            "DB_PASSWORD": "dbpw",
-            "AWS_SECRET_ACCESS_KEY": "awsk",
-            "AUTH_HEADER": "auth",
+            "PGPASSWORD": "pgp1",
+            "PGPASSFILE": "pgp2",
+            "SSL_CERTIFICATE": "crt1",
+            "CREDS": "crd1",
+            "PASSWORDS": "pwd1",
+            "KEYSTORE": "str1",
+            "SECRETS": "sec1",
+            "HF_TOKEN": "tok1",
+            "API_KEY": "apk1",
+            "HTTP_AUTHORIZATION": "ath1",
             "DATABASE_DSN": "dsn1",
+            "SESSION_COOKIE": "cok1",
+            "PRIVATE_PEM": "pem1",
+            "MYCREDENTIALS": "crd2",
+            "TOKENIZER_PARALLELISM": "para42",
         }
+        # No marker here, and every value is under the length always-redacted floor.
+        benign = {"APP_ENV": "prod", "WORKERS": "wrk4", "LOG_LEVEL": "dbug"}
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
-            {"TOKENIZER_PARALLELISM": parallelism, **short_secrets}
+            {**short_secrets, **benign}
         )
         client = MagicMock()
         client.images.get.side_effect = ImageNotFound("not found")
-        echoed = " ".join(short_secrets.values())
+        echoed = " ".join([*short_secrets.values(), *benign.values()])
         proc_fail = make_proc(
             returncode=1,
-            stderr=(f"ENV HF_TOKEN=hftok\nrun echoed {parallelism} {echoed}\n").encode(),
+            stderr=(f"ENV HF_TOKEN={short_secrets['HF_TOKEN']}\nenv echoed {echoed}\n").encode(),
         )
 
         saved_path: str | None = None
@@ -1660,11 +1670,11 @@ class TestBuildSecretRedaction:
 
             err = exc_info.value
             saved_path = err.dockerfile_path
-            assert err.stderr is not None
-            assert f"run echoed {parallelism} " in err.stderr
-            assert "ENV HF_TOKEN=<redacted>" in err.stderr
+            expected_echo = " ".join(["<redacted>"] * len(short_secrets) + list(benign.values()))
+            assert err.stderr == f"ENV HF_TOKEN=<redacted>\nenv echoed {expected_echo}\n"
             for secret in short_secrets.values():
                 assert secret not in err.stderr
+                assert secret not in err.reason
                 assert secret not in str(err)
                 for rec in caplog.records:
                     assert secret not in rec.getMessage()

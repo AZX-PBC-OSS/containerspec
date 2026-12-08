@@ -502,7 +502,8 @@ class TestCopyCanonicalRenderSha256:
         payload_1 = spec_1._canonical_payload(client=None)
         payload_2 = spec_2._canonical_payload(client=None)
         assert payload_1["render_sha256"] == payload_2["render_sha256"]
-        # The raw paths still render verbatim; build() rewrites them once staged.
+        # The raw paths still render as written (this name has no glob characters
+        # to escape); build() rewrites them once staged.
         assert f"COPY {first} /app/app.py" in spec_1.to_dockerfile()
         assert f"COPY {second} /app/app.py" in spec_2.to_dockerfile()
 

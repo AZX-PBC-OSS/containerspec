@@ -133,6 +133,20 @@ class TestCopyCanonicalSourceIdentity:
         assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
         assert specs[0].tag("app", client=None) == specs[1].tag("app", client=None)
 
+    def test_canonical_render_escapes_a_literal_bracket_source_like_the_dockerfile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """For an already-canonical source the hashed render is the emitted Dockerfile."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "artifact[1].whl").write_bytes(b"wheel-bytes")
+        spec = _copy("artifact[1].whl", "/app/")
+
+        dockerfile = spec.to_dockerfile()
+
+        assert "COPY artifact[[]1].whl /app/" in dockerfile
+        render_sha256 = spec._canonical_payload(client=None)["render_sha256"]
+        assert render_sha256 == hashlib.sha256(dockerfile.encode("utf-8")).hexdigest()
+
 
 class TestMultiSourceCanonicalIdentity:
     def _relocated_inputs(

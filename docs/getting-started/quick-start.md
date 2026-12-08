@@ -183,9 +183,10 @@ where it lives on the host: an auto-hashed directory source's identity is the
 literal `"."` (Docker `COPY <dir> <dest>` copies contents only) and a file
 source keeps its basename. Identical inputs staged from different scratch
 directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
-content hash, tag, and Docker cache key; moving a source between host
-directories (including relative subdirectories) does not recalculate the
-cache key. For an auto-hashed source in an otherwise unchanged copy layer,
+content hash and tag. With BuildKit they also share one layer cache entry; the
+classic builder keys on the staged `COPY` source path, which still names the
+host directory, so it rebuilds that layer.
+For an auto-hashed source in an otherwise unchanged copy layer,
 changing its content, kind, mode bits, or image-facing basename does recalculate
 it. A source passed with an explicit `content_hash=` is never statted,
 so it canonicalises as a file: a directory keeps its basename instead of `"."`,
@@ -214,6 +215,10 @@ crosses segments, and `[^...]` character classes are supported. Unsupported
 or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
 segments, degenerate rules, `[!...]` negation, unclosed or malformed
 character classes) fails closed with a `ValueError` citing `{path}:{lineno}`.
+A slash-free pattern passed straight to `copy(ignore=...)` instead matches
+entry basenames at any depth (see [copy() with content
+hashing](#copy-with-content-hashing)), so moving a rule between the two APIs
+can change what is excluded and hashed.
 
 ## Render a Dockerfile without Docker
 
@@ -437,6 +442,14 @@ worker completion.
     (`containerspec.image_spec` label payloads are redacted in INFO logs and
     `BuildError` text, but remain baked into the built image.) Never pass
     secrets or credentials through `.env()` or other build layers.
+
+    Captured backend output is still scrubbed: rendered `ENV`/`ARG`
+    assignments are always redacted, and a bare echoed value is redacted when
+    its variable name contains a credential marker (`secret`, `token`, `key`,
+    `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, `cookie`, matched
+    ASCII case-insensitively) and has length >= 4, or when any value is 16+
+    characters. Because matching is by substring, a name such as
+    `TOKENIZER_PARALLELISM` is treated as a credential too.
 
 ## `build()` is async
 

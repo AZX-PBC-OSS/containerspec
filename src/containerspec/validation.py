@@ -5,6 +5,9 @@ image references are interpolated into shell-form ``RUN`` lines and Dockerfile
 directives, so a spec built from untrusted input could otherwise inject commands
 or directives at build time. Each field kind has a narrow allowlist; unsafe
 input is rejected with a clear ``ValueError`` rather than silently quoted.
+
+A ``COPY`` source that names a real file is escaped by
+:func:`escape_copy_literal` so Docker's glob parser reads it as a literal name.
 """
 
 from __future__ import annotations
@@ -106,6 +109,24 @@ def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
             f"a directory destination ending in '/' — write {value + '/'!r}"
         )
     return validated
+
+
+# Go ``filepath.Match`` (which Docker uses for COPY sources) reads ``[``, ``*``,
+# and ``?`` as pattern syntax, so a literal filename containing one must be
+# escaped into its single-character-class spelling.
+_COPY_LITERAL_ESCAPES = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
+
+
+def escape_copy_literal(path: str) -> str:
+    """Escape glob metacharacters so Docker reads ``path`` as a literal COPY source.
+
+    ``COPY artifact[1].whl /app/`` makes Docker copy whatever that pattern
+    matches — ``artifact1.whl`` included — instead of the file actually named
+    ``artifact[1].whl``. ``[[]``, ``[*]``, and ``[?]`` are the pattern spellings of
+    a literal ``[``, ``*``, and ``?``; a backslash cannot be used because
+    Dockerfile parsing consumes it before glob evaluation.
+    """
+    return path.translate(_COPY_LITERAL_ESCAPES)
 
 
 def validate_fs_path(value: str, *, field: str) -> str:

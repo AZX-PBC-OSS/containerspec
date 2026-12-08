@@ -63,7 +63,16 @@ abandoned_tasks: set[asyncio.Task[Any]] = set()
 @contextlib.contextmanager
 def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
     """Bind build-scoped literal replacement rules to the active async context."""
-    filtered = {k: v for k, v in replacements.items() if k}
+    filtered: dict[str, str] = {}
+    for key, value in replacements.items():
+        if not key:
+            continue
+        # ``tors.CompiledPatterns`` requires strict UTF-8, while POSIX
+        # ``surrogateescape`` decoding can leave lone surrogates in ENV/ARG names
+        # and values. Normalize rules exactly as buffered text is normalized so
+        # such a value still matches instead of raising. Two raw keys that differ
+        # only in their surrogates collapse to one rule; the later one wins.
+        filtered[_neutralize_lone_surrogates(key)] = _neutralize_lone_surrogates(value)
     state: _OutputRedactor | None = None
     if filtered:
         pattern_names = tuple(filtered)
@@ -345,6 +354,25 @@ class BoundedRedactingTail:
         return RedactedText(prefix + tail)
 
 
+def _abandoned_error_text(exc: BaseException) -> str:
+    """Compose the ``error`` written when an abandoned task fails.
+
+    ``BuildError`` redacts its message, command, and stderr at construction, so
+    those details are rebuilt here part by part rather than taken from ``str(exc)``:
+    a ``BuildError`` built outside an active redaction context is then redacted
+    exactly once, and marking the composition ``RedactedText`` keeps a consumer's
+    later pass from rewriting an existing ``<redacted>`` marker.
+    """
+    if not isinstance(exc, BuildError):
+        return redact_text(str(exc))
+    parts = [redact_text(exc.reason)]
+    if exc.cmd:
+        parts.append(f"Command: {' '.join(redact_text(arg) for arg in exc.cmd)}")
+    if exc.stderr:
+        parts.append(f"stderr:\n{redact_text(exc.stderr)}")
+    return RedactedText("\n".join(parts))
+
+
 def track_abandoned_task(
     task: asyncio.Task[Any],
     *,
@@ -359,10 +387,7 @@ def track_abandoned_task(
             return
         exc = done_task.exception()
         if exc is not None:
-            # BuildError.reason retains RedactedText; str(exc) would discard that
-            # marker and can redact an already-safe message a second time.
-            error = exc.reason if isinstance(exc, BuildError) else str(exc)
-            logger.warning(event, extra={**extra, "error": redact_text(error)})
+            logger.warning(event, extra={**extra, "error": _abandoned_error_text(exc)})
 
     abandoned_tasks.add(task)
     task.add_done_callback(_on_done)
@@ -384,13 +409,17 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
     credentials and producing oversized log records.
     """
     redacted: list[str] = []
+    # Substituted label arguments are already safe; preserve that marker so a
+    # later output-redaction pass cannot rewrite ``<redacted sha256:...>``.
     redact_next_label = False
     for arg in cmd:
         if redact_next_label:
             redact_next_label = False
             if arg.startswith(_SPEC_LABEL_PREFIX):
                 payload = arg[len(_SPEC_LABEL_PREFIX) :]
-                redacted.append(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
+                redacted.append(
+                    RedactedText(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
+                )
             else:
                 redacted.append(arg)
             continue
@@ -400,7 +429,9 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             redacted.append(arg)
         elif arg.startswith(_SPEC_LABEL_FLAG_PREFIX):
             payload = arg[len(_SPEC_LABEL_FLAG_PREFIX) :]
-            redacted.append(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
+            redacted.append(
+                RedactedText(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
+            )
         else:
             redacted.append(arg)
     return redacted

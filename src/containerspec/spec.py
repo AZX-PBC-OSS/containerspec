@@ -81,11 +81,13 @@ from containerspec.layers import (
 from containerspec.renderers import (
     RenderContext,
     build_render_context,
+    copy_src_tokens,
     format_directive_value,
     render_layer,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
+    escape_copy_literal,
     require_buildkit_for_uv_version,
     validate_copy_dest,
     validate_fs_path,
@@ -100,32 +102,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("containerspec")
 
-# Credential-bearing ``ENV``/``ARG`` names, matched per ``_``/``.``/``-`` segment
-# and ASCII case-insensitively, so ``HF_TOKEN`` matches while
-# ``TOKENIZER_PARALLELISM`` does not.
+# Credential markers matched as ASCII case-insensitive substrings of an
+# ``ENV``/``ARG`` name, so compound spellings such as ``PGPASSWORD``,
+# ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare values redacted.
 _SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
     [
         "secret",
         "token",
         "key",
         "pass",
-        "password",
-        "passwd",
         "pwd",
         "cred",
-        "credential",
-        "credentials",
         "auth",
-        "authorization",
         "private",
         "cert",
         "dsn",
         "cookie",
-        "apikey",
-        "api_key",
-        "api-key",
     ],
-    match_mode="segment",
+    match_mode="substring",
     case_insensitive=True,
 )
 _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
@@ -1404,13 +1398,15 @@ class ImageSpec:
                         dest = tokens[-1]
                         if copy_idx < len(copy_layers_in_order):
                             expected = copy_layers_in_order[copy_idx]
-                            if tuple(sources) == expected.src_paths and dest == expected.dest:
+                            expected_sources = copy_src_tokens(expected)
+                            if tuple(sources) == expected_sources and dest == expected.dest:
                                 layer_map = layer_maps[copy_idx]
                                 copy_idx += 1
-                                # '[[]' is the glob spelling of a literal '['; a backslash
-                                # would be consumed by Dockerfile parsing before glob evaluation.
+                                # Staged names are real files, so any glob character in
+                                # them is literal and must be escaped for Docker.
                                 new_sources = [
-                                    layer_map.get(s, s).replace("[", "[[]") for s in sources
+                                    escape_copy_literal(layer_map[src])
+                                    for src in expected.src_paths
                                 ]
                                 rewritten_lines.append(
                                     " ".join(["COPY", *flags, *new_sources, dest])

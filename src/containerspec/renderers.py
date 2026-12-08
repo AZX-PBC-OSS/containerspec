@@ -52,6 +52,7 @@ from containerspec.layers import (
     uv_image_ref,
 )
 from containerspec.validation import (
+    escape_copy_literal,
     require_buildkit_for_uv_version,
     validate_chown,
     validate_copy_dest,
@@ -883,6 +884,23 @@ def _format_copy_parts(
     return srcs_str, validated_dest, chown_flag, f'{src_repr}, "{validated_dest}"{chown_repr}'
 
 
+def copy_src_tokens(layer: Copy, *, canonical: bool = False) -> tuple[str, ...]:
+    """Return the source tokens a ``COPY`` directive carries for ``layer``.
+
+    Auto-hashed sources name real files, so glob metacharacters in them are
+    literal and get escaped for Docker; an explicit-``content_hash=`` source is a
+    pattern and stays verbatim so glob semantics survive. ``canonical`` selects
+    the host-path-independent spelling used for hashing instead of the path the
+    caller wrote. ``ImageSpec._prepare_build_context`` matches rendered ``COPY``
+    lines against this spelling, so escaping lives in exactly one place.
+    """
+    src = layer.canonical_src if canonical else layer.src
+    tokens = (src,) if isinstance(src, str) else src
+    if not layer.auto_hashed:
+        return tokens
+    return tuple(escape_copy_literal(token) for token in tokens)
+
+
 def _render_copy(layer: Copy, *, canonical_copy_sources: bool = False) -> list[str]:
     """Render a ``COPY`` layer, optionally by canonical source identity.
 
@@ -890,18 +908,18 @@ def _render_copy(layer: Copy, *, canonical_copy_sources: bool = False) -> list[s
     canonicalisation discards must still fail the allowlist, or the discarded
     directory could smuggle a directive or shell metacharacter past it.
     """
-    if canonical_copy_sources:
-        for raw_src in layer.src_paths:
-            validate_path(raw_src, field="copy src")
-        src = layer.canonical_src
-    else:
-        src = layer.src
-    srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        src, layer.dest, layer.chown, prefix="copy"
+    for raw_src in layer.src_paths:
+        validate_path(raw_src, field="copy src")
+    source = layer.canonical_src if canonical_copy_sources else layer.src
+    # ``copy_src_tokens`` escapes glob syntax in a literal source name for the
+    # directive; the provenance comment keeps the name as the caller wrote it.
+    _, dest, chown_flag, comment_args = _format_copy_parts(
+        source, layer.dest, layer.chown, prefix="copy"
     )
+    sources = " ".join(copy_src_tokens(layer, canonical=canonical_copy_sources))
     return [
         f"# copy({comment_args})",
-        f"COPY {chown_flag}{srcs_str} {dest}",
+        f"COPY {chown_flag}{sources} {dest}",
     ]
 
 

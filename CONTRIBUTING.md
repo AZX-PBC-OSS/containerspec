@@ -5,10 +5,15 @@ getting set up and landing a change.
 
 ## Prerequisites
 
-- [mise](https://mise.jdx.dev/) — `mise.toml` pins Python 3.14 and uv and
-  installs both automatically on first `mise run`
-- [make](https://www.gnu.org/software/make/) — every `mise` task mirrors a
-  `Makefile` target and runs the same commands
+- [mise](https://mise.jdx.dev/) — `mise.toml` pins Python 3.14 and uv 0.13.13
+  (matching `UV_VERSION` and the CI `setup-uv` steps) and installs both
+  automatically on first `mise run`
+- [make](https://www.gnu.org/software/make/) — every `mise` task delegates to its
+  `Makefile` target, so the `Makefile` owns the commands
+
+Because uv is pinned rather than floating on `latest`, a machine that already
+installed a different release through mise downloads 0.13.13 on its next
+`mise run`.
 
 ## Setup
 

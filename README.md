@@ -432,9 +432,12 @@ literal `"."` (Docker `COPY <dir> <dest>` copies contents only, never the
 directory's own name) and a file source keeps its basename. Two specs built
 from identical inputs staged from different scratch directories —
 `/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
-`./build-b/out.whl` — share one content hash, tag, and Docker cache key.
+`./build-b/out.whl` — share one content hash and tag. With BuildKit they also
+share one layer cache entry; the classic builder keys on the staged `COPY`
+source path, which still names the host directory, so it rebuilds that layer.
 For an otherwise unchanged copy layer, moving a source between host directories
-(including relative subdirectories) therefore does not recalculate the cache key.
+(including relative subdirectories) therefore does not recalculate the content
+hash.
 For an auto-hashed source, changing its content, kind, mode bits, or image-facing
 basename does.
 
@@ -444,6 +447,11 @@ name containing a glob character (`artifact[1].whl`) is treated as a pattern and
 kept verbatim. Literal explicit-hash paths still discard their host parents;
 glob-like spellings retain the full source text, so relocating those can
 recalculate the cache key.
+
+A rendered `COPY` escapes glob syntax in an auto-hashed source name —
+`artifact[1].whl` becomes `artifact[[]1].whl` — so Docker copies the file with
+that literal name instead of whatever the pattern happens to match. An
+explicit-`content_hash=` source is a pattern and keeps its glob spelling.
 
 ### Loading .dockerignore rules
 
@@ -466,7 +474,9 @@ match relative to the copied directory's root, with slash-free rules (`*.md`,
 `**/*.md` matches at any depth; a trailing `/` is dropped (Docker ignores it
 rather than restricting the rule to directories); `*` and `?` stay within one
 path segment, `**` crosses segments, and `[^...]` character classes are
-supported.
+supported. A slash-free pattern passed straight to `copy(ignore=...)` instead
+matches entry basenames at any depth (see the `copy()` row above), so moving a
+rule between the two APIs can change what is excluded and hashed.
 
 Unsupported or ambiguous syntax fails closed with a `ValueError` citing
 `{path}:{lineno}`: leading `!` negation, backslash escapes, `..` path
@@ -714,14 +724,13 @@ instructions rather than running directly without recreating the build context.
 > metadata labels, and saved debug Dockerfiles. For captured backend output
 > (`BuildError` and build logs), `containerspec.image_spec` label payloads and
 > rendered `ENV`/`ARG` directive assignments are always redacted; bare values
-> echoed outside directive lines are scrubbed when the variable name has a
-> sensitive `_`/`.`/`-`-separated segment, matched case-insensitively (`SECRET`,
-> `TOKEN`, `KEY`, `APIKEY`, `PASS`, `PASSWORD`, `PASSWD`, `PWD`, `CRED`,
-> `CREDENTIAL`, `CREDENTIALS`, `AUTH`, `AUTHORIZATION`, `PRIVATE`, `CERT`,
-> `DSN`, `COOKIE`) with length >= 4 — so `HF_TOKEN` and
-> `AWS_SECRET_ACCESS_KEY` are scrubbed while `TOKENIZER_PARALLELISM` is not — or
-> for any value of length >= 16 (so normal values like `TERM=linux` or
-> `PORT=8000` do not corrupt unrelated failure diagnostics).
+> echoed outside directive lines are scrubbed when the variable name contains,
+> ASCII case-insensitively, one of `secret`, `token`, `key`, `pass`, `pwd`,
+> `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie` with length >= 4 — so
+> `PGPASSWORD`, `SSL_CERTIFICATE`, and `HF_TOKEN` are scrubbed, as is any name
+> that merely contains a marker (`TOKENIZER_PARALLELISM`) — or for any value of
+> length >= 16 (so normal values like `TERM=linux` or `PORT=8000` do not corrupt
+> unrelated failure diagnostics).
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a
@@ -799,7 +808,7 @@ changes that may affect existing `0.1.x` specs or build caches:
 ## Development
 
 Local development is standardized on [mise](https://mise.jdx.dev/) with Python
-3.14 (`mise.toml`); `make <target>` and `mise run <target>` mirror each other.
+3.14 and uv 0.13.13 (`mise.toml`); every `mise` task runs its `make` target.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow — in short:
 
 ```bash

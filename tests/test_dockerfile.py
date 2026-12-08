@@ -136,6 +136,37 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert f"COPY {src} /app/init.sh" in df
 
+    @pytest.mark.parametrize(
+        ("filename", "escaped"),
+        [
+            pytest.param("artifact[1].whl", "artifact[[]1].whl", id="bracket"),
+            pytest.param("wheel*.whl", "wheel[*].whl", id="star"),
+            pytest.param("package?.whl", "package[?].whl", id="question-mark"),
+        ],
+    )
+    def test_copy_escapes_glob_characters_in_a_literal_source_name(
+        self, tmp_path, filename: str, escaped: str
+    ) -> None:
+        """A real filename is literal, even when it contains Docker glob syntax."""
+        src = tmp_path / filename
+        src.write_bytes(b"wheel")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/app/")
+
+        df = spec.to_dockerfile()
+
+        assert f"COPY {tmp_path}/{escaped} /app/" in df
+        assert f"COPY {src} /app/" not in df
+        # The provenance comment still records the source the caller wrote.
+        assert f'# copy("{src}", "/app/")' in df
+
+    def test_copy_keeps_explicit_hash_glob_patterns_unescaped(self) -> None:
+        """An explicit ``content_hash=`` source is a pattern, so glob syntax survives."""
+        for src in ("dist/*.whl", "pkg[12].whl", "src/app?.py"):
+            spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+                src, "/app/", content_hash="sha256:abc"
+            )
+            assert f"COPY {src} /app/" in spec.to_dockerfile()
+
     def test_copy_from_stage(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False).workdir("/app")
         stage = builder.with_stage("builder")

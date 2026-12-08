@@ -284,6 +284,39 @@ class TestOutputRedaction:
             redacted = redact_text("bad \ud800 secret-value \udfff")
         assert redacted == "bad \ufffd <redacted> \ufffd"
 
+    def test_bare_value_redaction_length_boundaries(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).env(
+            {
+                "PASSWORD": "abc",
+                "API_KEY": "abcd",
+                "APP_ENV": "1" * 15,
+                "WORKERS": "2" * 16,
+            }
+        )
+        with bind_output_redaction(spec._collect_output_redactions()):
+            assert redact_text("abc") == "abc"
+            assert redact_text("abcd") == "<redacted>"
+            assert redact_text("1" * 15) == "1" * 15
+            assert redact_text("2" * 16) == "<redacted>"
+
+    def test_redaction_rules_accept_lone_surrogates_from_posix_env_values(self) -> None:
+        """A surrogateescape-decoded ENV/ARG name or value must compile as a rule and redact.
+
+        A value appears in both halves of its rule — the literal to find and the
+        ``<name>=<redacted>`` replacement, which embeds the name — so both must be
+        normalized before ``tors`` receives them, on the whole-text and streaming
+        paths alike.
+        """
+        secret = "päss\udcff-token"  # noqa: S105
+        with bind_output_redaction({secret: f"{secret}=<redacted>"}):
+            assert redact_text(f"echo {secret} done") == "echo päss\ufffd-token=<redacted> done"
+            tail = BoundedRedactingTail(max_size=200)
+            tail.feed(f"echo {secret}")
+            tail.feed(" done")
+            captured = tail.finish()
+
+        assert str(captured) == "echo päss\ufffd-token=<redacted> done"
+
     def test_oversized_output_above_the_replace_many_ceiling_is_fully_redacted(self) -> None:
         """A redacted output above 32 MiB must not reach ``tors.replace_many`` as one call."""
         rules = {"ENV A=1": "ENV A=<redacted>"}
@@ -710,7 +743,8 @@ class TestShieldedWaitPrimitives:
                 extra={"context_path": "/tmp/context"},
             )
 
-        # The worker can fail after build() has exited and unbound its redactor.
+        # The failure surfaces after the with-block exits; the done-callback keeps
+        # the redaction rules captured when the task was registered.
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
@@ -721,6 +755,101 @@ class TestShieldedWaitPrimitives:
             if rec.message == "containerspec.build.abandoned_worker_failed"
         ]
         assert getattr(warning, "error", None) == "daemon echoed <redacted>"
+
+    @pytest.mark.asyncio
+    async def test_abandoned_build_error_log_retains_redacted_stderr_and_command(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An abandoned task's BuildError log keeps the diagnostics that explain it."""
+        secret = "late-build-secret-7788"  # noqa: S105
+        release = asyncio.Event()
+
+        async def fail_after_caller_leaves() -> None:
+            await release.wait()
+            # Raised after the binding exits, so BuildError redacts nothing itself.
+            raise BuildError(
+                f"docker build failed: {secret}",
+                cmd=["docker", "buildx", "build", f"--build-arg=TOKEN={secret}"],
+                stderr=f"compiler detail: {secret}\n",
+                returncode=1,
+            )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            bind_output_redaction({secret: "<redacted>"}),
+        ):
+            task = asyncio.create_task(fail_after_caller_leaves())
+            track_abandoned_task(
+                task,
+                event="containerspec.build.abandoned_worker_failed",
+                extra={"context_path": "/tmp/context"},
+            )
+
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+        (warning,) = [
+            rec
+            for rec in caplog.records
+            if rec.message == "containerspec.build.abandoned_worker_failed"
+        ]
+        error = getattr(warning, "error", "")
+        assert secret not in error
+        assert error == (
+            "docker build failed: <redacted>\n"
+            "Command: docker buildx build --build-arg=TOKEN=<redacted>\n"
+            "stderr:\ncompiler detail: <redacted>\n"
+        )
+
+    @pytest.mark.asyncio
+    async def test_abandoned_build_error_log_marker_survives_a_second_pass(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Redacting a BuildError twice must not nest an existing ``<redacted>`` marker."""
+        release = asyncio.Event()
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            bind_output_redaction({"redacted": "<redacted>"}),
+        ):
+            # Constructed inside the binding, so its parts are already redacted.
+            raw_cmd = [
+                "docker",
+                "buildx",
+                "build",
+                "--label",
+                'containerspec.image_spec={"layers":[]}',
+                ".",
+            ]
+            expected_cmd = " ".join(redact_cmd(raw_cmd))
+            failure = BuildError("build failed", cmd=raw_cmd, stderr="echo redacted\n")
+
+            async def fail_after_caller_leaves() -> None:
+                await release.wait()
+                raise failure
+
+            task = asyncio.create_task(fail_after_caller_leaves())
+            track_abandoned_task(
+                task,
+                event="containerspec.build.abandoned_worker_failed",
+                extra={},
+            )
+
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+        (warning,) = [
+            rec
+            for rec in caplog.records
+            if rec.message == "containerspec.build.abandoned_worker_failed"
+        ]
+        error = getattr(warning, "error", "")
+        assert error == f"build failed\nCommand: {expected_cmd}\nstderr:\necho <redacted>\n"
+        assert "<<redacted>" not in error
+        with bind_output_redaction({"redacted": "<redacted>"}):
+            assert redact_text(error) == error
 
     @pytest.mark.asyncio
     async def test_run_bounded_cleanup_cancels_and_reaps_on_timeout_across_caller_cancel(

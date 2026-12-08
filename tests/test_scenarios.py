@@ -110,7 +110,7 @@ class TestComposedFeatureSlices:
         return (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
             .add_python("3.12", uv_version="0.14.0", uv_digest=self._UV_DIGEST)
-            .env({"HF_TOKEN": self._TOKEN, "TOKENIZER_PARALLELISM": "false"})
+            .env({"HF_TOKEN": self._TOKEN, "APP_ENV": "false"})
             .copy(str(app), "/app", ignore=load_dockerignore(app / ".dockerignore"))
             .entrypoint([])
         )
@@ -159,7 +159,7 @@ class TestComposedFeatureSlices:
             staged_relative_files(spec)
 
     @pytest.mark.asyncio
-    async def test_failing_build_redacts_credentials_but_not_tokenizer_parallelism(
+    async def test_failing_build_redacts_credentials_but_not_unrelated_env(
         self, tmp_path: Path
     ) -> None:
         """A real build() failure redacts the token while leaving unrelated env intact."""
@@ -169,9 +169,7 @@ class TestComposedFeatureSlices:
         client.images.get.side_effect = ImageNotFound("not found")
         proc_fail = make_proc(
             returncode=1,
-            stderr=(
-                f"step failed with ENV HF_TOKEN={self._TOKEN} TOKENIZER_PARALLELISM=false"
-            ).encode(),
+            stderr=(f"step failed with ENV HF_TOKEN={self._TOKEN} APP_ENV=false").encode(),
         )
 
         saved_path: str | None = None
@@ -187,9 +185,7 @@ class TestComposedFeatureSlices:
 
             err = exc_info.value
             saved_path = err.dockerfile_path
-            assert err.stderr == (
-                "step failed with ENV HF_TOKEN=<redacted> TOKENIZER_PARALLELISM=false"
-            )
+            assert err.stderr == "step failed with ENV HF_TOKEN=<redacted> APP_ENV=false"
             assert self._TOKEN not in str(err)
         finally:
             if saved_path is not None:

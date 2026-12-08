@@ -290,6 +290,7 @@ class BuildKitBackend:
         context_path: str = ".",
     ) -> None:
         dockerfile_path = _write_dockerfile_temp(dockerfile)
+        dockerfile_bytes = len(dockerfile.encode("utf-8"))
         try:
             cmd: list[str] = ["docker", "buildx", "build"]
             if self.builder:
@@ -304,7 +305,25 @@ class BuildKitBackend:
             for k, v in labels.items():
                 cmd.extend(["--label", f"{k}={v}"])
             cmd.append(context_path)
-            await _run_command(cmd, label="buildx")
+            logger.debug(
+                "containerspec.buildx.dockerfile",
+                extra={
+                    "dockerfile_path": dockerfile_path,
+                    "dockerfile_bytes": dockerfile_bytes,
+                },
+            )
+            try:
+                await _run_command(cmd, label="buildx")
+            except BuildError:
+                logger.debug(
+                    "containerspec.buildx.dockerfile_failed",
+                    extra={
+                        "dockerfile_path": dockerfile_path,
+                        "dockerfile_bytes": dockerfile_bytes,
+                        "tag": tag,
+                    },
+                )
+                raise
         finally:
             Path(dockerfile_path).unlink(missing_ok=True)
 

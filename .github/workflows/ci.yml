@@ -140,7 +140,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --locked --group dev --extra build
+        run: uv sync --locked --group dev
 
       - name: Install e2fsprogs and Buildah
         run: |
@@ -182,7 +182,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    needs: [lint, typecheck, test, security, integration]
+    needs: [lint, typecheck, test, security]
     timeout-minutes: 10
     env:
       UV_PYTHON: "3.12"

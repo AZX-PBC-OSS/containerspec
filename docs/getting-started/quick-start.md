@@ -256,12 +256,15 @@ Key portable rendering and user-switching behaviors:
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
 - **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True)`
-  and `tag(name, *, client=None, buildkit=True)` produce a distinct content hash
-  and tag when `buildkit=False` vs `buildkit=True`. `build()` automatically
-  passes the backend's `supports_buildkit` setting (`True` by default for
-  third-party `BuildBackend` implementations; `False` for `DockerBackend`).
-  `auto_detect_backend()` checks `docker buildx version` and falls back to
-  `DockerBackend` when `docker` or `buildx` is unavailable.
+  and `tag(name, *, client=None, buildkit=True)` default to `buildkit=True`;
+  `buildkit=False` produces a distinct content hash and tag matching
+  `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes
+  the backend's `supports_buildkit` setting (`True` by default for third-party
+  `BuildBackend` implementations; `False` for `DockerBackend`), so callers
+  matching a `DockerBackend` build should pass `buildkit=False` or use
+  `BuiltImage.tag` returned by `build()`. `auto_detect_backend()` checks
+  `docker buildx version` and falls back to `DockerBackend` when `docker` or
+  `buildx` is unavailable.
 
 ## Caching
 
@@ -269,11 +272,17 @@ Key portable rendering and user-switching behaviors:
 setting) and skips the build when the artifact already exists. For
 `DockerTarget` it checks the Docker daemon for an image tagged
 `{name}:sha-{hash[:16]}`; for `FirecrackerRootfsTarget` and `OciTarget` it
-checks a sidecar file (`<path>.containerspec.json`) recording the hash and
-verifies artifact integrity — checking that the artifact file exists with
-non-zero size and failing closed (rebuilding) if `artifact_size`,
-`artifact_sha256`, or required target parameters (`size_mb`, `converter`, and
-`converter_image` for `oci2rootfs`) are missing or mismatched.
+checks a sidecar file (`{artifact}.containerspec.json`) recording the hash and
+verifies artifact integrity — performing a full SHA-256 verification read of the
+artifact on cache hits, checking that the artifact file exists with non-zero
+size, and failing closed (rebuilding) if `artifact_size`, `artifact_sha256`, or
+required target parameters (`size_mb`, `converter`, and `converter_image` for
+`oci2rootfs`) are missing or mismatched. File targets also maintain a persistent
+sibling lockfile `.{artifact}.containerspec.lock` alongside
+`{artifact}.containerspec.json` to serialize cross-process publication via POSIX
+`fcntl.flock` (POSIX-only); do not delete it during active builds, and ignore
+`.*.containerspec.lock` / `*.containerspec.lock` in `.gitignore` and build
+contexts.
 
 ```python
 # First call builds; second call with the same spec is a cache hit and skips.

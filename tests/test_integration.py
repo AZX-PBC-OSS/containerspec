@@ -334,11 +334,17 @@ class _FailOnRebuildBackend:
         pytest.fail(f"Expected cache hit, but solve_and_export was invoked with {kwargs!r}")
 
 
+def _default_buildkit_backend() -> BuildBackend:
+    from containerspec import BuildKitBackend
+
+    return BuildKitBackend(builder=os.environ.get("BUILDX_BUILDER") or None)
+
+
 def _make_backend(backend_name: str) -> BuildBackend:
-    from containerspec import BuildKitBackend, DockerBackend
+    from containerspec import DockerBackend
 
     if backend_name == "buildkit":
-        return BuildKitBackend()
+        return _default_buildkit_backend()
     if backend_name == "docker":
         return DockerBackend()
     raise ValueError(f"Unknown backend_name: {backend_name!r}")
@@ -552,7 +558,7 @@ class TestDockerTargetBuild:
 class TestOciTargetBuild:
     @pytest.mark.asyncio
     async def test_oci_tarball_builds(self, tmp_path: Path) -> None:
-        from containerspec import BuildKitBackend, ImageSpec, OciTarget
+        from containerspec import ImageSpec, OciTarget
 
         marker = tmp_path / "oci-marker.txt"
         marker_bytes = b"containerspec-oci-copy-ok\n"
@@ -567,7 +573,7 @@ class TestOciTargetBuild:
         oci_path = tmp_path / "image.tar"
         result = await spec.build(
             OciTarget(path=str(oci_path)),
-            backend=BuildKitBackend(),
+            backend=_default_buildkit_backend(),
         )
         assert oci_path.exists()
         assert result.path == str(oci_path)
@@ -580,7 +586,7 @@ class TestOciTargetBuild:
 class TestFirecrackerRootfsBuild:
     @pytest.mark.asyncio
     async def test_rootfs_alpine_builds(self, tmp_path: Path) -> None:
-        from containerspec import BuildKitBackend, FirecrackerRootfsTarget, ImageSpec
+        from containerspec import FirecrackerRootfsTarget, ImageSpec
 
         marker = tmp_path / "rootfs-marker.txt"
         marker_bytes = b"containerspec-rootfs-copy-ok\n"
@@ -595,7 +601,7 @@ class TestFirecrackerRootfsBuild:
         rootfs_path = tmp_path / "rootfs.ext4"
         result = await spec.build(
             FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs"),
-            backend=BuildKitBackend(),
+            backend=_default_buildkit_backend(),
         )
         assert rootfs_path.exists()
         assert result.path == str(rootfs_path)
@@ -617,7 +623,7 @@ class TestFirecrackerRootfsBuild:
 
     @pytest.mark.asyncio
     async def test_rootfs_second_build_skips(self, tmp_path: Path) -> None:
-        from containerspec import BuildKitBackend, FirecrackerRootfsTarget, ImageSpec
+        from containerspec import FirecrackerRootfsTarget, ImageSpec
 
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
@@ -626,7 +632,7 @@ class TestFirecrackerRootfsBuild:
         )
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs")
-        first = await spec.build(target, backend=BuildKitBackend())
+        first = await spec.build(target, backend=_default_buildkit_backend())
         first_inode = os.stat(rootfs_path).st_ino
         second = await spec.build(target, backend=_FailOnRebuildBackend(supports_buildkit=True))
         assert first.hash == second.hash
@@ -718,15 +724,7 @@ class TestRootlessBuild:
 
 
 class TestRootlessToolInstalls:
-    """Regression coverage for issue: tool installers (uv/nvm/rust) placed
-    interpreters/binaries under $HOME, which resolves to /root while the
-    build is still running as root. /root is mode 0700, so once a later
-    .user() drops to non-root, every symlink into it 126s with "permission
-    denied" — invisible in golden-file tests since `docker run tag cmd`
-    masks the failure by silently falling through PATH to a different
-    binary. These tests build real images and invoke the tool by its full
-    resolved path as the non-root user to catch that class of bug.
-    """
+    """Verify tool installers remain executable by non-root users via resolved paths."""
 
     @pytest.mark.asyncio
     async def test_uv_managed_python_runs_as_non_root(self) -> None:
@@ -1316,7 +1314,7 @@ class TestPortableAndExpressiveBuilds:
     async def test_user_creation_is_idempotent_and_fails_loudly_on_uid_conflict(
         self, base: str, distro: str
     ) -> None:
-        from containerspec import BuildError, BuildKitBackend, ImageSpec
+        from containerspec import BuildError, ImageSpec
 
         idempotent_spec = (
             ImageSpec.from_registry(base, pin_digest=False, distro=distro)
@@ -1329,7 +1327,7 @@ class TestPortableAndExpressiveBuilds:
         try:
             built = await idempotent_spec.build(
                 f"containerspec-test-user-idem-{distro}",
-                backend=BuildKitBackend(),
+                backend=_default_buildkit_backend(),
             )
             tag = built.tag
             id_result = _docker_run(tag, "sh", "-c", "id -u && id -g && test -d /home/app")
@@ -1351,7 +1349,7 @@ class TestPortableAndExpressiveBuilds:
             with pytest.raises(BuildError) as exc_info:
                 await conflict_spec.build(
                     f"containerspec-test-user-conflict-{distro}",
-                    backend=BuildKitBackend(),
+                    backend=_default_buildkit_backend(),
                 )
             saved_path = exc_info.value.dockerfile_path
             cause = exc_info.value.__cause__
@@ -1392,6 +1390,8 @@ class TestPortableAndExpressiveBuilds:
             saved_path = err.dockerfile_path
             cause = err.__cause__
             assert isinstance(cause, BuildError)
+            assert err.stderr is not None and "<redacted>" in err.stderr
+            assert cause.stderr is not None and "<redacted>" in cause.stderr
             for secret in (env_secret, arg_secret):
                 assert secret not in str(err)
                 assert secret not in str(cause)

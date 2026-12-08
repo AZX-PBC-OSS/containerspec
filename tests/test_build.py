@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from docker.errors import ImageNotFound
+from docker.errors import APIError, ImageNotFound
 
 from containerspec import (
     AtomicCacheTarget,
@@ -1120,7 +1120,7 @@ class TestBuildErrorHandling:
 
     @pytest.mark.asyncio
     async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         isolated_tmp = tmp_path / "tmp"
         isolated_tmp.mkdir()
@@ -1133,11 +1133,135 @@ class TestBuildErrorHandling:
         backend = AsyncMock()
         backend.solve_and_export.side_effect = err
 
-        with pytest.raises(MissingToolError) as exc_info:
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(MissingToolError) as exc_info,
+        ):
             await spec.build("warden/test", client=client, backend=backend)
 
         assert exc_info.value is err
         assert list(isolated_tmp.glob("containerspec-failed-*.Dockerfile")) == []
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.build.failed"]
+        assert getattr(failed_log, "hash", None) == spec.content_hash(client=client)[:16]
+        assert getattr(failed_log, "tag", None) == spec.tag("warden/test", client=client)
+        assert getattr(failed_log, "target", None) == "DockerTarget"
+        assert getattr(failed_log, "error", None) == "MissingToolError: mke2fs not installed"
+        assert getattr(failed_log, "dockerfile", None) is None
+        assert not [r for r in caplog.records if r.message == "containerspec.build.cancelled"]
+
+    @pytest.mark.asyncio
+    async def test_cache_lookup_daemon_error_emits_build_failed_and_propagates_raw(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).env(
+            {"API_TOKEN": "lookup-secret-9988"}
+        )
+        client = MagicMock()
+        cause = APIError("daemon unavailable for lookup-secret-9988")
+        client.images.get.side_effect = cause
+        backend = AsyncMock()
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(APIError) as exc_info,
+        ):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert exc_info.value is cause
+        backend.solve_and_export.assert_not_awaited()
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.build.failed"]
+        assert getattr(failed_log, "hash", None) == spec.content_hash(client=client)[:16]
+        assert getattr(failed_log, "tag", None) == spec.tag("warden/test", client=client)
+        assert getattr(failed_log, "target", None) == "DockerTarget"
+        error_msg = str(getattr(failed_log, "error", ""))
+        assert "APIError:" in error_msg
+        assert "lookup-secret-9988" not in error_msg
+        assert "<redacted>" in error_msg
+        assert not [r for r in caplog.records if r.message == "containerspec.build.cancelled"]
+
+    @pytest.mark.asyncio
+    async def test_staging_errors_emit_build_failed_and_propagate_raw(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        src = tmp_path / "app.py"
+        src.write_text("print('v1')\n")
+        spec_changed = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        src.write_text("print('v2')\n")
+
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        backend = AsyncMock()
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(ValueError, match="changed after spec construction"),
+        ):
+            await spec_changed.build("warden/test", client=client, backend=backend)
+
+        backend.solve_and_export.assert_not_awaited()
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.build.failed"]
+        assert getattr(failed_log, "hash", None) == spec_changed.content_hash(client=client)[:16]
+        assert getattr(failed_log, "tag", None) == spec_changed.tag("warden/test", client=client)
+        assert getattr(failed_log, "target", None) == "DockerTarget"
+        assert "ValueError:" in str(getattr(failed_log, "error", ""))
+        assert not [r for r in caplog.records if r.message == "containerspec.build.cancelled"]
+
+        caplog.clear()
+        spec_missing = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(tmp_path / "missing.tar"), "/app/missing.tar", content_hash="sha256:abc123"
+        )
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(FileNotFoundError, match="does not exist at build time"),
+        ):
+            await spec_missing.build("warden/test", client=client, backend=backend)
+
+        (missing_log,) = [r for r in caplog.records if r.message == "containerspec.build.failed"]
+        assert getattr(missing_log, "hash", None) == spec_missing.content_hash(client=client)[:16]
+        assert getattr(missing_log, "tag", None) == spec_missing.tag("warden/test", client=client)
+        assert getattr(missing_log, "target", None) == "DockerTarget"
+        assert "FileNotFoundError:" in str(getattr(missing_log, "error", ""))
+
+    @pytest.mark.asyncio
+    async def test_buildkit_logs_dockerfile_diagnostics_and_cleans_temp_file_on_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).workdir("/app")
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        proc_fail = make_proc(returncode=1, stderr=b"step failed")
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("warden/test", client=client, backend=BuildKitBackend())
+
+            saved_path = exc_info.value.dockerfile_path
+            (df_log,) = [
+                r for r in caplog.records if r.message == "containerspec.buildx.dockerfile"
+            ]
+            (df_fail_log,) = [
+                r for r in caplog.records if r.message == "containerspec.buildx.dockerfile_failed"
+            ]
+            temp_df_path = getattr(df_log, "dockerfile_path", None)
+            assert isinstance(temp_df_path, str)
+            assert getattr(df_fail_log, "dockerfile_path", None) == temp_df_path
+            expected_bytes = len(spec.to_dockerfile().encode("utf-8"))
+            assert getattr(df_log, "dockerfile_bytes", None) == expected_bytes
+            assert getattr(df_fail_log, "dockerfile_bytes", None) == expected_bytes
+            assert not Path(temp_df_path).exists()
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
 
 
 class TestBuildSecretRedaction:
@@ -1277,6 +1401,108 @@ class TestBuildSecretRedaction:
             assert "<redacted>" in err.stderr
             for secret in (env_secret, arg_secret):
                 assert secret not in err.reason
+                assert secret not in err.stderr
+                assert secret not in str(err)
+                for rec in caplog.records:
+                    assert secret not in rec.getMessage()
+                    for field in ("error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_non_sensitive_short_env_values_preserve_diagnostics_while_redacting_directives(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"TERM": "linux", "PORT": "8000", "APP_ENV": "production"})
+            .arg("PYTHON_VERSION", "3.12")
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        stderr_payload = (
+            b"ENV TERM=linux\n"
+            b"ARG PYTHON_VERSION=3.12\n"
+            b"Failed installing util-linux on port 8000 in production for Python 3.12\n"
+        )
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr is not None
+            assert "ENV TERM=<redacted>" in err.stderr
+            assert "ENV TERM=linux" not in err.stderr
+            assert "ARG PYTHON_VERSION=<redacted>" in err.stderr
+            assert "ARG PYTHON_VERSION=3.12" not in err.stderr
+            assert "Failed installing util-linux on port 8000 in production for Python 3.12" in (
+                err.stderr
+            )
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_sensitive_keys_and_long_non_sensitive_values_are_redacted_when_echoed_bare(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        api_token = "tok123"  # noqa: S105
+        db_pass = "p@ss"  # noqa: S105
+        long_opaque = "opaque-value-16x"
+        stage_long = "stage-opaque-value-99"
+        stage_pass = "s3cr"  # noqa: S105
+
+        builder_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"STAGE_CFG": stage_long, "STAGE_PASS": stage_pass})
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder_stage, "/out", "/out")
+            .env({"API_TOKEN": api_token, "DB_PASS": db_pass, "CUSTOM_BLOB": long_opaque})
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        stderr_payload = (
+            f"run echoed {api_token} {db_pass} {long_opaque} {stage_long} {stage_pass}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr is not None
+            assert err.stderr.strip() == (
+                "run echoed <redacted> <redacted> <redacted> <redacted> <redacted>"
+            )
+            for secret in (api_token, db_pass, long_opaque, stage_long, stage_pass):
                 assert secret not in err.stderr
                 assert secret not in str(err)
                 for rec in caplog.records:

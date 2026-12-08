@@ -16,6 +16,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: publish-${{ inputs.tag_name || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -40,8 +44,9 @@ jobs:
           DIST_NAME: containerspec
         run: |
           set -euo pipefail
+          uv lock --check
           tag="${TAG_NAME#v}"
-          version="$(uv run python -c 'import importlib.metadata, os; print(importlib.metadata.version(os.environ["DIST_NAME"]))')"
+          version="$(uv run --locked --no-dev python -c 'import importlib.metadata, os; print(importlib.metadata.version(os.environ["DIST_NAME"]))')"
           echo "Tag: ${tag}"
           echo "project version: ${version}"
           if [ "${tag}" != "${version}" ]; then

@@ -143,9 +143,9 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and multi-stage `FROM` blocks for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
-| `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Target-agnostic. Resolves the base digest via `client` when `pin_digest=True` (degrades to the tag string if `client=None`). `buildkit=False` produces a distinct content hash from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting (`True` by default for third-party `BuildBackend` implementations). |
-| `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. `buildkit=False` produces a distinct tag from `buildkit=True`; `build()` automatically passes the backend's `supports_buildkit` setting. |
+| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and an implicit multi-stage `uv` bootstrap for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`; explicit `with_stage()`/`copy_from_stage()` graphs still emit multi-stage `FROM` blocks). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
+| `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Resolves the base digest via `client` when `pin_digest=True` (degrades to the tag string if `client=None`). `buildkit=True` is the default; `buildkit=False` produces a distinct content hash matching `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes the backend's `supports_buildkit` setting (`True` by default for third-party `BuildBackend` implementations); callers matching a `DockerBackend` build should pass `buildkit=False` or use `BuiltImage.tag` returned by `build()`. |
+| `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. `buildkit=True` is the default; `buildkit=False` produces a distinct tag matching `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes the backend's `supports_buildkit` setting; callers matching a `DockerBackend` build should pass `buildkit=False` or use `BuiltImage.tag` returned by `build()`. |
 | `build(target, *, client=None, backend=None)` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
 
 ### `StageSpec`
@@ -183,12 +183,19 @@ known), and `uid` (`int | None`, resolved from the active user; `0` for root and
 `None` when the numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
-`<path>.containerspec.json` recording the hash, canonical spec, artifact
-integrity metadata, and target parameters. Subsequent builds skip only when the
-artifact file exists with non-zero size and sidecar verification passes —
-sidecars fail closed (forcing a rebuild) if `artifact_size`, `artifact_sha256`,
-or required target parameters (`size_mb`, `converter`, and `converter_image` for
-`oci2rootfs`) are missing or mismatched.
+`{artifact}.containerspec.json` recording the hash, canonical spec, artifact
+integrity metadata, and target parameters, alongside a persistent sibling
+lockfile `.{artifact}.containerspec.lock` (used with POSIX `fcntl.flock` to
+serialize cross-process artifact and sidecar publication). Subsequent builds
+skip only when the artifact file exists with non-zero size and sidecar
+verification passes — cache hits perform a full SHA-256 verification read of the
+artifact, and sidecars fail closed (forcing a rebuild) if `artifact_size`,
+`artifact_sha256`, or required target parameters (`size_mb`, `converter`, and
+`converter_image` for `oci2rootfs`) are missing or mismatched. File-target
+publication locking requires a POSIX platform; do not delete
+`.{artifact}.containerspec.lock` during active builds (unlinking breaks `flock`
+exclusion across inode swaps), and ignore `.*.containerspec.lock` /
+`*.containerspec.lock` in `.gitignore` and build contexts.
 
 `converter` selects how the Firecracker rootfs ext4 is produced:
 
@@ -579,10 +586,12 @@ Any registry you can `docker pull` works with `pin_digest=True`.
 
 ## Error handling and debugging
 
-`ImageSpec.build()` wraps build and export failures in `BuildError`, including a
-concise failure reason in the exception message alongside `.dockerfile_path`
-(the saved failed Dockerfile path when written) while keeping the underlying
-exception chained on `__cause__`:
+`ImageSpec.build()` wraps post-staging/post-lookup build and export failures as
+`BuildError`, including a concise failure reason in the exception message
+alongside `.dockerfile_path` (the saved failed Dockerfile path when written)
+while keeping the underlying exception chained on `__cause__`. Every
+post-`build.start` non-cancellation failure emits a terminal
+`containerspec.build.failed` `ERROR` log record:
 
 - **Subprocess failures** (`docker buildx`, `buildah`, `mke2fs`, `tar`, and
   `oci2rootfs`) populate `.cmd` (with `containerspec.image_spec` label payloads
@@ -611,7 +620,7 @@ try:
 except BuildError as e:
     print(e)
     # Build failed for myapp:sha-<hash>: buildx failed with exit code 1.
-    # Failed Dockerfile saved to /tmp/containerspec-failed-<hash>.Dockerfile
+    # Failed Dockerfile saved to /tmp/containerspec-failed-<hash>-<suffix>.Dockerfile
     print("dockerfile:", e.dockerfile_path)  # saved path, or None if not written
     print("cmd:", e.cmd)                     # redacted argv list, or None
     print("returncode:", e.returncode)       # exit / errorDetail code, or None
@@ -619,11 +628,13 @@ except BuildError as e:
     # e.__cause__ retains the original backend or target exception
 ```
 
-The saved Dockerfile lets you inspect the exact generated instructions. When no
-local `copy()` sources were staged, you can reproduce the build directly:
+The saved Dockerfile lets you inspect the exact generated instructions. Failed-build
+debug Dockerfiles (`containerspec-failed-<hash>-*.Dockerfile`) are retained in the
+system temp directory until cleaned up by the operator or OS. When no local
+`copy()` sources were staged, you can reproduce the build directly:
 
 ```bash
-docker buildx build -f /tmp/containerspec-failed-<hash>.Dockerfile .
+docker buildx build -f /tmp/containerspec-failed-<hash>-<suffix>.Dockerfile .
 ```
 
 When local `copy()` sources were staged, the temporary build context directory
@@ -631,18 +642,21 @@ is cleaned up on exit, so the saved Dockerfile is for inspecting the generated
 instructions rather than running directly without recreating the build context.
 
 > **Security note:** Do not put secrets or credentials in `.env()`, `.arg()`, or
-> other build layers. Known `ENV`/`ARG` directive values and
-> `containerspec.image_spec` label payloads are redacted from captured backend
-> output on `BuildError` and build logs, while values remain stored verbatim in
-> image layers, image metadata labels, and saved debug Dockerfiles.
+> other build layers — values remain stored verbatim in image layers, image
+> metadata labels, and saved debug Dockerfiles. For captured backend output
+> (`BuildError` and build logs), `containerspec.image_spec` label payloads and
+> rendered `ENV`/`ARG` directive assignments are always redacted; bare values
+> echoed outside directive lines are scrubbed when the variable name contains a
+> sensitive keyword (`SECRET`, `TOKEN`, `KEY`, `PASS`, `PWD`, `CRED`, `AUTH`,
+> `PRIVATE`, `CERT`, `DSN`, `COOKIE`) with length >= 4, or for any value of
+> length >= 16 (so normal values like `TERM=linux` or `PORT=8000` do not corrupt
+> unrelated failure diagnostics).
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a
-non-Docker target). `MissingToolError` propagates raw (unwrapped) when `mke2fs`
-or `buildah` is required but not on `PATH`. Pre-build client setup, cache
-probes, and registry digest resolution errors (such as `docker.errors.APIError`
-or connection errors) also propagate raw from the Docker client rather than
-being wrapped in `BuildError`.
+non-Docker target). `MissingToolError`, cache lookup daemon errors, staging
+validation/IO errors, client setup, and registry digest resolution errors
+propagate raw (unwrapped) rather than being wrapped in `BuildError`.
 
 ### Cancellation and cleanup
 

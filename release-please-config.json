@@ -10,6 +10,11 @@
         {
           "type": "generic",
           "path": "src/containerspec/__init__.py"
+        },
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='containerspec')].version"
         }
       ]
     }

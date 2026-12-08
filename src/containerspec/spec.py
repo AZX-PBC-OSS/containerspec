@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from containerspec._process import bind_output_redaction, redact_text
 from containerspec._staging import (
@@ -91,6 +91,21 @@ if TYPE_CHECKING:
     from containerspec.targets import BuildTarget
 
 logger = logging.getLogger("containerspec")
+
+_SENSITIVE_KEY_MARKERS: Final[tuple[str, ...]] = (
+    "SECRET",
+    "TOKEN",
+    "KEY",
+    "PASS",
+    "PWD",
+    "CRED",
+    "AUTH",
+    "PRIVATE",
+    "CERT",
+    "DSN",
+    "COOKIE",
+)
+_BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 
 
 @dataclass(frozen=True)
@@ -934,9 +949,25 @@ class ImageSpec:
         )
 
     def content_hash(self, *, client: Any = None, buildkit: bool = True) -> str:
+        """Return the SHA-256 content hash for this spec.
+
+        Defaults to ``buildkit=True`` (matching BuildKit and Buildah backends).
+        ``buildkit=False`` produces a distinct hash matching ``DockerBackend``
+        (``supports_buildkit=False``); callers matching a ``DockerBackend`` build
+        should pass ``buildkit=False`` or use the ``BuiltImage.tag`` returned by
+        ``build()``.
+        """
         return self._content_hash(client=client, buildkit=buildkit)
 
     def tag(self, name: str, *, client: Any = None, buildkit: bool = True) -> str:
+        """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
+
+        Defaults to ``buildkit=True`` (matching BuildKit and Buildah backends).
+        ``buildkit=False`` produces a distinct tag matching ``DockerBackend``
+        (``supports_buildkit=False``); callers matching a ``DockerBackend`` build
+        should pass ``buildkit=False`` or use the ``BuiltImage.tag`` returned by
+        ``build()``.
+        """
         return f"{name}:sha-{self.content_hash(client=client, buildkit=buildkit)[:16]}"
 
     def to_dockerfile(self, *, buildkit: bool = True) -> str:
@@ -1067,9 +1098,15 @@ class ImageSpec:
         """Collect build-scoped output redaction rules from ``ENV`` and ``ARG`` directives."""
         replacements: dict[str, str] = {}
 
+        def _should_redact_bare(key: str, raw: str) -> bool:
+            if len(raw) >= _BARE_REDACTION_MIN_LENGTH:
+                return True
+            upper_key = key.upper()
+            return len(raw) >= 4 and any(marker in upper_key for marker in _SENSITIVE_KEY_MARKERS)
+
         def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
             replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"
-            if len(raw) >= 4:
+            if _should_redact_bare(key, raw):
                 replacements[raw] = "<redacted>"
                 if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
                     unquoted_escaped = formatted[1:-1]
@@ -1311,11 +1348,13 @@ class ImageSpec:
         )
         hash_str = _hash_canonical_json(canonical)
         hash_16 = hash_str[:16]
+        tag = f"{target.name}:sha-{hash_16}"
+        target_name = type(target).__name__
 
         logger.info(
             "containerspec.build.start",
             extra={
-                "target": type(target).__name__,
+                "target": target_name,
                 "hash": hash_16,
                 "base": self.base,
                 "backend": type(backend).__name__,
@@ -1323,30 +1362,74 @@ class ImageSpec:
             },
         )
 
-        if isinstance(target, AtomicCacheTarget):
-            cached = await asyncio.to_thread(target.lookup_cache, hash=hash_16, client=client)
-            if cached is not None:
-                logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                return self._enrich_result(cached)
-        elif await asyncio.to_thread(target.exists, hash=hash_16, client=client):
-            logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-            cached = await asyncio.to_thread(target.result_from_cache, hash=hash_16, client=client)
-            return self._enrich_result(cached)
-
-        logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
-
-        tag = f"{target.name}:sha-{hash_16}"
-        dockerfile = self._to_build_dockerfile(
-            client=client,
-            buildkit=use_buildkit,
-            resolved_digests=resolved_digests,
-        )
-        pull = not self.pin_digest
-
-        staging = StagingHandoff()
         failed_logged = False
+
+        def _summarize_error(exc: Exception) -> str:
+            raw_summary = (
+                exc.reason
+                if isinstance(exc, BuildError)
+                else (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+            )
+            return redact_text(raw_summary)
+
+        def _emit_build_failed(
+            exc: Exception,
+            *,
+            cause_summary: str | None = None,
+            dockerfile_debug_path: str | None = None,
+            stderr: str | None = None,
+        ) -> None:
+            nonlocal failed_logged
+            if failed_logged:
+                return
+            summary = cause_summary if cause_summary is not None else _summarize_error(exc)
+            cmd = exc.cmd if isinstance(exc, BuildError) else None
+            returncode = exc.returncode if isinstance(exc, BuildError) else None
+            if stderr is None and isinstance(exc, BuildError) and exc.stderr is not None:
+                stderr = redact_text(exc.stderr)
+            error_extra: dict[str, Any] = {
+                "hash": hash_16,
+                "tag": tag,
+                "target": target_name,
+                "error": summary,
+            }
+            if dockerfile_debug_path is not None:
+                error_extra["dockerfile"] = dockerfile_debug_path
+            if cmd is not None:
+                error_extra["cmd"] = cmd
+            if returncode is not None:
+                error_extra["rc"] = returncode
+            if stderr is not None:
+                error_extra["stderr"] = stderr
+            logger.error("containerspec.build.failed", extra=error_extra)
+            failed_logged = True
+
         with bind_output_redaction(self._collect_output_redactions()):
             try:
+                if isinstance(target, AtomicCacheTarget):
+                    cached = await asyncio.to_thread(
+                        target.lookup_cache, hash=hash_16, client=client
+                    )
+                    if cached is not None:
+                        logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                        return self._enrich_result(cached)
+                elif await asyncio.to_thread(target.exists, hash=hash_16, client=client):
+                    logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                    cached = await asyncio.to_thread(
+                        target.result_from_cache, hash=hash_16, client=client
+                    )
+                    return self._enrich_result(cached)
+
+                logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
+
+                dockerfile = self._to_build_dockerfile(
+                    client=client,
+                    buildkit=use_buildkit,
+                    resolved_digests=resolved_digests,
+                )
+                pull = not self.pin_digest
+
+                staging = StagingHandoff()
                 try:
                     context_path, dockerfile = await asyncio.to_thread(
                         staging.stage, functools.partial(self._prepare_build_context, dockerfile)
@@ -1362,7 +1445,8 @@ class ImageSpec:
                                 pull=pull,
                                 context_path=context_path,
                             )
-                    except MissingToolError:
+                    except MissingToolError as e:
+                        _emit_build_failed(e)
                         raise
                     except Exception as e:
                         dockerfile_debug_path: str | None = None
@@ -1386,30 +1470,18 @@ class ImageSpec:
                                 with contextlib.suppress(OSError):
                                     Path(candidate_path).unlink(missing_ok=True)
 
-                        raw_cause_summary = (
-                            e.reason
-                            if isinstance(e, BuildError)
-                            else (f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
-                        )
-                        cause_summary = redact_text(raw_cause_summary)
+                        cause_summary = _summarize_error(e)
                         cmd = e.cmd if isinstance(e, BuildError) else None
                         raw_stderr = e.stderr if isinstance(e, BuildError) else None
                         stderr = redact_text(raw_stderr) if raw_stderr is not None else None
                         returncode = e.returncode if isinstance(e, BuildError) else None
-                        error_extra: dict[str, Any] = {
-                            "hash": hash_16,
-                            "dockerfile": dockerfile_debug_path,
-                            "error": cause_summary,
-                        }
-                        if cmd is not None:
-                            error_extra["cmd"] = cmd
-                        if returncode is not None:
-                            error_extra["rc"] = returncode
-                        if stderr is not None:
-                            error_extra["stderr"] = stderr
 
-                        logger.error("containerspec.build.failed", extra=error_extra)
-                        failed_logged = True
+                        _emit_build_failed(
+                            e,
+                            cause_summary=cause_summary,
+                            dockerfile_debug_path=dockerfile_debug_path,
+                            stderr=stderr,
+                        )
                         if dockerfile_debug_path is not None:
                             message = (
                                 f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
@@ -1440,8 +1512,11 @@ class ImageSpec:
                 if not failed_logged:
                     logger.info(
                         "containerspec.build.cancelled",
-                        extra={"hash": hash_16, "tag": tag, "target": type(target).__name__},
+                        extra={"hash": hash_16, "tag": tag, "target": target_name},
                     )
+                raise
+            except Exception as e:
+                _emit_build_failed(e)
                 raise
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)

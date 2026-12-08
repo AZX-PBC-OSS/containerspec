@@ -37,7 +37,6 @@ UV_TARGETS: Final[tuple[str, ...]] = (
 )
 REQUEST_TIMEOUT_SECONDS: Final[int] = 30
 DEFAULT_MIN_RELEASE_AGE_HOURS: Final[float] = 72.0
-MIN_RELEASE_AGE: Final[timedelta] = timedelta(hours=DEFAULT_MIN_RELEASE_AGE_HOURS)
 _MAX_FUTURE_CLOCK_SKEW: Final[timedelta] = timedelta(minutes=5)
 _STREAM_CHUNK_BYTES: Final[int] = 65_536
 _MAX_HTTP_BODY_BYTES: Final[int] = 10 * 1024 * 1024
@@ -63,7 +62,11 @@ _REQUIRED_IMAGE_PLATFORMS: Final[frozenset[tuple[str, str]]] = frozenset(
     }
 )
 
-_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+_VERSION_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)"
+    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}$")
 _UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
@@ -108,6 +111,48 @@ class _CliArgs:
     min_age_hours: float
     allow_recent_release: bool
     renderers: Path
+
+
+type _PreIdentifier = tuple[int, int, str]
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class _SemVer:
+    """SemVer 2.0 precedence key (ignoring ``+build`` metadata)."""
+
+    major: int
+    minor: int
+    patch: int
+    is_final: bool
+    prerelease: tuple[_PreIdentifier, ...]
+
+
+def _parse_semver(version: str) -> _SemVer:
+    match = _VERSION_RE.fullmatch(version)
+    if match is None:
+        raise PinError(f"Invalid uv version format: {version!r}")
+    raw_pre = match.group("pre")
+    if raw_pre is None:
+        prerelease: tuple[_PreIdentifier, ...] = ()
+        is_final = True
+    else:
+        prerelease = tuple(
+            (0, int(ident), "") if ident.isascii() and ident.isdigit() else (1, 0, ident)
+            for ident in raw_pre.split(".")
+        )
+        is_final = False
+    return _SemVer(
+        major=int(match.group("major")),
+        minor=int(match.group("minor")),
+        patch=int(match.group("patch")),
+        is_final=is_final,
+        prerelease=prerelease,
+    )
+
+
+def _is_newer_version(candidate: str, current: str) -> bool:
+    """Return ``True`` when ``candidate`` has strictly higher SemVer 2.0 precedence than ``current``."""
+    return _parse_semver(candidate) > _parse_semver(current)
 
 
 def _validate_version(version: str) -> str:
@@ -1024,29 +1069,35 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {line}", file=sys.stderr)
             return 1
 
-        cooldown_note: str | None = None
+        latest_note: str | None = None
         if args.check_latest:
             now = _utc_now()
             latest = fetch_latest_release(github_token=github_token, now=now)
             if latest.version != committed.version:
-                eligible_at = _release_eligible_at(
-                    latest,
-                    min_age_hours=args.min_age_hours,
-                )
-                if args.min_age_hours > 0 and now < eligible_at:
-                    cooldown_note = (
-                        f"Note: newer uv release {latest.version} is in cooldown "
-                        f"(published {_format_utc(latest.published_at)}; "
-                        f"eligible at {_format_utc(eligible_at)}, "
-                        f"min age {args.min_age_hours:g}h)."
+                if not _is_newer_version(latest.version, committed.version):
+                    latest_note = (
+                        f"INFO: committed uv {committed.version} is already ahead of "
+                        f"latest stable {latest.version}; no upgrade needed."
                     )
                 else:
-                    print(
-                        f"A newer uv release is available: committed={committed.version}, "
-                        f"latest={latest.version}. Run `python3 scripts/uv_pins.py --update` to refresh pins.",
-                        file=sys.stderr,
+                    eligible_at = _release_eligible_at(
+                        latest,
+                        min_age_hours=args.min_age_hours,
                     )
-                    return 1
+                    if args.min_age_hours > 0 and now < eligible_at:
+                        latest_note = (
+                            f"Note: newer uv release {latest.version} is in cooldown "
+                            f"(published {_format_utc(latest.published_at)}; "
+                            f"eligible at {_format_utc(eligible_at)}, "
+                            f"min age {args.min_age_hours:g}h)."
+                        )
+                    else:
+                        print(
+                            f"A newer uv release is available: committed={committed.version}, "
+                            f"latest={latest.version}. Run `python3 scripts/uv_pins.py --update` to refresh pins.",
+                            file=sys.stderr,
+                        )
+                        return 1
 
         api_count = len(resolved.api_verified_targets)
         total_targets = len(UV_TARGETS)
@@ -1061,8 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
             f"OK: uv {committed.version} image digest and all {total_targets} "
             f"tarball checksums match upstream ({'; '.join(details)})."
         )
-        if cooldown_note is not None:
-            print(cooldown_note)
+        if latest_note is not None:
+            print(latest_note)
         return 0
     except PinError as exc:
         print(f"Error: {exc}", file=sys.stderr)

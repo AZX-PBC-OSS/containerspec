@@ -586,6 +586,86 @@ def test_check_latest_fails_when_newer_release_exists_and_passes_when_current(
     assert rc_current == 0
 
 
+@pytest.mark.parametrize(
+    ("committed_version", "latest_version"),
+    [
+        ("0.15.0-rc1", "0.14.2"),
+        ("0.15.0", "0.14.2"),
+        ("0.14.2-rc.10", "0.14.2-rc.2"),
+        ("0.14.2+build.1", "0.14.2+build.2"),
+    ],
+    ids=[
+        "committed-prerelease-ahead-of-stable",
+        "committed-stable-ahead-of-older-stable",
+        "committed-numeric-prerelease-ahead-of-lower-rc",
+        "equal-precedence-different-build-metadata",
+    ],
+)
+def test_check_latest_exits_zero_without_downgrade_when_committed_is_ahead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    committed_version: str,
+    latest_version: str,
+) -> None:
+    rel = _make_release(committed_version)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={committed_version: rel},
+        latest_version=latest_version,
+    )
+
+    rc = uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "already ahead" in captured.out
+    assert "--update" not in captured.out
+    assert "--update" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("committed_version", "latest_version"),
+    [
+        ("0.14.2-rc1", "0.14.2"),
+        ("0.14.2-rc.2", "0.14.2-rc.10"),
+        ("0.14.2-1", "0.14.2-alpha"),
+        ("0.14.2-alpha", "0.14.2-alpha.1"),
+    ],
+    ids=[
+        "prerelease-to-final-stable",
+        "numeric-prerelease-upgrade",
+        "numeric-identifier-below-alphanumeric",
+        "shorter-prerelease-prefix-below-longer",
+    ],
+)
+def test_check_latest_recommends_upgrade_for_strictly_newer_semver(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    committed_version: str,
+    latest_version: str,
+) -> None:
+    rel = _make_release(committed_version)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={committed_version: rel},
+        latest_version=latest_version,
+    )
+
+    rc = uv_pins.main(["--check", "--check-latest", "--renderers", str(renderers)])
+
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert latest_version in captured.err
+    assert "scripts/uv_pins.py --update" in captured.err
+
+
 def test_update_rewrites_all_pins_atomically_prints_golden_reminder_and_subsequent_check_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

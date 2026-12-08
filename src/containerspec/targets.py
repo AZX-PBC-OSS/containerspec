@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -14,6 +13,11 @@ from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 from containerspec._process import track_abandoned_task, wait_absorbing_cancel
 from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
@@ -119,14 +123,16 @@ def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
 @contextlib.contextmanager
 def _publish_lock(final_path: Path) -> Generator[None]:
     """Serialize artifact and sidecar publication for ``final_path`` across threads and processes."""
+    if _fcntl is None:
+        raise RuntimeError("File-target publication locking requires POSIX fcntl.flock")
     lock_path = final_path.parent / f".{final_path.name}.containerspec.lock"
     # Never unlink lock_path: removing an flock target breaks exclusion across inode swaps.
     with lock_path.open("a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
 
 
 def _publish_staged_artifact(
@@ -145,8 +151,9 @@ def _publish_staged_artifact(
     concurrent readers observe a routine ``sidecar_missing`` miss rather than a
     newly replaced artifact paired with an old sidecar, and a failure during
     ``os.replace`` safely forces a rebuild on the next lookup. Holding
-    ``_publish_lock`` serializes concurrent writers so an earlier publisher
-    cannot overwrite a newer publisher's sidecar.
+    ``_publish_lock`` serializes concurrent publishers so each publication
+    produces a coherent artifact/sidecar pair (without guaranteeing lock
+    acquisition order or recency across concurrent writers).
     """
     sidecar_path = _sidecar_path(str(final_path))
     with _publish_lock(final_path):

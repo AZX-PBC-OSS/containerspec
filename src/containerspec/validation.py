@@ -43,6 +43,14 @@ _IMAGE_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
 _DURATION_PATTERN = re.compile(r"(?:\d+(?:ns|us|µs|ms|s|m|h))+", re.ASCII)
+# Explicit uv toolchain pins: a released semver tag and an optional OCI manifest
+# digest. Matched with ``fullmatch`` (never a trailing-``$``), so a trailing
+# newline cannot smuggle a second Dockerfile line past the allowlist, and
+# ``re.ASCII`` keeps Unicode digits out of ``[0-9]``.
+_UV_VERSION_PATTERN = re.compile(
+    r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII
+)
+_UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
 
 
 def validate_package(name: str) -> str:
@@ -128,6 +136,71 @@ def validate_user_spec(value: str, *, field: str) -> str:
 def validate_duration(value: str, *, field: str) -> str:
     """Validate a Docker Go-style duration string (e.g. ``10s``, ``500ms``, ``1m30s``)."""
     return _validate(value, field=field, pattern=_DURATION_PATTERN)
+
+
+def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:
+    """Validate an explicit uv release version such as ``0.14.0`` or ``0.14.0-rc.1``.
+
+    Only full release tags are accepted: floating tags (``latest``), ``v``
+    prefixes, and partial versions are rejected because they render into the
+    ``COPY --from`` image reference the build pulls.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not _UV_VERSION_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be a full uv release version like "
+            f"'0.14.0' or '0.14.0-rc.1' matching {_UV_VERSION_PATTERN.pattern}"
+        )
+    return value
+
+
+def normalize_uv_digest(value: object, *, field: str = "add_python uv_digest") -> str:
+    """Validate an OCI manifest digest and normalize it to lowercase ``sha256:<hex>``.
+
+    Accepts a bare 64-character hex digest or the ``sha256:``-prefixed spelling in
+    either hex case, so callers can paste a digest from ``docker inspect`` or a
+    registry response without rewriting it.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    match = _UV_DIGEST_PATTERN.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be a sha256 digest of 64 hex characters, "
+            "with or without the 'sha256:' prefix"
+        )
+    return f"sha256:{match.group(1).lower()}"
+
+
+def validate_uv_pin(uv_version: object, uv_digest: object) -> tuple[str | None, str | None]:
+    """Validate and normalize an ``add_python`` uv toolchain pin.
+
+    Returns ``(uv_version, normalized_uv_digest)``. A digest without a version is
+    rejected: the digest pins a manifest, but only the version says which uv
+    release the build installs, so a mismatched pair would silently run a
+    different toolchain than the caller asked for.
+    """
+    if uv_digest is not None and uv_version is None:
+        raise ValueError(
+            "add_python uv_digest requires an explicit uv_version — pass uv_version=... "
+            "and uv_digest=... together, or omit both to use the built-in pin"
+        )
+    return (
+        None if uv_version is None else validate_uv_version(uv_version),
+        None if uv_digest is None else normalize_uv_digest(uv_digest),
+    )
+
+
+def require_buildkit_for_uv_version(uv_version: str | None, *, buildkit: bool) -> None:
+    """Reject custom uv pins when portable rendering cannot verify their tarballs."""
+    if uv_version is not None and not buildkit:
+        raise ValueError(
+            "add_python(uv_version=...) requires BuildKit: portable (buildkit=False) "
+            "rendering downloads a SHA-256-verified uv release tarball, so a custom uv "
+            "version cannot be verified. Build with a BuildKit-capable backend (BuildKit "
+            "or Buildah), or omit both uv_version and uv_digest to use the built-in pin."
+        )
 
 
 def validate_directive_value(value: object, *, field: str) -> str:

@@ -49,8 +49,10 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
+    uv_image_ref,
 )
 from containerspec.validation import (
+    require_buildkit_for_uv_version,
     validate_chown,
     validate_copy_dest,
     validate_directive_value,
@@ -63,6 +65,7 @@ from containerspec.validation import (
     validate_package,
     validate_path,
     validate_user_spec,
+    validate_uv_pin,
     validate_version,
 )
 
@@ -79,7 +82,7 @@ def _nvm_install_script() -> str:
 
 UV_VERSION = "0.13.13"
 UV_IMAGE_DIGEST = "sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af"
-UV_IMAGE = f"ghcr.io/astral-sh/uv:{UV_VERSION}@{UV_IMAGE_DIGEST}"
+UV_IMAGE = f"{uv_image_ref(UV_VERSION)}@{UV_IMAGE_DIGEST}"
 UV_SHA256: dict[str, str] = {
     "x86_64-unknown-linux-gnu": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
     "aarch64-unknown-linux-gnu": "0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e",
@@ -420,7 +423,7 @@ def render_layer(
 ) -> list[str]:
     """Render a single layer to Dockerfile lines using the current build context."""
     if isinstance(layer, AddPython):
-        return _render_add_python(spec, layer, ctx)
+        return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)
     if isinstance(layer, AptInstall):
         return _render_apt_install(layer, ctx)
     if isinstance(layer, ApkInstall):
@@ -500,8 +503,41 @@ def _add_python_distro(spec: ImageSpec, ctx: RenderContext) -> str | None:
     return ctx.distro or infer_distro_from_base(_root_base_image(spec))
 
 
-def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) -> list[str]:
+def _add_python_uv_image(
+    uv_version: str | None,
+    uv_digest: str | None,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+) -> str:
+    """Return the ``COPY --from`` uv image reference for BuildKit rendering.
+
+    The built-in release stays ``UV_IMAGE``. A custom version renders tag-only
+    unless the caller pinned a digest or ``pin_digest`` resolution found one, so
+    ``to_dockerfile()`` stays network-free and an explicit digest is kept even
+    when ``pin_digest=False``.
+    """
+    if uv_version is None:
+        return UV_IMAGE
+    ref = uv_image_ref(uv_version)
+    digest = uv_digest
+    if digest is None and pin_digest and resolved_digests is not None:
+        digest = resolved_digests.get(ref)
+    if digest is None:
+        return ref
+    return validate_image_ref(f"{ref}@{digest}", field="add_python uv image")
+
+
+def _render_add_python(
+    spec: ImageSpec,
+    layer: AddPython,
+    ctx: RenderContext,
+    *,
+    resolved_digests: Mapping[str, str] | None = None,
+) -> list[str]:
     version = validate_version(layer.version, field="add_python version")
+    uv_version, uv_digest = validate_uv_pin(layer.uv_version, layer.uv_digest)
+    require_buildkit_for_uv_version(uv_version, buildkit=ctx.buildkit)
     if _add_python_distro(spec, ctx) == "busybox":
         raise ValueError(
             "add_python() is not supported on BusyBox bases: uv-managed Python needs a "
@@ -517,9 +553,15 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
 
     lines = [f'# add_python("{version}")']
     if ctx.buildkit:
+        uv_image = _add_python_uv_image(
+            uv_version,
+            uv_digest,
+            pin_digest=spec.pin_digest,
+            resolved_digests=resolved_digests,
+        )
         # Keep uv/uvx in /bin/ even for non-root users: COPY creates missing
         # parent directories as root, which would make {home}/.local unwritable.
-        lines.append(f"COPY --from={UV_IMAGE} /uv /uvx /bin/")
+        lines.append(f"COPY --from={uv_image} /uv /uvx /bin/")
     elif ctx.is_root:
         effective_distro = (
             (ctx.package_manager and distro_from_pm(ctx.package_manager))

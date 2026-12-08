@@ -925,6 +925,46 @@ class TestNonBuildKitRendering:
         assert "ENV VIRTUAL_ENV=/home/warden/.venv" in df
 
 
+class TestAddPythonUvPinning:
+    @pytest.mark.parametrize("uv_version", ["0.14.0", "0.14.0-rc.1"], ids=["stable", "prerelease"])
+    def test_custom_uv_version_renders_tag_only(self, uv_version: str) -> None:
+        from containerspec.renderers import UV_IMAGE
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version=uv_version
+        )
+        df = spec.to_dockerfile()
+
+        assert f"COPY --from=ghcr.io/astral-sh/uv:{uv_version} /uv /uvx /bin/" in df
+        assert f"COPY --from={UV_IMAGE} " not in df
+        assert "RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv" in df
+
+    def test_explicit_uv_digest_stays_pinned_without_digest_pinning(self) -> None:
+        digest = "AB" * 32
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest=digest
+        )
+        df = spec.to_dockerfile()
+
+        assert (
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:{digest.lower()} /uv /uvx /bin/" in df
+        )
+
+    @pytest.mark.parametrize("uv_digest", [None, "a" * 64], ids=["tag-only", "explicit-digest"])
+    def test_custom_uv_version_identical_to_builtin_is_rejected_for_portable_rendering(
+        self, uv_digest: str | None
+    ) -> None:
+        from containerspec.renderers import UV_VERSION
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version=UV_VERSION, uv_digest=uv_digest
+        )
+
+        with pytest.raises(ValueError, match="requires BuildKit") as exc_info:
+            spec.to_dockerfile(buildkit=False)
+        assert "omit both uv_version and uv_digest" in str(exc_info.value)
+
+
 class TestUvxInstallRendering:
     def test_uvx_install_root_uses_uv_tool_install_per_package(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uvx_install("ruff", "mypy")

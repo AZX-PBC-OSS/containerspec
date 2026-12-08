@@ -208,9 +208,9 @@ or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
-BuildKit `--mount=type=cache` flags, and a digest-pinned
-`COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`
-for `add_python()`. When targeting non-BuildKit builders (such as Modal, Beam,
+BuildKit `--mount=type=cache` flags, and, for `add_python()` without a custom
+`uv_version`, a digest-pinned `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`.
+When targeting non-BuildKit builders (such as Modal, Beam,
 or legacy Docker), pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`,
 omit `--mount=type=cache` flags, and switch `add_python()` from
 `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download
@@ -238,9 +238,16 @@ print(spec.tag("myapp", buildkit=False))  # distinct hash/tag from buildkit=True
 
 Key portable rendering and user-switching behaviors:
 
-- **`add_python(version)`** installs Python via `uv` into `/opt/venv` when
-  running as root, or `{home}/.venv` when a non-root user is active (in both
-  BuildKit and portable modes). In `buildkit=False` mode, it downloads a
+- **`add_python(version, *, uv_version=None, uv_digest=None)`** installs Python via
+  `uv` into `/opt/venv` when running as root, or `{home}/.venv` when a non-root
+  user is active (in both BuildKit and portable modes). `uv_version=` selects a
+  specific `uv` release: `to_dockerfile()` keeps it tag-only unless `uv_digest=`
+  is supplied, and with `pin_digest=True` (the default) build-time
+  digest resolution pins its manifest when a Docker client is available;
+  `uv_digest=` pins that manifest explicitly, requires `uv_version=`, and always
+  stays pinned. An explicit `uv_version=` is rejected with `buildkit=False`,
+  which can only verify the
+  built-in tarball. In `buildkit=False` mode, it downloads a
   pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so
   hosted non-BuildKit remote builders (such as Modal and Beam) that reject
   external-image `COPY --from` work cleanly (inferring the distro family from
@@ -250,9 +257,11 @@ Key portable rendering and user-switching behaviors:
   image). BusyBox bases are rejected in both modes: uv-managed Python needs a
   glibc or musl loader that BusyBox does not provide — use an Alpine or
   Debian/Ubuntu base.
-- **Installer supply-chain boundary:** `add_python()` pins its `uv` bootstrap
-  by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in portable
-  mode). By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
+- **Installer supply-chain boundary:** default `add_python()` pins its `uv`
+  bootstrap by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in
+  portable mode). A custom `uv_version=` is digest-pinned only when `uv_digest=`
+  is supplied or build-time resolution succeeds; otherwise its BuildKit reference
+  remains tag-only. By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch

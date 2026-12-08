@@ -7,6 +7,17 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from containerspec.validation import validate_uv_pin
+
+# Registry image that provides the uv/uvx binaries; a custom ``uv_version``
+# renders ``<repository>:<version>`` so the reference format lives in one place.
+_UV_IMAGE_REPOSITORY = "ghcr.io/astral-sh/uv"
+
+
+def uv_image_ref(version: str) -> str:
+    """Return the tag-only OCI reference for a uv release version."""
+    return f"{_UV_IMAGE_REPOSITORY}:{version}"
+
 
 @dataclass(frozen=True)
 class Layer:
@@ -16,6 +27,8 @@ class Layer:
 @dataclass(frozen=True)
 class AddPython(Layer):
     version: str
+    uv_version: str | None = None
+    uv_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +251,17 @@ def layer_payload(
     ``render_sha256`` field added in ``ImageSpec._build_canonical_payload``.
     """
     if isinstance(layer, AddPython):
-        return {"type": "add_python", "version": layer.version}
+        add_python_payload: dict[str, Any] = {"type": "add_python", "version": layer.version}
+        uv_version, uv_digest = validate_uv_pin(layer.uv_version, layer.uv_digest)
+        if uv_version is not None:
+            add_python_payload["uv_version"] = uv_version
+            if uv_digest is not None:
+                add_python_payload["uv_digest"] = uv_digest
+            elif pin_digest and resolved_digests is not None:
+                resolved = resolved_digests.get(uv_image_ref(uv_version))
+                if resolved is not None:
+                    add_python_payload["uv_image_digest"] = resolved
+        return add_python_payload
     if isinstance(layer, AptInstall):
         return {"type": "apt_install", "packages": list(layer.packages)}
     if isinstance(layer, ApkInstall):

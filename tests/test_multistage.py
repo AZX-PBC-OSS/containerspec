@@ -216,6 +216,48 @@ class TestMultiStageBuild:
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
 
+    def test_uv_version_resolves_across_child_and_main_stages(self) -> None:
+        uv_digest = "sha256:" + "22" * 32
+        base_digest = "sha256:" + "11" * 32
+        digests = {
+            "python:3.12-slim": base_digest,
+            "ghcr.io/astral-sh/uv:0.14.0": uv_digest,
+        }
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        base = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("base")
+        )
+        builder = ImageSpec.from_stage(base).with_stage("builder")
+        runtime = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .copy_from_stage(builder, "/opt/venv", "/opt/venv")
+        )
+
+        df = runtime._to_build_dockerfile(client=client)
+
+        pinned_uv = f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
+        assert df.count(pinned_uv) == 2
+        refs = [call.args[0] for call in client.images.get_registry_data.call_args_list]
+        assert refs.count("ghcr.io/astral-sh/uv:0.14.0") == 1
+
+    def test_uv_version_in_a_child_stage_fails_closed_without_buildkit(self) -> None:
+        builder = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).copy_from_stage(
+            builder, "/opt/venv", "/opt/venv"
+        )
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+
     def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
         pinned_ref = "python:3.12-slim@sha256:deadbeef"

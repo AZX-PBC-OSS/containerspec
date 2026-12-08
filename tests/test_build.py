@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -1719,6 +1720,20 @@ class TestBuildDockerBackendNonBuildKit:
         assert "sha256sum -c -" in df
 
     @pytest.mark.asyncio
+    async def test_docker_backend_rejects_explicit_uv_version_before_building(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04").add_python("3.12", uv_version="0.14.0")
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        client.images.get_registry_data.side_effect = RuntimeError("registry unavailable")
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        client.images.get_registry_data.assert_not_called()
+        client.images.build.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_docker_backend_produces_distinct_tag_from_buildkit_backend(self) -> None:
         spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
 
@@ -1786,6 +1801,30 @@ class TestBuildDockerBackendNonBuildKit:
 
 
 class TestBuildMultiStageDigestPinning:
+    @pytest.mark.asyncio
+    async def test_custom_uv_pin_reaches_build_dockerfile_and_cache_metadata(self) -> None:
+        uv_digest = "sha256:" + "22" * 32
+        spec = ImageSpec.from_registry(
+            "python:3.12-slim@sha256:" + "0" * 64, pin_digest=True
+        ).add_python("3.12", uv_version="0.14.0")
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        client.images.get_registry_data.return_value = MagicMock(id=uv_digest)
+        backend = AsyncMock(spec=BuildKitBackend)
+
+        result = await spec.build("warden/app", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        client.images.get_registry_data.assert_called_once_with("ghcr.io/astral-sh/uv:0.14.0")
+        kwargs = backend.solve_and_export.call_args.kwargs
+        assert (
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
+            in kwargs["dockerfile"]
+        )
+        canonical = json.loads(kwargs["labels"]["containerspec.image_spec"])
+        add_python = next(layer for layer in canonical["layers"] if layer["type"] == "add_python")
+        assert add_python["uv_image_digest"] == uv_digest
+
     @pytest.mark.asyncio
     async def test_resolves_unique_registry_digests_once_and_pins_stages_and_final(self) -> None:
         digests = {

@@ -76,6 +76,7 @@ from containerspec.layers import (
     ZypperInstall,
     frozen_mapping,
     layer_payload,
+    uv_image_ref,
 )
 from containerspec.renderers import (
     RenderContext,
@@ -85,11 +86,13 @@ from containerspec.renderers import (
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
+    require_buildkit_for_uv_version,
     validate_copy_dest,
     validate_fs_path,
     validate_image_ref,
     validate_int,
     validate_name,
+    validate_uv_pin,
 )
 
 if TYPE_CHECKING:
@@ -166,6 +169,22 @@ def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
 def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
     """Expand a normalized COPY source into its individual source paths."""
     return (src,) if isinstance(src, str) else src
+
+
+def _unpinned_image_ref(layer: Layer, *, buildkit: bool) -> str | None:
+    """Return the tag-only image reference this layer wants pinned, if any.
+
+    Drives both digest resolution and the ``pin_digest_skipped`` warning so the
+    two never disagree about which layers need a registry lookup. uv images only
+    exist when BuildKit rendering copies them from the registry.
+    """
+    if isinstance(layer, CopyFromImage):
+        return None if "@" in layer.image else layer.image
+    if isinstance(layer, AddPython) and buildkit:
+        uv_version, uv_digest = validate_uv_pin(layer.uv_version, layer.uv_digest)
+        if uv_version is not None and uv_digest is None:
+            return uv_image_ref(uv_version)
+    return None
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -274,7 +293,13 @@ class ImageSpec:
     def _with_stage(self, stage: StageSpec) -> ImageSpec:
         return replace(self, stages=(*self.stages, stage))
 
-    def add_python(self, version: str) -> ImageSpec:
+    def add_python(
+        self,
+        version: str,
+        *,
+        uv_version: str | None = None,
+        uv_digest: str | None = None,
+    ) -> ImageSpec:
         """Install Python via uv and create a virtual environment.
 
         The environment is created at ``/opt/venv`` when running as root, or
@@ -285,13 +310,29 @@ class ImageSpec:
         intentionally rejected: the version renders into a shell-form ``RUN``
         line, where ``<``/``>`` would be interpreted as redirections.
 
-        BuildKit rendering copies ``uv``/``uvx`` from a digest-pinned
+        By default, BuildKit rendering copies ``uv``/``uvx`` from a digest-pinned
         ``ghcr.io/astral-sh/uv`` image; portable rendering downloads a
         SHA-256-verified ``uv`` release tarball. BusyBox bases are rejected at
         render time in both modes: uv-managed Python needs a glibc or musl loader
         that BusyBox does not provide.
+
+        ``uv_version`` selects a specific uv release instead of the built-in one (for
+        example ``"0.14.0"``). With ``pin_digest=True`` (the default), build-time
+        digest resolution pins its image manifest when a Docker client is
+        available; ``to_dockerfile()`` stays tag-only and network-free. ``uv_digest``
+        additionally pins that image's manifest digest, requires an explicit
+        ``uv_version``, and always stays pinned even with ``pin_digest=False``.
+        Both are validated here and rejected for portable rendering
+        (``buildkit=False``), which can only verify the built-in tarball.
         """
-        return self._with(AddPython(version=version))
+        normalized_uv_version, normalized_uv_digest = validate_uv_pin(uv_version, uv_digest)
+        return self._with(
+            AddPython(
+                version=version,
+                uv_version=normalized_uv_version,
+                uv_digest=normalized_uv_digest,
+            )
+        )
 
     def apt_install(self, *packages: str) -> ImageSpec:
         if not packages:
@@ -770,17 +811,19 @@ class ImageSpec:
         else:
             base_entry = {"ref": self.base}
 
-        if self.pin_digest and client is None and not warned_pin[0]:
-            for layer in self.layers:
-                if isinstance(layer, CopyFromImage) and "@" not in layer.image:
-                    warned_pin[0] = True
-                    logger.warning(
-                        "containerspec.hash.pin_digest_skipped",
-                        extra={
-                            "reason": "no client available for daemonless target, using tag string"
-                        },
-                    )
-                    break
+        if (
+            self.pin_digest
+            and client is None
+            and not warned_pin[0]
+            and any(
+                _unpinned_image_ref(layer, buildkit=buildkit) is not None for layer in self.layers
+            )
+        ):
+            warned_pin[0] = True
+            logger.warning(
+                "containerspec.hash.pin_digest_skipped",
+                extra={"reason": "no client available for daemonless target, using tag string"},
+            )
 
         from_ref = self.base
         if self.pin_digest and self.base in resolved_digests:
@@ -929,11 +972,20 @@ class ImageSpec:
 
         return tuple(ordered)
 
-    def _resolve_all_digests(self, *, client: Any) -> dict[str, str]:
+    def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
         if client is None:
             return {}
         stages = self._collect_stages()
+        specs = (*(s.spec for s in stages), self)
+        if not buildkit:
+            # A portable custom uv pin is known to be invalid. Reject it before
+            # registry work so a registry failure cannot mask the actionable error.
+            for spec in specs:
+                for layer in spec.layers:
+                    if isinstance(layer, AddPython):
+                        uv_version, _ = validate_uv_pin(layer.uv_version, layer.uv_digest)
+                        require_buildkit_for_uv_version(uv_version, buildkit=False)
         stage_names = {s.name for s in stages}
         resolved: dict[str, str] = {}
 
@@ -943,14 +995,15 @@ class ImageSpec:
                 if digest is not None:
                     resolved[ref] = str(digest)
 
-        for spec in (*(s.spec for s in stages), self):
+        for spec in specs:
             if not spec.pin_digest:
                 continue
             if spec.base not in stage_names:
                 _resolve_ref(spec.base)
             for layer in spec.layers:
-                if isinstance(layer, CopyFromImage):
-                    _resolve_ref(layer.image)
+                ref = _unpinned_image_ref(layer, buildkit=buildkit)
+                if ref is not None:
+                    _resolve_ref(ref)
 
         return resolved
 
@@ -964,7 +1017,7 @@ class ImageSpec:
         digests = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client)
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
         warned_pin = [False]
         stages_with_hashes = self._collect_stages_with_hashes(
@@ -1055,14 +1108,18 @@ class ImageSpec:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker needed.
 
         With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
-        BuildKit ``--mount=type=cache`` flags, and digest-pinned
-        ``COPY --from=ghcr.io/astral-sh/uv:...`` for ``add_python()``.
+        BuildKit ``--mount=type=cache`` flags, and, for ``add_python()`` without a
+        custom ``uv_version``, digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
 
         With ``buildkit=False``, omits ``# syntax=docker/dockerfile:1.7``, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a
         SHA-256-verified tarball download (avoiding implicit BuildKit directives
         and implicit external-image ``COPY --from``). Explicit
         ``copy_from_image()`` layers still emit ``COPY --from=<image>``.
+
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise: portable rendering can only verify the
+        built-in uv tarball against its baked-in checksums.
         """
         return self._render_dockerfile(from_ref=self.base, buildkit=buildkit)
 
@@ -1076,7 +1133,7 @@ class ImageSpec:
         digests = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client)
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
         from_ref = self.base
         if self.pin_digest and self.base in digests:
@@ -1442,6 +1499,10 @@ class ImageSpec:
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
 
+        A spec with an explicit ``add_python(uv_version=...)`` requires a
+        BuildKit-capable backend and raises ``ValueError`` before staging or
+        backend execution otherwise.
+
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /
         ``content_hash()``).
@@ -1465,7 +1526,9 @@ class ImageSpec:
             backend = await asyncio.to_thread(auto_detect_backend, target=target, client=client)
 
         use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-        resolved_digests = await asyncio.to_thread(self._resolve_all_digests, client=client)
+        resolved_digests = await asyncio.to_thread(
+            self._resolve_all_digests, client=client, buildkit=use_buildkit
+        )
         canonical = self._canonical_json(
             client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
         )

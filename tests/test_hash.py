@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -475,6 +476,107 @@ class TestImageSpecHash:
             spec.content_hash(client=None)
         with pytest.raises(ValueError, match=match):
             spec.tag("myapp", client=None)
+
+
+class TestAddPythonUvPinHash:
+    _PINNED_BASE = "base@sha256:" + "0" * 64
+    _UV_REF = "ghcr.io/astral-sh/uv:0.14.0"
+
+    def _spec(self, *, pin_digest: bool = True) -> ImageSpec:
+        return ImageSpec.from_registry(self._PINNED_BASE, pin_digest=pin_digest).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+
+    def test_tag_only_uv_version_resolves_digest_into_payload(self) -> None:
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+
+        payload = self._spec()._canonical_payload(client=client)
+        layer = next(entry for entry in payload["layers"] if entry["type"] == "add_python")
+
+        assert layer == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+            "uv_image_digest": uv_digest,
+        }
+        client.images.get_registry_data.assert_called_once_with(self._UV_REF)
+
+    def test_build_dockerfile_pins_resolved_uv_digest(self) -> None:
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+
+        df = self._spec()._to_build_dockerfile(client=client)
+
+        assert f"COPY --from={self._UV_REF}@{uv_digest} /uv /uvx /bin/" in df
+
+    def test_resolved_uv_digest_changes_content_hash(self) -> None:
+        def _client(uv_digest: str) -> MagicMock:
+            client = MagicMock()
+            client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+            return client
+
+        first = self._spec().content_hash(client=_client("sha256:" + "11" * 32))
+        second = self._spec().content_hash(client=_client("sha256:" + "22" * 32))
+
+        assert first != second
+
+    def test_pin_digest_false_skips_uv_registry_lookup(self) -> None:
+        client = MagicMock()
+
+        self._spec(pin_digest=False).content_hash(client=client)
+
+        client.images.get_registry_data.assert_not_called()
+
+    def test_explicit_uv_digest_skips_uv_registry_lookup(self) -> None:
+        client = MagicMock()
+        spec = ImageSpec.from_registry(self._PINNED_BASE, pin_digest=True).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="a" * 64
+        )
+
+        spec.content_hash(client=client)
+
+        client.images.get_registry_data.assert_not_called()
+
+    def test_offline_tag_only_uv_version_warns_pin_digest_skipped_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = self._spec()
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            content_hash = spec.content_hash(client=None)
+
+        assert len(content_hash) == 64
+        assert "COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/" in spec.to_dockerfile()
+        skipped = [
+            record
+            for record in caplog.records
+            if record.message == "containerspec.hash.pin_digest_skipped"
+        ]
+        assert len(skipped) == 1
+
+    def test_equivalent_digest_spellings_share_a_cache_key(self) -> None:
+        bare = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="AB" * 32
+        )
+        prefixed = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="sha256:" + "ab" * 32
+        )
+
+        assert bare.content_hash(client=None) == prefixed.content_hash(client=None)
+
+    def test_custom_uv_version_fails_closed_without_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base").add_python("3.12", uv_version="0.14.0")
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = RuntimeError("registry unavailable")
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.content_hash(client=client, buildkit=False)
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.tag("warden/test", client=client, buildkit=False)
+        client.images.get_registry_data.assert_not_called()
 
 
 class TestGoldenHash:

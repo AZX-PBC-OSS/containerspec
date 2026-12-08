@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from containerspec import ImageSpec
-from containerspec.layers import Layer, layer_payload
+from containerspec.layers import AddPython, Layer, layer_payload
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -423,3 +423,125 @@ class TestExpressiveLayerPayloads:
         ignore_payload = _layer_payload(with_ignore, "copy")
         assert ignore_payload["ignore"] == ["*.pyc", "node_modules"]
         assert plain.content_hash(client=None) != with_ignore.content_hash(client=None)
+
+
+class TestAddPythonUvPinning:
+    """Payload, eager validation, and direct-construction behaviour of uv pins."""
+
+    def test_custom_uv_version_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+        assert _layer_payload(spec, "add_python") == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+        }
+
+    @pytest.mark.parametrize(
+        ("uv_digest", "expected"),
+        [
+            pytest.param("AB" * 32, "sha256:" + "ab" * 32, id="bare-hex"),
+            pytest.param("sha256:" + "CD" * 32, "sha256:" + "cd" * 32, id="prefixed-hex"),
+        ],
+    )
+    def test_explicit_uv_digest_payload_is_normalized(self, uv_digest: str, expected: str) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest=uv_digest
+        )
+        payload = _layer_payload(spec, "add_python")
+
+        assert payload["uv_digest"] == expected
+        assert "uv_image_digest" not in payload
+
+    def test_explicit_uv_digest_changes_hash_and_tag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+        pinned = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="a" * 64
+        )
+
+        assert base.content_hash(client=None) != pinned.content_hash(client=None)
+        assert base.tag("warden/test", client=None) != pinned.tag("warden/test", client=None)
+
+    @pytest.mark.parametrize(
+        ("uv_version", "uv_digest", "match"),
+        [
+            pytest.param("latest", None, "Invalid add_python uv_version", id="floating-tag"),
+            pytest.param("v0.14.0", None, "Invalid add_python uv_version", id="v-prefix"),
+            pytest.param("0.14", None, "Invalid add_python uv_version", id="partial-version"),
+            pytest.param("0.14.0\n", None, "Invalid add_python uv_version", id="trailing-newline"),
+            pytest.param("0.14.0 ", None, "Invalid add_python uv_version", id="trailing-space"),
+            pytest.param(
+                "0.14.0; touch /pwned", None, "Invalid add_python uv_version", id="metacharacters"
+            ),
+            pytest.param("0.14.0", "0" * 63, "Invalid add_python uv_digest", id="short-digest"),
+            pytest.param("0.14.0", "0" * 65, "Invalid add_python uv_digest", id="long-digest"),
+            pytest.param(
+                "0.14.0", "SHA256:" + "0" * 64, "Invalid add_python uv_digest", id="upper-prefix"
+            ),
+            pytest.param(
+                "0.14.0", "0" * 64 + "\n", "Invalid add_python uv_digest", id="digest-newline"
+            ),
+        ],
+    )
+    def test_invalid_uv_pins_are_rejected_eagerly(
+        self, uv_version: str | None, uv_digest: str | None, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            ImageSpec.from_registry("base", pin_digest=False).add_python(
+                "3.12", uv_version=uv_version, uv_digest=uv_digest
+            )
+
+    def test_uv_digest_without_uv_version_is_rejected_eagerly(self) -> None:
+        with pytest.raises(ValueError, match="requires an explicit uv_version"):
+            ImageSpec.from_registry("base", pin_digest=False).add_python("3.12", uv_digest="a" * 64)
+
+    @pytest.mark.parametrize(
+        ("uv_version", "uv_digest", "field"),
+        [
+            pytest.param(14, None, "uv_version", id="integer-version"),
+            pytest.param("0.14.0", 64, "uv_digest", id="integer-digest"),
+        ],
+    )
+    def test_non_string_uv_pins_are_rejected_eagerly(
+        self, uv_version: object, uv_digest: object, field: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"add_python {field} must be a str"):
+            ImageSpec.from_registry("base", pin_digest=False).add_python(
+                "3.12",
+                uv_version=uv_version,  # type: ignore[arg-type]  # runtime type boundary
+                uv_digest=uv_digest,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_direct_add_python_layer_rejects_invalid_uv_version_at_render(self) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(AddPython("3.12", uv_version="latest"),),
+        )
+        with pytest.raises(ValueError, match="Invalid add_python uv_version"):
+            spec.to_dockerfile()
+
+    def test_direct_add_python_layer_rejects_digest_without_version_at_render(self) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(AddPython("3.12", uv_digest="a" * 64),),
+        )
+        with pytest.raises(ValueError, match="requires an explicit uv_version"):
+            spec.content_hash(client=None)
+
+    def test_direct_add_python_layer_normalizes_digest_at_render(self) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(AddPython("3.12", uv_version="0.14.0", uv_digest="AB" * 32),),
+        )
+        dockerfile = spec.to_dockerfile()
+
+        assert (
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:{'ab' * 32} /uv /uvx /bin/"
+            in dockerfile
+        )

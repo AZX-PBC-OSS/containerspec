@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import CopyFromStage, ImageSpec, StageSpec
+from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
 
 
 def _count_payload_builds(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
@@ -174,6 +174,26 @@ class TestMultiStageBuild:
         )
         with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
             spec.copy_from_stage(builder_b, "/b/dist", "/srv/b")
+
+    def test_conflicting_stage_with_different_copy_hashing_mode_raises(self, tmp_path) -> None:
+        """Metadata used by canonical Copy identity must participate in stage conflict checks."""
+        source = tmp_path / "artifact[1].whl"
+        source.write_bytes(b"wheel-bytes")
+        auto = ImageSpec.from_registry("base", pin_digest=False).copy(str(source), "/app/")
+        auto_layer = auto.layers[0]
+        assert isinstance(auto_layer, Copy)
+        explicit = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(source), "/app/", content_hash=auto_layer.content_hash
+        )
+        assert auto.content_hash(client=None) != explicit.content_hash(client=None)
+        first = auto.with_stage("builder")
+        second = explicit.with_stage("builder")
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            first, "/app/", "/first/"
+        )
+
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
+            runtime.copy_from_stage(second, "/app/", "/second/")
 
     def test_conflicting_transitive_stage_name_raises(self) -> None:
         shared_a = (

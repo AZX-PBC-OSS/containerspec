@@ -297,6 +297,12 @@ class TestOutputRedaction:
         assert redacted.count("ENV A=<redacted>") == repeats
         assert len(redacted) == len("ENV A=<redacted>") * repeats
 
+    def test_redaction_accepts_output_exactly_at_the_replace_many_ceiling(self) -> None:
+        """The conservative fast-path bound must include the exact 32 MiB boundary."""
+        text = "🙂" * ((32 * 1024 * 1024) // 4)
+        with bind_output_redaction({"secret": ""}):
+            assert redact_text(text) == text
+
     def test_windowed_redaction_preserves_leftmost_longest_across_window_boundary(self) -> None:
         # Long replacements lower the conservative fast-path limit, so this input
         # exercises the real window edge.
@@ -703,9 +709,11 @@ class TestShieldedWaitPrimitives:
                 event="containerspec.build.abandoned_worker_failed",
                 extra={"context_path": "/tmp/context"},
             )
-            release.set()
-            await asyncio.gather(task, return_exceptions=True)
-            await asyncio.sleep(0)
+
+        # The worker can fail after build() has exited and unbound its redactor.
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
 
         (warning,) = [
             rec

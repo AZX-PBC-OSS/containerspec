@@ -153,10 +153,12 @@ class Copy(Layer):
     content_hash: str = ""
     chown: str | None = None
     ignore: tuple[str, ...] = ()
-    auto_hashed: bool = field(default=False, repr=False, compare=False)
+    # Both metadata fields affect canonical_src, so they must participate in
+    # equality: stage deduplication uses spec equality to detect name conflicts.
+    auto_hashed: bool = field(default=False, repr=False)
     # Directory kind per source, recorded by construction-time hashing. Empty for
     # sources given an explicit ``content_hash=``, which are never statted.
-    src_is_dir: tuple[bool, ...] = field(default=(), repr=False, compare=False)
+    src_is_dir: tuple[bool, ...] = field(default=(), repr=False)
 
     @property
     def src_paths(self) -> tuple[str, ...]:

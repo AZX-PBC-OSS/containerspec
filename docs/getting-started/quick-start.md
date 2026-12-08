@@ -185,8 +185,9 @@ source keeps its basename. Identical inputs staged from different scratch
 directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
 content hash, tag, and Docker cache key; moving a source between host
 directories (including relative subdirectories) does not recalculate the
-cache key — only changed content, mode bits, or a different image-facing
-basename do. A source passed with an explicit `content_hash=` is never statted,
+cache key. For an auto-hashed source in an otherwise unchanged copy layer,
+changing its content, kind, mode bits, or image-facing basename does recalculate
+it. A source passed with an explicit `content_hash=` is never statted,
 so it canonicalises as a file: a directory keeps its basename instead of `"."`,
 and a glob-like name keeps its full source text. Literal explicit-hash paths
 still discard their host parents.
@@ -200,7 +201,7 @@ patterns for `copy(..., ignore=...)`:
 from containerspec import ImageSpec, load_dockerignore
 
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./src", "/app", ignore=load_dockerignore("./.dockerignore")
+    ".", "/app", ignore=load_dockerignore("./.dockerignore")
 )
 ```
 

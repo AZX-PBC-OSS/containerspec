@@ -433,9 +433,10 @@ directory's own name) and a file source keeps its basename. Two specs built
 from identical inputs staged from different scratch directories —
 `/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
 `./build-b/out.whl` — share one content hash, tag, and Docker cache key.
-Moving a source between host directories (including relative subdirectories)
-therefore does not recalculate the cache key; only changed content, mode
-bits, or a different image-facing basename do.
+For an otherwise unchanged copy layer, moving a source between host directories
+(including relative subdirectories) therefore does not recalculate the cache key.
+For an auto-hashed source, changing its content, kind, mode bits, or image-facing
+basename does.
 
 A source passed with an explicit `content_hash=` is never statted, so it
 canonicalises as a file: a directory keeps its basename instead of `"."`, and a
@@ -453,7 +454,7 @@ patterns for `copy(..., ignore=...)`:
 from containerspec import ImageSpec, load_dockerignore
 
 spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./src", "/app", ignore=load_dockerignore("./.dockerignore")
+    ".", "/app", ignore=load_dockerignore("./.dockerignore")
 )
 ```
 

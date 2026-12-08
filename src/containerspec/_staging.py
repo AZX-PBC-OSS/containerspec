@@ -299,7 +299,7 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
 
     Example:
 
-        spec.copy("./src", "/app", ignore=load_dockerignore("./.dockerignore"))
+        spec.copy(".", "/app", ignore=load_dockerignore("./.dockerignore"))
 
     Supported Docker semantics:
 

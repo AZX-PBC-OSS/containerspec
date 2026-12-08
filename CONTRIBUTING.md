@@ -13,7 +13,7 @@ getting set up and landing a change.
 ```bash
 git clone https://github.com/AZX-PBC-OSS/containerspec.git
 cd containerspec
-uv sync --group dev
+uv sync --locked --group dev
 ```
 
 ## Development commands
@@ -21,20 +21,20 @@ uv sync --group dev
 The [`Makefile`](Makefile) exposes the common workflows:
 
 ```bash
-make check         # offline non-mutating local CI gate (lint, format-check, type-check, docs-check, test, build-check)
+make check         # non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)
 make security      # pip-audit vulnerability scan (network-dependent; matches CI security job)
 make lint          # ruff check
 make format        # ruff format + auto-fix
 make format-check  # ruff format --check (non-mutating)
-make type-check    # pyright on src/
+make type-check    # pyright on src/ and scripts/
 make docs-check    # mkdocs build --strict
 make build-check   # verify sdist/wheel contents and isolated installs in a temp dir
 make test          # pytest (skips Docker and Buildah E2E tests by default)
-make e2e           # real Docker integration tests (CONTAINERSPEC_E2E=1)
-make e2e-buildah   # real Buildah integration tests (CONTAINERSPEC_BUILDAH_E2E=1; Linux)
+make e2e           # real Docker integration tests (CONTAINERSPEC_E2E=1; zero-skip enforced)
+make e2e-buildah   # real Buildah integration tests (CONTAINERSPEC_BUILDAH_E2E=1; Linux; zero-skip enforced)
 ```
 
-Before opening a PR, run the offline local CI gate and the advisory scan:
+Before opening a PR, run the locked local CI gate and the advisory scan:
 
 ```bash
 make check
@@ -43,7 +43,7 @@ make security
 
 ### Running integration tests
 
-`make test` (and `uv run pytest tests/`) skips the real Docker and Buildah E2E
+`make test` (and `uv run --locked pytest tests/`) skips the real Docker and Buildah E2E
 suites in `tests/test_integration.py` by default.
 
 #### Docker E2E (`BuildKitBackend` + `DockerBackend`)
@@ -51,7 +51,7 @@ suites in `tests/test_integration.py` by default.
 ```bash
 make e2e
 # equivalent to:
-CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
+CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
 ```
 
 Prerequisites for `make e2e`:
@@ -68,8 +68,8 @@ Prerequisites for `make e2e`:
 ```bash
 make e2e-buildah
 # equivalent to:
-CONTAINERSPEC_E2E=1 CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
-  uv run pytest tests/test_integration.py -k TestBuildah -v -rs
+CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
+  uv run --locked pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
 ```
 
 Prerequisites for `make e2e-buildah`:
@@ -95,7 +95,22 @@ python3 scripts/uv_pins.py --update                  # update to latest stable u
 python3 scripts/uv_pins.py --update --version X.Y.Z  # update to a specific uv release atomically
 ```
 
+By default, `scripts/uv_pins.py` fails closed unless the GitHub Releases API
+returns asset digests for all four Linux targets to cross-check against the
+`.sha256` checksum files. When verifying or pinning older historical `uv`
+releases that predate Releases API asset digests, pass
+`--allow-missing-api-digests` to fall back to `.sha256` checksum files with an
+explicit warning on `stderr`.
+
 Set `GITHUB_TOKEN` in the environment to avoid anonymous GitHub API rate limits.
+
+After `--update` changes pins, review and update the golden fixtures that embed
+pinned `uv` metadata:
+
+- `tests/test_hash.py::_GOLDEN_CANONICAL_JSON`
+- `tests/test_hash.py::_GOLDEN_HASH` (re-derived from canonical JSON)
+- `tests/golden/root_dockerfile.txt`
+- `tests/golden/rootless_apt_dockerfile.txt`
 
 ## Commit messages
 

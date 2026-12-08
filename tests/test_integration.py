@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -217,6 +218,31 @@ class TestBuildahAvailabilityGate:
         with pytest.raises(pytest.fail.Exception, match="storage error"):
             _ensure_buildah_available()
 
+    def test_fail_on_skip_exits_nonzero_when_buildah_e2e_flag_is_unset(self) -> None:
+        env = os.environ.copy()
+        env.pop("CONTAINERSPEC_BUILDAH_E2E", None)
+        result = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(Path(__file__).resolve()),
+                "-m",
+                "buildah_e2e",
+                "--fail-on-skip",
+                "-q",
+                "--no-header",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "--fail-on-skip" in result.stdout
+        assert "skipped" in result.stdout
+
 
 def _buildah_rmi(tag: str) -> None:
     subprocess.run(  # noqa: S603
@@ -225,6 +251,23 @@ def _buildah_rmi(tag: str) -> None:
         check=False,
         timeout=30,
     )
+
+
+def _list_buildah_temp_images() -> set[str]:
+    result = subprocess.run(
+        ["buildah", "images", "--format", "{{.Repository}}:{{.Tag}}"],  # noqa: S607
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(f"`buildah images` exited {result.returncode}: {detail}")
+    return {
+        line.strip()
+        for line in result.stdout.decode(errors="replace").splitlines()
+        if "containerspec-build:" in line
+    }
 
 
 def _buildah_container_names() -> set[str]:
@@ -1317,6 +1360,7 @@ class TestPortableAndExpressiveBuilds:
                 Path(saved_path).unlink(missing_ok=True)
 
 
+@pytest.mark.buildah_e2e
 class TestBuildahIntegration:
     """Real daemonless Buildah builds gated behind CONTAINERSPEC_BUILDAH_E2E=1."""
 
@@ -1341,7 +1385,7 @@ class TestBuildahIntegration:
         oci_path = tmp_path / "image.tar"
         target = OciTarget(path=str(oci_path))
         backend = BuildahBackend()
-        image_tag = spec.tag(target.name, client=None, buildkit=backend.supports_buildkit)
+        temp_images_before = _list_buildah_temp_images()
         try:
             result = await spec.build(target, backend=backend)
             assert oci_path.exists()
@@ -1352,6 +1396,11 @@ class TestBuildahIntegration:
                 == marker_bytes
             )
 
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
+
             cached = await spec.build(
                 target,
                 backend=_FailOnRebuildBackend(supports_buildkit=backend.supports_buildkit),
@@ -1359,7 +1408,8 @@ class TestBuildahIntegration:
             assert cached.hash == result.hash
             assert cached.path == result.path
         finally:
-            _buildah_rmi(image_tag)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
 
     @pytest.mark.asyncio
     async def test_buildah_rootfs_builds_and_leaves_no_working_containers(
@@ -1385,7 +1435,7 @@ class TestBuildahIntegration:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64, converter="mke2fs")
         backend = BuildahBackend()
-        image_tag = spec.tag(target.name, client=None, buildkit=backend.supports_buildkit)
+        temp_images_before = _list_buildah_temp_images()
         containers_before = _buildah_container_names()
         try:
             result = await spec.build(target, backend=backend)
@@ -1407,6 +1457,11 @@ class TestBuildahIntegration:
             assert cat_result.returncode == 0, cat_result.stderr.decode(errors="replace")
             assert cat_result.stdout == marker_bytes
 
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
+
             containers_after = _buildah_container_names()
             leaked_export = sorted(
                 name
@@ -1421,4 +1476,5 @@ class TestBuildahIntegration:
         finally:
             for name in sorted(_buildah_container_names() - containers_before):
                 _buildah_cleanup_container(name)
-            _buildah_rmi(image_tag)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)

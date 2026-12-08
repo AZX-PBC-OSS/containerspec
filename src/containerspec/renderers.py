@@ -78,11 +78,6 @@ def _nvm_install_script() -> str:
     return f"https://raw.githubusercontent.com/nvm-sh/nvm/v{NVM_VERSION}/install.sh"
 
 
-def nvm_bootstrap_identity() -> dict[str, str]:
-    """Return the canonical-payload fields that identify an ``NvmInstall`` bootstrap."""
-    return {"nvm_version": NVM_VERSION}
-
-
 UV_VERSION = "0.13.13"
 UV_IMAGE_DIGEST = "sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af"
 UV_IMAGE = f"ghcr.io/astral-sh/uv:{UV_VERSION}@{UV_IMAGE_DIGEST}"
@@ -488,6 +483,22 @@ def render_layer(
     raise TypeError(f"Unknown layer type: {type(layer).__name__}")
 
 
+def render_identity(spec: ImageSpec, layer: Layer, ctx: RenderContext) -> dict[str, str]:
+    """Return render-derived canonical-payload fields for layers whose output depends on renderer inputs.
+
+    Co-located with ``render_layer`` so any layer whose rendered Dockerfile
+    depends on renderer constants, distro profiles, or accumulated build context
+    declares its cache-key identity right beside its renderer.
+    """
+    if isinstance(layer, AddPython):
+        return _add_python_bootstrap_identity(spec, layer, ctx)
+    if isinstance(layer, NvmInstall):
+        return {"nvm_version": NVM_VERSION}
+    if isinstance(layer, User):
+        return _user_render_identity(layer, ctx)
+    return {}
+
+
 def _add_python_distro(spec: ImageSpec, ctx: RenderContext) -> str | None:
     """Identify the distro whose toolchain runs uv, preferring an explicit ``distro=``.
 
@@ -548,7 +559,7 @@ def _render_add_python(spec: ImageSpec, layer: AddPython, ctx: RenderContext) ->
     return lines
 
 
-def add_python_bootstrap_identity(
+def _add_python_bootstrap_identity(
     spec: ImageSpec, layer: AddPython, ctx: RenderContext
 ) -> dict[str, str]:
     """Return the canonical-payload fields that identify an ``AddPython`` bootstrap.
@@ -566,7 +577,7 @@ def add_python_bootstrap_identity(
     return {"uv_version": UV_VERSION, "bootstrap_sha256": digest}
 
 
-def user_render_identity(layer: User, ctx: RenderContext) -> dict[str, str]:
+def _user_render_identity(layer: User, ctx: RenderContext) -> dict[str, str]:
     """Return the canonical-payload fields that identify a ``User`` layer's rendered output."""
     rendered = _render_user(layer, ctx)
     digest = hashlib.sha256("\n".join(rendered).encode("utf-8")).hexdigest()

@@ -679,6 +679,35 @@ class TestDockerfile:
         assert '["dnf", "install", "-y", "git"]' in df
         assert '["dnf", "clean", "all"]' in df
 
+    def test_package_manager_update_helpers_render_expected_commands(self) -> None:
+        apt_df = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .apt_update()
+            .to_dockerfile()
+        )
+        assert (
+            "RUN DEBIAN_FRONTEND=noninteractive apt-get update && "
+            "apt-get dist-upgrade -y --no-install-recommends && "
+            "apt-get clean && rm -rf /var/lib/apt/lists/*"
+        ) in apt_df
+
+        dnf_df = ImageSpec.from_registry("fedora:40", pin_digest=False).dnf_update().to_dockerfile()
+        assert "RUN dnf upgrade -y && dnf clean all" in dnf_df
+
+        pacman_df = (
+            ImageSpec.from_registry("archlinux:latest", pin_digest=False)
+            .pacman_update()
+            .to_dockerfile()
+        )
+        assert "RUN pacman -Syu --noconfirm" in pacman_df
+
+        zypper_df = (
+            ImageSpec.from_registry("opensuse/leap:15.6", pin_digest=False)
+            .zypper_update()
+            .to_dockerfile()
+        )
+        assert "RUN zypper update -y" in zypper_df
+
     def test_pnpm_install_splits_pnpm_bootstrap_and_add(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install("react")
         df = spec.to_dockerfile()

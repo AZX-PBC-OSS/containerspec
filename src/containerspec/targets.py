@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import stat
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -93,13 +94,24 @@ class BuildTarget(Protocol):
 
 @runtime_checkable
 class AtomicCacheTarget(BuildTarget, Protocol):
-    """A ``BuildTarget`` that checks cache existence and materializes its result atomically."""
+    """A ``BuildTarget`` that validates cache state and builds its result in one ``lookup_cache()`` call.
+
+    ``DockerTarget`` reads the local image ID in a single daemon request, and
+    file targets verify artifact/sidecar stability before returning a hit
+    (returning ``None`` on ambiguous concurrent replacement). File targets still
+    point at a mutable filesystem path whose bytes are not made immutable after
+    return.
+    """
 
     def lookup_cache(self, *, hash: str, client: Any | None) -> Any | None: ...
 
 
 def _sidecar_path(artifact_path: str) -> Path:
     return Path(f"{artifact_path}.containerspec.json")
+
+
+def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _publish_staged_artifact(
@@ -110,11 +122,19 @@ def _publish_staged_artifact(
     spec_json: str,
     target_params: dict[str, Any] | None,
 ) -> None:
-    """Validate a staged artifact, move it into place, and record its sidecar."""
+    """Validate a staged artifact, replace the final file, and record its sidecar.
+
+    Unlinking any pre-existing sidecar before ``os.replace`` ensures concurrent
+    readers observe a routine ``sidecar_missing`` miss rather than a newly
+    replaced artifact paired with an old sidecar, and a failure during
+    ``os.replace`` safely forces a rebuild on the next lookup.
+    """
     artifact_size, artifact_sha256 = validate_and_hash_artifact(staged)
+    sidecar_path = _sidecar_path(str(final_path))
+    sidecar_path.unlink(missing_ok=True)
     os.replace(staged, final_path)
     write_sidecar(
-        str(_sidecar_path(str(final_path))),
+        str(sidecar_path),
         hash_16=hash_16,
         spec_json=spec_json,
         artifact_size=artifact_size,
@@ -130,7 +150,6 @@ async def _export_and_publish(
     canonical_json: str,
     produce: Callable[[Path], Awaitable[None]],
     target_params: dict[str, Any] | None = None,
-    finalization_timeout: float | None = None,
 ) -> None:
     """Run ``produce`` against a private staging path and publish its artifact atomically.
 
@@ -142,19 +161,12 @@ async def _export_and_publish(
     final_path.parent.mkdir(parents=True, exist_ok=True)
     export_dir = Path(tempfile.mkdtemp(dir=final_path.parent, prefix=".containerspec-export-"))
     staged = export_dir / final_path.name
-    effective_timeout = (
-        ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
-        if finalization_timeout is None
-        else finalization_timeout
-    )
     primary_failed = False
     finalization_abandoned = False
-    try:
-        await produce(staged)
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        finalization = asyncio.create_task(
-            asyncio.to_thread(
+
+    async def _run_finalization() -> None:
+        try:
+            await asyncio.to_thread(
                 _publish_staged_artifact,
                 staged,
                 final_path,
@@ -162,11 +174,19 @@ async def _export_and_publish(
                 spec_json=canonical_json,
                 target_params=target_params,
             )
-        )
+        finally:
+            if finalization_abandoned:
+                await remove_tree_async(str(export_dir), event_prefix="containerspec.export")
+
+    try:
+        await produce(staged)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        finalization = asyncio.create_task(_run_finalization())
         completed, was_cancelled = await wait_absorbing_cancel(
-            finalization, deadline=started + effective_timeout
+            finalization, deadline=started + ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
         )
-        if completed:
+        if completed or finalization.done():
             finalization.result()
             if was_cancelled:
                 raise asyncio.CancelledError
@@ -191,15 +211,15 @@ async def _export_and_publish(
                 raise asyncio.CancelledError
             raise TimeoutError(
                 f"Artifact finalization for {final_path} did not finish within "
-                f"{effective_timeout:g}s"
+                f"{ARTIFACT_FINALIZATION_TIMEOUT_SECONDS:g}s"
             )
     except BaseException:
         primary_failed = True
         raise
     finally:
         # Only remove export_dir once finalization has settled; if the worker
-        # stalled past its timeout, retain export_dir so cleanup cannot remove
-        # staged input from underneath a live worker.
+        # stalled past its timeout, _run_finalization reclaims export_dir when
+        # the worker finishes so cleanup cannot delete staged input early.
         if not finalization_abandoned:
             try:
                 await remove_tree_async(str(export_dir), event_prefix="containerspec.export")
@@ -238,16 +258,20 @@ def _sidecar_exists(
         return False
 
     try:
-        if not artifact.is_file():
-            return _integrity_failure("artifact_missing_or_not_file")
-        artifact_size = artifact.stat().st_size
+        artifact_st_before = os.stat(artifact)
     except OSError:
         return _integrity_failure("artifact_missing_or_not_file")
+    if not stat.S_ISREG(artifact_st_before.st_mode):
+        return _integrity_failure("artifact_missing_or_not_file")
+    artifact_size = artifact_st_before.st_size
     if artifact_size == 0:
         return _integrity_failure("artifact_empty")
 
     try:
-        raw: Any = json.loads(sidecar.read_text())
+        with sidecar.open("rb") as f:
+            sidecar_st_before = os.fstat(f.fileno())
+            sidecar_bytes = f.read()
+        raw: object = json.loads(sidecar_bytes.decode("utf-8"))
     except FileNotFoundError:
         return _miss("sidecar_missing")
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -256,7 +280,29 @@ def _sidecar_exists(
         return _integrity_failure("sidecar_read_error")
     if not isinstance(raw, dict):
         return _integrity_failure("sidecar_corrupt")
-    data = cast(dict[str, Any], raw)
+    data = cast(dict[str, object], raw)
+
+    artifact_id_before = _file_identity(artifact_st_before)
+    sidecar_id_before = _file_identity(sidecar_st_before)
+
+    def _changed_concurrently() -> bool:
+        try:
+            artifact_st_after = os.stat(artifact)
+            sidecar_st_after = os.stat(sidecar)
+        except FileNotFoundError:
+            return True
+        return (
+            _file_identity(artifact_st_after) != artifact_id_before
+            or _file_identity(sidecar_st_after) != sidecar_id_before
+        )
+
+    def _mismatch(reason: str) -> bool:
+        try:
+            if _changed_concurrently():
+                return _miss("concurrent_update")
+        except OSError:
+            pass
+        return _integrity_failure(reason)
 
     if data.get("hash") != hash_16:
         return _miss("hash_mismatch")
@@ -270,8 +316,10 @@ def _sidecar_exists(
     if "artifact_size" not in data:
         return _miss("missing_artifact_size")
     recorded_size = data["artifact_size"]
-    if type(recorded_size) is not int or artifact_size != recorded_size:
+    if type(recorded_size) is not int:
         return _integrity_failure("artifact_size_mismatch")
+    if artifact_size != recorded_size:
+        return _mismatch("artifact_size_mismatch")
 
     if "artifact_sha256" not in data:
         return _miss("missing_artifact_sha256")
@@ -281,9 +329,14 @@ def _sidecar_exists(
     try:
         actual_sha256 = file_sha256(artifact)
     except OSError:
-        return _integrity_failure("artifact_read_error")
+        return _mismatch("artifact_read_error")
     if actual_sha256 != recorded_sha256:
-        return _integrity_failure("artifact_sha256_mismatch")
+        return _mismatch("artifact_sha256_mismatch")
+    try:
+        if _changed_concurrently():
+            return _miss("concurrent_update")
+    except OSError:
+        return _integrity_failure("artifact_read_error")
     return True
 
 
@@ -403,8 +456,8 @@ class FirecrackerRootfsTarget:
         return params
 
     def lookup_cache(self, *, hash: str, client: Any | None) -> FirecrackerRootfs | None:
-        if self.exists(hash=hash, client=client):
-            return self.result_from_cache(hash=hash, client=client)
+        if _sidecar_exists(self.path, hash, expected_params=self._target_params()):
+            return FirecrackerRootfs(path=self.path, hash=hash, size_mb=self.size_mb)
         return None
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
@@ -489,8 +542,8 @@ class OciTarget:
         return False
 
     def lookup_cache(self, *, hash: str, client: Any | None) -> OciArtifact | None:
-        if self.exists(hash=hash, client=client):
-            return self.result_from_cache(hash=hash, client=client)
+        if _sidecar_exists(self.path, hash):
+            return OciArtifact(path=self.path, hash=hash)
         return None
 
     def exists(self, *, hash: str, client: Any | None) -> bool:

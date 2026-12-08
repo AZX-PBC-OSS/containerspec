@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import email.message
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
+import os
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -53,8 +57,11 @@ class _UpstreamRelease:
     manifest_bytes: bytes
     tarballs: dict[str, bytes]
     manifest_header_override: str | None = None
+    omit_manifest_digest_header: bool = False
+    manifest_extra_headers: dict[str, str] | None = None
     api_digest_overrides: dict[str, str] | None = None
-    omit_api_digests: bool = False
+    api_digest_raw_overrides: dict[str, object] | None = None
+    omit_api_targets: frozenset[str] = frozenset()
 
     @property
     def image_digest(self) -> str:
@@ -67,16 +74,57 @@ class _UpstreamRelease:
         }
 
 
+def _make_oci_index(
+    version: str,
+    *,
+    media_type: str | None = "application/vnd.oci.image.index.v1+json",
+    schema_version: object = 2,
+    platforms: tuple[tuple[str, str], ...] = (("linux", "amd64"), ("linux", "arm64")),
+    include_attestation: bool = True,
+) -> bytes:
+    manifests: list[dict[str, object]] = []
+    for os_name, arch in platforms:
+        digest = hashlib.sha256(f"{version}:{os_name}/{arch}".encode()).hexdigest()
+        manifests.append(
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": f"sha256:{digest}",
+                "size": 1234,
+                "platform": {"os": os_name, "architecture": arch},
+            }
+        )
+    if include_attestation:
+        att_digest = hashlib.sha256(f"{version}:attestation".encode()).hexdigest()
+        manifests.append(
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": f"sha256:{att_digest}",
+                "size": 512,
+                "platform": {"os": "unknown", "architecture": "unknown"},
+                "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+            }
+        )
+    doc: dict[str, object] = {
+        "schemaVersion": schema_version,
+        "manifests": manifests,
+    }
+    if media_type is not None:
+        doc["mediaType"] = media_type
+    return json.dumps(doc).encode("utf-8")
+
+
 def _make_release(
     version: str,
     *,
+    manifest_bytes: bytes | None = None,
     manifest_header_override: str | None = None,
+    omit_manifest_digest_header: bool = False,
+    manifest_extra_headers: dict[str, str] | None = None,
     api_digest_overrides: dict[str, str] | None = None,
-    omit_api_digests: bool = False,
+    api_digest_raw_overrides: dict[str, object] | None = None,
+    omit_api_targets: frozenset[str] = frozenset(),
 ) -> _UpstreamRelease:
-    manifest = json.dumps(
-        {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "v": version}
-    ).encode("utf-8")
+    manifest = manifest_bytes if manifest_bytes is not None else _make_oci_index(version)
     tarballs = {
         target: f"fake-tarball-{version}-{target}".encode() for target in uv_pins.UV_TARGETS
     }
@@ -85,8 +133,11 @@ def _make_release(
         manifest_bytes=manifest,
         tarballs=tarballs,
         manifest_header_override=manifest_header_override,
+        omit_manifest_digest_header=omit_manifest_digest_header,
+        manifest_extra_headers=manifest_extra_headers,
         api_digest_overrides=api_digest_overrides,
-        omit_api_digests=omit_api_digests,
+        api_digest_raw_overrides=api_digest_raw_overrides,
+        omit_api_targets=omit_api_targets,
     )
 
 
@@ -144,18 +195,25 @@ def _install_fake_upstream(
         for version, rel in releases.items():
             if url == f"https://ghcr.io/v2/astral-sh/uv/manifests/{version}":
                 assert req_headers.get("authorization") == "Bearer anon-ghcr-token"
-                assert "application/vnd.oci.image.index.v1+json" in req_headers.get("accept", "")
-                header_digest = rel.manifest_header_override or rel.image_digest
-                return _FakeHTTPResponse(
-                    rel.manifest_bytes,
-                    headers={"Docker-Content-Digest": header_digest},
-                )
+                accept = req_headers.get("accept", "")
+                assert "application/vnd.oci.image.index.v1+json" in accept
+                assert "application/vnd.oci.image.manifest.v1+json" not in accept
+                headers: dict[str, str] = {}
+                if rel.manifest_extra_headers:
+                    headers.update(rel.manifest_extra_headers)
+                if not rel.omit_manifest_digest_header:
+                    headers["Docker-Content-Digest"] = (
+                        rel.manifest_header_override or rel.image_digest
+                    )
+                return _FakeHTTPResponse(rel.manifest_bytes, headers=headers)
 
             if url == f"https://api.github.com/repos/astral-sh/uv/releases/tags/{version}":
                 assets: list[dict[str, object]] = []
                 for target in uv_pins.UV_TARGETS:
                     asset: dict[str, object] = {"name": f"uv-{target}.tar.gz"}
-                    if not rel.omit_api_digests:
+                    if rel.api_digest_raw_overrides and target in rel.api_digest_raw_overrides:
+                        asset["digest"] = rel.api_digest_raw_overrides[target]
+                    elif target not in rel.omit_api_targets:
                         digest_hex = (
                             rel.api_digest_overrides[target]
                             if rel.api_digest_overrides and target in rel.api_digest_overrides
@@ -178,7 +236,7 @@ def _install_fake_upstream(
                     )
                     return _FakeHTTPResponse(payload)
 
-        raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+        raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=email.message.Message(), fp=None)
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
@@ -196,7 +254,32 @@ def test_check_passes_when_all_upstream_pins_match(
     rc = uv_pins.main(["--check", "--renderers", str(renderers)])
 
     assert rc == 0
-    assert "OK: uv 0.13.13" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert (
+        captured.out.strip()
+        == "OK: uv 0.13.13 image digest and all 4 tarball checksums match upstream "
+        "(GitHub Releases API cross-checked: 4/4)."
+    )
+    assert captured.err == ""
+
+
+def test_check_accepts_oci_1_1_index_using_content_type_header_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = _make_oci_index("0.13.13", media_type=None)
+    rel = _make_release(
+        "0.13.13",
+        manifest_bytes=manifest,
+        manifest_extra_headers={
+            "Content-Type": "application/vnd.oci.image.index.v1+json; charset=utf-8"
+        },
+    )
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    assert uv_pins.main(["--check", "--renderers", str(renderers)]) == 0
 
 
 @pytest.mark.parametrize(
@@ -241,6 +324,128 @@ def test_check_fails_when_ghcr_header_disagrees_with_manifest_body(
     assert "Docker-Content-Digest" in capsys.readouterr().err
 
 
+def test_check_fails_when_ghcr_missing_docker_content_digest_header(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rel = _make_release("0.13.13", omit_manifest_digest_header=True)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    rc = uv_pins.main(["--check", "--renderers", str(renderers)])
+
+    assert rc == 1
+    assert "missing Docker-Content-Digest header" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("manifest_bytes", "expected_error"),
+    [
+        (b"<html><body>502 Bad Gateway</body></html>", "Invalid JSON"),
+        (
+            _make_oci_index("0.13.13", media_type="application/vnd.oci.image.manifest.v1+json"),
+            "multi-arch image index",
+        ),
+        (
+            _make_oci_index("0.13.13", schema_version=True),
+            "schemaVersion",
+        ),
+        (
+            _make_oci_index("0.13.13", platforms=(("linux", "amd64"),)),
+            "linux/arm64",
+        ),
+        (
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [],
+                }
+            ).encode("utf-8"),
+            "empty 'manifests'",
+        ),
+        (
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": ["not-an-object"],
+                }
+            ).encode("utf-8"),
+            "Expected JSON object",
+        ),
+        (
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": "sha256:not-valid-hex",
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "digest": f"sha256:{'1' * 64}",
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
+                    ],
+                }
+            ).encode("utf-8"),
+            "Invalid SHA-256 digest",
+        ),
+    ],
+    ids=[
+        "non-json-html-page",
+        "single-image-media-type",
+        "boolean-schema-version",
+        "missing-linux-arm64",
+        "empty-manifests",
+        "malformed-manifests-entry",
+        "invalid-descriptor-digest",
+    ],
+)
+def test_check_fails_on_invalid_ghcr_manifest_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    manifest_bytes: bytes,
+    expected_error: str,
+) -> None:
+    rel = _make_release("0.13.13", manifest_bytes=manifest_bytes)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    rc = uv_pins.main(["--check", "--renderers", str(renderers)])
+
+    assert rc == 1
+    assert expected_error in capsys.readouterr().err
+
+
+def test_http_client_exception_and_oversized_response_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_http_exc(_req: urllib.request.Request, timeout: int = 30) -> _FakeHTTPResponse:
+        raise http.client.RemoteDisconnected("peer closed connection")
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_http_exc)
+    with pytest.raises(uv_pins.PinError, match="Network error fetching"):
+        uv_pins._http_get("https://example.invalid/manifest")
+    with pytest.raises(uv_pins.PinError, match="Network error downloading"):
+        uv_pins._stream_sha256("https://example.invalid/archive.tar.gz")
+
+    oversized = b"x" * (uv_pins._MAX_HTTP_BODY_BYTES + 1)
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _req, timeout=30: _FakeHTTPResponse(oversized),
+    )
+    with pytest.raises(uv_pins.PinError, match="exceeded"):
+        uv_pins._http_get("https://example.invalid/huge")
+
+
 def test_check_fails_when_release_api_digest_disagrees_with_sha256_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -258,6 +463,78 @@ def test_check_fails_when_release_api_digest_disagrees_with_sha256_file(
 
     assert rc == 1
     assert "x86_64-unknown-linux-gnu" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [12345, "", "   "],
+    ids=["non-string-digest", "empty-string-digest", "whitespace-digest"],
+)
+def test_check_fails_closed_on_malformed_release_api_digest_even_with_allow_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_digest: object,
+) -> None:
+    rel = _make_release(
+        "0.13.13",
+        api_digest_raw_overrides={"x86_64-unknown-linux-gnu": bad_digest},
+    )
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    rc = uv_pins.main(["--check", "--allow-missing-api-digests", "--renderers", str(renderers)])
+
+    assert rc == 1
+    assert "Malformed GitHub API digest" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("omit_targets", "expected_count"),
+    [
+        (
+            frozenset({"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"}),
+            2,
+        ),
+        (
+            frozenset(uv_pins.UV_TARGETS),
+            0,
+        ),
+    ],
+    ids=["partial-2-of-4-missing", "full-0-of-4-missing"],
+)
+def test_missing_api_digests_fail_closed_by_default_and_warn_when_explicitly_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    omit_targets: frozenset[str],
+    expected_count: int,
+) -> None:
+    rel = _make_release("0.13.13", omit_api_targets=omit_targets)
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel), encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    rc_default = uv_pins.main(["--check", "--renderers", str(renderers)])
+    default_err = capsys.readouterr().err
+    assert rc_default == 1
+    assert "--allow-missing-api-digests" in default_err
+    for target in omit_targets:
+        assert target in default_err
+
+    rc_allowed = uv_pins.main(
+        ["--check", "--allow-missing-api-digests", "--renderers", str(renderers)]
+    )
+    allowed = capsys.readouterr()
+    assert rc_allowed == 0
+    assert allowed.err.startswith("WARNING:")
+    for target in omit_targets:
+        assert target in allowed.err
+        assert target in allowed.out
+    assert f"GitHub Releases API cross-checked: {expected_count}/4; .sha256 file only for:" in (
+        allowed.out
+    )
 
 
 def test_check_latest_fails_when_newer_release_exists_and_passes_when_current(
@@ -281,9 +558,10 @@ def test_check_latest_fails_when_newer_release_exists_and_passes_when_current(
     assert rc_current == 0
 
 
-def test_update_rewrites_all_pins_atomically_and_subsequent_check_passes(
+def test_update_rewrites_all_pins_atomically_prints_golden_reminder_and_subsequent_check_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     rel_old = _make_release("0.13.13")
     rel_new = _make_release("0.14.0")
@@ -296,7 +574,12 @@ def test_update_rewrites_all_pins_atomically_and_subsequent_check_passes(
     )
 
     rc_update = uv_pins.main(["--update", "--version", "0.14.0", "--renderers", str(renderers)])
+    update_out = capsys.readouterr().out
     assert rc_update == 0
+    assert "tests/test_hash.py::_GOLDEN_CANONICAL_JSON" in update_out
+    assert "_GOLDEN_HASH" in update_out
+    assert "tests/golden/root_dockerfile.txt" in update_out
+    assert "tests/golden/rootless_apt_dockerfile.txt" in update_out
 
     updated_pins = uv_pins.read_committed_pins(renderers)
     assert updated_pins.version == "0.14.0"
@@ -304,6 +587,13 @@ def test_update_rewrites_all_pins_atomically_and_subsequent_check_passes(
     assert updated_pins.sha256 == rel_new.sha256
     assert 'return "preserved"' in renderers.read_text(encoding="utf-8")
     assert list(tmp_path.glob(".uv-pins-*.tmp")) == []
+
+    # Second update is a no-op and does not print the golden reminder.
+    rc_noop = uv_pins.main(["--update", "--version", "0.14.0", "--renderers", str(renderers)])
+    noop_out = capsys.readouterr().out
+    assert rc_noop == 0
+    assert "already up to date" in noop_out
+    assert "_GOLDEN_CANONICAL_JSON" not in noop_out
 
     rc_check = uv_pins.main(["--check", "--renderers", str(renderers)])
     assert rc_check == 0
@@ -337,7 +627,9 @@ def test_verify_tarballs_streams_and_detects_tampering(
     _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
     rc_ok = uv_pins.main(["--check", "--verify-tarballs", "--renderers", str(renderers)])
     assert rc_ok == 0
-    assert "tarballs verified" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "tarballs verified" in out
+    assert "GitHub Releases API cross-checked: 4/4" in out
 
     _install_fake_upstream(
         monkeypatch,
@@ -376,3 +668,133 @@ def test_github_token_is_sent_only_to_github_api(
     assert api_requests
     assert all(h.get("authorization") == "Bearer ghs_test_secret_token" for h in api_requests)
     assert all("ghs_test_secret_token" not in h.get("authorization", "") for h in non_api_requests)
+
+
+def test_update_preserves_annotations_multiline_dict_non_ascii_crlf_and_file_mode(
+    tmp_path: Path,
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    source = (
+        "# café — pinned upstream releases 🚀\r\n"
+        "from typing import Final\r\n"
+        "\r\n"
+        'GREETING = "héllo"; UV_VERSION: Final[str] = "' + rel_old.version + '"  # keep comment\r\n'
+        f'UV_IMAGE_DIGEST: Final[str] = "{rel_old.image_digest}"\r\n'
+        "UV_SHA256: Final[dict[str, str]] = {\r\n"
+        '    "x86_64-unknown-linux-gnu": (\r\n'
+        f'        "{rel_old.sha256["x86_64-unknown-linux-gnu"]}"  # gnu x64\r\n'
+        "    ),\r\n"
+        '    "aarch64-unknown-linux-gnu":\r\n'
+        f'        "{rel_old.sha256["aarch64-unknown-linux-gnu"]}",\r\n'
+        '    "x86_64-unknown-linux-musl": "'
+        + rel_old.sha256["x86_64-unknown-linux-musl"]
+        + '",\r\n'
+        '    "aarch64-unknown-linux-musl": "'
+        + rel_old.sha256["aarch64-unknown-linux-musl"]
+        + '",\r\n'
+        "}\r\n"
+    )
+    renderers = tmp_path / "renderers.py"
+    renderers.write_bytes(source.encode("utf-8"))
+    os.chmod(renderers, 0o640)
+
+    current = uv_pins.UvPins(
+        version=rel_old.version,
+        image_digest=rel_old.image_digest,
+        sha256=rel_old.sha256,
+    )
+    target = uv_pins.UvPins(
+        version=rel_new.version,
+        image_digest=rel_new.image_digest,
+        sha256=rel_new.sha256,
+    )
+
+    changed = uv_pins.update_renderers_file(renderers, current, target)
+    assert changed is True
+    assert stat.S_IMODE(renderers.stat().st_mode) == 0o640
+
+    raw_after = renderers.read_bytes()
+    assert b"\r\n" in raw_after
+    assert b"\n" not in raw_after.replace(b"\r\n", b"")
+    text_after = raw_after.decode("utf-8")
+    assert "# café — pinned upstream releases 🚀" in text_after
+    assert 'GREETING = "héllo"; UV_VERSION: Final[str] = "0.14.0"  # keep comment' in text_after
+    assert f'UV_IMAGE_DIGEST: Final[str] = "{rel_new.image_digest}"' in text_after
+    assert "# gnu x64" in text_after
+    assert uv_pins.read_committed_pins(renderers) == target
+
+
+def test_locate_pin_nodes_rejects_missing_duplicate_and_duplicate_dict_keys(
+    tmp_path: Path,
+) -> None:
+    rel = _make_release("0.13.13")
+    base = _render_sample_renderers(rel)
+
+    missing_const = base.replace(f'UV_VERSION = "{rel.version}"\n', "")
+    missing_path = tmp_path / "missing.py"
+    missing_path.write_text(missing_const, encoding="utf-8")
+    with pytest.raises(uv_pins.PinError, match="Missing required constant"):
+        uv_pins.read_committed_pins(missing_path)
+
+    duplicate_const = base + f'\nUV_VERSION = "{rel.version}"\n'
+    dup_const_path = tmp_path / "dup_const.py"
+    dup_const_path.write_text(duplicate_const, encoding="utf-8")
+    with pytest.raises(uv_pins.PinError, match="Duplicate definition of UV_VERSION"):
+        uv_pins.read_committed_pins(dup_const_path)
+
+    dup_key_source = base.replace(
+        f'    "x86_64-unknown-linux-gnu": "{rel.sha256["x86_64-unknown-linux-gnu"]}",',
+        (
+            f'    "x86_64-unknown-linux-gnu": "{rel.sha256["x86_64-unknown-linux-gnu"]}",\n'
+            f'    "x86_64-unknown-linux-gnu": "{rel.sha256["x86_64-unknown-linux-gnu"]}",'
+        ),
+    )
+    dup_key_path = tmp_path / "dup_key.py"
+    dup_key_path.write_text(dup_key_source, encoding="utf-8")
+    with pytest.raises(uv_pins.PinError, match="Duplicate key 'x86_64-unknown-linux-gnu'"):
+        uv_pins.read_committed_pins(dup_key_path)
+
+
+def test_update_rejects_stale_current_and_cleans_up_on_replace_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rel_old = _make_release("0.13.13")
+    rel_other = _make_release("0.13.14")
+    rel_new = _make_release("0.14.0")
+    renderers = tmp_path / "renderers.py"
+    original_bytes = _render_sample_renderers(rel_old).encode("utf-8")
+    renderers.write_bytes(original_bytes)
+    os.chmod(renderers, 0o640)
+
+    stale_current = uv_pins.UvPins(
+        version=rel_other.version,
+        image_digest=rel_other.image_digest,
+        sha256=rel_other.sha256,
+    )
+    actual_current = uv_pins.UvPins(
+        version=rel_old.version,
+        image_digest=rel_old.image_digest,
+        sha256=rel_old.sha256,
+    )
+    target = uv_pins.UvPins(
+        version=rel_new.version,
+        image_digest=rel_new.image_digest,
+        sha256=rel_new.sha256,
+    )
+
+    with pytest.raises(uv_pins.PinError, match="do not match expected current pins"):
+        uv_pins.update_renderers_file(renderers, stale_current, target)
+    assert renderers.read_bytes() == original_bytes
+
+    def fail_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        uv_pins.update_renderers_file(renderers, actual_current, target)
+
+    assert renderers.read_bytes() == original_bytes
+    assert stat.S_IMODE(renderers.stat().st_mode) == 0o640
+    assert list(tmp_path.glob(".uv-pins-*.tmp")) == []

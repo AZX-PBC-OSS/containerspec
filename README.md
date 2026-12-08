@@ -137,7 +137,7 @@ take packages raise `ValueError` if called with no arguments.
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
 | `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
-| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Pins external image digests when `pin_digest=True` and a Docker client is available. Always emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). |
+| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` at build time when `pin_digest=True` and a Docker client resolves the digest). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
 #### Introspection / build
 
@@ -198,6 +198,15 @@ or required target parameters (`size_mb`, `converter`, and `converter_image` for
   `oci2rootfs` container via `docker run`. Requires a Docker daemon and the
   `converter_image` (default `oci2rootfs:latest`). No host `e2fsprogs`. Handles
   full OCI whiteout semantics.
+
+Custom output targets can implement the `BuildTarget` protocol (`name`,
+`needs_client`, `exists`, `export`, `result_from_cache`). Prefer implementing
+`AtomicCacheTarget` (which adds `lookup_cache(*, hash, client) -> result | None`)
+so cache detection and result materialization happen in a single atomic lookup
+without a check-then-read race between `exists()` and `result_from_cache()`.
+All built-in targets implement `AtomicCacheTarget`; legacy `BuildTarget`
+implementations without `lookup_cache()` continue to work via `exists()` +
+`result_from_cache()`.
 
 ## Build backends
 
@@ -570,10 +579,23 @@ Any registry you can `docker pull` works with `pin_digest=True`.
 
 ## Error handling and debugging
 
-`ImageSpec.build()` wraps build failures in `BuildError`, carrying `.cmd`,
-`.stderr`, and `.returncode` directly on the raised exception alongside
-`.dockerfile_path` (the saved failed Dockerfile path when written), while
-keeping the underlying backend error chained on `__cause__`:
+`ImageSpec.build()` wraps build and export failures in `BuildError`, including a
+concise failure reason in the exception message alongside `.dockerfile_path`
+(the saved failed Dockerfile path when written) while keeping the underlying
+exception chained on `__cause__`:
+
+- **Subprocess failures** (`docker buildx`, `buildah`, `mke2fs`, `tar`, and
+  `oci2rootfs`) populate `.cmd` (with `containerspec.image_spec` label payloads
+  redacted), `.stderr`, and `.returncode` directly on the raised `BuildError`.
+- **`DockerBackend` (`docker-py`) failures** catch `docker.errors.BuildError`,
+  format its `build_log` stream into `.stderr` (falling back to the daemon
+  failure message if the stream is empty), and capture an integer
+  `errorDetail.code` in `.returncode` (with `.cmd` set to `None`).
+- **Non-subprocess failures** (such as artifact finalization `TimeoutError` or
+  other runtime errors during export) include the concise `<Type>: <message>`
+  reason directly in the outer `BuildError` message and `containerspec.build.failed`
+  error log, with `.cmd`, `.stderr`, and `.returncode` set to `None` and the
+  original exception chained on `__cause__`.
 
 ```python
 import asyncio
@@ -588,13 +610,13 @@ try:
     asyncio.run(spec.build("myapp"))
 except BuildError as e:
     print(e)
-    # Build failed for myapp:sha-<hash>. Failed Dockerfile saved to
-    # /tmp/containerspec-failed-<hash>.Dockerfile
+    # Build failed for myapp:sha-<hash>: buildx failed with exit code 1.
+    # Failed Dockerfile saved to /tmp/containerspec-failed-<hash>.Dockerfile
     print("dockerfile:", e.dockerfile_path)  # saved path, or None if not written
-    print("cmd:", e.cmd)                     # e.g. ["docker", "buildx", "build", ...]
-    print("returncode:", e.returncode)       # subprocess exit code, or None
-    print("stderr:", e.stderr)               # the captured build log, or None
-    # e.__cause__ retains the original backend exception
+    print("cmd:", e.cmd)                     # redacted argv list, or None
+    print("returncode:", e.returncode)       # exit / errorDetail code, or None
+    print("stderr:", e.stderr)               # captured stderr / build_log, or None
+    # e.__cause__ retains the original backend or target exception
 ```
 
 The saved Dockerfile lets you inspect the exact generated instructions. When no
@@ -632,10 +654,25 @@ workers, `build()` returns `CancelledError` promptly while a lease defers
 removing the staged context until the worker finishes (logging
 `containerspec.build.abandoned_worker_failed` if the abandoned worker errors);
 similarly, slow tree removals log `*.cleanup_slow` after their wait budget and
-finish in the background. If the Python process is hard-killed (`SIGKILL` or
-host crash), temporary staging directories named `containerspec-context-*` (in
-the system temp dir) or `.containerspec-export-*` (beside the target artifact)
-may remain on disk and can be deleted safely once no build is running.
+finish in the background.
+
+For `FirecrackerRootfsTarget` and `OciTarget`, artifact finalization (hashing
+the staged artifact, atomically publishing it via `os.replace`, and writing its
+sidecar) waits up to 60 seconds (`ARTIFACT_FINALIZATION_TIMEOUT_SECONDS`). If
+finalization does not finish within that bound, `build()` logs
+`containerspec.export.finalization_slow` (with `operation`, `path`,
+`export_dir`, and `elapsed_seconds`), raises `CancelledError` (if cancelled) or
+wraps `TimeoutError` in `BuildError`, and tracks the abandoned worker (logging
+`containerspec.export.finalization_failed` if it later errors). The
+`.containerspec-export-*` staging directory is retained while that abandoned
+worker is still running so cleanup never deletes staged input beneath it, and is
+removed automatically once the worker finishes in a live process; if the
+abandoned worker completes publication after timeout or cancellation, a
+subsequent build of the same spec may observe a valid cache hit. If the Python
+process is hard-killed (`SIGKILL` or host crash), leftover
+`containerspec-context-*` (in the system temp dir) or `.containerspec-export-*`
+(beside the target artifact) directories can be deleted safely once the process
+has exited and no build or abandoned worker is running.
 
 ## License
 

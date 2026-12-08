@@ -937,6 +937,7 @@ class TestRemoveTreeAndContextLease:
     ) -> None:
         """A stalled removal bounds caller wait, logs cleanup_slow, tracks the worker, and finishes."""
         from containerspec import _staging
+        from containerspec._process import abandoned_tasks
 
         target = tmp_path / "slow-tree"
         target.mkdir()
@@ -956,7 +957,7 @@ class TestRemoveTreeAndContextLease:
                 finished.set()
 
         monkeypatch.setattr(_staging, "remove_tree", slow_remove)
-        before_workers = set(_staging._abandoned_workers)
+        before_workers = set(abandoned_tasks)
 
         try:
             with caplog.at_level(logging.WARNING, logger="containerspec"):
@@ -969,7 +970,7 @@ class TestRemoveTreeAndContextLease:
             assert getattr(slow_log, "path", None) == str(target)
             assert isinstance(getattr(slow_log, "elapsed_seconds", None), float)
 
-            new_workers = _staging._abandoned_workers - before_workers
+            new_workers = abandoned_tasks - before_workers
             assert len(new_workers) == 1
         finally:
             allow_finish.set()
@@ -977,7 +978,7 @@ class TestRemoveTreeAndContextLease:
         assert await asyncio.to_thread(finished.wait, 5)
         await asyncio.gather(*new_workers, return_exceptions=True)
         await asyncio.sleep(0)
-        assert not (new_workers & _staging._abandoned_workers)
+        assert not (new_workers & abandoned_tasks)
         assert not target.exists()
 
     @pytest.mark.asyncio
@@ -989,6 +990,7 @@ class TestRemoveTreeAndContextLease:
     ) -> None:
         """An abandoned leased worker that raises logs a warning and still removes the context."""
         from containerspec import _staging
+        from containerspec._process import abandoned_tasks
 
         staged = tmp_path / "ctx-fail"
         staged.mkdir()
@@ -1009,7 +1011,7 @@ class TestRemoveTreeAndContextLease:
                 cleanup_done.set()
 
         monkeypatch.setattr(_staging, "remove_tree", tracked_remove)
-        before_workers = set(_staging._abandoned_workers)
+        before_workers = set(abandoned_tasks)
 
         def failing_export() -> str:
             worker_entered.set()
@@ -1029,7 +1031,7 @@ class TestRemoveTreeAndContextLease:
                 await task
 
             assert handoff.release() is None
-            new_workers = _staging._abandoned_workers - before_workers
+            new_workers = abandoned_tasks - before_workers
             assert len(new_workers) == 1
 
             worker_release.set()
@@ -1037,7 +1039,7 @@ class TestRemoveTreeAndContextLease:
             await asyncio.gather(*new_workers, return_exceptions=True)
             await asyncio.sleep(0)
 
-        assert not (new_workers & _staging._abandoned_workers)
+        assert not (new_workers & abandoned_tasks)
         assert not staged.exists()
         (failure,) = [
             r for r in caplog.records if r.message == "containerspec.build.abandoned_worker_failed"
@@ -1083,6 +1085,7 @@ class TestRemoveTreeAndContextLease:
     ) -> None:
         """Cancellation before a queued leased worker starts skips func and unborrows."""
         from containerspec import _staging
+        from containerspec._process import abandoned_tasks
 
         staged = tmp_path / "ctx-queued"
         staged.mkdir()
@@ -1107,7 +1110,7 @@ class TestRemoveTreeAndContextLease:
             return "ran"
 
         monkeypatch.setattr(_staging.asyncio, "to_thread", gated_to_thread)
-        before_workers = set(_staging._abandoned_workers)
+        before_workers = set(abandoned_tasks)
 
         async def run_export() -> str:
             with _staging.bind_staging_handoff(handoff):
@@ -1121,7 +1124,7 @@ class TestRemoveTreeAndContextLease:
 
         assert handoff.release() is None
         assert staged.exists()
-        (worker,) = _staging._abandoned_workers - before_workers
+        (worker,) = abandoned_tasks - before_workers
 
         release_queue.set()
         worker_result = await asyncio.wait_for(worker, timeout=5)
@@ -1130,4 +1133,4 @@ class TestRemoveTreeAndContextLease:
         assert worker_result is _staging._ABORTED
         assert func_called is False
         assert not staged.exists()
-        assert worker not in _staging._abandoned_workers
+        assert worker not in abandoned_tasks

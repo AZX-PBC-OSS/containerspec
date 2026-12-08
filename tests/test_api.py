@@ -461,8 +461,6 @@ class TestInputValidation:
         custom_profile = DistroProfile(
             group_add="custom-groupadd {gid} {name}",
             user_add="custom-useradd {uid} {gid} {name}",
-            package_update="custom-pm upgrade",
-            noninteractive_prefix="",
             ensure_curl="custom-pm install curl",
         )
         monkeypatch.setitem(DISTRO_PROFILES, "customos", custom_profile)
@@ -474,6 +472,11 @@ class TestInputValidation:
         assert (
             "custom-groupadd 1000 app && custom-useradd 1000 1000 app" in base_spec.to_dockerfile()
         )
+
+        portable_python_spec = ImageSpec.from_registry(
+            "customos:1.0", pin_digest=False, distro="customos"
+        ).add_python("3.12")
+        assert "custom-pm install curl" in portable_python_spec.to_dockerfile(buildkit=False)
 
         parent_stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
             "parent"

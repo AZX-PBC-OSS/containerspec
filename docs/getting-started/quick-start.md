@@ -284,10 +284,20 @@ assert built2.tag == built1.tag
 
 ## Error handling
 
-`ImageSpec.build()` wraps build failures in `BuildError`, carrying `.cmd`,
-`.stderr`, and `.returncode` directly on the raised exception alongside
-`.dockerfile_path` (the saved failed Dockerfile path when written), while
-keeping the underlying backend error chained on `__cause__`:
+`ImageSpec.build()` wraps build and export failures in `BuildError`, including a
+concise failure reason in the exception message alongside `.dockerfile_path`
+(the saved failed Dockerfile path when written) while keeping the underlying
+exception chained on `__cause__`:
+
+- **Subprocess failures** (`docker buildx`, `buildah`, `mke2fs`, `tar`,
+  `oci2rootfs`) populate `.cmd` (redacted), `.stderr`, and `.returncode`.
+- **`DockerBackend` (`docker-py`) failures** format `docker.errors.BuildError.build_log`
+  into `.stderr` (falling back to the failure message if empty) and
+  `errorDetail.code` into `.returncode` (`.cmd` is `None`).
+- **Non-subprocess failures** (such as artifact finalization `TimeoutError` or
+  other runtime errors) include `<Type>: <message>` in the outer `BuildError`
+  message with `.cmd`, `.stderr`, and `.returncode` set to `None` and the
+  original exception chained on `__cause__`.
 
 ```python
 import asyncio
@@ -301,13 +311,14 @@ spec = (
 try:
     asyncio.run(spec.build("myapp"))
 except BuildError as e:
-    print(e)                  # Build failed for myapp:sha-<hash>. Failed Dockerfile
-                              # saved to /tmp/containerspec-failed-<hash>.Dockerfile
+    print(e)                  # Build failed for myapp:sha-<hash>: buildx failed with
+                              # exit code 1. Failed Dockerfile saved to
+                              # /tmp/containerspec-failed-<hash>.Dockerfile
     print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
-    print(e.cmd)              # full command list, e.g. ["docker", "buildx", ...]
-    print(e.returncode)       # subprocess exit code (or None)
-    print(e.stderr)           # captured build log (or None)
-    # e.__cause__ retains the original backend exception
+    print(e.cmd)              # redacted command list, e.g. ["docker", "buildx", ...]
+    print(e.returncode)       # subprocess / errorDetail code (or None)
+    print(e.stderr)           # captured stderr or docker-py build_log (or None)
+    # e.__cause__ retains the original backend or target exception
 ```
 
 The saved Dockerfile lets you inspect the exact generated instructions. When no
@@ -330,10 +341,20 @@ errors) also propagate raw from the Docker client rather than being wrapped in
 Cancelling an in-flight `build()` task terminates and reaps active subprocesses
 and `oci2rootfs` containers, shields teardown and artifact finalization against
 repeat cancellation, and defers removing a leased `docker-py` staged context
-until the worker thread exits. If the process is hard-killed (`SIGKILL` or host
-crash), leftover `containerspec-context-*` (system temp dir) or
-`.containerspec-export-*` (next to the target artifact) directories can be
-removed safely once no build is running.
+until the worker thread exits. Artifact finalization for
+`FirecrackerRootfsTarget` and `OciTarget` waits up to 60 seconds
+(`ARTIFACT_FINALIZATION_TIMEOUT_SECONDS`); if it exceeds that bound, `build()`
+logs `containerspec.export.finalization_slow` (with `operation`, `path`,
+`export_dir`, and `elapsed_seconds`), raises `CancelledError` or wraps
+`TimeoutError` in `BuildError`, and tracks the abandoned worker (logging
+`containerspec.export.finalization_failed` on background error). The
+`.containerspec-export-*` staging directory is retained while the abandoned
+worker runs and removed automatically once it finishes in a live process; late
+publication by that worker can turn a subsequent identical build into a valid
+cache hit. If the process is hard-killed (`SIGKILL` or host crash), leftover
+`containerspec-context-*` (system temp dir) or `.containerspec-export-*` (next
+to the target artifact) directories can be removed safely after process exit or
+worker completion.
 
 !!! warning "Do not put secrets in `.env()` or build layers"
     Docker image layers and saved debug Dockerfiles store values in plain text.

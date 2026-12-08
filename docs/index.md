@@ -35,13 +35,17 @@ content-hashed so the same configuration never rebuilds from scratch.
   gets a `USER root` sandwich under non-root users.
 - **Content-hash caching** — same spec, same hash, no rebuild. The hash is the
   cache key across all targets.
-- **Error diagnostics** — `ImageSpec.build()` wraps build failures in
-  `BuildError`, exposing `.cmd`, `.stderr`, `.returncode`, and
-  `.dockerfile_path` (when written) directly on the raised error while keeping
-  the underlying backend exception chained on `__cause__` so you can inspect the
-  exact generated instructions (and reproduce directly when no local `copy()`
-  sources were staged). Do not put secrets in `.env()` or build layers, as
-  Docker layers and saved debug Dockerfiles store values in plain text.
+- **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in
+  `BuildError`, including a concise failure reason in the message alongside
+  `.dockerfile_path` (when written) and chaining the underlying exception on
+  `__cause__`. Subprocess failures (`docker buildx`, `buildah`, `mke2fs`, `tar`,
+  `oci2rootfs`) populate `.cmd`, `.stderr`, and `.returncode`; `DockerBackend`
+  formats `docker-py`'s `build_log` into `.stderr` and `errorDetail.code` into
+  `.returncode`; non-subprocess failures include `<Type>: <message>` in the
+  message while keeping `__cause__` attached. The saved Dockerfile lets you
+  inspect the exact generated instructions (and reproduce directly when no local
+  `copy()` sources were staged). Do not put secrets in `.env()` or build layers,
+  as Docker layers and saved debug Dockerfiles store values in plain text.
 
 ## Next steps
 

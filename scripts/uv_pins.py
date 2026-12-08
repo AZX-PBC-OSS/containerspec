@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol, Self
+from typing import Final, Protocol, Self, cast
 
 DEFAULT_RENDERERS_PATH: Final[Path] = Path("src/containerspec/renderers.py")
 UV_TARGETS: Final[tuple[str, ...]] = (
@@ -32,21 +33,33 @@ UV_TARGETS: Final[tuple[str, ...]] = (
 )
 REQUEST_TIMEOUT_SECONDS: Final[int] = 30
 _STREAM_CHUNK_BYTES: Final[int] = 65_536
+_MAX_HTTP_BODY_BYTES: Final[int] = 10 * 1024 * 1024
 _USER_AGENT: Final[str] = "containerspec-uv-pins"
 _GHCR_AUTH_URL: Final[str] = (
     "https://ghcr.io/token?service=ghcr.io&scope=repository:astral-sh/uv:pull"
 )
 
+_INDEX_MEDIA_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    }
+)
 MANIFEST_ACCEPT: Final[str] = (
     "application/vnd.oci.image.index.v1+json, "
-    "application/vnd.docker.distribution.manifest.list.v2+json, "
-    "application/vnd.oci.image.manifest.v1+json, "
-    "application/vnd.docker.distribution.manifest.v2+json"
+    "application/vnd.docker.distribution.manifest.list.v2+json"
+)
+_REQUIRED_IMAGE_PLATFORMS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("linux", "amd64"),
+        ("linux", "arm64"),
+    }
 )
 
 _VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}$")
+_UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
 
 
 class PinError(RuntimeError):
@@ -60,6 +73,25 @@ class UvPins:
     version: str
     image_digest: str
     sha256: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPins:
+    """Resolved upstream pins and which targets were cross-checked via GitHub Releases API."""
+
+    pins: UvPins
+    api_verified_targets: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CliArgs:
+    check: bool
+    update: bool
+    check_latest: bool
+    version: str | None
+    verify_tarballs: bool
+    allow_missing_api_digests: bool
+    renderers: Path
 
 
 def _validate_version(version: str) -> str:
@@ -95,70 +127,172 @@ def validate_pins(pins: UvPins) -> UvPins:
     return pins
 
 
-def _parse_pins_from_source(source: str, *, filename: str) -> UvPins:
+def _line_start_offsets(source_bytes: bytes) -> list[int]:
+    has_bom = source_bytes.startswith(_UTF8_BOM)
+    starts: list[int] = []
+    offset = 0
+    for idx, line in enumerate(source_bytes.splitlines(keepends=True)):
+        starts.append(offset + (len(_UTF8_BOM) if idx == 0 and has_bom else 0))
+        offset += len(line)
+    return starts
+
+
+def _node_byte_span(
+    node: ast.AST,
+    line_starts: list[int],
+    source_length: int,
+    *,
+    label: str,
+    filename: str,
+) -> tuple[int, int]:
+    lineno = getattr(node, "lineno", None)
+    col_offset = getattr(node, "col_offset", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    end_col_offset = getattr(node, "end_col_offset", None)
+    if (
+        not isinstance(lineno, int)
+        or not isinstance(col_offset, int)
+        or not isinstance(end_lineno, int)
+        or not isinstance(end_col_offset, int)
+    ):
+        raise PinError(f"Missing AST span information for {label} in {filename}")
+    if lineno < 1 or end_lineno < 1 or lineno > len(line_starts) or end_lineno > len(line_starts):
+        raise PinError(f"AST line span out of range for {label} in {filename}")
+    start = line_starts[lineno - 1] + col_offset
+    end = line_starts[end_lineno - 1] + end_col_offset
+    if not (0 <= start < end <= source_length):
+        raise PinError(f"Invalid byte span ({start}, {end}) for {label} in {filename}")
+    return start, end
+
+
+def _extract_str_literal(
+    node: ast.expr,
+    line_starts: list[int],
+    source_length: int,
+    *,
+    label: str,
+    filename: str,
+) -> tuple[str, tuple[int, int]]:
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        raise PinError(f"{label} in {filename} must be a string literal")
+    span = _node_byte_span(node, line_starts, source_length, label=label, filename=filename)
+    return node.value, span
+
+
+def _locate_pin_nodes(
+    source_bytes: bytes,
+    *,
+    filename: str,
+) -> tuple[UvPins, dict[str, tuple[int, int]]]:
     try:
-        tree = ast.parse(source, filename=filename)
+        source_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PinError(f"Failed to decode {filename} as UTF-8: {exc}") from exc
+
+    try:
+        tree = ast.parse(source_bytes, filename=filename)
     except SyntaxError as exc:
         raise PinError(f"Failed to parse {filename}: {exc}") from exc
 
-    wanted = {"UV_VERSION", "UV_IMAGE_DIGEST", "UV_SHA256"}
-    found: dict[str, object] = {}
+    line_starts = _line_start_offsets(source_bytes)
+    source_length = len(source_bytes)
+    wanted = frozenset({"UV_VERSION", "UV_IMAGE_DIGEST", "UV_SHA256"})
+    value_nodes: dict[str, ast.expr] = {}
 
     for node in tree.body:
         name: str | None = None
         value_node: ast.expr | None = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target = node.targets[0]
-            if isinstance(target, ast.Name) and target.id in wanted:
-                name = target.id
+        if isinstance(node, ast.Assign):
+            matching = [
+                target.id
+                for target in node.targets
+                if isinstance(target, ast.Name) and target.id in wanted
+            ]
+            if matching:
+                if len(node.targets) != 1:
+                    raise PinError(
+                        f"{matching[0]} in {filename} must be a single-target assignment"
+                    )
+                name = matching[0]
                 value_node = node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in wanted and node.value is not None:
+            if node.target.id in wanted:
+                if node.value is None:
+                    raise PinError(f"{node.target.id} in {filename} must have an assigned value")
                 name = node.target.id
                 value_node = node.value
 
         if name is None or value_node is None:
             continue
-        if name in found:
+        if name in value_nodes:
             raise PinError(f"Duplicate definition of {name} in {filename}")
-        try:
-            found[name] = ast.literal_eval(value_node)
-        except (ValueError, TypeError) as exc:
-            raise PinError(f"{name} in {filename} is not a literal constant") from exc
+        value_nodes[name] = value_node
 
-    missing = sorted(wanted - found.keys())
+    missing = sorted(wanted - value_nodes.keys())
     if missing:
         raise PinError(f"Missing required constant(s) in {filename}: {', '.join(missing)}")
 
-    raw_version = found["UV_VERSION"]
-    raw_digest = found["UV_IMAGE_DIGEST"]
-    raw_sha256 = found["UV_SHA256"]
+    spans: dict[str, tuple[int, int]] = {}
+    version, spans["UV_VERSION"] = _extract_str_literal(
+        value_nodes["UV_VERSION"],
+        line_starts,
+        source_length,
+        label="UV_VERSION",
+        filename=filename,
+    )
+    image_digest, spans["UV_IMAGE_DIGEST"] = _extract_str_literal(
+        value_nodes["UV_IMAGE_DIGEST"],
+        line_starts,
+        source_length,
+        label="UV_IMAGE_DIGEST",
+        filename=filename,
+    )
 
-    if not isinstance(raw_version, str):
-        raise PinError(f"UV_VERSION in {filename} must be a str")
-    if not isinstance(raw_digest, str):
-        raise PinError(f"UV_IMAGE_DIGEST in {filename} must be a str")
-    if not isinstance(raw_sha256, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in raw_sha256.items()
-    ):
-        raise PinError(f"UV_SHA256 in {filename} must be a dict[str, str]")
+    sha256_node = value_nodes["UV_SHA256"]
+    if not isinstance(sha256_node, ast.Dict):
+        raise PinError(f"UV_SHA256 in {filename} must be a dict literal")
 
-    return validate_pins(
+    sha256_map: dict[str, str] = {}
+    for key_node, val_node in zip(sha256_node.keys, sha256_node.values, strict=True):
+        if key_node is None:
+            raise PinError(f"UV_SHA256 in {filename} cannot use dict unpacking")
+        key_str, _ = _extract_str_literal(
+            key_node,
+            line_starts,
+            source_length,
+            label="UV_SHA256 key",
+            filename=filename,
+        )
+        if key_str in sha256_map:
+            raise PinError(f"Duplicate key {key_str!r} in UV_SHA256 in {filename}")
+        val_str, val_span = _extract_str_literal(
+            val_node,
+            line_starts,
+            source_length,
+            label=f"UV_SHA256[{key_str!r}]",
+            filename=filename,
+        )
+        sha256_map[key_str] = val_str
+        spans[f"UV_SHA256[{key_str}]"] = val_span
+
+    pins = validate_pins(
         UvPins(
-            version=raw_version,
-            image_digest=raw_digest,
-            sha256=dict(raw_sha256),
+            version=version,
+            image_digest=image_digest,
+            sha256=sha256_map,
         )
     )
+    return pins, spans
 
 
 def read_committed_pins(path: Path) -> UvPins:
     """Read and validate committed ``uv`` pin constants from ``renderers.py``."""
     try:
-        source = path.read_text(encoding="utf-8")
+        source_bytes = path.read_bytes()
     except OSError as exc:
         raise PinError(f"Unable to read {path}: {exc}") from exc
-    return _parse_pins_from_source(source, filename=str(path))
+    pins, _ = _locate_pin_nodes(source_bytes, filename=str(path))
+    return pins
 
 
 def _ensure_https(url: str) -> str:
@@ -192,6 +326,20 @@ def _open_https(
     return resp
 
 
+def _read_bounded(resp: _HTTPResponse, *, max_bytes: int, url: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PinError(f"Response body from {url} exceeded {max_bytes} bytes limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _http_get(
     url: str,
     *,
@@ -200,12 +348,12 @@ def _http_get(
 ) -> tuple[bytes, dict[str, str]]:
     try:
         with _open_https(url, headers=headers, timeout=timeout) as resp:
-            body: bytes = resp.read()
+            body = _read_bounded(resp, max_bytes=_MAX_HTTP_BODY_BYTES, url=url)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return body, resp_headers
     except urllib.error.HTTPError as exc:
         raise PinError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise PinError(f"Network error fetching {url}: {exc}") from exc
 
 
@@ -214,15 +362,33 @@ def _stream_sha256(url: str, *, timeout: int = REQUEST_TIMEOUT_SECONDS) -> str:
     try:
         with _open_https(url, timeout=timeout) as resp:
             while True:
-                chunk: bytes = resp.read(_STREAM_CHUNK_BYTES)
+                chunk = resp.read(_STREAM_CHUNK_BYTES)
                 if not chunk:
                     break
                 hasher.update(chunk)
     except urllib.error.HTTPError as exc:
         raise PinError(f"HTTP {exc.code} downloading {url}: {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise PinError(f"Network error downloading {url}: {exc}") from exc
     return hasher.hexdigest()
+
+
+def _as_object_dict(value: object, *, context: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise PinError(f"Expected JSON object from {context}")
+    raw = cast("dict[object, object]", value)
+    result: dict[str, object] = {}
+    for key, item in raw.items():
+        if not isinstance(key, str):
+            raise PinError(f"Expected string keys in JSON object from {context}")
+        result[key] = item
+    return result
+
+
+def _as_object_list(value: object, *, context: str) -> list[object]:
+    if not isinstance(value, list):
+        raise PinError(f"Expected JSON array from {context}")
+    return list(cast("list[object]", value))
 
 
 def _parse_json_object(body: bytes, *, context: str) -> dict[str, object]:
@@ -230,9 +396,7 @@ def _parse_json_object(body: bytes, *, context: str) -> dict[str, object]:
         parsed: object = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PinError(f"Invalid JSON response from {context}: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise PinError(f"Expected JSON object from {context}")
-    return parsed
+    return _as_object_dict(parsed, context=context)
 
 
 def _github_api_headers(github_token: str | None) -> dict[str, str]:
@@ -246,7 +410,7 @@ def _github_api_headers(github_token: str | None) -> dict[str, str]:
 
 
 def fetch_ghcr_digest(version: str, *, timeout: int = REQUEST_TIMEOUT_SECONDS) -> str:
-    """Resolve and verify the GHCR manifest digest for ``ghcr.io/astral-sh/uv:{version}``."""
+    """Resolve and verify the GHCR multi-arch manifest index digest for ``ghcr.io/astral-sh/uv:{version}``."""
     _validate_version(version)
     auth_body, _ = _http_get(_GHCR_AUTH_URL, timeout=timeout)
     auth_doc = _parse_json_object(auth_body, context=_GHCR_AUTH_URL)
@@ -263,21 +427,99 @@ def fetch_ghcr_digest(version: str, *, timeout: int = REQUEST_TIMEOUT_SECONDS) -
         },
         timeout=timeout,
     )
+
+    raw_header_digest = headers.get("docker-content-digest")
+    if raw_header_digest is None or not raw_header_digest.strip():
+        raise PinError(f"GHCR response for {manifest_url} missing Docker-Content-Digest header")
+    normalized_header = _validate_digest(
+        raw_header_digest.strip(),
+        label="Docker-Content-Digest header",
+    )
     computed = _validate_digest(
         f"sha256:{hashlib.sha256(manifest_body).hexdigest()}",
         label="GHCR manifest body",
     )
-    header_digest = headers.get("docker-content-digest")
-    if header_digest is not None:
-        normalized_header = _validate_digest(
-            header_digest.strip(),
-            label="Docker-Content-Digest header",
+    if normalized_header != computed:
+        raise PinError(
+            "GHCR Docker-Content-Digest header disagrees with manifest body SHA-256: "
+            f"header={normalized_header} computed={computed}"
         )
-        if normalized_header != computed:
-            raise PinError(
-                "GHCR Docker-Content-Digest header disagrees with manifest body SHA-256: "
-                f"header={normalized_header} computed={computed}"
+
+    manifest_doc = _parse_json_object(manifest_body, context=manifest_url)
+
+    schema_version = manifest_doc.get("schemaVersion")
+    if type(schema_version) is not int or schema_version != 2:
+        raise PinError(
+            f"GHCR manifest for {version} has unsupported schemaVersion: {schema_version!r}"
+        )
+
+    if "mediaType" in manifest_doc:
+        raw_media_type = manifest_doc["mediaType"]
+        if not isinstance(raw_media_type, str):
+            raise PinError(f"GHCR manifest for {version} has non-string mediaType")
+        media_type = raw_media_type.strip().lower()
+    else:
+        raw_content_type = headers.get("content-type", "")
+        media_type = raw_content_type.split(";", 1)[0].strip().lower()
+
+    if media_type not in _INDEX_MEDIA_TYPES:
+        raise PinError(
+            f"GHCR manifest for {version} is not a multi-arch image index (mediaType={media_type!r})"
+        )
+
+    raw_manifests = _as_object_list(
+        manifest_doc.get("manifests"),
+        context=f"{manifest_url} 'manifests'",
+    )
+    if not raw_manifests:
+        raise PinError(f"GHCR manifest index for {version} has an empty 'manifests' list")
+
+    found_platforms: set[tuple[str, str]] = set()
+    for idx, raw_desc in enumerate(raw_manifests):
+        desc = _as_object_dict(raw_desc, context=f"{manifest_url} manifests[{idx}]")
+        raw_annotations = desc.get("annotations")
+        if raw_annotations is not None:
+            annotations = _as_object_dict(
+                raw_annotations,
+                context=f"{manifest_url} manifests[{idx}].annotations",
             )
+            if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                continue
+
+        raw_platform = desc.get("platform")
+        if raw_platform is None:
+            continue
+        platform = _as_object_dict(
+            raw_platform,
+            context=f"{manifest_url} manifests[{idx}].platform",
+        )
+        os_name = platform.get("os")
+        arch = platform.get("architecture")
+        if not isinstance(os_name, str) or not isinstance(arch, str):
+            raise PinError(
+                f"GHCR manifest descriptor[{idx}] for {version} has invalid platform fields"
+            )
+        if os_name == "unknown" or arch == "unknown":
+            continue
+
+        raw_desc_digest = desc.get("digest")
+        if not isinstance(raw_desc_digest, str):
+            raise PinError(
+                f"GHCR manifest descriptor[{idx}] ({os_name}/{arch}) for {version} missing digest"
+            )
+        _validate_digest(
+            raw_desc_digest.strip(),
+            label=f"GHCR manifest descriptor ({os_name}/{arch})",
+        )
+        found_platforms.add((os_name, arch))
+
+    missing_platforms = sorted(_REQUIRED_IMAGE_PLATFORMS - found_platforms)
+    if missing_platforms:
+        formatted = ", ".join(f"{os_name}/{arch}" for os_name, arch in missing_platforms)
+        raise PinError(
+            f"GHCR manifest index for {version} missing required platform(s): {formatted}"
+        )
+
     return computed
 
 
@@ -292,21 +534,20 @@ def fetch_release_asset_digests(
     url = f"https://api.github.com/repos/astral-sh/uv/releases/tags/{version}"
     body, _ = _http_get(url, headers=_github_api_headers(github_token), timeout=timeout)
     release = _parse_json_object(body, context=url)
-    assets = release.get("assets")
-    if not isinstance(assets, list):
-        raise PinError(f"GitHub release payload for {version} missing 'assets' list")
+    assets = _as_object_list(release.get("assets"), context=f"GitHub release {version} 'assets'")
 
     asset_to_target = {f"uv-{target}.tar.gz": target for target in UV_TARGETS}
     digests: dict[str, str] = {}
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
+    for idx, raw_asset in enumerate(assets):
+        asset = _as_object_dict(raw_asset, context=f"GitHub release {version} assets[{idx}]")
         name = asset.get("name")
         if not isinstance(name, str) or name not in asset_to_target:
             continue
         raw_digest = asset.get("digest")
-        if not isinstance(raw_digest, str) or not raw_digest:
+        if raw_digest is None:
             continue
+        if not isinstance(raw_digest, str) or not raw_digest.strip():
+            raise PinError(f"Malformed GitHub API digest for {name}: {raw_digest!r}")
         validated = _validate_digest(raw_digest.strip(), label=f"GitHub API digest for {name}")
         digests[asset_to_target[name]] = validated.removeprefix("sha256:")
     return digests
@@ -361,8 +602,9 @@ def resolve_upstream_pins(
     *,
     github_token: str | None = None,
     verify_tarballs: bool = False,
+    allow_missing_api_digests: bool = False,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
-) -> UvPins:
+) -> ResolvedPins:
     """Resolve and cross-check all 5 upstream pins for ``version``."""
     _validate_version(version)
     image_digest = fetch_ghcr_digest(version, timeout=timeout)
@@ -371,6 +613,14 @@ def resolve_upstream_pins(
         github_token=github_token,
         timeout=timeout,
     )
+
+    missing_api_targets = [target for target in UV_TARGETS if target not in api_digests]
+    if missing_api_targets and not allow_missing_api_digests:
+        raise PinError(
+            f"GitHub Releases API did not provide asset digests for uv {version} target(s): "
+            f"{', '.join(missing_api_targets)}. Re-run with --allow-missing-api-digests to "
+            "fall back to .sha256 checksum files for older releases."
+        )
 
     sha256_map: dict[str, str] = {}
     for target in UV_TARGETS:
@@ -393,7 +643,9 @@ def resolve_upstream_pins(
                 )
         sha256_map[target] = file_digest
 
-    return validate_pins(UvPins(version=version, image_digest=image_digest, sha256=sha256_map))
+    pins = validate_pins(UvPins(version=version, image_digest=image_digest, sha256=sha256_map))
+    api_verified = frozenset(target for target in UV_TARGETS if target in api_digests)
+    return ResolvedPins(pins=pins, api_verified_targets=api_verified)
 
 
 def compare_pins(committed: UvPins, upstream: UvPins) -> list[str]:
@@ -414,13 +666,6 @@ def compare_pins(committed: UvPins, upstream: UvPins) -> list[str]:
     return mismatches
 
 
-def _replace_once(content: str, old: str, new: str, *, label: str) -> str:
-    count = content.count(old)
-    if count != 1:
-        raise PinError(f"Expected exactly 1 occurrence of {label} literal, found {count}")
-    return content.replace(old, new, 1)
-
-
 def update_renderers_file(path: Path, current: UvPins, target: UvPins) -> bool:
     """Atomically rewrite the pinned ``uv`` literals in ``path``.
 
@@ -431,51 +676,59 @@ def update_renderers_file(path: Path, current: UvPins, target: UvPins) -> bool:
     validate_pins(target)
 
     try:
-        original = path.read_text(encoding="utf-8")
+        original_bytes = path.read_bytes()
         mode = stat.S_IMODE(path.stat().st_mode)
     except OSError as exc:
         raise PinError(f"Unable to read {path}: {exc}") from exc
 
-    updated = _replace_once(
-        original,
-        f'UV_VERSION = "{current.version}"',
-        f'UV_VERSION = "{target.version}"',
-        label="UV_VERSION",
-    )
-    updated = _replace_once(
-        updated,
-        f'UV_IMAGE_DIGEST = "{current.image_digest}"',
-        f'UV_IMAGE_DIGEST = "{target.image_digest}"',
-        label="UV_IMAGE_DIGEST",
-    )
+    parsed_current, spans = _locate_pin_nodes(original_bytes, filename=str(path))
+    if parsed_current != current:
+        mismatches = "; ".join(compare_pins(parsed_current, current))
+        raise PinError(f"Committed pins in {path} do not match expected current pins: {mismatches}")
+
+    if parsed_current == target:
+        return False
+
+    replacements: list[tuple[int, int, bytes]] = [
+        (*spans["UV_VERSION"], f'"{target.version}"'.encode()),
+        (*spans["UV_IMAGE_DIGEST"], f'"{target.image_digest}"'.encode()),
+    ]
     for target_triple in UV_TARGETS:
-        updated = _replace_once(
-            updated,
-            f'"{target_triple}": "{current.sha256[target_triple]}"',
-            f'"{target_triple}": "{target.sha256[target_triple]}"',
-            label=f"UV_SHA256[{target_triple!r}]",
+        replacements.append(
+            (
+                *spans[f"UV_SHA256[{target_triple}]"],
+                f'"{target.sha256[target_triple]}"'.encode(),
+            )
         )
 
-    parsed_after = _parse_pins_from_source(updated, filename=str(path))
+    replacements.sort(key=lambda item: item[0], reverse=True)
+    updated = bytearray(original_bytes)
+    prev_start: int | None = None
+    for start, end, replacement in replacements:
+        if prev_start is not None and end > prev_start:
+            raise PinError(f"Overlapping pin literal spans in {path}")
+        updated[start:end] = replacement
+        prev_start = start
+
+    updated_bytes = bytes(updated)
+    parsed_after, _ = _locate_pin_nodes(updated_bytes, filename=str(path))
     if parsed_after != target:
         raise PinError("Rewritten file failed post-update pin verification")
 
-    if updated == original:
+    if updated_bytes == original_bytes:
         return False
 
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=".uv-pins-",
             suffix=".tmp",
             delete=False,
-            newline="",
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tmp_file.write(updated)
+            tmp_file.write(updated_bytes)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.chmod(tmp_path, mode)
@@ -517,6 +770,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Additionally stream each release .tar.gz archive and verify its SHA-256.",
     )
     parser.add_argument(
+        "--allow-missing-api-digests",
+        action="store_true",
+        help=(
+            "Allow older uv releases that omit GitHub Releases API asset digests and "
+            "fall back to .sha256 files only."
+        ),
+    )
+    parser.add_argument(
         "--renderers",
         type=Path,
         default=DEFAULT_RENDERERS_PATH,
@@ -525,15 +786,41 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_cli_args(argv: list[str] | None) -> _CliArgs:
     parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    if args.update and args.check_latest:
+    ns = parser.parse_args(argv)
+    update = bool(ns.update)
+    check_latest = bool(ns.check_latest)
+    version = ns.version if isinstance(ns.version, str) else None
+    if update and check_latest:
         parser.error("--check-latest cannot be combined with --update")
-    if not args.update and args.version is not None:
+    if not update and version is not None:
         parser.error("--version is only valid with --update")
+    renderers = ns.renderers if isinstance(ns.renderers, Path) else Path(str(ns.renderers))
+    return _CliArgs(
+        check=bool(ns.check),
+        update=update,
+        check_latest=check_latest,
+        version=version,
+        verify_tarballs=bool(ns.verify_tarballs),
+        allow_missing_api_digests=bool(ns.allow_missing_api_digests),
+        renderers=renderers,
+    )
 
+
+def _warn_missing_api_digests(resolved: ResolvedPins) -> list[str]:
+    sha256_only = [target for target in UV_TARGETS if target not in resolved.api_verified_targets]
+    if sha256_only:
+        print(
+            "WARNING: GitHub Releases API omitted asset digests; verified via .sha256 file only "
+            f"for: {', '.join(sha256_only)}",
+            file=sys.stderr,
+        )
+    return sha256_only
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv)
     github_token = os.environ.get("GITHUB_TOKEN") or None
 
     try:
@@ -545,25 +832,38 @@ def main(argv: list[str] | None = None) -> int:
                 if args.version is not None
                 else fetch_latest_version(github_token=github_token)
             )
-            upstream = resolve_upstream_pins(
+            resolved = resolve_upstream_pins(
                 target_version,
                 github_token=github_token,
                 verify_tarballs=args.verify_tarballs,
+                allow_missing_api_digests=args.allow_missing_api_digests,
             )
+            _warn_missing_api_digests(resolved)
+            upstream = resolved.pins
             changed = update_renderers_file(args.renderers, committed, upstream)
             if changed:
                 print(
                     f"Updated {args.renderers} to uv {upstream.version} ({upstream.image_digest})"
                 )
+                print(
+                    "Reminder: review and update the golden fixtures that embed uv pins:\n"
+                    "  - tests/test_hash.py::_GOLDEN_CANONICAL_JSON\n"
+                    "  - tests/test_hash.py::_GOLDEN_HASH (re-derived from canonical JSON)\n"
+                    "  - tests/golden/root_dockerfile.txt\n"
+                    "  - tests/golden/rootless_apt_dockerfile.txt"
+                )
             else:
                 print(f"{args.renderers} is already up to date with uv {upstream.version}")
             return 0
 
-        upstream = resolve_upstream_pins(
+        resolved = resolve_upstream_pins(
             committed.version,
             github_token=github_token,
             verify_tarballs=args.verify_tarballs,
+            allow_missing_api_digests=args.allow_missing_api_digests,
         )
+        sha256_only = _warn_missing_api_digests(resolved)
+        upstream = resolved.pins
         mismatches = compare_pins(committed, upstream)
         if mismatches:
             print(
@@ -584,10 +884,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
-        tarball_note = " (tarballs verified)" if args.verify_tarballs else ""
+        api_count = len(resolved.api_verified_targets)
+        total_targets = len(UV_TARGETS)
+        details: list[str] = []
+        if args.verify_tarballs:
+            details.append("tarballs verified")
+        api_summary = f"GitHub Releases API cross-checked: {api_count}/{total_targets}"
+        if sha256_only:
+            api_summary += f"; .sha256 file only for: {', '.join(sha256_only)}"
+        details.append(api_summary)
         print(
-            f"OK: uv {committed.version} image digest and all {len(UV_TARGETS)} "
-            f"tarball checksums match upstream{tarball_note}."
+            f"OK: uv {committed.version} image digest and all {total_targets} "
+            f"tarball checksums match upstream ({'; '.join(details)})."
         )
         return 0
     except PinError as exc:

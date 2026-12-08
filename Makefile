@@ -3,7 +3,7 @@
 help:
 	@echo "Available commands:"
 	@echo "  make install      - Install package and dev dependencies"
-	@echo "  make check        - Run offline non-mutating local CI gate (lint, format-check, type-check, docs-check, test, build-check)"
+	@echo "  make check        - Run non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)"
 	@echo "  make security     - Run pip-audit dependency vulnerability scan (requires network)"
 	@echo "  make test         - Run unit tests (skips Docker and Buildah E2E tests by default)"
 	@echo "  make e2e          - Run Docker integration tests (requires Docker, buildx docker-container, e2fsprogs)"
@@ -19,32 +19,32 @@ help:
 	@echo "  make publish      - Publish to PyPI"
 
 install:
-	uv sync --all-extras
+	uv sync --locked --all-extras
 
 test:
-	uv run pytest
+	uv run --locked pytest
 
 e2e:
-	CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
+	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
 
 e2e-buildah:
-	CONTAINERSPEC_E2E=1 CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot uv run pytest tests/test_integration.py -k TestBuildah -v -rs
+	CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=$${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=$${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
 
 lint:
-	uv run ruff check .
+	uv run --locked ruff check .
 
 format:
-	uv run ruff format .
-	uv run ruff check --fix .
+	uv run --locked ruff format .
+	uv run --locked ruff check --fix .
 
 format-check:
-	uv run ruff format --check .
+	uv run --locked ruff format --check .
 
 type-check:
-	uv run pyright src
+	uv run --locked pyright
 
 docs-check:
-	uv run mkdocs build --strict
+	uv run --locked mkdocs build --strict
 
 build-check:
 	@bash -euo pipefail -c ' \
@@ -64,7 +64,7 @@ build-check:
 	'
 
 security:
-	uv run pip-audit
+	uv run --locked pip-audit
 
 check: lint format-check type-check docs-check test build-check
 

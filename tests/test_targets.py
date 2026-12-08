@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from docker.errors import APIError, ImageNotFound
 
+import containerspec.targets as targets_mod
 from containerspec import (
     AtomicCacheTarget,
     BuiltImage,
@@ -106,6 +108,163 @@ def _assert_published_artifact_untouched(path: Path, sidecar_before: str) -> Non
     assert path.read_bytes() == PUBLISHED_BYTES
     assert Path(f"{path}.containerspec.json").read_text() == sidecar_before
     assert list(path.parent.glob(".containerspec-export-*")) == []
+
+
+def _assert_mid_hash_replacement_fails_closed(
+    *,
+    target: AtomicCacheTarget,
+    artifact_path: Path,
+    target_params: dict[str, Any] | None,
+    expected_hit_b: object,
+    replace_phase: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hash_a = "aaaaaaaaaaaaaaaa"
+    hash_b = "bbbbbbbbbbbbbbbb"
+    staged_a = artifact_path.parent / "staged-a.bin"
+    staged_b = artifact_path.parent / "staged-b.bin"
+    staged_a.write_bytes(b"generation-a-payload")
+    staged_b.write_bytes(b"generation-b-payload-v2")
+    targets_mod._publish_staged_artifact(
+        staged_a,
+        artifact_path,
+        hash_16=hash_a,
+        spec_json="{}",
+        target_params=target_params,
+    )
+
+    entered_hash = threading.Event()
+    allow_finish_hash = threading.Event()
+    real_file_sha256 = targets_mod.file_sha256
+    gated = False
+
+    def gated_file_sha256(path: Path) -> str:
+        nonlocal gated
+        if not gated and path == artifact_path:
+            gated = True
+            if replace_phase == "before_read":
+                entered_hash.set()
+                assert allow_finish_hash.wait(timeout=5), "publisher did not finish replacement"
+                return real_file_sha256(path)
+            digest = real_file_sha256(path)
+            entered_hash.set()
+            assert allow_finish_hash.wait(timeout=5), "publisher did not finish replacement"
+            return digest
+        return real_file_sha256(path)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="containerspec"),
+        patch("containerspec.targets.file_sha256", side_effect=gated_file_sha256),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        reader_future = pool.submit(target.lookup_cache, hash=hash_a, client=None)
+        try:
+            assert entered_hash.wait(timeout=5), "lookup did not enter file_sha256"
+            targets_mod._publish_staged_artifact(
+                staged_b,
+                artifact_path,
+                hash_16=hash_b,
+                spec_json="{}",
+                target_params=target_params,
+            )
+        finally:
+            allow_finish_hash.set()
+        result_a = reader_future.result(timeout=5)
+
+    assert result_a is None
+    assert _miss_reasons(caplog) == ["concurrent_update"]
+    assert _integrity_reasons(caplog) == []
+    assert target.lookup_cache(hash=hash_b, client=None) == expected_hit_b
+    assert _integrity_reasons(caplog) == []
+
+
+def _assert_mid_publication_window_fails_closed(
+    *,
+    target: AtomicCacheTarget,
+    artifact_path: Path,
+    target_params: dict[str, Any] | None,
+    expected_hit_b: object,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hash_a = "aaaaaaaaaaaaaaaa"
+    hash_b = "bbbbbbbbbbbbbbbb"
+    bytes_b = b"generation-b-payload"
+    staged_a = artifact_path.parent / "staged-a.bin"
+    staged_b = artifact_path.parent / "staged-b.bin"
+    staged_a.write_bytes(b"generation-a-payload")
+    staged_b.write_bytes(bytes_b)
+    targets_mod._publish_staged_artifact(
+        staged_a,
+        artifact_path,
+        hash_16=hash_a,
+        spec_json="{}",
+        target_params=target_params,
+    )
+
+    paused_before_sidecar = threading.Event()
+    allow_write_sidecar = threading.Event()
+
+    def gated_write_sidecar(path: str, **kwargs: Any) -> None:
+        paused_before_sidecar.set()
+        assert allow_write_sidecar.wait(timeout=5), "test did not resume sidecar write"
+        write_sidecar(path, **kwargs)
+
+    sidecar_path = Path(f"{artifact_path}.containerspec.json")
+    with (
+        caplog.at_level(logging.DEBUG, logger="containerspec"),
+        patch("containerspec.targets.write_sidecar", side_effect=gated_write_sidecar),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        publish_future = pool.submit(
+            targets_mod._publish_staged_artifact,
+            staged_b,
+            artifact_path,
+            hash_16=hash_b,
+            spec_json="{}",
+            target_params=target_params,
+        )
+        try:
+            assert paused_before_sidecar.wait(timeout=5), "publisher did not reach sidecar write"
+            assert artifact_path.read_bytes() == bytes_b
+            assert not sidecar_path.exists()
+            assert target.lookup_cache(hash=hash_a, client=None) is None
+            assert target.lookup_cache(hash=hash_b, client=None) is None
+        finally:
+            allow_write_sidecar.set()
+        publish_future.result(timeout=5)
+
+    assert _miss_reasons(caplog) == ["sidecar_missing", "sidecar_missing"]
+    assert _integrity_reasons(caplog) == []
+    assert target.lookup_cache(hash=hash_b, client=None) == expected_hit_b
+    assert _integrity_reasons(caplog) == []
+
+
+def _assert_static_tampering_emits_integrity_failed(
+    *,
+    target: AtomicCacheTarget,
+    artifact_path: Path,
+    target_params: dict[str, Any] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hash_a = "aaaaaaaaaaaaaaaa"
+    staged_a = artifact_path.parent / "staged-a.bin"
+    staged_a.write_bytes(b"AAAA-original-payload")
+    targets_mod._publish_staged_artifact(
+        staged_a,
+        artifact_path,
+        hash_16=hash_a,
+        spec_json="{}",
+        target_params=target_params,
+    )
+
+    artifact_path.write_bytes(b"BBBB-original-payload")
+    with caplog.at_level(logging.DEBUG, logger="containerspec"):
+        assert target.lookup_cache(hash=hash_a, client=None) is None
+        artifact_path.write_bytes(b"short")
+        assert target.lookup_cache(hash=hash_a, client=None) is None
+
+    assert _integrity_reasons(caplog) == ["artifact_sha256_mismatch", "artifact_size_mismatch"]
+    assert _miss_reasons(caplog) == []
 
 
 class TestDockerTarget:
@@ -318,6 +477,50 @@ class TestFirecrackerRootfsTarget:
         )
         assert target.lookup_cache(hash="abc123def4567890", client=None) == FirecrackerRootfs(
             path=str(rootfs_path), hash="abc123def4567890", size_mb=512
+        )
+
+    @pytest.mark.parametrize("replace_phase", ["before_read", "after_read"])
+    def test_lookup_cache_mid_hash_replacement_fails_closed(
+        self, tmp_path: Path, replace_phase: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=512)
+        _assert_mid_hash_replacement_fails_closed(
+            target=target,
+            artifact_path=rootfs_path,
+            target_params={"size_mb": 512, "converter": "mke2fs"},
+            expected_hit_b=FirecrackerRootfs(
+                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512
+            ),
+            replace_phase=replace_phase,
+            caplog=caplog,
+        )
+
+    def test_lookup_cache_mid_publication_window_returns_sidecar_missing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=512)
+        _assert_mid_publication_window_fails_closed(
+            target=target,
+            artifact_path=rootfs_path,
+            target_params={"size_mb": 512, "converter": "mke2fs"},
+            expected_hit_b=FirecrackerRootfs(
+                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512
+            ),
+            caplog=caplog,
+        )
+
+    def test_lookup_cache_static_tampering_emits_integrity_failed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=512)
+        _assert_static_tampering_emits_integrity_failed(
+            target=target,
+            artifact_path=rootfs_path,
+            target_params={"size_mb": 512, "converter": "mke2fs"},
+            caplog=caplog,
         )
 
 
@@ -572,6 +775,46 @@ class TestOciTarget:
         )
         assert target.lookup_cache(hash="abc123def4567890", client=None) == OciArtifact(
             path=str(oci_path), hash="abc123def4567890"
+        )
+
+    @pytest.mark.parametrize("replace_phase", ["before_read", "after_read"])
+    def test_lookup_cache_mid_hash_replacement_fails_closed(
+        self, tmp_path: Path, replace_phase: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        target = OciTarget(path=str(oci_path))
+        _assert_mid_hash_replacement_fails_closed(
+            target=target,
+            artifact_path=oci_path,
+            target_params=None,
+            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb"),
+            replace_phase=replace_phase,
+            caplog=caplog,
+        )
+
+    def test_lookup_cache_mid_publication_window_returns_sidecar_missing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        target = OciTarget(path=str(oci_path))
+        _assert_mid_publication_window_fails_closed(
+            target=target,
+            artifact_path=oci_path,
+            target_params=None,
+            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb"),
+            caplog=caplog,
+        )
+
+    def test_lookup_cache_static_tampering_emits_integrity_failed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        target = OciTarget(path=str(oci_path))
+        _assert_static_tampering_emits_integrity_failed(
+            target=target,
+            artifact_path=oci_path,
+            target_params=None,
+            caplog=caplog,
         )
 
 
@@ -1263,7 +1506,7 @@ class TestExportPublicationFailures:
         assert list(tmp_path.glob(".containerspec-export-*")) == []
 
     @pytest.mark.asyncio
-    async def test_stalled_finalization_times_out_tracks_worker_and_retains_export_dir(
+    async def test_stalled_finalization_times_out_tracks_worker_and_reclaims_export_dir(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1313,11 +1556,12 @@ class TestExportPublicationFailures:
             retained_dirs = list(tmp_path.glob(".containerspec-export-*"))
             assert len(retained_dirs) == 1
             assert getattr(slow_log, "export_dir", None) == str(retained_dirs[0])
+            assert isinstance(getattr(slow_log, "elapsed_seconds", None), float)
 
             tracked = abandoned_tasks - before_tasks
             assert len(tracked) == 1
-            # Without the sidecar, cache existence must fail closed.
-            assert target.exists(hash=hash_16, client=None) is False
+            # Without the sidecar, cache lookup must fail closed.
+            assert target.lookup_cache(hash=hash_16, client=None) is None
         finally:
             release_sidecar.set()
             if sidecar_started.is_set():
@@ -1325,13 +1569,15 @@ class TestExportPublicationFailures:
             if tracked:
                 await asyncio.gather(*tracked, return_exceptions=True)
                 await asyncio.sleep(0)
-            for leftover in tmp_path.glob(".containerspec-export-*"):
-                shutil.rmtree(leftover, ignore_errors=True)
 
         assert not (tracked & abandoned_tasks)
+        assert target.lookup_cache(hash=hash_16, client=None) == OciArtifact(
+            path=str(oci_path), hash=hash_16
+        )
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
 
     @pytest.mark.asyncio
-    async def test_cancelled_stalled_finalization_raises_cancelled_and_retains_export_dir(
+    async def test_cancelled_stalled_finalization_raises_cancelled_and_reclaims_export_dir(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1379,10 +1625,17 @@ class TestExportPublicationFailures:
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=5)
 
-            assert _log_records(caplog, "containerspec.export.finalization_slow")
-            assert len(list(tmp_path.glob(".containerspec-export-*"))) == 1
+            (slow_log,) = _log_records(caplog, "containerspec.export.finalization_slow")
+            assert getattr(slow_log, "operation", None) == "publish_artifact"
+            assert getattr(slow_log, "path", None) == str(oci_path)
+            retained_dirs = list(tmp_path.glob(".containerspec-export-*"))
+            assert len(retained_dirs) == 1
+            assert getattr(slow_log, "export_dir", None) == str(retained_dirs[0])
+            assert isinstance(getattr(slow_log, "elapsed_seconds", None), float)
+
             tracked = abandoned_tasks - before_tasks
             assert len(tracked) == 1
+            assert target.lookup_cache(hash=hash_16, client=None) is None
         finally:
             release_sidecar.set()
             if sidecar_started.is_set():
@@ -1390,10 +1643,12 @@ class TestExportPublicationFailures:
             if tracked:
                 await asyncio.gather(*tracked, return_exceptions=True)
                 await asyncio.sleep(0)
-            for leftover in tmp_path.glob(".containerspec-export-*"):
-                shutil.rmtree(leftover, ignore_errors=True)
 
         assert not (tracked & abandoned_tasks)
+        assert target.lookup_cache(hash=hash_16, client=None) == OciArtifact(
+            path=str(oci_path), hash=hash_16
+        )
+        assert list(tmp_path.glob(".containerspec-export-*")) == []
 
 
 class TestExportStagingCleanup:

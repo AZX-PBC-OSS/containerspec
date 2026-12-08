@@ -73,11 +73,9 @@ from containerspec.layers import (
 )
 from containerspec.renderers import (
     RenderContext,
-    add_python_bootstrap_identity,
     build_render_context,
-    nvm_bootstrap_identity,
+    render_identity,
     render_layer,
-    user_render_identity,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
@@ -607,10 +605,12 @@ class ImageSpec:
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
-        Always emits ``COPY --from=<image>`` in both ``buildkit=True`` and
-        ``buildkit=False`` modes. This is supported by BuildKit and classic
-        Docker (including ``DockerBackend``), but rejected by remote builders
-        that disallow external-image ``COPY --from``.
+        Emits ``COPY --from=<image>`` in both ``buildkit=True`` and
+        ``buildkit=False`` modes (or ``COPY --from=<image>@sha256:...`` at build
+        time when ``pin_digest=True`` and a Docker client resolves the digest).
+        This is supported by BuildKit and classic Docker (including
+        ``DockerBackend``), but rejected by remote builders that disallow
+        external-image ``COPY --from``.
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
@@ -715,12 +715,7 @@ class ImageSpec:
                 resolved_digests=resolved_digests,
                 pin_digest=self.pin_digest,
             )
-            if isinstance(layer, AddPython):
-                entry.update(add_python_bootstrap_identity(self, layer, ctx))
-            elif isinstance(layer, NvmInstall):
-                entry.update(nvm_bootstrap_identity())
-            elif isinstance(layer, User):
-                entry.update(user_render_identity(layer, ctx))
+            entry.update(render_identity(self, layer, ctx))
             layers.append(entry)
             ctx.update(layer)
 
@@ -1308,13 +1303,18 @@ class ImageSpec:
                         with contextlib.suppress(OSError):
                             Path(candidate_path).unlink(missing_ok=True)
 
+                cause_summary = (
+                    e.reason
+                    if isinstance(e, BuildError)
+                    else (f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+                )
                 cmd = e.cmd if isinstance(e, BuildError) else None
                 stderr = e.stderr if isinstance(e, BuildError) else None
                 returncode = e.returncode if isinstance(e, BuildError) else None
                 error_extra: dict[str, Any] = {
                     "hash": hash_16,
                     "dockerfile": dockerfile_debug_path,
-                    "error": str(e),
+                    "error": cause_summary,
                 }
                 if cmd is not None:
                     error_extra["cmd"] = cmd
@@ -1326,12 +1326,12 @@ class ImageSpec:
                 logger.error("containerspec.build.failed", extra=error_extra)
                 if dockerfile_debug_path is not None:
                     message = (
-                        f"Build failed for {target.name}:sha-{hash_16}. "
+                        f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
                         f"Failed Dockerfile saved to {dockerfile_debug_path}"
                     )
                 else:
                     message = (
-                        f"Build failed for {target.name}:sha-{hash_16}. "
+                        f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
                         f"Failed to save debug Dockerfile ({write_err})"
                     )
                 raise BuildError(

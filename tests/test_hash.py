@@ -326,6 +326,88 @@ class TestImageSpecHash:
         assert inherited.to_dockerfile() != inherited_df_before
         assert inherited.content_hash(client=None) != inherited_hash_before
 
+    def test_add_python_buildkit_hash_tracks_uv_image(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing UV_IMAGE must invalidate the BuildKit cache key and update rendered output."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        df_before = spec.to_dockerfile(buildkit=True)
+        hash_before = spec.content_hash(client=None, buildkit=True)
+
+        monkeypatch.setattr(
+            renderers,
+            "UV_IMAGE",
+            "ghcr.io/astral-sh/uv:0.99.0@sha256:" + "a" * 64,
+        )
+
+        df_after = spec.to_dockerfile(buildkit=True)
+        hash_after = spec.content_hash(client=None, buildkit=True)
+        assert "ghcr.io/astral-sh/uv:0.99.0@sha256:" in df_after
+        assert df_after != df_before
+        assert hash_after != hash_before
+
+    def test_add_python_portable_hash_tracks_ensure_curl_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing DistroProfile.ensure_curl must invalidate the portable add_python cache key."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        df_before = spec.to_dockerfile(buildkit=False)
+        hash_before = spec.content_hash(client=None, buildkit=False)
+
+        updated_debian = replace(
+            distros.DISTRO_PROFILES["debian"],
+            ensure_curl="apt-get update && apt-get install -y curl",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "debian", updated_debian)
+
+        assert spec.to_dockerfile(buildkit=False) != df_before
+        assert spec.content_hash(client=None, buildkit=False) != hash_before
+
+    def test_user_render_identity_tracks_preceding_package_manager_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Context-inferred distro switches User rendering and its render_sha256 identity."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        alpine_via_apk = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .apk_install("ca-certificates")
+            .user(uid=1000, gid=1000, name="app")
+        )
+        debian_via_apt = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .apt_install("ca-certificates")
+            .user(uid=1000, gid=1000, name="app")
+        )
+
+        alpine_user = next(
+            layer
+            for layer in alpine_via_apk._canonical_payload(client=None)["layers"]
+            if layer["type"] == "user"
+        )
+        debian_user = next(
+            layer
+            for layer in debian_via_apt._canonical_payload(client=None)["layers"]
+            if layer["type"] == "user"
+        )
+        assert alpine_user["render_sha256"] != debian_user["render_sha256"]
+
+        hash_before = alpine_via_apk.content_hash(client=None)
+        updated_alpine = replace(
+            distros.DISTRO_PROFILES["alpine"],
+            user_add=distros.DISTRO_PROFILES["alpine"].user_add + " && true",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "alpine", updated_alpine)
+        assert alpine_via_apk.content_hash(client=None) != hash_before
+
 
 class TestGoldenHash:
     """Locks the cache contract. See spec for full rationale."""

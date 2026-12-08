@@ -13,7 +13,8 @@ Describe how you tested these changes (commands run, tests added, etc.).
 
 ```bash
 make check
-# offline gate: ruff check, ruff format --check, pyright src, mkdocs build --strict, pytest, build-check
+# non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache):
+# ruff check, ruff format --check, pyright, mkdocs build --strict, pytest, build-check
 
 make security
 # network-dependent dependency advisory scan (pip-audit; matches CI security job)
@@ -28,7 +29,7 @@ rootfs builds, also run the real integration suites:
 
   ```bash
   make e2e
-  # or: CONTAINERSPEC_E2E=1 uv run pytest tests/test_integration.py -v -rs
+  # or: CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
   ```
 
 - Buildah E2E (`BuildahBackend`; requires Linux with `buildah`, `uidmap` /
@@ -37,8 +38,8 @@ rootfs builds, also run the real integration suites:
 
   ```bash
   make e2e-buildah
-  # or: CONTAINERSPEC_E2E=1 CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
-  #   uv run pytest tests/test_integration.py -k TestBuildah -v -rs
+  # or: CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
+  #   uv run --locked pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
   ```
 
 ## Related Issues

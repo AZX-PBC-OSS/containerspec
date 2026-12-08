@@ -13,7 +13,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from containerspec._process import run_bounded_cleanup, terminate_process
+from containerspec._process import (
+    BuildError,
+    communicate_and_check,
+    run_bounded_cleanup,
+    run_command,
+)
 from containerspec._staging import remove_tree_async
 
 logger = logging.getLogger("containerspec")
@@ -23,23 +28,6 @@ _OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 
 class MissingToolError(RuntimeError):
     """Raised when a required host tool (e.g. mke2fs) is not found."""
-
-
-async def _communicate_and_check(proc: asyncio.subprocess.Process, *, failure: str) -> None:
-    """Wait for a child process, tearing it down if the wait is interrupted.
-
-    Raises ``RuntimeError`` naming ``failure`` when the child exits non-zero.
-    """
-    try:
-        _, stderr = await proc.communicate()
-    except BaseException:
-        await terminate_process(proc, label=failure)
-        raise
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"{failure} failed with exit code {proc.returncode}:\n"
-            f"{stderr.decode() if stderr else '(no stderr)'}"
-        )
 
 
 def check_mke2fs() -> None:
@@ -64,22 +52,12 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     """Create an ext4 image at dest, populated from rootfs_dir. No root needed."""
     check_mke2fs()
     size_arg = f"{size_mb}M"
+    cmd = ["mke2fs", "-t", "ext4", "-d", rootfs_dir, dest, size_arg]
     logger.info(
         "containerspec.rootfs.create",
         extra={"dest": dest, "size_mb": size_mb, "rootfs_dir": rootfs_dir},
     )
-    proc = await asyncio.create_subprocess_exec(
-        "mke2fs",
-        "-t",
-        "ext4",
-        "-d",
-        rootfs_dir,
-        dest,
-        size_arg,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    await _communicate_and_check(proc, failure="mke2fs")
+    await run_command(cmd, label="mke2fs")
     logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
@@ -131,23 +109,22 @@ def write_sidecar(
 
 async def _remove_docker_container(container_name: str) -> None:
     """Force-remove a named container, ignoring the already-removed case."""
+    cmd = ["docker", "rm", "-f", container_name]
     proc = await asyncio.create_subprocess_exec(
-        "docker",
-        "rm",
-        "-f",
-        container_name,
+        *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        _, stderr = await proc.communicate()
-    except BaseException:
-        await terminate_process(proc, label="oci2rootfs.rm")
-        raise
-    if proc.returncode != 0:
+    rc, _, stderr = await communicate_and_check(proc, cmd=cmd, label="oci2rootfs.rm", check=False)
+    if rc != 0:
         err_text = stderr.decode(errors="replace").strip() if stderr else "(no stderr)"
         if "no such container" not in err_text.lower():
-            raise RuntimeError(f"docker rm -f {container_name} failed: {err_text}")
+            raise BuildError(
+                f"oci2rootfs.rm failed with exit code {rc}",
+                cmd=cmd,
+                stderr=err_text,
+                returncode=rc,
+            )
 
 
 async def convert_oci_to_rootfs(
@@ -176,12 +153,7 @@ async def convert_oci_to_rootfs(
         Path(output_dir).mkdir()
 
         extract_cmd = ["tar", "xf", oci_tar_path, "-C", oci_dir]
-        proc = await asyncio.create_subprocess_exec(
-            *extract_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await _communicate_and_check(proc, failure="tar extract")
+        await run_command(extract_cmd, label="oci2rootfs.extract")
 
         convert_cmd = [
             "docker",
@@ -204,13 +176,8 @@ async def convert_oci_to_rootfs(
             "containerspec.oci2rootfs.run",
             extra={"converter_image": converter_image, "container": container_name},
         )
-        proc = await asyncio.create_subprocess_exec(
-            *convert_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         container_started = True
-        await _communicate_and_check(proc, failure="oci2rootfs")
+        await run_command(convert_cmd, label="oci2rootfs.convert")
         container_exited_cleanly = True
 
         shutil.move(f"{output_dir}/rootfs.ext4", dest)

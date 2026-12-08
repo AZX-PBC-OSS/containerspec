@@ -1,8 +1,8 @@
 """Distro profiles — data-driven distro-specific command configuration.
 
 Instead of branching in renderer functions, each distro declares its
-user-creation commands, package-update commands, and non-interactive env.
-Adding a new distro is a data entry, not code changes across renderers.
+user-creation commands and portable curl installer. Adding a new distro is a
+data entry, not code changes across renderers.
 """
 
 from __future__ import annotations
@@ -16,8 +16,6 @@ class DistroProfile:
 
     group_add: str
     user_add: str
-    package_update: str
-    noninteractive_prefix: str
     # ``None`` means the distro ships no supported curl installer; portable
     # rendering must not emit a package-manager command for it.
     ensure_curl: str | None
@@ -47,12 +45,6 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
     "debian": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        package_update=(
-            "DEBIAN_FRONTEND=noninteractive apt-get update && "
-            "apt-get dist-upgrade -y --no-install-recommends && "
-            "apt-get clean && rm -rf /var/lib/apt/lists/*"
-        ),
-        noninteractive_prefix="DEBIAN_FRONTEND=noninteractive",
         ensure_curl=(
             "DEBIAN_FRONTEND=noninteractive apt-get update && "
             "apt-get install -y --no-install-recommends curl ca-certificates && "
@@ -62,43 +54,31 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
     "alpine": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
         user_add=_BUSYBOX_USER_ADD,
-        package_update="apk update && apk upgrade --no-cache",
-        noninteractive_prefix="",
         ensure_curl="apk add --no-cache curl ca-certificates",
     ),
     "rhel": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        package_update="dnf upgrade -y && dnf clean all",
-        noninteractive_prefix="",
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
     ),
     "fedora": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        package_update="dnf upgrade -y && dnf clean all",
-        noninteractive_prefix="",
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
     ),
     "arch": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        package_update="pacman -Syu --noconfirm",
-        noninteractive_prefix="",
         ensure_curl="pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
     ),
     "opensuse": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        package_update="zypper update -y",
-        noninteractive_prefix="",
         ensure_curl="zypper install -y curl ca-certificates && zypper clean -a",
     ),
     "busybox": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
         user_add=_BUSYBOX_USER_ADD,
-        package_update="apk update && apk upgrade --no-cache",
-        noninteractive_prefix="",
         ensure_curl=None,
     ),
 }

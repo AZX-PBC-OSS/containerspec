@@ -80,6 +80,32 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
     return redacted
 
 
+class BuildError(RuntimeError):
+    """Raised when a build subprocess or backend fails. Includes stderr, command, and return code."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cmd: list[str] | None = None,
+        stderr: str | None = None,
+        returncode: int | None = None,
+        dockerfile_path: str | None = None,
+    ) -> None:
+        safe_cmd = redact_cmd(cmd) if cmd is not None else None
+        self.reason: str = message
+        self.cmd: list[str] | None = safe_cmd
+        self.stderr: str | None = stderr
+        self.returncode: int | None = returncode
+        self.dockerfile_path: str | None = dockerfile_path
+        parts = [message]
+        if safe_cmd:
+            parts.append(f"Command: {' '.join(safe_cmd)}")
+        if stderr:
+            parts.append(f"stderr:\n{stderr}")
+        super().__init__("\n".join(parts))
+
+
 async def wait_absorbing_cancel(
     task: asyncio.Task[Any],
     *,
@@ -205,3 +231,65 @@ async def terminate_process(
         waiter.result()
     if was_cancelled:
         raise asyncio.CancelledError
+
+
+async def communicate_and_check(
+    proc: asyncio.subprocess.Process,
+    *,
+    cmd: Sequence[str],
+    label: str,
+    check: bool = True,
+) -> tuple[int, bytes, bytes]:
+    """Wait for ``proc`` to finish, reaping it on interruption and checking exit status.
+
+    Decodes stderr with ``errors="replace"``. On a non-zero exit code, logs
+    ``containerspec.{label}.failed`` at ``DEBUG`` and, when ``check`` is True,
+    raises ``BuildError`` carrying the redacted command, decoded stderr, and
+    return code.
+    """
+    try:
+        stdout, stderr = await proc.communicate()
+    except BaseException:
+        # A cancelled or failed wait leaves the child running; reap it before
+        # the caller sees the failure, then let the original exception propagate.
+        await terminate_process(proc, label=label)
+        raise
+    rc = proc.returncode
+    if rc is None:
+        raise BuildError(
+            f"{label} exited without a return code",
+            cmd=list(cmd),
+            stderr=stderr.decode(errors="replace") if stderr else "(no stderr)",
+        )
+    if rc != 0:
+        err = stderr.decode(errors="replace") if stderr else "(no stderr)"
+        logger.debug(
+            f"containerspec.{label}.failed",
+            extra={"rc": rc, "stderr": err},
+        )
+        if check:
+            raise BuildError(
+                f"{label} failed with exit code {rc}",
+                cmd=list(cmd),
+                stderr=err,
+                returncode=rc,
+            )
+    return rc, stdout, stderr
+
+
+async def run_command(
+    cmd: Sequence[str],
+    *,
+    label: str,
+) -> tuple[int, bytes, bytes]:
+    """Run a subprocess, log start/completion, and raise ``BuildError`` on failure."""
+    safe_cmd = redact_cmd(cmd)
+    logger.info(f"containerspec.{label}.run", extra={"cmd": safe_cmd})
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    rc, stdout, stderr = await communicate_and_check(proc, cmd=cmd, label=label, check=True)
+    logger.info(f"containerspec.{label}.complete")
+    return rc, stdout, stderr

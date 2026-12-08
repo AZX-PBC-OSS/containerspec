@@ -18,22 +18,18 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
-from containerspec._process import abandoned_tasks, track_abandoned_task, wait_absorbing_cancel
+from containerspec._process import track_abandoned_task, wait_absorbing_cancel
 
 logger = logging.getLogger("containerspec")
 
 HASH_CHUNK_SIZE: Final[int] = 65536
 TREE_CLEANUP_TIMEOUT_SECONDS: float = 30.0
-_abandoned_workers = abandoned_tasks
 
 
 def file_sha256(path: Path) -> str:
-    """Compute hex SHA-256 of a file in streaming 64 KiB chunks."""
-    digest = hashlib.sha256()
+    """Compute hex SHA-256 of a file."""
     with path.open("rb") as f:
-        while chunk := f.read(HASH_CHUNK_SIZE):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def validate_and_hash_artifact(artifact_path: Path) -> tuple[int, str]:

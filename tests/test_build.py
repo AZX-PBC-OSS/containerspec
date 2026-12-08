@@ -761,10 +761,11 @@ class TestBuildErrorHandling:
                 rec for rec in caplog.records if rec.message == "containerspec.build.failed"
             ]
             assert len(failed_logs) == 1
-            assert getattr(failed_logs[0], "error", None) == str(cause)
+            assert getattr(failed_logs[0], "error", None) == "buildx failed"
             assert getattr(failed_logs[0], "cmd", None) == ["docker", "buildx", "build"]
             assert getattr(failed_logs[0], "rc", None) == 1
             assert getattr(failed_logs[0], "stderr", None) == "bad layer"
+            assert ": buildx failed. Failed Dockerfile saved to " in str(err)
         finally:
             if saved_path is not None:
                 saved_path.unlink(missing_ok=True)
@@ -790,7 +791,268 @@ class TestBuildErrorHandling:
 
         assert exc_info.value.__cause__ is cause
         assert exc_info.value.dockerfile_path is None
+        assert "docker build failed" in str(exc_info.value)
         assert "read-only filesystem" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_mke2fs_failure_surfaces_subprocess_diagnostics_on_outer_build_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+        backend = AsyncMock()
+
+        proc_fail = AsyncMock()
+        proc_fail.returncode = 2
+        proc_fail.communicate.return_value = (b"", b"mke2fs: not enough space")
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                patch("containerspec.targets.check_mke2fs"),
+                patch("containerspec.rootfs.check_mke2fs"),
+                patch(
+                    "containerspec.rootfs.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build(target, client=None, backend=backend)
+
+            err = exc_info.value
+            saved_path = Path(err.dockerfile_path) if err.dockerfile_path else None
+            assert err.dockerfile_path is not None
+            assert err.cmd is not None and err.cmd[0] == "mke2fs"
+            assert err.returncode == 2
+            assert err.stderr == "mke2fs: not enough space"
+            assert "mke2fs failed with exit code 2" in str(err)
+            assert isinstance(err.__cause__, BuildError)
+
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert getattr(failed_log, "error", None) == "mke2fs failed with exit code 2"
+            assert getattr(failed_log, "rc", None) == 2
+            assert getattr(failed_log, "stderr", None) == "mke2fs: not enough space"
+        finally:
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_oci2rootfs_failure_surfaces_subprocess_diagnostics_on_outer_build_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = FirecrackerRootfsTarget(
+            path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="oci2rootfs"
+        )
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = _write_oci_archive
+
+        proc_tar_ok = AsyncMock()
+        proc_tar_ok.returncode = 0
+        proc_tar_ok.communicate.return_value = (b"", b"")
+        proc_convert_fail = AsyncMock()
+        proc_convert_fail.returncode = 3
+        proc_convert_fail.communicate.return_value = (b"", b"oci2rootfs: corrupt layer")
+        proc_rm_ok = AsyncMock()
+        proc_rm_ok.returncode = 0
+        proc_rm_ok.communicate.return_value = (b"", b"")
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                patch(
+                    "containerspec.rootfs.asyncio.create_subprocess_exec",
+                    side_effect=[proc_tar_ok, proc_convert_fail, proc_rm_ok],
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build(target, client=MagicMock(), backend=backend)
+
+            err = exc_info.value
+            saved_path = Path(err.dockerfile_path) if err.dockerfile_path else None
+            assert err.dockerfile_path is not None
+            assert err.cmd is not None and err.cmd[:2] == ["docker", "run"]
+            assert err.returncode == 3
+            assert err.stderr == "oci2rootfs: corrupt layer"
+            assert "oci2rootfs.convert failed with exit code 3" in str(err)
+            assert isinstance(err.__cause__, BuildError)
+
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert (
+                getattr(failed_log, "error", None) == "oci2rootfs.convert failed with exit code 3"
+            )
+            assert getattr(failed_log, "rc", None) == 3
+            assert getattr(failed_log, "stderr", None) == "oci2rootfs: corrupt layer"
+        finally:
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_build_error_populates_stderr_without_duplicating_error_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from collections.abc import Iterator
+
+        from docker.errors import BuildError as DockerBuildError
+
+        def build_log() -> Iterator[dict[str, object]]:
+            yield {"stream": "Step 1/2 : FROM alpine:3.20\n"}
+            yield {"stream": "Step 2/2 : RUN exit 42\n"}
+            yield {
+                "error": "returned a non-zero code: 42",
+                "errorDetail": {"code": 42, "message": "returned a non-zero code: 42"},
+            }
+
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("exit 42")
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        client.images.build.side_effect = DockerBuildError(
+            "returned a non-zero code: 42", build_log()
+        )
+        backend = DockerBackend(client=client)
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("warden/test", client=client, backend=backend)
+
+            err = exc_info.value
+            saved_path = Path(err.dockerfile_path) if err.dockerfile_path else None
+            assert err.cmd is None
+            assert err.returncode == 42
+            assert err.stderr == (
+                "Step 1/2 : FROM alpine:3.20\nStep 2/2 : RUN exit 42\nreturned a non-zero code: 42"
+            )
+            assert "docker build failed: returned a non-zero code: 42" in str(err)
+
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert (
+                getattr(failed_log, "error", None)
+                == "docker build failed: returned a non-zero code: 42"
+            )
+            assert "Step 1/2" not in str(getattr(failed_log, "error", ""))
+            assert getattr(failed_log, "stderr", None) == err.stderr
+            assert getattr(failed_log, "rc", None) == 42
+        finally:
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_finalization_timeout_includes_reason_in_outer_build_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from containerspec.targets import _publish_staged_artifact as real_publish
+
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        oci_path = tmp_path / "image.tar"
+        target = OciTarget(path=str(oci_path))
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = _write_oci_archive
+
+        publish_started = threading.Event()
+        release_publish = threading.Event()
+        publish_done = threading.Event()
+
+        def slow_publish(
+            staged: Path,
+            final_path: Path,
+            *,
+            hash_16: str,
+            spec_json: str,
+            target_params: dict[str, object] | None,
+        ) -> None:
+            publish_started.set()
+            assert release_publish.wait(timeout=5)
+            try:
+                real_publish(
+                    staged,
+                    final_path,
+                    hash_16=hash_16,
+                    spec_json=spec_json,
+                    target_params=target_params,
+                )
+            finally:
+                publish_done.set()
+
+        monkeypatch.setattr("containerspec.targets.ARTIFACT_FINALIZATION_TIMEOUT_SECONDS", 0.05)
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                patch("containerspec.targets._publish_staged_artifact", side_effect=slow_publish),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build(target, client=None, backend=backend)
+
+            err = exc_info.value
+            saved_path = Path(err.dockerfile_path) if err.dockerfile_path else None
+            assert isinstance(err.__cause__, TimeoutError)
+            assert err.cmd is None
+            assert err.stderr is None
+            assert err.returncode is None
+            assert "TimeoutError: Artifact finalization for" in str(err)
+
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert "TimeoutError: Artifact finalization for" in str(
+                getattr(failed_log, "error", "")
+            )
+        finally:
+            release_publish.set()
+            if publish_started.is_set():
+                await asyncio.to_thread(publish_done.wait, 5)
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_generic_runtime_error_includes_reason_and_cause(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        cause = RuntimeError("unexpected transport failure")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = cause
+
+        saved_path: Path | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("warden/test", client=client, backend=backend)
+
+            err = exc_info.value
+            saved_path = Path(err.dockerfile_path) if err.dockerfile_path else None
+            assert err.__cause__ is cause
+            assert err.cmd is None
+            assert err.stderr is None
+            assert err.returncode is None
+            assert "RuntimeError: unexpected transport failure" in str(err)
+
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert (
+                getattr(failed_log, "error", None) == "RuntimeError: unexpected transport failure"
+            )
+        finally:
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
 
     @pytest.mark.asyncio
     async def test_missing_tool_error_reraises_raw_without_temp_dockerfile(

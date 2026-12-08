@@ -119,7 +119,7 @@ class AtomicCacheTarget(BuildTarget, Protocol):
 
 @runtime_checkable
 class PreflightTarget(Protocol):
-    """A build target that validates host export prerequisites before staging or building."""
+    """Internal protocol for targets that validate host export prerequisites before staging."""
 
     def preflight_export(self) -> None: ...
 
@@ -132,18 +132,16 @@ def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _require_publish_lock_support() -> None:
+def _require_publish_lock_support() -> Any:
     if _fcntl is None:
         raise RuntimeError(_PUBLISH_LOCK_UNAVAILABLE_MSG)
+    return _fcntl
 
 
 @contextlib.contextmanager
 def _publish_lock(final_path: Path) -> Generator[None]:
     """Serialize artifact and sidecar publication for ``final_path`` across threads and processes."""
-    _require_publish_lock_support()
-    fcntl_mod = _fcntl
-    if fcntl_mod is None:  # pragma: no cover - narrowed after _require_publish_lock_support
-        raise RuntimeError(_PUBLISH_LOCK_UNAVAILABLE_MSG)
+    fcntl_mod = _require_publish_lock_support()
     lock_path = final_path.parent / f".{final_path.name}.containerspec.lock"
     # Never unlink lock_path: removing an flock target breaks exclusion across inode swaps.
     with lock_path.open("a+b") as lock_file:
@@ -410,7 +408,7 @@ def _sidecar_exists(
         return _integrity_failure("artifact_sha256_mismatch")
     logger.debug(
         "containerspec.cache.verify_start",
-        extra={"artifact": str(artifact), "expected_size": recorded_size},
+        extra={"artifact": str(artifact), "hash": hash_16, "expected_size": recorded_size},
     )
     verify_started = time.monotonic()
     try:
@@ -425,6 +423,7 @@ def _sidecar_exists(
         "containerspec.cache.verify_complete",
         extra={
             "artifact": str(artifact),
+            "hash": hash_16,
             "size": artifact_size,
             "duration_s": round(duration_s, 3),
             "matched": matched,
@@ -435,6 +434,7 @@ def _sidecar_exists(
             "containerspec.cache.verify_slow",
             extra={
                 "artifact": str(artifact),
+                "hash": hash_16,
                 "size": artifact_size,
                 "duration_s": round(duration_s, 3),
             },

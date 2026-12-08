@@ -52,9 +52,10 @@ def _format_docker_build_log(
 
     Extracts ``stream``, ``error``, and ``errorDetail.message`` entries
     (suppressing only per-entry duplication when ``errorDetail.message == error``),
-    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, keeps the
-    trailing ``max_chars`` characters (so terminal failure diagnostics survive),
-    applies active output redaction, and tolerates broken iterators without
+    captures an exact-``int`` ``errorDetail.code`` as ``returncode``, applies
+    active output redaction before retaining the trailing ``max_chars``
+    characters (so terminal failure diagnostics survive without leaking secret
+    suffixes across truncation cuts), and tolerates broken iterators without
     masking the build error.
     """
     if (

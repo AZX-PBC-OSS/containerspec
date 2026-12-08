@@ -702,19 +702,58 @@ def test_update_implicit_latest_is_noop_when_already_current(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    rel = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    rel = _make_release("0.14.0")
     renderers = tmp_path / "renderers.py"
     original_text = _render_sample_renderers(rel)
     renderers.write_text(original_text, encoding="utf-8")
-    _install_fake_upstream(monkeypatch, releases={"0.14.0": rel}, latest_version="0.14.0")
+    recorded_requests: list[tuple[str, dict[str, str]]] = []
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.14.0": rel},
+        latest_version="0.14.0",
+        recorded_requests=recorded_requests,
+    )
 
     rc = uv_pins.main(["--update", "--renderers", str(renderers)])
 
     assert rc == 0
     assert renderers.read_text(encoding="utf-8") == original_text
+    assert any("ghcr.io/v2/astral-sh/uv/manifests/0.14.0" in url for url, _ in recorded_requests)
+    assert any(url.endswith(".tar.gz.sha256") for url, _ in recorded_requests)
     captured = capsys.readouterr()
     assert captured.err == ""
     assert "already up to date with uv 0.14.0" in captured.out
+
+
+def test_update_implicit_latest_repairs_same_version_digest_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rel_upstream = _make_release("0.14.0")
+    stale_digest = "sha256:" + ("0" * 64)
+    assert stale_digest != rel_upstream.image_digest
+    stale_text = _render_sample_renderers(rel_upstream).replace(
+        rel_upstream.image_digest, stale_digest
+    )
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(stale_text, encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.14.0": rel_upstream},
+        latest_version="0.14.0",
+    )
+
+    rc = uv_pins.main(["--update", "--renderers", str(renderers)])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert f"Updated {renderers} to uv 0.14.0 ({rel_upstream.image_digest})" in captured.out
+    repaired = uv_pins.read_committed_pins(renderers)
+    assert repaired.version == "0.14.0"
+    assert repaired.image_digest == rel_upstream.image_digest
+    assert repaired.sha256 == rel_upstream.sha256
 
 
 @pytest.mark.parametrize(

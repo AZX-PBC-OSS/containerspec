@@ -1717,7 +1717,7 @@ class TestDockerBackend:
         ]
         assert secret not in str(getattr(err_log, "error", ""))
 
-    @pytest.mark.parametrize("tail_pad", [15, 45, 75, 95], ids=["pad15", "pad45", "pad75", "pad95"])
+    @pytest.mark.parametrize("tail_pad", [5, 25, 50, 71], ids=["pad5", "pad25", "pad50", "pad71"])
     def test_format_docker_build_log_secret_spanning_truncation_boundary_leaks_no_suffix(
         self, tail_pad: int
     ) -> None:
@@ -1742,8 +1742,32 @@ class TestDockerBackend:
         assert len(text) <= 120
         assert text.startswith("... (build log truncated)\n")
         assert "TERMINAL_ERR" in text
-        if tail_pad <= 45:
-            assert "<redacted>" in text
+        assert "<redacted>" in text
+        for i in range(0, len(secret) - 9):
+            assert secret[i : i + 10] not in text
+
+    def test_format_docker_build_log_secret_longer_than_budget_leaks_no_suffix(self) -> None:
+        from containerspec._process import bind_output_redaction
+        from containerspec.backends import _format_docker_build_log
+
+        secret = "".join(f"M{i:02d}K" for i in range(50))  # 200-char secret > 80-char budget
+        assert len(secret) == 200
+
+        def log_gen() -> Iterator[dict[str, object]]:
+            yield {"stream": ("HEAD_" * 20) + secret + "\n"}
+            yield {
+                "error": "TERMINAL_ERR",
+                "errorDetail": {"code": 7, "message": "TERMINAL_ERR"},
+            }
+
+        with bind_output_redaction({secret: "<redacted>"}):
+            text, rc = _format_docker_build_log(log_gen(), max_chars=80)
+
+        assert rc == 7
+        assert text is not None
+        assert len(text) <= 80
+        assert text.startswith("... (build log truncated)\n")
+        assert "<redacted>\nTERMINAL_ERR" in text
         for i in range(0, len(secret) - 9):
             assert secret[i : i + 10] not in text
 

@@ -118,10 +118,6 @@ class BoundedRedactingTail:
     def has_input(self) -> bool:
         return self._has_input
 
-    @property
-    def truncated(self) -> bool:
-        return self._truncated
-
     def _measure(self, text: str) -> int:
         if self._unit == "chars":
             return len(text)
@@ -476,7 +472,14 @@ async def _read_stream_tail(
     max_bytes: int,
     redact: bool = True,
 ) -> bytes:
-    """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes."""
+    """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes.
+
+    When ``redact`` is True (stderr), decodes incrementally and applies active
+    output redaction before bounding so secrets spanning chunk or truncation
+    boundaries cannot leak suffixes. When False (stdout), preserves raw bytes
+    so machine-parsed subprocess output (such as Buildah container IDs and
+    mountpoints) is never altered by redaction rules.
+    """
     if stream is None:
         return b""
     limit = max(0, max_bytes)

@@ -1499,7 +1499,24 @@ class ImageSpec:
                 logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 
                 if isinstance(target, PreflightTarget):
-                    target.preflight_export()
+                    try:
+                        target.preflight_export()
+                    except MissingToolError as e:
+                        _emit_build_failed(e)
+                        raise
+                    except Exception as e:
+                        cause_summary = _summarize_error(e)
+                        cmd = e.cmd if isinstance(e, BuildError) else None
+                        raw_stderr = e.stderr if isinstance(e, BuildError) else None
+                        stderr = redact_text(raw_stderr) if raw_stderr is not None else None
+                        returncode = e.returncode if isinstance(e, BuildError) else None
+                        _emit_build_failed(e, cause_summary=cause_summary, stderr=stderr)
+                        raise BuildError(
+                            f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}",
+                            cmd=cmd,
+                            stderr=stderr,
+                            returncode=returncode,
+                        ) from e
 
                 dockerfile = self._to_build_dockerfile(
                     client=client,

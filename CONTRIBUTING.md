@@ -99,10 +99,12 @@ New upstream `uv` releases are held behind a **72-hour minimum release-age
 cooldown** by default (`--min-age-hours 72`) so fresh releases can age before
 adoption. During the cooldown window, `--check --check-latest` prints the
 release's publication and eligibility timestamps and exits `0`, while
-`--update` (both implicit latest and explicit `--version`) fails closed without
-modifying `renderers.py`. For an emergency security update that cannot wait for
-the 72-hour cooldown, pass `--allow-recent-release` with `--update` (this emits
-a `WARNING:` to `stderr` and is rejected in `--check` mode).
+`--update` fails closed without modifying `renderers.py` when it would adopt a
+different version. Re-resolving the already-committed version is a digest repair
+rather than an adoption, so `--update` is not cooldown-gated in that case. For an
+emergency security update that cannot wait for the 72-hour cooldown, pass
+`--allow-recent-release` with `--update` (this emits a `WARNING:` to `stderr` and
+is rejected in `--check` mode).
 
 By default, `scripts/uv_pins.py` fails closed unless the GitHub Releases API
 returns asset digests for all four Linux targets to cross-check against the

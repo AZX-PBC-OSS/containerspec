@@ -140,6 +140,9 @@ build artifacts or caches from both content hashing and build-context staging:
 - Patterns ending with a trailing `/` like `"build/"` or `"/dist/"` exclude
   directories only, leaving same-named regular files (for example
   `scripts/build`) and symlinks intact.
+- `ignore=` applies only to directory sources, so passing it when no source is
+  a directory raises `ValueError` (at construction time, or at build time when
+  `content_hash=` skips hashing).
 - Negation patterns starting with `!` are not supported and raise `ValueError`.
 - Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
   raise `ValueError` at construction time.
@@ -289,8 +292,12 @@ verifies artifact integrity — performing a full SHA-256 verification read of t
 artifact on cache hits, checking that the artifact file exists with non-zero
 size, and failing closed (rebuilding) if `artifact_size`, `artifact_sha256`, or
 required target parameters (`size_mb`, `converter`, and `converter_image` for
-`oci2rootfs`) are missing or mismatched. File targets also maintain a persistent
-sibling lockfile `.{artifact}.containerspec.lock` alongside
+`oci2rootfs`) are missing or mismatched. Cache-hit verification logs
+`containerspec.cache.verify_start` and `containerspec.cache.verify_complete` at
+`DEBUG`, and emits a `containerspec.cache.verify_slow` `WARNING` (with
+`artifact`, `hash`, `size`, and `elapsed_seconds`) when the verification read
+takes 5 seconds or longer. File targets also maintain a persistent sibling
+lockfile `.{artifact}.containerspec.lock` alongside
 `{artifact}.containerspec.json` to serialize cross-process publication via POSIX
 `fcntl.flock` (POSIX-only); do not delete it during active builds, and ignore
 `.*.containerspec.lock` / `*.containerspec.lock` in `.gitignore` and build

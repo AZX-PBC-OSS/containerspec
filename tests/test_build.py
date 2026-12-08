@@ -1259,6 +1259,88 @@ class TestBuildErrorHandling:
 
 class TestBuildSecretRedaction:
     @pytest.mark.asyncio
+    async def test_build_error_redaction_is_single_pass_from_capture_to_outer_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"PASSWORD": "redacted"}
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        proc_fail = make_proc(returncode=1, stderr=b"step failed with ENV PASSWORD=redacted")
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr == "step failed with ENV PASSWORD=<redacted>"
+            assert "<<redacted>>" not in str(err)
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert getattr(failed_log, "stderr", None) == err.stderr
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("save_succeeds", [True, False], ids=["saved", "write-failed"])
+    @pytest.mark.asyncio
+    async def test_failed_dockerfile_details_redact_secret_path_segments(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        save_succeeds: bool,
+    ) -> None:
+        secret = "temporary-path-secret-7788"  # noqa: S105
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        backend = AsyncMock()
+        backend.solve_and_export.side_effect = BuildError("buildx failed")
+        debug_tmp = tmp_path / secret / ("present" if save_succeeds else "missing")
+        if save_succeeds:
+            debug_tmp.mkdir(parents=True)
+        monkeypatch.setattr(tempfile, "tempdir", str(debug_tmp))
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.ERROR, logger="containerspec"),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=backend)
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert secret not in err.reason
+            assert secret not in str(err)
+            (failed_log,) = [
+                rec for rec in caplog.records if rec.message == "containerspec.build.failed"
+            ]
+            assert secret not in str(getattr(failed_log, "dockerfile", ""))
+            if save_succeeds:
+                assert saved_path is not None
+                assert Path(saved_path).is_file()
+                assert "Failed Dockerfile saved to" in err.reason
+            else:
+                assert saved_path is None
+                assert "Failed to save debug Dockerfile" in err.reason
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
     async def test_buildkit_redacts_env_arg_escaped_short_and_stage_secrets_from_logs_and_errors(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1359,14 +1441,15 @@ class TestBuildSecretRedaction:
         arg_secret = "docker-arg-secret-445566"  # noqa: S105
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env({"API_KEY": env_secret})
+            .env({"API_KEY": env_secret, "PASSWORD": "redacted"})
             .arg("ARG_KEY", arg_secret)
             .run_commands("exit 9")
         )
 
         def build_log() -> Iterator[dict[str, object]]:
             yield {"stream": f"Step 2/4 : ENV API_KEY={env_secret}\n"}
-            yield {"stream": f"Step 3/4 : ARG ARG_KEY={arg_secret}\n"}
+            yield {"stream": "Step 3/4 : ENV PASSWORD=redacted\n"}
+            yield {"stream": f"Step 4/4 : ARG ARG_KEY={arg_secret}\n"}
             yield {
                 "error": f"command failed with {env_secret}",
                 "errorDetail": {"code": 9, "message": f"detail {arg_secret}"},
@@ -1392,6 +1475,8 @@ class TestBuildSecretRedaction:
             assert err.returncode == 9
             assert err.stderr is not None
             assert "<redacted>" in err.stderr
+            assert "Step 3/4 : ENV PASSWORD=<redacted>" in err.stderr
+            assert "<<redacted>>" not in err.stderr
             for secret in (env_secret, arg_secret):
                 assert secret not in err.reason
                 assert secret not in err.stderr

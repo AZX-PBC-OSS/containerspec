@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1091,6 +1092,9 @@ class TestConcurrentPublication:
         target_kind: str,
     ) -> None:
         monkeypatch.setattr(targets_mod, "_fcntl", None)
+        debug_tmp = tmp_path / "debug-tmp"
+        debug_tmp.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(debug_tmp))
         src = tmp_path / "app.py"
         src.write_text("print('hello')\n")
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
@@ -1115,6 +1119,7 @@ class TestConcurrentPublication:
         assert isinstance(exc_info.value.__cause__, RuntimeError)
         assert "POSIX fcntl.flock" in str(exc_info.value.__cause__)
         assert len(log_records(caplog, "containerspec.build.failed")) == 1
+        assert list(debug_tmp.glob("containerspec-failed-*.Dockerfile")) == []
         mock_stage.assert_not_called()
         backend.solve_and_export.assert_not_awaited()
         mock_check_mke2fs.assert_not_called()
@@ -1231,14 +1236,14 @@ class TestCacheVerificationTelemetry:
         assert start_rec.levelno == logging.DEBUG
         assert getattr(start_rec, "artifact", None) == str(oci_path)
         assert getattr(start_rec, "hash", None) == "abc123def4567890"
-        assert getattr(start_rec, "expected_size", None) == len(payload)
+        assert getattr(start_rec, "size", None) == len(payload)
 
         (complete_rec,) = log_records(caplog, "containerspec.cache.verify_complete")
         assert complete_rec.levelno == logging.DEBUG
         assert getattr(complete_rec, "artifact", None) == str(oci_path)
         assert getattr(complete_rec, "hash", None) == "abc123def4567890"
         assert getattr(complete_rec, "size", None) == len(payload)
-        assert getattr(complete_rec, "duration_s", None) == 0.025
+        assert getattr(complete_rec, "elapsed_seconds", None) == 0.025
         assert getattr(complete_rec, "matched", None) is (not tamper)
         assert log_records(caplog, "containerspec.cache.verify_slow") == []
 
@@ -1271,4 +1276,4 @@ class TestCacheVerificationTelemetry:
         assert getattr(slow_rec, "artifact", None) == str(oci_path)
         assert getattr(slow_rec, "hash", None) == "abc123def4567890"
         assert getattr(slow_rec, "size", None) == len(payload)
-        assert getattr(slow_rec, "duration_s", None) == 0.75
+        assert getattr(slow_rec, "elapsed_seconds", None) == 0.75

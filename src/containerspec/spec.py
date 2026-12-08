@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-from containerspec._process import bind_output_redaction, redact_text
+from containerspec._process import RedactedText, bind_output_redaction, redact_text
 from containerspec._staging import (
     StagingHandoff,
     bind_staging_handoff,
@@ -26,10 +26,10 @@ from containerspec._staging import (
     ensure_ignore_has_directory,
     hash_paths,
     hash_staged_paths,
-    ignore_requires_directory_error,
     make_copytree_ignore,
     remove_tree,
     remove_tree_async,
+    require_ignore_directory,
     staged_name,
     symlinked_source_error,
     validate_tree_symlinks,
@@ -110,6 +110,11 @@ _SENSITIVE_KEY_MARKERS: Final[tuple[str, ...]] = (
 )
 _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 
+# Memoization key for staged content hashes: the (source, staged name) pairs plus
+# the layer's ignore patterns. The same sources staged to several destinations
+# hash once.
+type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
+
 
 @dataclass(frozen=True)
 class StageSpec:
@@ -144,6 +149,32 @@ def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
 def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
     """Expand a normalized COPY source into its individual source paths."""
     return (src,) if isinstance(src, str) else src
+
+
+def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
+    """Save the Dockerfile of a failed build so an operator can reproduce it.
+
+    Returns ``(path, write_error)``. A partially written file is removed on a
+    best-effort basis.
+    """
+    fd: int | None = None
+    candidate_path: str | None = None
+    try:
+        fd, candidate_path = tempfile.mkstemp(
+            suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            f.write(dockerfile)
+        return candidate_path, None
+    except OSError as err:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if candidate_path is not None:
+            with contextlib.suppress(OSError):
+                Path(candidate_path).unlink(missing_ok=True)
+        return None, err
 
 
 @dataclass(frozen=True)
@@ -512,7 +543,7 @@ class ImageSpec:
         segment-aware glob patterns (e.g.
         ``["__pycache__", "*.pyc", "node_modules/", "sub/*.tmp", "dist/**"]``).
         ``ignore`` applies only to directory sources and raises ``ValueError``
-        when passed for regular-file-only sources (at construction time when
+        when every source is a non-directory (at construction time when
         auto-hashing, or at build-context staging time when ``content_hash=`` is
         supplied). Multi-source copies that mix directories and regular files
         filter the directories and copy explicitly named files verbatim.
@@ -1195,7 +1226,7 @@ class ImageSpec:
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
         staged: set[str] = set()
         layer_maps: list[dict[str, str]] = []
-        staged_hashes: dict[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], str] = {}
+        staged_hashes: dict[_StagedHashKey, str] = {}
 
         try:
             for layer in copy_layers_in_order:
@@ -1216,8 +1247,8 @@ class ImageSpec:
                         raise symlinked_source_error(src)
                     src_stats.append((src, src_path, st))
 
-                if layer.ignore and not any(stat.S_ISDIR(st.st_mode) for _, _, st in src_stats):
-                    raise ignore_requires_directory_error()
+                if layer.ignore:
+                    require_ignore_directory([st for _, _, st in src_stats])
 
                 layer_map: dict[str, str] = {}
                 for src, src_path, st in src_stats:
@@ -1312,7 +1343,7 @@ class ImageSpec:
             extra={
                 "layer_count": len(copy_layers_in_order),
                 "staged_count": len(staged),
-                "duration_s": round(time.monotonic() - started, 3),
+                "elapsed_seconds": round(time.monotonic() - started, 3),
             },
         )
         return context_dir, rewritten_dockerfile
@@ -1441,11 +1472,15 @@ class ImageSpec:
         failed_logged = False
 
         def _summarize_error(exc: Exception) -> str:
+            """Return the one-line cause summary used in logs and the outer error."""
             raw_summary = (
                 exc.reason
                 if isinstance(exc, BuildError)
                 else (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
             )
+            # Idempotent: an already-redacted summary is returned unchanged, while a
+            # summary from a ``BuildError`` built outside the redaction context is
+            # redacted exactly once here.
             return redact_text(raw_summary)
 
         def _emit_build_failed(
@@ -1455,14 +1490,15 @@ class ImageSpec:
             dockerfile_debug_path: str | None = None,
             stderr: str | None = None,
         ) -> None:
+            """Emit ``containerspec.build.failed`` once per build."""
             nonlocal failed_logged
             if failed_logged:
                 return
             summary = cause_summary if cause_summary is not None else _summarize_error(exc)
             cmd = exc.cmd if isinstance(exc, BuildError) else None
             returncode = exc.returncode if isinstance(exc, BuildError) else None
-            if stderr is None and isinstance(exc, BuildError) and exc.stderr is not None:
-                stderr = redact_text(exc.stderr)
+            if stderr is None and isinstance(exc, BuildError):
+                stderr = exc.stderr
             error_extra: dict[str, Any] = {
                 "hash": hash_16,
                 "tag": tag,
@@ -1470,15 +1506,53 @@ class ImageSpec:
                 "error": summary,
             }
             if dockerfile_debug_path is not None:
-                error_extra["dockerfile"] = dockerfile_debug_path
+                error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
             if cmd is not None:
                 error_extra["cmd"] = cmd
             if returncode is not None:
                 error_extra["rc"] = returncode
             if stderr is not None:
-                error_extra["stderr"] = stderr
+                error_extra["stderr"] = redact_text(stderr)
             logger.error("containerspec.build.failed", extra=error_extra)
             failed_logged = True
+
+        def _build_error(
+            exc: Exception,
+            *,
+            dockerfile_debug_path: str | None = None,
+            dockerfile_write_error: OSError | None = None,
+        ) -> BuildError:
+            """Log a failed preflight or export and wrap its cause for the caller."""
+            cause_summary = _summarize_error(exc)
+            cmd = exc.cmd if isinstance(exc, BuildError) else None
+            stderr = exc.stderr if isinstance(exc, BuildError) else None
+            returncode = exc.returncode if isinstance(exc, BuildError) else None
+            _emit_build_failed(
+                exc,
+                cause_summary=cause_summary,
+                dockerfile_debug_path=dockerfile_debug_path,
+                stderr=stderr,
+            )
+            # Redact each not-yet-safe dynamic part before marking the composition.
+            # The summary is already marked, so redacting the whole message would
+            # transform it twice; leaving these parts unprocessed could leak paths.
+            safe_target_name = redact_text(target.name)
+            message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
+            if dockerfile_write_error is not None:
+                safe_write_error = redact_text(str(dockerfile_write_error))
+                message += f". Failed to save debug Dockerfile ({safe_write_error})"
+            elif dockerfile_debug_path is not None:
+                safe_debug_path = redact_text(dockerfile_debug_path)
+                message += f". Failed Dockerfile saved to {safe_debug_path}"
+            # Every dynamic part was sanitized above; mark the composed message to
+            # keep BuildError from running a second pass over the cause summary.
+            return BuildError(
+                RedactedText(message),
+                cmd=cmd,
+                stderr=stderr,
+                returncode=returncode,
+                dockerfile_path=dockerfile_debug_path,
+            )
 
         with bind_output_redaction(self._collect_output_redactions()):
             try:
@@ -1505,18 +1579,7 @@ class ImageSpec:
                         _emit_build_failed(e)
                         raise
                     except Exception as e:
-                        cause_summary = _summarize_error(e)
-                        cmd = e.cmd if isinstance(e, BuildError) else None
-                        raw_stderr = e.stderr if isinstance(e, BuildError) else None
-                        stderr = redact_text(raw_stderr) if raw_stderr is not None else None
-                        returncode = e.returncode if isinstance(e, BuildError) else None
-                        _emit_build_failed(e, cause_summary=cause_summary, stderr=stderr)
-                        raise BuildError(
-                            f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}",
-                            cmd=cmd,
-                            stderr=stderr,
-                            returncode=returncode,
-                        ) from e
+                        raise _build_error(e) from e
 
                 dockerfile = self._to_build_dockerfile(
                     client=client,
@@ -1545,55 +1608,11 @@ class ImageSpec:
                         _emit_build_failed(e)
                         raise
                     except Exception as e:
-                        dockerfile_debug_path: str | None = None
-                        write_err: OSError | None = None
-                        fd: int | None = None
-                        candidate_path: str | None = None
-                        try:
-                            fd, candidate_path = tempfile.mkstemp(
-                                suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
-                            )
-                            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                                fd = None
-                                f.write(dockerfile)
-                            dockerfile_debug_path = candidate_path
-                        except OSError as err:
-                            write_err = err
-                            if fd is not None:
-                                with contextlib.suppress(OSError):
-                                    os.close(fd)
-                            if candidate_path is not None:
-                                with contextlib.suppress(OSError):
-                                    Path(candidate_path).unlink(missing_ok=True)
-
-                        cause_summary = _summarize_error(e)
-                        cmd = e.cmd if isinstance(e, BuildError) else None
-                        raw_stderr = e.stderr if isinstance(e, BuildError) else None
-                        stderr = redact_text(raw_stderr) if raw_stderr is not None else None
-                        returncode = e.returncode if isinstance(e, BuildError) else None
-
-                        _emit_build_failed(
+                        debug_path, write_err = _save_failed_dockerfile(dockerfile, hash_16=hash_16)
+                        raise _build_error(
                             e,
-                            cause_summary=cause_summary,
-                            dockerfile_debug_path=dockerfile_debug_path,
-                            stderr=stderr,
-                        )
-                        if dockerfile_debug_path is not None:
-                            message = (
-                                f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
-                                f"Failed Dockerfile saved to {dockerfile_debug_path}"
-                            )
-                        else:
-                            message = (
-                                f"Build failed for {target.name}:sha-{hash_16}: {cause_summary}. "
-                                f"Failed to save debug Dockerfile ({write_err})"
-                            )
-                        raise BuildError(
-                            message,
-                            cmd=cmd,
-                            stderr=stderr,
-                            returncode=returncode,
-                            dockerfile_path=dockerfile_debug_path,
+                            dockerfile_debug_path=debug_path,
+                            dockerfile_write_error=write_err,
                         ) from e
                 finally:
                     # The staged context holds a full copy of the user's sources; it must

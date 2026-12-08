@@ -408,7 +408,7 @@ def _sidecar_exists(
         return _integrity_failure("artifact_sha256_mismatch")
     logger.debug(
         "containerspec.cache.verify_start",
-        extra={"artifact": str(artifact), "hash": hash_16, "expected_size": recorded_size},
+        extra={"artifact": str(artifact), "hash": hash_16, "size": recorded_size},
     )
     verify_started = time.monotonic()
     try:
@@ -417,7 +417,7 @@ def _sidecar_exists(
         return _miss("concurrent_update")
     except OSError as exc:
         return _mismatch("artifact_read_error", exc=exc)
-    duration_s = time.monotonic() - verify_started
+    elapsed_seconds = time.monotonic() - verify_started
     matched = actual_sha256 == recorded_sha256
     logger.debug(
         "containerspec.cache.verify_complete",
@@ -425,18 +425,18 @@ def _sidecar_exists(
             "artifact": str(artifact),
             "hash": hash_16,
             "size": artifact_size,
-            "duration_s": round(duration_s, 3),
+            "elapsed_seconds": round(elapsed_seconds, 3),
             "matched": matched,
         },
     )
-    if duration_s >= _SLOW_VERIFY_SECONDS:
+    if elapsed_seconds >= _SLOW_VERIFY_SECONDS:
         logger.warning(
             "containerspec.cache.verify_slow",
             extra={
                 "artifact": str(artifact),
                 "hash": hash_16,
                 "size": artifact_size,
-                "duration_s": round(duration_s, 3),
+                "elapsed_seconds": round(elapsed_seconds, 3),
             },
         )
     if not matched:

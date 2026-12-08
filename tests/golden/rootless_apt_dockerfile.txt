@@ -2,7 +2,7 @@
 FROM nvidia/cuda:13.3.0-devel-ubuntu24.04
 
 # add_python("3.12")
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /bin/
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
 RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
@@ -28,10 +28,10 @@ ENV HF_HUB_ENABLE_HF_TRANSFER=1
 WORKDIR /app
 
 # user(uid=1000, gid=1000, name="warden")
-RUN groupadd -g 1000 warden 2>/dev/null || true && useradd -u 1000 -g 1000 -m -d /home/warden warden 2>/dev/null || true
+RUN if ! (while IFS=: read -r n _ g _ || [ -n "$n" ]; do [ "$n" = "warden" ] && [ "$g" = "1000" ] && exit 0; done < /etc/group; exit 1); then groupadd -g 1000 warden; fi && if ! { [ "$(id -u warden 2>/dev/null)" = "1000" ] && [ "$(id -g warden 2>/dev/null)" = "1000" ] && [ -d /home/warden ]; }; then useradd -u 1000 -g 1000 -m -d /home/warden warden; fi
 USER 1000:1000
 
-# chown("/home/warden/.cache/huggingface") — resolved to uid=1000, gid=1000 from preceding .user()
+# chown("/home/warden/.cache/huggingface") — resolved to uid=1000, gid=1000 from active user
 USER root
 RUN mkdir -p /home/warden/.cache/huggingface && chown -R 1000:1000 /home/warden/.cache/huggingface
 USER 1000:1000

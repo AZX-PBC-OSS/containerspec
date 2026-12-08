@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from containerspec import ImageSpec
 
 
@@ -86,6 +88,75 @@ class TestRenderContextChownSandwich:
         df = spec.to_dockerfile()
         chown_section = df.split("# user(")[0]
         assert "USER root" not in chown_section
+
+    def test_chown_follows_switch_user_over_earlier_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("2000:2000")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in df
+        assert "1000:1000 /data" not in df
+
+    def test_chown_after_switch_user_without_user_layer(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in df
+
+    def test_chown_after_switch_user_root_has_no_sandwich(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user("root").chown("/data")
+        chown_section = spec.to_dockerfile().split("# chown", 1)[1]
+        assert "RUN mkdir -p /data && chown -R 0:0 /data" in chown_section
+        assert "USER" not in chown_section
+
+    def test_chown_resolves_named_user_created_by_earlier_layer(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("app")
+            .chown("/data")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER app" in df
+
+    def test_chown_inherits_active_user_two_stages_up(self) -> None:
+        grandparent = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .switch_user("2000:2000")
+            .with_stage("grandparent")
+        )
+        parent = ImageSpec.from_stage(grandparent).workdir("/app").with_stage("parent")
+        child = ImageSpec.from_stage(parent).chown("/data")
+        after_child = child.to_dockerfile().split("FROM parent\n", 1)[1]
+        assert "USER root\nRUN mkdir -p /data && chown -R 2000:2000 /data\nUSER 2000:2000" in (
+            after_child
+        )
+
+    @pytest.mark.parametrize(
+        ("user", "expected_unknown"),
+        [
+            pytest.param("nobody", "uid and gid", id="named-unknown"),
+            pytest.param("2000", "gid", id="numeric-uid-only"),
+            pytest.param("nobody:1000", "uid", id="named-user-numeric-gid"),
+        ],
+    )
+    def test_chown_rejects_active_user_without_numeric_identity(
+        self, user: str, expected_unknown: str
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user(user).chown("/data")
+        with pytest.raises(
+            ValueError, match=f"statically known numeric {expected_unknown}"
+        ) as exc_info:
+            spec.to_dockerfile()
+        assert repr(user) in str(exc_info.value)
 
 
 class TestRenderContextToolPaths:
@@ -213,3 +284,148 @@ class TestAlpineUserRendering:
         df = spec.to_dockerfile()
         assert "addgroup" in df
         assert "adduser" in df
+
+
+class TestSwitchUserRenderContext:
+    def test_unknown_named_user_keeps_conventional_tool_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .nvm_install("22")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV NVM_DIR=/home/nobody/.nvm" in df
+
+    def test_switch_user_named_non_root_updates_home_and_omits_numeric_cache_owner(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("cennan")
+            .uv_pip_install("httpx")
+            .chown("/data", uid=1000, gid=1000)
+        )
+        df = spec.to_dockerfile()
+        uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
+        assert uv_line == 'RUN ["uv", "pip", "install", "httpx"]'
+        assert "--mount=type=cache" not in uv_line
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER cennan" in df
+
+    def test_switch_user_known_named_user_restores_uid_gid_and_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("root")
+            .switch_user("app")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=1000" in df
+        )
+
+    def test_switch_user_numeric_uid_gid_with_home_sets_cache_owner_and_restores_user(
+        self,
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000", home="/home/app")
+            .uv_pip_install("httpx")
+            .chown("/data", uid=1000, gid=1000)
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=1000" in df
+        )
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in df
+
+    def test_switch_user_numeric_uid_only_with_home_sets_uid_without_gid(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000", home="/home/app")
+            .uv_pip_install("httpx")
+            .chown("/data", uid=1000, gid=1000)
+        )
+        df = spec.to_dockerfile()
+        assert "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000 [" in df
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000" in df
+
+    def test_switch_user_numeric_without_home_raises_when_home_needed(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000")
+            .uv_pip_install("httpx")
+        )
+        with pytest.raises(ValueError, match="Cannot determine home directory"):
+            spec.to_dockerfile()
+
+        # Layers that do not need home still render cleanly
+        chown_spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000")
+            .chown("/data", uid=1000, gid=1000)
+        )
+        df = chown_spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in df
+
+    def test_switch_user_numeric_matches_earlier_user_uid_gid_and_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="app")
+            .switch_user("root")
+            .switch_user("1000")
+            .chown("/data")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1001 /data\nUSER 1000" in df
+        assert (
+            "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=1001" in df
+        )
+
+    def test_switch_user_numeric_explicit_gid_overrides_earlier_user_gid(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="app")
+            .switch_user("root")
+            .switch_user("1000:2000")
+            .chown("/data")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:2000 /data\nUSER 1000:2000" in df
+        assert (
+            "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=2000" in df
+        )
+
+    def test_switch_user_back_to_root_resets_context(self) -> None:
+        for root_spec in ("root", "0", "0:0"):
+            spec = (
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="warden")
+                .switch_user(root_spec)
+                .uv_pip_install("httpx")
+                .chown("/data", uid=1000, gid=1000)
+            )
+            df = spec.to_dockerfile()
+            after_switch = df.split(f"USER {root_spec}\n", 1)[1]
+            assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked [" in after_switch
+            assert "USER root" not in after_switch
+            assert "USER 1000:1000" not in after_switch
+
+    def test_from_stage_inherits_non_root_user_context(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage).uv_pip_install("httpx").chown("/data")
+        df = child.to_dockerfile()
+        after_child = df.split("FROM base\n", 1)[1]
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in after_child
+        )
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in (
+            after_child
+        )

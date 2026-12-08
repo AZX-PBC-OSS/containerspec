@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -61,6 +61,14 @@ class PipInstall(Layer):
 @dataclass(frozen=True)
 class Env(Layer):
     vars: Mapping[str, str]
+    expand: bool = False
+
+
+@dataclass(frozen=True)
+class Arg(Layer):
+    name: str
+    default: str | None = None
+    expand: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,12 @@ class User(Layer):
 
 
 @dataclass(frozen=True)
+class SwitchUser(Layer):
+    user: str
+    home: str | None = None
+
+
+@dataclass(frozen=True)
 class Entrypoint(Layer):
     commands: tuple[str, ...] | None
 
@@ -109,10 +123,27 @@ class Volume(Layer):
 
 
 @dataclass(frozen=True)
+class Healthcheck(Layer):
+    cmd: str | tuple[str, ...] | None
+    interval: str | None = None
+    timeout: str | None = None
+    start_period: str | None = None
+    start_interval: str | None = None
+    retries: int | None = None
+
+
+@dataclass(frozen=True)
 class Copy(Layer):
-    src: str
+    src: str | tuple[str, ...]
     dest: str
     content_hash: str = ""
+    chown: str | None = None
+    ignore: tuple[str, ...] = ()
+    auto_hashed: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def src_paths(self) -> tuple[str, ...]:
+        return (self.src,) if isinstance(self.src, str) else self.src
 
 
 @dataclass(frozen=True)
@@ -168,9 +199,25 @@ class GoInstall(Layer):
 @dataclass(frozen=True)
 class CopyFromStage(Layer):
     stage_name: str
-    stage_hash: str
-    src: str
+    src: str | tuple[str, ...]
     dest: str
+    chown: str | None = None
+
+    @property
+    def src_paths(self) -> tuple[str, ...]:
+        return (self.src,) if isinstance(self.src, str) else self.src
+
+
+@dataclass(frozen=True)
+class CopyFromImage(Layer):
+    image: str
+    src: str | tuple[str, ...]
+    dest: str
+    chown: str | None = None
+
+    @property
+    def src_paths(self) -> tuple[str, ...]:
+        return (self.src,) if isinstance(self.src, str) else self.src
 
 
 def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
@@ -178,8 +225,18 @@ def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
     return MappingProxyType(dict(vars))
 
 
-def layer_payload(layer: Layer) -> dict[str, Any]:
-    """Serialize a layer to its canonical dict for hashing."""
+def layer_payload(
+    layer: Layer,
+    *,
+    resolved_digests: Mapping[str, str] | None = None,
+    pin_digest: bool = False,
+) -> dict[str, Any]:
+    """Serialize a layer to its semantic canonical dict for hashing.
+
+    Renderer-derived output (constants, distro profiles, cache mounts, and
+    expanded directives) is captured systematically by the top-level
+    ``render_sha256`` field added in ``ImageSpec._build_canonical_payload``.
+    """
     if isinstance(layer, AddPython):
         return {"type": "add_python", "version": layer.version}
     if isinstance(layer, AptInstall):
@@ -199,7 +256,21 @@ def layer_payload(layer: Layer) -> dict[str, Any]:
     if isinstance(layer, PipInstall):
         return {"type": "pip_install", "packages": list(layer.packages)}
     if isinstance(layer, Env):
-        return {"type": "env", "vars": dict(layer.vars)}
+        payload: dict[str, Any] = {"type": "env", "vars": dict(layer.vars)}
+        if layer.expand:
+            payload["expand"] = True
+        elif any("$" in v for v in layer.vars.values()):
+            payload["expand"] = False
+        return payload
+    if isinstance(layer, Arg):
+        arg_payload: dict[str, Any] = {"type": "arg", "name": layer.name}
+        if layer.default is not None:
+            arg_payload["default"] = layer.default
+            if layer.expand:
+                arg_payload["expand"] = True
+            elif "$" in layer.default:
+                arg_payload["expand"] = False
+        return arg_payload
     if isinstance(layer, RunCommands):
         return {"type": "run_commands", "commands": list(layer.commands)}
     if isinstance(layer, Workdir):
@@ -214,6 +285,11 @@ def layer_payload(layer: Layer) -> dict[str, Any]:
             "name": layer.name,
             "alpine": layer.alpine,
         }
+    if isinstance(layer, SwitchUser):
+        switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}
+        if layer.home is not None:
+            switch_payload["home"] = layer.home
+        return switch_payload
     if isinstance(layer, Entrypoint):
         return {
             "type": "entrypoint",
@@ -228,13 +304,34 @@ def layer_payload(layer: Layer) -> dict[str, Any]:
         }
     if isinstance(layer, Volume):
         return {"type": "volume", "paths": list(layer.paths)}
+    if isinstance(layer, Healthcheck):
+        hc_payload: dict[str, Any] = {
+            "type": "healthcheck",
+            "cmd": list(layer.cmd) if isinstance(layer.cmd, tuple) else layer.cmd,
+        }
+        if layer.interval is not None:
+            hc_payload["interval"] = layer.interval
+        if layer.timeout is not None:
+            hc_payload["timeout"] = layer.timeout
+        if layer.start_period is not None:
+            hc_payload["start_period"] = layer.start_period
+        if layer.start_interval is not None:
+            hc_payload["start_interval"] = layer.start_interval
+        if layer.retries is not None:
+            hc_payload["retries"] = layer.retries
+        return hc_payload
     if isinstance(layer, Copy):
-        return {
+        copy_payload: dict[str, Any] = {
             "type": "copy",
-            "src": layer.src,
+            "src": layer.src if isinstance(layer.src, str) else list(layer.src),
             "dest": layer.dest,
             "content_hash": layer.content_hash,
         }
+        if layer.chown is not None:
+            copy_payload["chown"] = layer.chown
+        if layer.ignore:
+            copy_payload["ignore"] = list(layer.ignore)
+        return copy_payload
     if isinstance(layer, NvmInstall):
         return {"type": "nvm_install", "version": layer.version}
     if isinstance(layer, NpmInstall):
@@ -256,11 +353,30 @@ def layer_payload(layer: Layer) -> dict[str, Any]:
     if isinstance(layer, GoInstall):
         return {"type": "go_install", "packages": list(layer.packages)}
     if isinstance(layer, CopyFromStage):
-        return {
+        stage_copy_payload: dict[str, Any] = {
             "type": "copy_from_stage",
             "stage_name": layer.stage_name,
-            "stage_hash": layer.stage_hash,
-            "src": layer.src,
+            "src": layer.src if isinstance(layer.src, str) else list(layer.src),
             "dest": layer.dest,
         }
+        if layer.chown is not None:
+            stage_copy_payload["chown"] = layer.chown
+        return stage_copy_payload
+    if isinstance(layer, CopyFromImage):
+        image_copy_payload: dict[str, Any] = {
+            "type": "copy_from_image",
+            "image": layer.image,
+            "src": layer.src if isinstance(layer.src, str) else list(layer.src),
+            "dest": layer.dest,
+        }
+        if (
+            pin_digest
+            and "@" not in layer.image
+            and resolved_digests is not None
+            and layer.image in resolved_digests
+        ):
+            image_copy_payload["image_digest"] = resolved_digests[layer.image]
+        if layer.chown is not None:
+            image_copy_payload["chown"] = layer.chown
+        return image_copy_payload
     raise TypeError(f"Unknown layer type: {type(layer).__name__}")

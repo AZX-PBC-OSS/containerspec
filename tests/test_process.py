@@ -1,0 +1,509 @@
+"""Unit tests for subprocess lifecycle, bounded capture, shielded waits, and output redaction."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+
+import pytest
+
+from containerspec import BuildError
+from containerspec._process import (
+    MAX_CAPTURED_OUTPUT_BYTES,
+    abandoned_tasks,
+    bind_output_redaction,
+    communicate_and_check,
+    redact_cmd,
+    redact_text,
+    run_bounded_cleanup,
+    run_command,
+    terminate_process,
+    track_abandoned_task,
+)
+from tests.conftest import make_proc
+
+
+class TestCommandCancellation:
+    @pytest.mark.asyncio
+    async def test_cancelling_a_running_command_terminates_and_reaps_the_child(
+        self, running_proc: tuple[MagicMock, asyncio.Event]
+    ) -> None:
+        """Cancellation must not orphan docker buildx / buildah."""
+        proc, started = running_proc
+        with patch("containerspec._process.asyncio.create_subprocess_exec", return_value=proc):
+            task = asyncio.create_task(run_command(["buildah", "bud"], label="buildah.bud"))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_awaited()
+        proc.kill.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_repeated_cancellation_still_waits_for_the_child_to_exit(self) -> None:
+        """A repeated abort must not abandon teardown while the child is being reaped."""
+        proc: MagicMock = create_autospec(asyncio.subprocess.Process, instance=True)
+        proc.pid = 12345
+        proc.returncode = None
+        proc.stdout = asyncio.StreamReader()
+        proc.stderr = asyncio.StreamReader()
+
+        run_started = asyncio.Event()
+        reap_started = asyncio.Event()
+        finish_wait = asyncio.Event()
+        wait_finished = asyncio.Event()
+        terminated = False
+
+        def _terminate() -> None:
+            nonlocal terminated
+            terminated = True
+
+        async def _wait() -> int:
+            if not terminated:
+                run_started.set()
+                await asyncio.Event().wait()
+            reap_started.set()
+            await asyncio.wait_for(finish_wait.wait(), timeout=5)
+            proc.returncode = -15
+            wait_finished.set()
+            return -15
+
+        proc.terminate = MagicMock(side_effect=_terminate)
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(side_effect=_wait)
+
+        with patch("containerspec._process.asyncio.create_subprocess_exec", return_value=proc):
+            task = asyncio.create_task(run_command(["buildah", "bud"], label="buildah.bud"))
+            await asyncio.wait_for(run_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.wait_for(reap_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            finish_wait.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        proc.terminate.assert_called_once_with()
+        assert wait_finished.is_set()
+
+
+class TestTerminateProcess:
+    @pytest.mark.asyncio
+    async def test_escalates_to_kill_when_sigterm_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wait_cancelled = asyncio.Event()
+
+        async def never_exits() -> int:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                wait_cancelled.set()
+            return 0
+
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.wait = AsyncMock(side_effect=never_exits)
+        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.01)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await terminate_process(proc, label="buildah.bud")
+
+        await asyncio.wait_for(wait_cancelled.wait(), timeout=1)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        (unreaped,) = [
+            r for r in caplog.records if r.message == "containerspec.process.reap_failed"
+        ]
+        assert getattr(unreaped, "pid", None) == 4242
+        assert getattr(unreaped, "grace_seconds", None) == 0.01
+        assert getattr(unreaped, "label", None) == "buildah.bud"
+
+    @pytest.mark.asyncio
+    async def test_kill_fallback_returns_after_the_child_is_reaped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        proc = MagicMock()
+        kill_called = asyncio.Event()
+        reaped = asyncio.Event()
+
+        async def wait() -> int:
+            await asyncio.wait_for(kill_called.wait(), timeout=5)
+            reaped.set()
+            return -9
+
+        proc.wait = AsyncMock(side_effect=wait)
+        proc.kill.side_effect = kill_called.set
+        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.01)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await terminate_process(proc, label="mke2fs")
+
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        assert reaped.is_set()
+        assert not [r for r in caplog.records if r.message == "containerspec.process.reap_failed"]
+
+    @pytest.mark.asyncio
+    async def test_tolerates_a_process_that_already_exited(self) -> None:
+        proc = MagicMock()
+        proc.terminate.side_effect = ProcessLookupError
+        proc.wait = AsyncMock(return_value=0)
+
+        await terminate_process(proc)
+
+        proc.kill.assert_not_called()
+
+
+class TestBuildError:
+    def test_defaults(self) -> None:
+        from containerspec._process import BuildError as ProcessBuildError
+        from containerspec.backends import BuildError as BackendsBuildError
+
+        assert BuildError is ProcessBuildError
+        assert BuildError is BackendsBuildError
+        assert issubclass(BuildError, RuntimeError)
+
+        err = BuildError("build failed")
+        assert err.reason == "build failed"
+        assert err.cmd is None
+        assert err.stderr is None
+        assert err.returncode is None
+        assert err.dockerfile_path is None
+        assert str(err) == "build failed"
+
+    def test_stores_cmd_stderr_returncode_and_dockerfile_path(self) -> None:
+        err = BuildError(
+            "build failed",
+            cmd=["docker", "buildx", "build"],
+            stderr="syntax error",
+            returncode=125,
+            dockerfile_path="/tmp/containerspec-failed.Dockerfile",
+        )
+        assert err.reason == "build failed"
+        assert err.cmd == ["docker", "buildx", "build"]
+        assert err.stderr == "syntax error"
+        assert err.returncode == 125
+        assert err.dockerfile_path == "/tmp/containerspec-failed.Dockerfile"
+        assert "docker buildx build" in str(err)
+        assert "syntax error" in str(err)
+
+    def test_redacts_message_and_stderr_when_redaction_context_active(self) -> None:
+        with bind_output_redaction({"secret-token-123": "<redacted>"}):
+            err = BuildError(
+                "command failed with secret-token-123",
+                stderr="echoed secret-token-123 on stderr",
+            )
+        assert err.reason == "command failed with <redacted>"
+        assert err.stderr == "echoed <redacted> on stderr"
+        assert "secret-token-123" not in str(err)
+
+
+class TestOutputRedaction:
+    def test_redact_cmd_handles_separate_and_equals_label_forms(self) -> None:
+        payload = '{"layers":[{"type":"env","vars":{"TOKEN":"top-secret-xyz"}}]}'
+        separate = redact_cmd(
+            ["docker", "buildx", "build", "--label", f"containerspec.image_spec={payload}", "."]
+        )
+        equals = redact_cmd(
+            ["docker", "buildx", "build", f"--label=containerspec.image_spec={payload}", "."]
+        )
+        unrelated = redact_cmd(["docker", "buildx", "build", "--label", "env=prod", "."])
+
+        assert "top-secret-xyz" not in " ".join(separate)
+        assert "top-secret-xyz" not in " ".join(equals)
+        assert separate[4].startswith("containerspec.image_spec=<redacted sha256:")
+        assert equals[3].startswith("--label=containerspec.image_spec=<redacted sha256:")
+        assert separate[4].split("=", 1)[1] == equals[3].split("containerspec.image_spec=", 1)[1]
+        assert f"len={len(payload.encode('utf-8'))}" in separate[4]
+        assert unrelated == ["docker", "buildx", "build", "--label", "env=prod", "."]
+
+    def test_redact_cmd_is_idempotent(self) -> None:
+        payload = '{"layers":[{"type":"env","vars":{"TOKEN":"top-secret-xyz"}}]}'
+        separate_cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--label",
+            f"containerspec.image_spec={payload}",
+            ".",
+        ]
+        equals_cmd = [
+            "docker",
+            "buildx",
+            "build",
+            f"--label=containerspec.image_spec={payload}",
+            ".",
+        ]
+        assert redact_cmd(redact_cmd(separate_cmd)) == redact_cmd(separate_cmd)
+        assert redact_cmd(redact_cmd(equals_cmd)) == redact_cmd(equals_cmd)
+
+    def test_redact_text_is_noop_without_active_context(self) -> None:
+        assert redact_text("secret-value-123") == "secret-value-123"
+        assert redact_text("") == ""
+
+    def test_bind_output_redaction_uses_single_pass_longest_first_and_restores_context(
+        self,
+    ) -> None:
+        rules = {
+            "tok": "<redacted>",
+            "ENV API=tok": "ENV API=<redacted>",
+            "secret-value": "<redacted>",
+        }
+        with bind_output_redaction(rules):
+            assert (
+                redact_text("ENV API=tok and secret-value") == "ENV API=<redacted> and <redacted>"
+            )
+            with bind_output_redaction({}):
+                assert redact_text("secret-value") == "secret-value"
+            assert redact_text("secret-value") == "<redacted>"
+        assert redact_text("secret-value") == "secret-value"
+
+    def test_bind_output_redaction_resets_on_exception(self) -> None:
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            bind_output_redaction({"secret-abc": "<redacted>"}),
+        ):
+            assert redact_text("secret-abc") == "<redacted>"
+            raise RuntimeError("boom")
+        assert redact_text("secret-abc") == "secret-abc"
+
+    @pytest.mark.asyncio
+    async def test_bind_output_redaction_propagates_to_asyncio_to_thread(self) -> None:
+        with bind_output_redaction({"threaded-secret": "<redacted>"}):
+            result = await asyncio.to_thread(redact_text, "saw threaded-secret in worker")
+        assert result == "saw <redacted> in worker"
+
+
+class TestBoundedStreamingCapture:
+    @pytest.mark.asyncio
+    async def test_preserves_exact_boundary_output_without_truncation(self) -> None:
+        payload = b"a" * 64
+        proc = make_proc(returncode=0, stdout=payload, stderr=payload)
+        rc, stdout, stderr = await communicate_and_check(
+            proc, cmd=["demo"], label="demo", max_output_bytes=64
+        )
+        assert rc == 0
+        assert stdout == payload
+        assert stderr == payload
+
+    @pytest.mark.asyncio
+    async def test_truncates_oversized_streams_preserving_tail_and_prefix(self) -> None:
+        head = b"FIRST_HEAD_MARKER\n" + (b"padding-" * 50)
+        tail = b"TERMINAL_FAILURE_SENTINEL"
+        proc = make_proc(returncode=1, stdout=head + tail, stderr=head + tail)
+
+        with pytest.raises(BuildError) as exc_info:
+            await communicate_and_check(proc, cmd=["demo"], label="demo", max_output_bytes=80)
+
+        err = exc_info.value
+        assert err.returncode == 1
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 80
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert "TERMINAL_FAILURE_SENTINEL" in err.stderr
+        assert "FIRST_HEAD_MARKER" not in err.stderr
+
+    @pytest.mark.asyncio
+    async def test_zero_max_output_bytes_drains_cleanly(self) -> None:
+        proc = make_proc(returncode=0, stdout=b"ignored stdout", stderr=b"ignored stderr")
+        rc, stdout, stderr = await communicate_and_check(
+            proc, cmd=["demo"], label="demo", max_output_bytes=0
+        )
+        assert rc == 0
+        assert stdout == b""
+        assert stderr == b""
+
+    @pytest.mark.asyncio
+    async def test_missing_returncode_fails_closed_with_redacted_stderr(self) -> None:
+        proc = make_proc(returncode=None, stderr=b"leaked secret-xyz-999")
+        with (
+            bind_output_redaction({"secret-xyz-999": "<redacted>"}),
+            pytest.raises(BuildError, match="exited without a return code") as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=["demo"], label="demo")
+
+        err = exc_info.value
+        assert err.returncode is None
+        assert err.stderr == "leaked <redacted>"
+        assert "secret-xyz-999" not in str(err)
+
+    @pytest.mark.asyncio
+    async def test_check_false_returns_nonzero_and_redacts_debug_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        proc = make_proc(returncode=7, stdout=b"ok", stderr=b"bad token-9988")
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            bind_output_redaction({"token-9988": "<redacted>"}),
+        ):
+            rc, stdout, stderr = await communicate_and_check(
+                proc, cmd=["demo"], label="demo", check=False
+            )
+
+        assert rc == 7
+        assert stdout == b"ok"
+        assert stderr == b"bad token-9988"
+        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.demo.failed"]
+        assert getattr(failed_log, "rc", None) == 7
+        assert getattr(failed_log, "stderr", None) == "bad <redacted>"
+
+    @pytest.mark.asyncio
+    async def test_real_subprocess_large_output_is_bounded_and_preserves_failing_tail(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import os
+
+        secret = "subprocess-secret-sentinel-4455"  # noqa: S105
+        script = (
+            "import os, sys\n"
+            "chunk = ('noise-line-' + 'x' * 90 + '\\n')\n"
+            "for _ in range(6000):\n"
+            "    sys.stdout.write(chunk)\n"
+            "    sys.stderr.write(chunk)\n"
+            "sys.stderr.write(f\"FINAL_ERROR_LINE secret={os.environ['TEST_SECRET']}\\n\")\n"
+            "sys.exit(17)\n"
+        )
+        cmd = [sys.executable, "-c", script]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "TEST_SECRET": secret},
+        )
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            bind_output_redaction({secret: "<redacted>"}),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await communicate_and_check(proc, cmd=cmd, label="python.script", max_output_bytes=4096)
+
+        err = exc_info.value
+        assert MAX_CAPTURED_OUTPUT_BYTES == 1_048_576
+        assert err.returncode == 17
+        assert err.stderr is not None
+        assert len(err.stderr.encode("utf-8")) <= 4096
+        assert err.stderr.startswith("... (output truncated)\n")
+        assert "FINAL_ERROR_LINE secret=<redacted>" in err.stderr
+        assert secret not in err.stderr
+        assert secret not in str(err)
+        (failed_log,) = [
+            r for r in caplog.records if r.message == "containerspec.python.script.failed"
+        ]
+        assert secret not in str(getattr(failed_log, "stderr", ""))
+
+
+class TestShieldedWaitPrimitives:
+    @pytest.mark.asyncio
+    async def test_track_abandoned_task_retains_until_done_and_logs_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        release = asyncio.Event()
+
+        async def failing_work() -> None:
+            await asyncio.wait_for(release.wait(), timeout=5)
+            raise RuntimeError("background boom")
+
+        before = set(abandoned_tasks)
+        task = asyncio.create_task(failing_work())
+        track_abandoned_task(task, event="containerspec.test.abandoned", extra={"label": "demo"})
+        assert task in abandoned_tasks - before
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        assert task not in abandoned_tasks
+        (warning,) = [r for r in caplog.records if r.message == "containerspec.test.abandoned"]
+        assert getattr(warning, "label", None) == "demo"
+        assert "background boom" in getattr(warning, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_run_bounded_cleanup_cancels_and_reaps_on_timeout_across_caller_cancel(
+        self,
+    ) -> None:
+        cleanup_reaped = asyncio.Event()
+        release_reap = asyncio.Event()
+        reap_entered = asyncio.Event()
+        started = asyncio.Event()
+
+        async def slow_teardown() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                reap_entered.set()
+                await asyncio.wait_for(release_reap.wait(), timeout=5)
+                cleanup_reaped.set()
+                raise
+
+        outer = asyncio.create_task(run_bounded_cleanup(slow_teardown(), timeout=0.05))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        outer.cancel()
+        await asyncio.wait_for(reap_entered.wait(), timeout=5)
+        assert not outer.done()
+        release_reap.set()
+
+        timed_out, was_cancelled, err = await asyncio.wait_for(outer, timeout=5)
+        assert timed_out is True
+        assert was_cancelled is True
+        assert err is None
+        assert cleanup_reaped.is_set()
+
+    @pytest.mark.asyncio
+    async def test_run_bounded_cleanup_bounds_post_timeout_reap_and_tracks_abandoned_task(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        reap_entered = asyncio.Event()
+        release_reap = asyncio.Event()
+        reap_finished = asyncio.Event()
+
+        async def stuck_teardown() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                reap_entered.set()
+                await asyncio.wait_for(release_reap.wait(), timeout=5)
+                reap_finished.set()
+                raise
+
+        before = set(abandoned_tasks)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                timed_out, was_cancelled, err = await asyncio.wait_for(
+                    run_bounded_cleanup(
+                        stuck_teardown(),
+                        timeout=0.02,
+                        reap_timeout=0.05,
+                        label="buildah.umount",
+                    ),
+                    timeout=5,
+                )
+
+            assert timed_out is True
+            assert was_cancelled is False
+            assert err is None
+            assert reap_entered.is_set()
+            assert not reap_finished.is_set()
+
+            (slow_log,) = [
+                r for r in caplog.records if r.message == "containerspec.cleanup.reap_slow"
+            ]
+            assert getattr(slow_log, "label", None) == "buildah.umount"
+            assert getattr(slow_log, "reap_timeout_seconds", None) == 0.05
+
+            tracked = abandoned_tasks - before
+            assert len(tracked) == 1
+        finally:
+            release_reap.set()
+
+        await asyncio.wait_for(reap_finished.wait(), timeout=5)
+        await asyncio.gather(*tracked, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert not (tracked & abandoned_tasks)

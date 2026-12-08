@@ -7,8 +7,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -16,11 +16,16 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
 
@@ -28,21 +33,29 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Lint with ruff
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Check formatting
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
+
+      - name: Build docs (strict)
+        run: uv run --no-sync mkdocs build --strict
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
 
@@ -50,22 +63,27 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Type check with pyright
-        run: uv run pyright src
+        run: uv run --no-sync pyright
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
 
@@ -73,18 +91,23 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Run tests
-        run: uv run pytest tests/
+        run: uv run --no-sync pytest tests/
 
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
 
@@ -92,55 +115,89 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Run pip-audit
-        run: uv run pip-audit
+        run: uv run --no-sync pip-audit
 
-  build:
+  integration:
     runs-on: ubuntu-latest
     needs: [lint, typecheck, test, security]
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
 
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Build package
-        run: uv build
+      - name: Install dependencies
+        run: uv sync --locked --group dev
 
-      - name: Check package contents
-        run: |
-          ls -la dist/
-          uv run python -m tarfile -l dist/*.tar.gz
-          uv run python -m zipfile -l dist/*.whl
-
-      - name: Assert wheel ships py.typed marker
+      - name: Install e2fsprogs and Buildah
         run: |
           set -euo pipefail
-          listing="$(uv run python -m zipfile -l dist/*.whl)"
-          echo "$listing" | grep -q "containerspec/py.typed"
+          pkgs=()
+          command -v mke2fs >/dev/null 2>&1 || pkgs+=(e2fsprogs)
+          command -v buildah >/dev/null 2>&1 || pkgs+=(buildah)
+          command -v newuidmap >/dev/null 2>&1 || pkgs+=(uidmap)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends "${pkgs[@]}"
+          fi
+          runner_user="$(id -un)"
+          if ! grep -q "^${runner_user}:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 200000-265535 "$runner_user"
+          fi
+          if ! grep -q "^${runner_user}:" /etc/subgid 2>/dev/null; then
+            sudo usermod --add-subgids 200000-265535 "$runner_user"
+          fi
 
-      - name: Test installation from wheel
+      # The stock docker driver cannot export OCI tarballs; the container driver
+      # supports every exporter these tests use.
+      - name: Set up BuildKit builder
         run: |
-          uv venv test-env
-          uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import containerspec; print(containerspec.__version__)"
+          set -euo pipefail
+          docker buildx create --name containerspec-ci --driver docker-container --use --bootstrap
 
-      - name: Test installation from source distribution
-        run: |
-          uv venv test-src-env
-          uv pip install --python test-src-env/bin/python dist/*.tar.gz
-          cd /tmp && $GITHUB_WORKSPACE/test-src-env/bin/python -c "import containerspec; print(containerspec.__version__)"
+      - name: Run Docker integration tests
+        env:
+          CONTAINERSPEC_E2E: "1"
+        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+      - name: Run Buildah integration tests
+        env:
+          CONTAINERSPEC_BUILDAH_E2E: "1"
+          STORAGE_DRIVER: "vfs"
+          BUILDAH_ISOLATION: "chroot"
+        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
+
+  build:
+    runs-on: ubuntu-latest
+    needs: [lint, typecheck, test, security]
+    timeout-minutes: 10
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: dist
-          path: dist/
-          retention-days: 7
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify package build and isolated installs
+        run: make build-check

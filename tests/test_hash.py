@@ -127,7 +127,7 @@ class TestImageSpecHash:
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
     def test_distro_collision_with_user_layer(self) -> None:
-        """Regression for issue #6: distro changes .user() rendering, so it must change the hash.
+        """Distro changes .user() rendering, so it must change the hash.
 
         Two specs identical except for distro build different Dockerfiles (Debian
         groupadd/useradd vs Alpine addgroup/adduser) and must not share a cache key.
@@ -144,8 +144,7 @@ class TestImageSpecHash:
     def test_distro_explicit_debian_differs_from_none_inferred(self) -> None:
         """Explicit distro='debian' is a distinct cache key from inferred-None, even though
         both render identically (Debian is the fallback profile). Hashing the declared spec
-        identity future-proofs against later .user() calls that would diverge; this is
-        intentional — see issue #6.
+        identity future-proofs against later .user() calls that would diverge.
         """
         a = ImageSpec.from_registry("base", pin_digest=False, distro="debian").user(
             uid=1000, gid=1000, name="app"
@@ -175,9 +174,311 @@ class TestImageSpecHash:
         with pytest.raises(ValueError, match="distro must be one of"):
             ImageSpec.from_registry("base", pin_digest=False, distro="solaris")
 
+    def test_stage_name_omitted_when_none_and_affects_hash_when_set(self) -> None:
+        unnamed = ImageSpec.from_registry("base", pin_digest=False)
+        named = ImageSpec.from_registry("base", pin_digest=False, stage_name="runtime")
+        assert "stage_name" not in unnamed._canonical_payload(client=None)
+        assert named._canonical_payload(client=None)["stage_name"] == "runtime"
+        assert unnamed.content_hash(client=None) != named.content_hash(client=None)
+
+    def test_multistage_content_hash_resolves_shared_base_once(self) -> None:
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id="sha256:abc123")
+        stage = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
+        runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
+            stage, "/out", "/out"
+        )
+        h = runtime.content_hash(client=client)
+        assert len(h) == 64
+        client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
+
+    def test_buildkit_false_changes_content_hash_and_tag(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
+        payload_bk = spec._canonical_payload(client=None, buildkit=True)
+        payload_plain = spec._canonical_payload(client=None, buildkit=False)
+
+        assert "buildkit" not in payload_bk
+        assert payload_plain["buildkit"] is False
+        assert spec.content_hash(client=None, buildkit=True) != spec.content_hash(
+            client=None, buildkit=False
+        )
+        assert spec.tag("app", client=None, buildkit=True) != spec.tag(
+            "app", client=None, buildkit=False
+        )
+
+    def test_add_python_portable_hash_tracks_installer_script(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to the rendered bootstrap must invalidate the portable cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        before = spec.content_hash(client=None, buildkit=False)
+
+        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+
+        assert spec.content_hash(client=None, buildkit=False) != before
+
+    def test_add_python_portable_hash_tracks_installer_in_copied_stage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import renderers
+
+        builder = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .add_python("3.12")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            builder, "/opt/venv", "/opt/venv"
+        )
+        before = spec.content_hash(client=None, buildkit=False)
+
+        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+
+        assert spec.content_hash(client=None, buildkit=False) != before
+
+    def test_copy_from_image_pins_digest_in_payload_and_hash(self) -> None:
+        digests = {
+            "python:3.12-slim": "sha256:base1111",
+            "ghcr.io/acme/assets:latest": "sha256:assets1111",
+        }
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_image(
+            "ghcr.io/acme/assets:latest", "/assets", "/srv/assets"
+        )
+        payload = spec._canonical_payload(client=client)
+        copy_layer = next(
+            layer for layer in payload["layers"] if layer["type"] == "copy_from_image"
+        )
+        assert copy_layer["image_digest"] == "sha256:assets1111"
+        h1 = spec.content_hash(client=client)
+
+        digests["ghcr.io/acme/assets:latest"] = "sha256:assets2222"
+        h2 = spec.content_hash(client=client)
+        assert h1 != h2
+
+    def test_nvm_version_change_updates_dockerfile_and_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bumping NVM_VERSION must invalidate the cache key and update rendered output."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).nvm_install("22")
+        df_before = spec.to_dockerfile()
+        hash_before = spec.content_hash(client=None)
+
+        monkeypatch.setattr(renderers, "NVM_VERSION", "0.40.99")
+
+        df_after = spec.to_dockerfile()
+        hash_after = spec.content_hash(client=None)
+        assert "nvm/v0.40.99/install.sh" in df_after
+        assert df_after != df_before
+        assert hash_after != hash_before
+
+    def test_arg_expand_flag_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        literal = base.arg("TOKEN", "abc$def", expand=False)
+        expanded = base.arg("TOKEN", "abc$def", expand=True)
+        assert literal.content_hash(client=None) != expanded.content_hash(client=None)
+
+        plain_default = base.arg("VER", "1.0")
+        arg_layer = next(
+            layer
+            for layer in plain_default._canonical_payload(client=None)["layers"]
+            if layer["type"] == "arg"
+        )
+        assert "expand" not in arg_layer
+
+    def test_user_render_profile_change_updates_dockerfile_and_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing DistroProfile user creation must bust the cache on direct and inherited specs."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        direct = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        base_stage = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .apt_install("ca-certificates")
+            .with_stage("base")
+        )
+        inherited = ImageSpec.from_stage(base_stage).user(uid=1000, gid=1000, name="app")
+
+        direct_df_before = direct.to_dockerfile()
+        direct_hash_before = direct.content_hash(client=None)
+        inherited_df_before = inherited.to_dockerfile()
+        inherited_hash_before = inherited.content_hash(client=None)
+
+        updated_debian = replace(
+            distros.DISTRO_PROFILES["debian"],
+            user_add=distros.DISTRO_PROFILES["debian"].user_add + " && true",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "debian", updated_debian)
+
+        assert direct.to_dockerfile() != direct_df_before
+        assert direct.content_hash(client=None) != direct_hash_before
+        assert inherited.to_dockerfile() != inherited_df_before
+        assert inherited.content_hash(client=None) != inherited_hash_before
+
+    def test_add_python_buildkit_hash_tracks_uv_image(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing UV_IMAGE must invalidate the BuildKit cache key and update rendered output."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        df_before = spec.to_dockerfile(buildkit=True)
+        hash_before = spec.content_hash(client=None, buildkit=True)
+
+        monkeypatch.setattr(
+            renderers,
+            "UV_IMAGE",
+            "ghcr.io/astral-sh/uv:0.99.0@sha256:" + "a" * 64,
+        )
+
+        df_after = spec.to_dockerfile(buildkit=True)
+        hash_after = spec.content_hash(client=None, buildkit=True)
+        assert "ghcr.io/astral-sh/uv:0.99.0@sha256:" in df_after
+        assert df_after != df_before
+        assert hash_after != hash_before
+
+    def test_add_python_portable_hash_tracks_ensure_curl_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Changing DistroProfile.ensure_curl must invalidate the portable add_python cache key."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
+        df_before = spec.to_dockerfile(buildkit=False)
+        hash_before = spec.content_hash(client=None, buildkit=False)
+
+        updated_debian = replace(
+            distros.DISTRO_PROFILES["debian"],
+            ensure_curl="apt-get update && apt-get install -y curl",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "debian", updated_debian)
+
+        assert spec.to_dockerfile(buildkit=False) != df_before
+        assert spec.content_hash(client=None, buildkit=False) != hash_before
+
+    def test_user_render_identity_tracks_preceding_package_manager_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Context-inferred distro switches User rendering and top-level render_sha256."""
+        from dataclasses import replace
+
+        from containerspec import distros
+
+        alpine_via_apk = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .apk_install("ca-certificates")
+            .user(uid=1000, gid=1000, name="app")
+        )
+        debian_via_apt = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .apt_install("ca-certificates")
+            .user(uid=1000, gid=1000, name="app")
+        )
+
+        assert (
+            alpine_via_apk._canonical_payload(client=None)["render_sha256"]
+            != debian_via_apt._canonical_payload(client=None)["render_sha256"]
+        )
+
+        hash_before = alpine_via_apk.content_hash(client=None)
+        updated_alpine = replace(
+            distros.DISTRO_PROFILES["alpine"],
+            user_add=distros.DISTRO_PROFILES["alpine"].user_add + " && true",
+        )
+        monkeypatch.setitem(distros.DISTRO_PROFILES, "alpine", updated_alpine)
+        assert alpine_via_apk.content_hash(client=None) != hash_before
+
+    def test_uvx_install_render_change_updates_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to _render_uvx_install output must invalidate the cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uvx_install("ruff")
+        hash_before = spec.content_hash(client=None)
+        real_render = renderers._render_uvx_install
+
+        def patched_render(layer: object, ctx: object) -> list[str]:
+            return [*real_render(layer, ctx), "# uvx-render-bump"]  # type: ignore[arg-type]
+
+        monkeypatch.setattr(renderers, "_render_uvx_install", patched_render)
+        assert spec.content_hash(client=None) != hash_before
+
+    def test_cache_mount_render_change_updates_content_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any change to _cache_mount flags must invalidate the cache key."""
+        from containerspec import renderers
+
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uv_pip_install(
+            "httpx"
+        )
+        hash_before = spec.content_hash(client=None)
+        real_cache_mount = renderers._cache_mount
+
+        def patched_cache_mount(
+            target: str,
+            ctx: object,
+            *,
+            sharing: str = "locked",
+            root_only: bool = False,
+        ) -> str:
+            return real_cache_mount(
+                target,
+                ctx,  # type: ignore[arg-type]
+                sharing="shared",
+                root_only=root_only,
+            )
+
+        monkeypatch.setattr(renderers, "_cache_mount", patched_cache_mount)
+        assert spec.content_hash(client=None) != hash_before
+
+    @pytest.mark.parametrize(
+        ("spec", "match"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("busybox:1.36", pin_digest=False).add_python("3.12"),
+                "BusyBox",
+                id="busybox-add-python",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("alpine:3.20", pin_digest=False).chown("/data"),
+                "no preceding",
+                id="chown-without-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+                .switch_user("1000:1000")
+                .uv_pip_install("httpx"),
+                "Cannot determine home directory",
+                id="numeric-user-without-home",
+            ),
+        ],
+    )
+    def test_render_time_value_error_propagates_from_content_hash_and_tag(
+        self, spec: ImageSpec, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            spec.content_hash(client=None)
+        with pytest.raises(ValueError, match=match):
+            spec.tag("myapp", client=None)
+
 
 class TestGoldenHash:
-    """Locks the cache contract. See spec for full rationale."""
+    """Locks the cache contract. Top-level render_sha256 incorporates all rendered output."""
 
     _GOLDEN_SPEC = (
         ImageSpec.from_registry("nvidia/cuda:13.3.0-devel-ubuntu24.04", pin_digest=False)
@@ -203,10 +504,11 @@ class TestGoldenHash:
         '{"alpine": false, "gid": 1000, "name": "warden", "type": "user", "uid": 1000}, '
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
-        '], "pin_digest": false}'
+        '], "pin_digest": false, '
+        '"render_sha256": "ecf3e7aa97d60c323fea3949799d373123e0c058f52e5840e5576761fad5174e"}'
     )
 
-    _GOLDEN_HASH = "21b504478c60739f"
+    _GOLDEN_HASH = "6c7cce45f83ae55c"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)
@@ -215,9 +517,6 @@ class TestGoldenHash:
         )
 
     def test_golden_hash_stable(self) -> None:
-        if self._GOLDEN_HASH == "REPLACE_ME_WITH_ACTUAL_HASH":
-            actual = self._GOLDEN_SPEC.content_hash(client=None)[:16]
-            pytest.fail(f"Replace _GOLDEN_HASH with: {actual}")
         actual = self._GOLDEN_SPEC.content_hash(client=None)[:16]
         assert actual == self._GOLDEN_HASH, (
             f"Hash drift. Expected: {self._GOLDEN_HASH}, Actual: {actual}"

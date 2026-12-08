@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -39,7 +41,7 @@ class TestCopyUserHash:
         from containerspec import ImageSpec
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
-            "remote://file.py", "/app/file.py", content_hash="sha256:abc123"
+            "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
         assert spec.layers[0].content_hash == "sha256:abc123"
 
@@ -48,7 +50,7 @@ class TestCopyUserHash:
         from containerspec import ImageSpec
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
-            "remote://file.py", "/app/file.py", content_hash="sha256:abc123"
+            "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
         payload = spec._canonical_payload(client=None)
         copy_layer = next(layer for layer in payload["layers"] if layer["type"] == "copy")
@@ -75,6 +77,56 @@ class TestValidationErrors:
         with pytest.raises(FileNotFoundError, match="does not exist"):
             ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app")
 
+    @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
+    def test_copy_symlinked_source_root_raises(self, tmp_path: Path, target_exists: bool) -> None:
+        """A symlink root cannot be staged inside the context, so copy() rejects it."""
+        from containerspec import ImageSpec
+
+        target = tmp_path / "app.py"
+        if target_exists:
+            target.write_text("print(1)\n")
+        link = tmp_path / "link.py"
+        link.symlink_to("app.py")
+
+        with pytest.raises(ValueError, match="is a symlink"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(link), "/app/app.py")
+
+    @pytest.mark.parametrize(
+        ("link_rel", "target"),
+        [
+            pytest.param("link.txt", "/etc/hostname", id="absolute-target"),
+            pytest.param("link.txt", "../outside.txt", id="parent-escape"),
+            pytest.param("sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+        ],
+    )
+    def test_copy_escaping_symlink_inside_tree_raises(
+        self, tmp_path: Path, link_rel: str, target: str
+    ) -> None:
+        """Absolute and escaping relative targets would leak host paths to the builder."""
+        from containerspec import ImageSpec
+
+        tree = tmp_path / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "sub" / "target.txt").write_text("inside\n")
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / link_rel).symlink_to(target)
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
+
+    def test_copy_symlink_chain_escaping_tree_raises(self, tmp_path: Path) -> None:
+        """A lexically contained link is still rejected when its chain leaves the tree."""
+        from containerspec import ImageSpec
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        (tmp_path / "outside.txt").write_text("outside\n")
+        (tree / "hop").symlink_to("../outside.txt")
+        (tree / "alias").symlink_to("hop")
+
+        with pytest.raises(ValueError, match="outside the copied directory"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
+
     def test_build_error_has_context(self) -> None:
         """BuildError includes cmd and stderr for diagnostics."""
         from containerspec.backends import BuildError
@@ -84,3 +136,472 @@ class TestValidationErrors:
         assert err.stderr == "some error"
         assert "docker build" in str(err)
         assert "some error" in str(err)
+
+
+class TestHashPathIntegrity:
+    def test_length_framing_prevents_path_content_boundary_collision(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        dir_a = tmp_path / "dir_a"
+        dir_b = tmp_path / "dir_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (dir_a / "a").write_bytes(b"bc")
+        (dir_b / "ab").write_bytes(b"c")
+        assert hash_path(str(dir_a)) != hash_path(str(dir_b))
+
+    def test_file_mode_change_updates_hash(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        script = tmp_path / "run.sh"
+        script.write_text("#!/bin/sh\necho hi\n")
+        script.chmod(0o644)
+        hash_before = hash_path(str(script))
+        script.chmod(0o755)
+        hash_after = hash_path(str(script))
+        assert hash_before != hash_after
+
+    def test_directory_file_mode_change_updates_hash(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        script = pkg / "entry.sh"
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o644)
+        hash_before = hash_path(str(pkg))
+        script.chmod(0o755)
+        hash_after = hash_path(str(pkg))
+        assert hash_before != hash_after
+
+    def test_empty_directory_changes_hash(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "file.txt").write_text("data")
+        hash_without_empty = hash_path(str(root))
+        (root / "empty_sub").mkdir()
+        hash_with_empty = hash_path(str(root))
+        assert hash_without_empty != hash_with_empty
+
+    def test_intra_tree_symlink_cycle_hashes_link_target(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        root = tmp_path / "cyclic"
+        root.mkdir()
+        (root / "data.txt").write_text("hello")
+        loop = root / "loop"
+        loop.symlink_to(".")
+        h1 = hash_path(str(root))
+        assert len(h1) == 64
+
+        loop.unlink()
+        loop.symlink_to("data.txt")
+        h2 = hash_path(str(root))
+        assert h1 != h2
+
+    def test_intra_tree_relative_symlinks_hash_without_error(self, tmp_path: Path) -> None:
+        """Relative links to siblings, parents, missing entries and each other stay hashable."""
+        from containerspec._staging import hash_path
+
+        root = tmp_path / "tree"
+        (root / "sub").mkdir(parents=True)
+        (root / "target.txt").write_text("data")
+        (root / "link.txt").symlink_to("target.txt")
+        (root / "sub" / "up.txt").symlink_to("../target.txt")
+        (root / "dangling.txt").symlink_to("missing.txt")
+        (root / "ping").symlink_to("pong")
+        (root / "pong").symlink_to("ping")
+
+        assert len(hash_path(str(root))) == 64
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unreadable_subdirectory_raises_instead_of_hashing_as_empty(
+        self, tmp_path: Path
+    ) -> None:
+        """An unlistable directory must fail loudly, not hash as if it were empty."""
+        from containerspec._staging import hash_path
+
+        root = tmp_path / "tree"
+        locked = root / "locked"
+        locked.mkdir(parents=True)
+        (locked / "secret.txt").write_text("data")
+        (root / "open.txt").write_text("open")
+
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                hash_path(str(root))
+        finally:
+            locked.chmod(0o755)
+
+    def test_large_file_streamed_in_chunks_detects_tail_change(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        big = tmp_path / "blob.bin"
+        prefix = b"x" * (65536 * 2 + 17)
+        big.write_bytes(prefix + b"A")
+        h1 = hash_path(str(big))
+        big.write_bytes(prefix + b"B")
+        h2 = hash_path(str(big))
+        assert h1 != h2
+
+    def test_multi_source_copy_hashes_all_sources(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        a = tmp_path / "pyproject.toml"
+        b = tmp_path / "uv.lock"
+        a.write_text("name = 'demo'\n")
+        b.write_text("version = 1\n")
+
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy([str(a), str(b)], "/app/")
+        b.write_text("version = 2\n")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy([str(a), str(b)], "/app/")
+        assert spec1.content_hash(client=None) != spec2.content_hash(client=None)
+
+    def test_non_utf8_posix_name_hashes_and_stages_via_fsencode(self, tmp_path: Path) -> None:
+        """Surrogateescaped POSIX names hash and derive staged names without UnicodeEncodeError."""
+        from containerspec._staging import hash_entry, staged_name
+
+        non_utf8 = os.fsdecode(b"caf\xe9.txt")
+        sample = tmp_path / "sample.txt"
+        sample.write_bytes(b"payload")
+        st = os.lstat(sample)
+
+        h1 = hashlib.sha256()
+        hash_entry(h1, rel_path=non_utf8, full_path=sample, st=st)
+        h2 = hashlib.sha256()
+        hash_entry(h2, rel_path="cafe.txt", full_path=sample, st=st)
+        assert h1.hexdigest() != h2.hexdigest()
+
+        name_a = staged_name(non_utf8, basename=non_utf8)
+        name_b = staged_name(non_utf8, basename=non_utf8)
+        assert name_a == name_b
+        assert name_a.startswith("ctx_")
+        assert name_a.endswith(f"/{non_utf8}")
+
+    def test_live_non_utf8_filename_in_tree_hashes_deterministically(self, tmp_path: Path) -> None:
+        """A directory containing raw non-UTF-8 filenames hashes without encoding errors."""
+        from containerspec._staging import hash_path
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        raw_name = os.fsdecode(b"caf\xe9.txt")
+        entry = tree / raw_name
+        try:
+            entry.write_bytes(b"v1")
+        except OSError as exc:
+            pytest.skip(f"filesystem rejects non-UTF-8 filenames: {exc}")
+
+        h1 = hash_path(str(tree))
+        entry.write_bytes(b"v2")
+        h2 = hash_path(str(tree))
+        assert len(h1) == 64
+        assert h1 != h2
+
+
+def _pattern_ignores(tmp_path: Path, pattern: str, rel_path: str) -> bool:
+    """Whether ``copy()``'s ignore filter excludes ``rel_path`` from its tree."""
+    from containerspec._staging import hash_path
+
+    tree = tmp_path / "tree"
+    entry = tree / rel_path
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text("data")
+    with_entry = hash_path(str(tree), ignore=(pattern,))
+    entry.unlink()
+    without_entry = hash_path(str(tree), ignore=(pattern,))
+    return with_entry == without_entry
+
+
+class TestCopyIgnoreHashing:
+    def test_modifying_or_adding_ignored_files_does_not_change_hash(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "pkg").mkdir(parents=True)
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "pkg" / "mod.py").write_text("x = 1\n")
+        pycache = project / "__pycache__"
+        pycache.mkdir()
+        (pycache / "main.cpython-312.pyc").write_bytes(b"\x00\x01")
+        node_modules = project / "node_modules" / "leftpad"
+        node_modules.mkdir(parents=True)
+        (node_modules / "index.js").write_text("module.exports = 1;\n")
+
+        ignore = ["__pycache__", "*.pyc", "node_modules/"]
+        spec_before = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=ignore
+        )
+
+        (pycache / "main.cpython-312.pyc").write_bytes(b"\xff\xfe\xfd")
+        (node_modules / "extra.js").write_text("module.exports = 2;\n")
+        (project / "stray.pyc").write_bytes(b"bytecode")
+        nested_cache = project / "pkg" / "__pycache__"
+        nested_cache.mkdir()
+        (nested_cache / "mod.cpython-312.pyc").write_bytes(b"nested")
+
+        spec_after = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=ignore
+        )
+        assert spec_before.content_hash(client=None) == spec_after.content_hash(client=None)
+
+    def test_modifying_non_ignored_file_changes_hash(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        project.mkdir()
+        app_py = project / "app.py"
+        app_py.write_text("v = 1\n")
+        (project / "ignored.pyc").write_bytes(b"abc")
+
+        ignore = ["*.pyc", "__pycache__"]
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=ignore
+        )
+        app_py.write_text("v = 2\n")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=ignore
+        )
+        assert spec1.content_hash(client=None) != spec2.content_hash(client=None)
+
+    def test_relative_path_ignore_pattern_matches_exact_subpath(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "other").mkdir(parents=True)
+        (project / "sub" / "gen.txt").write_text("v1")
+        (project / "other" / "gen.txt").write_text("keep")
+
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.txt"]
+        )
+        (project / "sub" / "gen.txt").write_text("v2")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.txt"]
+        )
+        assert spec1.content_hash(client=None) == spec2.content_hash(client=None)
+
+        (project / "other" / "gen.txt").write_text("changed")
+        spec3 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.txt"]
+        )
+        assert spec2.content_hash(client=None) != spec3.content_hash(client=None)
+
+    def test_different_ignore_patterns_produce_different_hashes(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "app.py").write_text("print(1)\n")
+
+        spec_a = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*.pyc"]
+        )
+        spec_b = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*.log"]
+        )
+        spec_a_reordered = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*.pyc", "*.pyc"]
+        )
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+        assert spec_a.content_hash(client=None) == spec_a_reordered.content_hash(client=None)
+
+    def test_negation_ignore_pattern_raises_value_error(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "keep.txt").write_text("keep\n")
+
+        with pytest.raises(ValueError, match="does not support negation patterns"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=["*.txt", "!keep.txt"]
+            )
+
+    def test_single_star_does_not_cross_directory_separator(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "sub" / "deep").mkdir(parents=True)
+        (project / "sub" / "a.py").write_text("v1\n")
+        (project / "sub" / "deep" / "a.py").write_text("deep1\n")
+
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.py"]
+        )
+        # sub/a.py is ignored
+        (project / "sub" / "a.py").write_text("v2\n")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.py"]
+        )
+        assert spec1.content_hash(client=None) == spec2.content_hash(client=None)
+
+        # sub/deep/a.py is NOT ignored by single-star sub/*.py
+        (project / "sub" / "deep" / "a.py").write_text("deep2\n")
+        spec3 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["sub/*.py"]
+        )
+        assert spec2.content_hash(client=None) != spec3.content_hash(client=None)
+
+    def test_double_star_matches_nested_files_and_leading_dot_slash(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "sub" / "deep" / "deeper").mkdir(parents=True)
+        (project / "sub" / "a.py").write_text("a1\n")
+        (project / "sub" / "deep" / "deeper" / "b.py").write_text("b1\n")
+        (project / "keep.py").write_text("k1\n")
+
+        spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["./sub/**/*.py"]
+        )
+        (project / "sub" / "a.py").write_text("a2\n")
+        (project / "sub" / "deep" / "deeper" / "b.py").write_text("b2\n")
+        spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["./sub/**/*.py"]
+        )
+        assert spec1.content_hash(client=None) == spec2.content_hash(client=None)
+
+        (project / "keep.py").write_text("k2\n")
+        spec3 = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["./sub/**/*.py"]
+        )
+        assert spec2.content_hash(client=None) != spec3.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("pattern", "rel_path", "ignored"),
+        [
+            pytest.param("?.log", "a.log", True, id="question-mark-matches-one-char"),
+            pytest.param("?.log", "app.log", False, id="question-mark-not-three-chars"),
+            pytest.param("*.py[co]", "mod.pyc", True, id="positive-class-matches"),
+            pytest.param("*.py[co]", "mod.pyo", True, id="positive-class-second-char"),
+            pytest.param("*.py[co]", "mod.py", False, id="positive-class-requires-a-member"),
+            pytest.param("[!.]*", "visible.txt", True, id="negated-class-matches"),
+            pytest.param("[!.]*", ".hidden", False, id="negated-class-spares-dotfile"),
+            pytest.param("[^a-z]*", "9start.txt", True, id="caret-class-matches"),
+            pytest.param("[^a-z]*", "astart.txt", False, id="caret-class-spares-range"),
+            pytest.param("logs/**", "logs/a/b.txt", True, id="trailing-double-star-recursive"),
+            pytest.param("**", "a/b/c.txt", True, id="standalone-double-star-matches-all"),
+            pytest.param("sub/", "sub/nested.txt", True, id="trailing-slash-matches-directory"),
+            pytest.param("./sub/*.py", "sub/a.py", True, id="leading-dot-slash-normalised"),
+            pytest.param("/dist", "dist", True, id="leading-slash-matches-root"),
+            pytest.param("/dist", "sub/dist", False, id="leading-slash-spares-nested"),
+            pytest.param("./dist", "dist", True, id="leading-dot-slash-matches-root"),
+            pytest.param("./dist", "sub/dist", False, id="leading-dot-slash-spares-nested"),
+            pytest.param("*.py", "deep/a.py", True, id="slash-free-matches-any-depth"),
+            pytest.param("a\\b.txt", "a\\b.txt", True, id="backslash-is-literal"),
+            pytest.param("(a)+$^", "(a)+$^", True, id="metacharacters-match-literally"),
+            pytest.param("(a)+$^", "aa", False, id="metacharacters-are-not-a-regex"),
+        ],
+    )
+    def test_ignore_pattern_matrix(
+        self, tmp_path: Path, pattern: str, rel_path: str, ignored: bool
+    ) -> None:
+        """Every documented glob branch excludes exactly the entries it should."""
+        assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
+
+    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//"])
+    def test_malformed_glob_pattern_raises_at_construction(
+        self, tmp_path: Path, pattern: str
+    ) -> None:
+        """A bad character range or degenerate pattern fails eagerly, before hashing."""
+        from containerspec import ImageSpec
+
+        with pytest.raises(ValueError, match="Invalid ignore pattern"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(tmp_path / "not-on-disk"),
+                "/app",
+                content_hash="sha256:abc",
+                ignore=[pattern],
+            )
+
+    def test_trailing_slash_pattern_ignores_directories_only(self, tmp_path: Path) -> None:
+        """``build/`` excludes directories named ``build`` but keeps regular files and symlinks."""
+        from containerspec._staging import hash_path
+
+        project = tmp_path / "project"
+        (project / "build").mkdir(parents=True)
+        (project / "scripts").mkdir(parents=True)
+        (project / "target_dir").mkdir(parents=True)
+        (project / "links").mkdir(parents=True)
+        (project / "build" / "out.o").write_bytes(b"v1")
+        script_file = project / "scripts" / "build"
+        script_file.write_text("#!/bin/sh\necho v1\n")
+        dir_link = project / "links" / "build"
+        dir_link.symlink_to("../target_dir")
+
+        h_before = hash_path(str(project), ignore=("build/",))
+
+        # Mutating inside the ignored build/ directory must not affect the hash.
+        (project / "build" / "out.o").write_bytes(b"v2")
+        assert hash_path(str(project), ignore=("build/",)) == h_before
+
+        # Mutating the same-named regular file must bust the hash.
+        script_file.write_text("#!/bin/sh\necho v2\n")
+        h_after_file = hash_path(str(project), ignore=("build/",))
+        assert h_after_file != h_before
+
+        # Changing the symlink-to-directory named "build" must also bust the hash.
+        dir_link.unlink()
+        dir_link.symlink_to("../scripts")
+        h_after_link = hash_path(str(project), ignore=("build/",))
+        assert h_after_link != h_after_file
+
+    def test_path_qualified_trailing_slash_pattern_ignores_directory_only(
+        self, tmp_path: Path
+    ) -> None:
+        """``sub/build/`` excludes directory ``sub/build`` while keeping regular file ``sub/build``."""
+        from containerspec._staging import hash_path
+
+        dir_tree = tmp_path / "with_dir"
+        (dir_tree / "sub" / "build").mkdir(parents=True)
+        (dir_tree / "sub" / "build" / "artifact.bin").write_bytes(b"v1")
+        h_dir_before = hash_path(str(dir_tree), ignore=("sub/build/",))
+        (dir_tree / "sub" / "build" / "artifact.bin").write_bytes(b"v2")
+        assert hash_path(str(dir_tree), ignore=("sub/build/",)) == h_dir_before
+
+        file_tree = tmp_path / "with_file"
+        (file_tree / "sub").mkdir(parents=True)
+        (file_tree / "sub" / "build").write_text("v1\n")
+        h_file_before = hash_path(str(file_tree), ignore=("sub/build/",))
+        (file_tree / "sub" / "build").write_text("v2\n")
+        assert hash_path(str(file_tree), ignore=("sub/build/",)) != h_file_before
+
+        link_tree = tmp_path / "with_link"
+        (link_tree / "sub").mkdir(parents=True)
+        (link_tree / "real_dir").mkdir()
+        (link_tree / "alt_dir").mkdir()
+        (link_tree / "sub" / "build").symlink_to("../real_dir")
+        h_link_before = hash_path(str(link_tree), ignore=("sub/build/",))
+        (link_tree / "sub" / "build").unlink()
+        (link_tree / "sub" / "build").symlink_to("../alt_dir")
+        assert hash_path(str(link_tree), ignore=("sub/build/",)) != h_link_before
+
+    def test_leading_slash_trailing_slash_ignores_root_dir_only(self, tmp_path: Path) -> None:
+        """``/dist/`` excludes root directory ``dist/`` while sparing root file ``dist`` and ``sub/dist/``."""
+        from containerspec._staging import hash_path
+
+        dir_tree = tmp_path / "with_dirs"
+        (dir_tree / "dist").mkdir(parents=True)
+        (dir_tree / "sub" / "dist").mkdir(parents=True)
+        (dir_tree / "dist" / "out.bin").write_bytes(b"v1")
+        (dir_tree / "sub" / "dist" / "keep.bin").write_bytes(b"k1")
+
+        h_before = hash_path(str(dir_tree), ignore=("/dist/",))
+        # Mutating root dist/ is ignored.
+        (dir_tree / "dist" / "out.bin").write_bytes(b"v2")
+        assert hash_path(str(dir_tree), ignore=("/dist/",)) == h_before
+        # Mutating nested sub/dist/ busts the hash.
+        (dir_tree / "sub" / "dist" / "keep.bin").write_bytes(b"k2")
+        assert hash_path(str(dir_tree), ignore=("/dist/",)) != h_before
+
+        # A regular file named `dist` at root is NOT ignored by `/dist/`.
+        file_tree = tmp_path / "with_root_file"
+        file_tree.mkdir()
+        (file_tree / "dist").write_text("file-v1\n")
+        h_file = hash_path(str(file_tree), ignore=("/dist/",))
+        (file_tree / "dist").write_text("file-v2\n")
+        assert hash_path(str(file_tree), ignore=("/dist/",)) != h_file

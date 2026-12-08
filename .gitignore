@@ -217,3 +217,10 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 .serena/
+
+# ContainerSpec file-target publication lockfiles
+.*.containerspec.lock
+*.containerspec.lock
+
+# Local agent runtime state — machine-local, never committed
+.shipwright/

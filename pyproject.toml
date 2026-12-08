@@ -64,17 +64,20 @@ ignore = ["E501"]
 "tests/**" = ["S101", "S108"]
 
 [tool.pyright]
-include = ["src"]
-strict = ["src"]
+include = ["src", "scripts"]
+strict = ["src", "scripts"]
 
 [tool.pytest.ini_options]
+addopts = ["--strict-markers", "--strict-config"]
 asyncio_mode = "auto"
+faulthandler_timeout = 60
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 markers = [
     "e2e: real-Docker integration tests (gated behind CONTAINERSPEC_E2E=1)",
+    "buildah_e2e: real-Buildah integration tests (gated behind CONTAINERSPEC_BUILDAH_E2E=1)",
 ]
 
 [tool.coverage.run]

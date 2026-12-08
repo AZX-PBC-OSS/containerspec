@@ -5,7 +5,7 @@ pip install containerspec          # spec generation, hashing, dockerfile render
 pip install containerspec[build]   # + Docker image building (docker-py)
 ```
 
-Requires Python 3.12+. The `build` extra installs `docker>=7.0.0` (docker-py),
+Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
 needed for `DockerTarget` existence checks and `pin_digest=True` digest
 resolution.
 
@@ -27,17 +27,20 @@ on the target and backend.
 ### Build backends
 
 The backend executes the build. If you do not pass `backend=` to `build()`,
-`auto_detect_backend(target=...)` picks one based on what is on `PATH`:
+`auto_detect_backend(target=...)` selects one by checking `docker buildx version`
+(and checking for `buildah` on `PATH` for non-Docker targets), falling back to
+`DockerBackend` when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Requires |
 |---------|---------------|-------------|----------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker` is on PATH) | `docker` CLI with buildx |
-| `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on PATH) | `buildah` (Linux, daemonless) |
-| `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (no `docker` CLI) | `containerspec[build]` (docker-py) |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | `docker` CLI with `buildx` |
+| `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | `buildah` (Linux, daemonless) |
+| `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | `containerspec[build]` (docker-py); declares `supports_buildkit = False` so `build()` automatically renders a non-BuildKit Dockerfile |
 
-For non-Docker targets, `auto_detect_backend` prefers `BuildahBackend`, then
-`BuildKitBackend`, then `DockerBackend` (which will error for non-Docker output
-types — install `buildah` or `docker buildx`).
+For non-Docker targets, `auto_detect_backend()` prefers `BuildahBackend`, then
+`BuildKitBackend` (when `docker buildx version` succeeds), then `DockerBackend`
+(which will error for non-Docker output types — install `buildah` or
+`docker buildx`).
 
 ### Firecracker rootfs converters
 
@@ -57,13 +60,17 @@ image:
 
 - `pin_digest=True` (the default) resolves the base image digest via docker-py
   (`client.images.get_registry_data`), so it needs the `docker` Python package
-  at hash/build time. Use `pin_digest=False` to hash and render Dockerfiles
-  without docker-py.
+  when resolving against a Docker daemon. For daemonless targets (or when no
+  Docker client is available), it gracefully degrades to the tag string; use
+  `pin_digest=False` to disable digest resolution explicitly.
 - `build()` is `async` — `await` it or wrap with `asyncio.run()`.
 - `MissingToolError` is raised when `mke2fs` or `buildah` is required but not
-  on `PATH`. `BuildError` is raised when a build subprocess fails (it includes
-  `cmd` and `stderr` on the backend-level error, accessible via the chained
-  cause from `build()`).
+  on `PATH`. `ImageSpec.build()` wraps build and export failures in `BuildError`
+  with a concise failure reason in the message, exposing `.cmd`, `.stderr`, and
+  `.returncode` for subprocess failures (`docker buildx`, `buildah`, `mke2fs`,
+  `tar`, `oci2rootfs`) and `docker-py` `build_log` output on `DockerBackend`,
+  plus `.dockerfile_path` (when written), while keeping the underlying exception
+  chained on `__cause__`.
 
 ## Installing host tools
 

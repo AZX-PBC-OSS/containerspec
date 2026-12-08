@@ -14,18 +14,38 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Three output targets** — Docker image, Firecracker rootfs ext4, OCI tarball.
 - **Three build backends** — `docker buildx` (BuildKit), `buildah` (daemonless),
   docker-py (fallback).
-- **Multi-stage builds** — `with_stage()` + `copy_from_stage()` compose a build
-  stage into a runtime image; stage changes bust the runtime cache.
+- **Multi-stage builds** — `with_stage()`, `from_stage()`, and
+  `copy_from_stage()` compose build stages into a runtime image (with
+  `copy_from_image()` for external registry images); stage changes bust the
+  runtime cache.
+- **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax
+  and cache mounts by default; pass `buildkit=False` to omit
+  `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
+  `add_python()` to a SHA-256-verified tarball download (avoiding implicit
+  BuildKit directives and implicit external-image `COPY --from`). Explicit
+  `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
+  BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
+  that disallow external-image `COPY --from`).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
-  pipelines can pass `content_hash=` for remote artifacts.
+  pipelines can pass pre-computed `content_hash=` values to skip construction-time
+  hashing. Builds still require local sources.
 - **All package managers** — apt, apk, dnf, brew, pip, uv pip, plus language
   toolchains: nvm/npm/pnpm (Node), rustup/cargo (Rust), uvx (Python tools).
 - **Context-aware rendering** — cache mounts follow the active `USER`; `chown`
   gets a `USER root` sandwich under non-root users.
 - **Content-hash caching** — same spec, same hash, no rebuild. The hash is the
   cache key across all targets.
-- **Error diagnostics** — `BuildError` carries `cmd`/`stderr`; failed
-  Dockerfiles are saved to `/tmp` for reproduction.
+- **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in
+  `BuildError`, including a concise failure reason in the message alongside
+  `.dockerfile_path` (when written) and chaining the underlying exception on
+  `__cause__`. Subprocess failures (`docker buildx`, `buildah`, `mke2fs`, `tar`,
+  `oci2rootfs`) populate `.cmd`, `.stderr`, and `.returncode`; `DockerBackend`
+  formats `docker-py`'s `build_log` into `.stderr` and `errorDetail.code` into
+  `.returncode`; non-subprocess failures include `<Type>: <message>` in the
+  message while keeping `__cause__` attached. The saved Dockerfile lets you
+  inspect the exact generated instructions (and reproduce directly when no local
+  `copy()` sources were staged). Do not put secrets in `.env()` or build layers,
+  as Docker layers and saved debug Dockerfiles store values in plain text.
 
 ## Next steps
 

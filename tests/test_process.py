@@ -12,6 +12,7 @@ import pytest
 from containerspec import BuildError, ImageSpec
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
+    BoundedRedactingTail,
     abandoned_tasks,
     bind_output_redaction,
     communicate_and_check,
@@ -246,7 +247,7 @@ class TestOutputRedaction:
         assert redact_text("secret-value-123") == "secret-value-123"
         assert redact_text("") == ""
 
-    def test_bind_output_redaction_uses_single_pass_longest_first_and_restores_context(
+    def test_bind_output_redaction_prefers_the_longest_match_once_and_restores_context(
         self,
     ) -> None:
         rules = {
@@ -271,6 +272,83 @@ class TestOutputRedaction:
             assert redact_text("secret-abc") == "<redacted>"
             raise RuntimeError("boom")
         assert redact_text("secret-abc") == "secret-abc"
+
+    def test_leftmost_match_wins_over_a_longer_overlapping_rule(self) -> None:
+        rules = {"AB": "<ab>", "BCD": "<bcd>"}
+        with bind_output_redaction(rules):
+            assert redact_text("ABCD") == "<ab>CD"
+            assert redact_text("xBCD") == "x<bcd>"
+
+    def test_redact_text_neutralizes_lone_surrogates_while_redacting(self) -> None:
+        with bind_output_redaction({"secret-value": "<redacted>"}):
+            redacted = redact_text("bad \ud800 secret-value \udfff")
+        assert redacted == "bad \ufffd <redacted> \ufffd"
+
+    def test_oversized_output_above_the_replace_many_ceiling_is_fully_redacted(self) -> None:
+        """A redacted output above 32 MiB must not reach ``tors.replace_many`` as one call."""
+        rules = {"ENV A=1": "ENV A=<redacted>"}
+        repeats = 2_200_000  # 15.4 M characters in, 35.2 MB out: above the library ceiling
+
+        with bind_output_redaction(rules):
+            redacted = redact_text("ENV A=1" * repeats)
+            assert redact_text(redacted) is redacted
+
+        assert "ENV A=1" not in redacted
+        assert redacted.count("ENV A=<redacted>") == repeats
+        assert len(redacted) == len("ENV A=<redacted>") * repeats
+
+    def test_windowed_redaction_preserves_leftmost_longest_across_window_boundary(self) -> None:
+        # Long replacements lower the conservative fast-path limit, so this input
+        # exercises the real window edge.
+        ab_replacement = "<ab>" + "x" * 60
+        bcd_replacement = "<bcd>" + "y" * 60
+        rules = {"AB": ab_replacement, "BCD": bcd_replacement}
+        prefix = "x" * ((1 << 20) - 1)
+        text = prefix + "ABCD" + "tail"
+
+        with bind_output_redaction(rules):
+            redacted = redact_text(text)
+
+        assert redacted == prefix + ab_replacement + "CDtail"
+
+    def test_streaming_tail_neutralizes_lone_surrogates_across_feeds(self) -> None:
+        with bind_output_redaction({"secret-value": "<redacted>"}):
+            tail = BoundedRedactingTail(max_size=200)
+            tail.feed("bad \ud800 sec")
+            tail.feed("ret-value \udfff tail")
+            captured = tail.finish()
+
+        assert str(captured) == "bad \ufffd <redacted> \ufffd tail"
+
+    def test_streaming_tail_redacts_non_ascii_secrets_at_every_character_split(self) -> None:
+        secret = "päss🙂token-9"  # noqa: S105
+        with bind_output_redaction({secret: "<redacted>"}):
+            for split in range(1, len(secret)):
+                tail = BoundedRedactingTail(max_size=200)
+                tail.feed("lead " + secret[:split])
+                tail.feed(secret[split:] + " trail")
+
+                assert str(tail.finish()) == "lead <redacted> trail"
+
+    @pytest.mark.parametrize("split", range(1, 14), ids=lambda split: f"split{split}")
+    def test_streaming_tail_redacts_a_secret_split_at_every_offset(self, split: int) -> None:
+        secret = "split-secret-9"  # noqa: S105
+        with bind_output_redaction({secret: "<redacted>"}):
+            tail = BoundedRedactingTail(max_size=500)
+            tail.feed("lead " + secret[:split])
+            tail.feed(secret[split:] + " trail")
+            captured = tail.finish()
+
+        assert str(captured) == "lead <redacted> trail"
+
+    def test_streaming_tail_flushes_a_trailing_secret_on_finish(self) -> None:
+        secret = "trailing-secret-9"  # noqa: S105
+        with bind_output_redaction({secret: "<redacted>"}):
+            tail = BoundedRedactingTail(max_size=500)
+            tail.feed("lead " + secret)
+            captured = tail.finish()
+
+        assert str(captured) == "lead <redacted>"
 
     @pytest.mark.asyncio
     async def test_bind_output_redaction_propagates_to_asyncio_to_thread(self) -> None:

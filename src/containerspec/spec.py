@@ -18,6 +18,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+import tors
+
 from containerspec._process import RedactedText, bind_output_redaction, redact_text
 from containerspec._staging import (
     StagingHandoff,
@@ -95,18 +97,33 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("containerspec")
 
-_SENSITIVE_KEY_MARKERS: Final[tuple[str, ...]] = (
-    "SECRET",
-    "TOKEN",
-    "KEY",
-    "PASS",
-    "PWD",
-    "CRED",
-    "AUTH",
-    "PRIVATE",
-    "CERT",
-    "DSN",
-    "COOKIE",
+# Credential-bearing ``ENV``/``ARG`` names, matched per ``_``/``.``/``-`` segment
+# and ASCII case-insensitively, so ``HF_TOKEN`` matches while
+# ``TOKENIZER_PARALLELISM`` does not.
+_SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
+    [
+        "secret",
+        "token",
+        "key",
+        "pass",
+        "password",
+        "passwd",
+        "pwd",
+        "cred",
+        "credential",
+        "credentials",
+        "auth",
+        "authorization",
+        "private",
+        "cert",
+        "dsn",
+        "cookie",
+        "apikey",
+        "api_key",
+        "api-key",
+    ],
+    match_mode="segment",
+    case_insensitive=True,
 )
 _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 
@@ -1161,8 +1178,7 @@ class ImageSpec:
         def _should_redact_bare(key: str, raw: str) -> bool:
             if len(raw) >= _BARE_REDACTION_MIN_LENGTH:
                 return True
-            upper_key = key.upper()
-            return len(raw) >= 4 and any(marker in upper_key for marker in _SENSITIVE_KEY_MARKERS)
+            return len(raw) >= 4 and _SENSITIVE_KEY_MATCHER.is_sensitive(key)
 
         def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
             replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"

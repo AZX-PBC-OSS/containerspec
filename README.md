@@ -29,7 +29,7 @@ docker_image = (
     .entrypoint([])
 )
 
-# Pure Python, no Docker required:
+# Local only, no Docker required:
 print(docker_image.to_dockerfile())                # BuildKit Dockerfile (default)
 print(docker_image.to_dockerfile(buildkit=False))  # plain portable Dockerfile
 print(docker_image.tag("warden/vllm"))             # warden/vllm:sha-<16 hex chars>
@@ -508,7 +508,7 @@ guessing.
 
 | Operation | Requires | Docker daemon? |
 |-----------|----------|----------------|
-| `to_dockerfile()`, `content_hash()`, `tag()` | Pure Python (no Docker, no buildx) | No |
+| `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image | Yes |
@@ -661,11 +661,14 @@ instructions rather than running directly without recreating the build context.
 > metadata labels, and saved debug Dockerfiles. For captured backend output
 > (`BuildError` and build logs), `containerspec.image_spec` label payloads and
 > rendered `ENV`/`ARG` directive assignments are always redacted; bare values
-> echoed outside directive lines are scrubbed when the variable name contains a
-> sensitive keyword (`SECRET`, `TOKEN`, `KEY`, `PASS`, `PWD`, `CRED`, `AUTH`,
-> `PRIVATE`, `CERT`, `DSN`, `COOKIE`) with length >= 4, or for any value of
-> length >= 16 (so normal values like `TERM=linux` or `PORT=8000` do not corrupt
-> unrelated failure diagnostics).
+> echoed outside directive lines are scrubbed when the variable name has a
+> sensitive `_`/`.`/`-`-separated segment, matched case-insensitively (`SECRET`,
+> `TOKEN`, `KEY`, `APIKEY`, `PASS`, `PASSWORD`, `PASSWD`, `PWD`, `CRED`,
+> `CREDENTIAL`, `CREDENTIALS`, `AUTH`, `AUTHORIZATION`, `PRIVATE`, `CERT`,
+> `DSN`, `COOKIE`) with length >= 4 — so `HF_TOKEN` and
+> `AWS_SECRET_ACCESS_KEY` are scrubbed while `TOKENIZER_PARALLELISM` is not — or
+> for any value of length >= 16 (so normal values like `TERM=linux` or
+> `PORT=8000` do not corrupt unrelated failure diagnostics).
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a

@@ -11,7 +11,10 @@ import re
 from collections import deque
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Final, Literal
+
+import tors
 
 logger = logging.getLogger("containerspec")
 
@@ -26,9 +29,31 @@ _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
-type _RedactorState = tuple[re.Pattern[str], dict[str, str], int]
+# ``tors`` refuses to materialize a ``replace_many`` output above 32 MiB, so the
+# whole-text fast path is capped by a worst-case expansion bound instead.
+_REPLACE_MANY_OUTPUT_CEILING_BYTES: Final[int] = 32 * 1024 * 1024
+# Splice-based redaction window: bounds the match buffer of one ``find_iter`` pass.
+_REDACTION_WINDOW_CHARS: Final[int] = 1 << 20
+_LONE_SURROGATE_TRANSLATION: Final[dict[int, str]] = dict.fromkeys(range(0xD800, 0xE000), "\ufffd")
 
-_output_redactor: ContextVar[_RedactorState | None] = ContextVar(
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _OutputRedactor:
+    """Build-scoped literal replacement rules, compiled once per binding.
+
+    ``tors.CompiledPatterns`` builds its automaton once here, and
+    ``whole_text_limit`` is the largest input whose worst-case output stays under
+    the library's 32 MiB ``replace_many`` ceiling.
+    """
+
+    patterns: tors.CompiledPatterns
+    pattern_names: tuple[str, ...]
+    replacements: dict[str, str]
+    max_key_len: int
+    whole_text_limit: int
+
+
+_output_redactor: ContextVar[_OutputRedactor | None] = ContextVar(
     "containerspec_output_redactor", default=None
 )
 
@@ -39,12 +64,20 @@ abandoned_tasks: set[asyncio.Task[Any]] = set()
 def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
     """Bind build-scoped literal replacement rules to the active async context."""
     filtered = {k: v for k, v in replacements.items() if k}
-    state: _RedactorState | None = None
+    state: _OutputRedactor | None = None
     if filtered:
-        ordered = sorted(filtered, key=len, reverse=True)
-        pattern = re.compile("|".join(re.escape(key) for key in ordered))
-        max_key_len = len(ordered[0])
-        state = (pattern, filtered, max_key_len)
+        pattern_names = tuple(filtered)
+        # A match consumes at least one character and emits at most
+        # ``max_replacement_bytes``, and untouched text costs at most four UTF-8
+        # bytes per code point, so this input length bounds the output size.
+        max_replacement_bytes = max(len(value.encode("utf-8")) for value in filtered.values())
+        state = _OutputRedactor(
+            patterns=tors.CompiledPatterns(list(pattern_names)),
+            pattern_names=pattern_names,
+            replacements=filtered,
+            max_key_len=max(len(key) for key in pattern_names),
+            whole_text_limit=_REPLACE_MANY_OUTPUT_CEILING_BYTES // (4 + max_replacement_bytes),
+        )
     token = _output_redactor.set(state)
     try:
         yield
@@ -63,19 +96,79 @@ class RedactedText(str):
     """
 
 
+def _neutralize_lone_surrogates(text: str) -> str:
+    """Replace each lone surrogate with ``U+FFFD``, as ``tors.replace_many`` does.
+
+    ``tors.find``/``find_iter`` require strict UTF-8 text while
+    ``replace_many`` neutralizes lone surrogates one-for-one, so the splice paths
+    normalize the buffer up front to keep both application paths consistent.
+    """
+    return text.translate(_LONE_SURROGATE_TRANSLATION)
+
+
+def _commit_redactions(buf: str, redactor: _OutputRedactor, *, holdback: int) -> tuple[str, str]:
+    """Redact the prefix of ``buf`` that later input can no longer extend.
+
+    ``holdback`` trailing characters stay uncommitted because a key starting
+    inside the prefix can extend at most ``max_key_len - 1`` characters past its
+    start. Returns the redacted prefix and the uncommitted remainder.
+    """
+    if not buf.isascii():
+        buf = _neutralize_lone_surrogates(buf)
+    safe_end = len(buf) - holdback
+    if safe_end <= 0:
+        return "", buf
+    out: list[str] = []
+    pos = 0
+    for start, end, pattern_index in redactor.patterns.find_iter(buf):
+        if start >= safe_end:
+            break
+        if start > pos:
+            out.append(buf[pos:start])
+        out.append(redactor.replacements[redactor.pattern_names[pattern_index]])
+        pos = end
+    if pos < safe_end:
+        out.append(buf[pos:safe_end])
+        pos = safe_end
+    return "".join(out), buf[pos:]
+
+
+def _redact_in_windows(text: str, redactor: _OutputRedactor) -> Generator[str]:
+    """Redact ``text`` window by window while bounding each match-search buffer.
+
+    Each window is spliced from its own matches, holding back the streaming
+    overlap so a key split by a window edge still matches whole.
+    """
+    pending = ""
+    for offset in range(0, len(text), _REDACTION_WINDOW_CHARS):
+        pending += text[offset : offset + _REDACTION_WINDOW_CHARS]
+        committed, pending = _commit_redactions(
+            pending, redactor, holdback=redactor.max_key_len - 1
+        )
+        if committed:
+            yield committed
+    committed, _ = _commit_redactions(pending, redactor, holdback=0)
+    if committed:
+        yield committed
+
+
 def redact_text(text: str) -> str:
     """Apply active build-scoped output redaction rules in a single pass.
 
     Text marked :class:`RedactedText` is returned unchanged so callers can pass
-    already-redacted output through without transforming it a second time.
+    already-redacted output through without transforming it a second time. Inputs
+    too large for one redaction are spliced window by window, avoiding
+    ``tors.replace_many``'s single-call ceiling with the same leftmost-longest
+    semantics.
     """
     if isinstance(text, RedactedText):
         return text
     state = _output_redactor.get()
     if state is None or not text:
         return text
-    pattern, mapping, _ = state
-    return RedactedText(pattern.sub(lambda match: mapping[match.group(0)], text))
+    if len(text) <= state.whole_text_limit:
+        return RedactedText(state.patterns.replace_many(text, state.replacements))
+    return RedactedText("".join(_redact_in_windows(text, state)))
 
 
 def _trim_utf8_tail(data: bytes, max_bytes: int) -> bytes:
@@ -216,35 +309,14 @@ class BoundedRedactingTail:
         if self._limit == 0:
             self._truncated = True
             return
-        state = self._redactor
-        if state is None:
+        redactor = self._redactor
+        if redactor is None:
             self._append_redacted(text)
             return
-
-        pattern, mapping, max_key_len = state
-        buf = self._pending + text
-        overlap = max(0, max_key_len - 1)
-        safe_end = len(buf) - overlap
-        if safe_end <= 0:
-            self._pending = buf
-            return
-
-        out_parts: list[str] = []
-        pos = 0
-        for match in pattern.finditer(buf):
-            start = match.start()
-            if start >= safe_end:
-                break
-            if start > pos:
-                out_parts.append(buf[pos:start])
-            out_parts.append(mapping[match.group(0)])
-            pos = match.end()
-        if pos < safe_end:
-            out_parts.append(buf[pos:safe_end])
-            pos = safe_end
-        self._pending = buf[pos:]
-        if out_parts:
-            self._append_redacted("".join(out_parts))
+        committed, self._pending = _commit_redactions(
+            self._pending + text, redactor, holdback=redactor.max_key_len - 1
+        )
+        self._append_redacted(committed)
 
     def finish(self) -> str:
         """Flush any pending overlap through redaction and return the bounded tail.
@@ -255,10 +327,9 @@ class BoundedRedactingTail:
         if self._pending:
             pending = self._pending
             self._pending = ""
-            state = self._redactor
-            if state is not None:
-                pattern, mapping, _ = state
-                pending = pattern.sub(lambda match: mapping[match.group(0)], pending)
+            redactor = self._redactor
+            if redactor is not None:
+                pending, _ = _commit_redactions(pending, redactor, holdback=0)
             self._append_redacted(pending)
         if self._limit == 0:
             return ""

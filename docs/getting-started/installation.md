@@ -11,14 +11,14 @@ resolution.
 
 ## Runtime requirements
 
-ContainerSpec splits cleanly between pure-Python spec operations and build
+ContainerSpec splits cleanly between local spec operations and build
 operations. You can generate Dockerfiles and content hashes with nothing
-installed but ContainerSpec itself; building requires external tools depending
-on the target and backend.
+installed but ContainerSpec and its Python dependencies; building requires
+external tools depending on the target and backend.
 
 | Operation | Requires | Docker daemon? |
 |-----------|----------|----------------|
-| `to_dockerfile()`, `content_hash()`, `tag()` | Pure Python (no Docker, no buildx) | No |
+| `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image (default `oci2rootfs:latest`) | Yes |

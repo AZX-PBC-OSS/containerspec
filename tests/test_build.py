@@ -1593,6 +1593,61 @@ class TestBuildSecretRedaction:
             if saved_path is not None:
                 Path(saved_path).unlink(missing_ok=True)
 
+    @pytest.mark.asyncio
+    async def test_bare_values_are_redacted_only_for_sensitive_key_segments(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``TOKENIZER_PARALLELISM`` merely contains ``TOKEN``; it is not a credential key."""
+        parallelism = "para42"
+        short_secrets = {
+            "HF_TOKEN": "hftok",
+            "API_KEY": "apik",
+            "DB_PASSWORD": "dbpw",
+            "AWS_SECRET_ACCESS_KEY": "awsk",
+            "AUTH_HEADER": "auth",
+            "DATABASE_DSN": "dsn1",
+        }
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"TOKENIZER_PARALLELISM": parallelism, **short_secrets}
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        echoed = " ".join(short_secrets.values())
+        proc_fail = make_proc(
+            returncode=1,
+            stderr=(f"ENV HF_TOKEN=hftok\nrun echoed {parallelism} {echoed}\n").encode(),
+        )
+
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="containerspec"),
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr is not None
+            assert f"run echoed {parallelism} " in err.stderr
+            assert "ENV HF_TOKEN=<redacted>" in err.stderr
+            for secret in short_secrets.values():
+                assert secret not in err.stderr
+                assert secret not in str(err)
+                for rec in caplog.records:
+                    assert secret not in rec.getMessage()
+                    for field in ("error", "stderr"):
+                        val = getattr(rec, field, None)
+                        if val is not None:
+                            assert secret not in str(val)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
 
 class TestBuildDaemonlessPinDigestDefault:
     @pytest.mark.asyncio

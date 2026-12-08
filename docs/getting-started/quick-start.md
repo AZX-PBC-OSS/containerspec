@@ -178,8 +178,8 @@ targets, targets that escape the tree, and symlinked copy sources raise
 
 ## Render a Dockerfile without Docker
 
-`to_dockerfile()`, `content_hash()`, and `tag()` are pure Python — no Docker
-daemon, no `docker buildx`, no `docker` Python package required (with
+`to_dockerfile()`, `content_hash()`, and `tag()` run locally in memory — no
+Docker daemon, no `docker buildx`, no `docker` Python package required (with
 `pin_digest=False`):
 
 ```python

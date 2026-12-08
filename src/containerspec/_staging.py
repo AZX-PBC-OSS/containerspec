@@ -246,6 +246,34 @@ def symlinked_source_error(path: str) -> ValueError:
     )
 
 
+def ignore_requires_directory_error() -> ValueError:
+    """Build the error for ``copy(..., ignore=...)`` given only non-directory sources."""
+    return ValueError("copy() ignore patterns apply only to directory sources, not regular files")
+
+
+def ensure_ignore_has_directory(paths: Sequence[str]) -> None:
+    """Reject ``ignore=`` when every existing non-symlink source is a regular file.
+
+    Missing paths, symlinked source roots, and unsupported special files are left
+    to the caller's existing validation so those errors keep their established
+    priority and messages.
+    """
+    saw_dir = False
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            return
+        if stat.S_ISDIR(st.st_mode):
+            saw_dir = True
+        elif not stat.S_ISREG(st.st_mode):
+            return
+    if not saw_dir:
+        raise ignore_requires_directory_error()
+
+
 def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:
     """Build the error for a symlink that cannot be staged inside a copied tree."""
     return ValueError(

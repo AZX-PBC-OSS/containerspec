@@ -9,10 +9,11 @@ import logging
 import os
 import stat
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
 try:
     import fcntl as _fcntl
@@ -31,6 +32,10 @@ from containerspec.rootfs import (
 logger = logging.getLogger("containerspec")
 
 ARTIFACT_FINALIZATION_TIMEOUT_SECONDS: float = 60.0
+_SLOW_VERIFY_SECONDS: float = 5.0
+_PUBLISH_LOCK_UNAVAILABLE_MSG: Final[str] = (
+    "File-target publication locking requires POSIX fcntl.flock"
+)
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,13 @@ class AtomicCacheTarget(BuildTarget, Protocol):
     def lookup_cache(self, *, hash: str, client: Any | None) -> Any | None: ...
 
 
+@runtime_checkable
+class PreflightTarget(Protocol):
+    """A build target that validates host export prerequisites before staging or building."""
+
+    def preflight_export(self) -> None: ...
+
+
 def _sidecar_path(artifact_path: str) -> Path:
     return Path(f"{artifact_path}.containerspec.json")
 
@@ -120,19 +132,26 @@ def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _require_publish_lock_support() -> None:
+    if _fcntl is None:
+        raise RuntimeError(_PUBLISH_LOCK_UNAVAILABLE_MSG)
+
+
 @contextlib.contextmanager
 def _publish_lock(final_path: Path) -> Generator[None]:
     """Serialize artifact and sidecar publication for ``final_path`` across threads and processes."""
-    if _fcntl is None:
-        raise RuntimeError("File-target publication locking requires POSIX fcntl.flock")
+    _require_publish_lock_support()
+    fcntl_mod = _fcntl
+    if fcntl_mod is None:  # pragma: no cover - narrowed after _require_publish_lock_support
+        raise RuntimeError(_PUBLISH_LOCK_UNAVAILABLE_MSG)
     lock_path = final_path.parent / f".{final_path.name}.containerspec.lock"
     # Never unlink lock_path: removing an flock target breaks exclusion across inode swaps.
     with lock_path.open("a+b") as lock_file:
-        _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+        fcntl_mod.flock(lock_file.fileno(), fcntl_mod.LOCK_EX)
         try:
             yield
         finally:
-            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+            fcntl_mod.flock(lock_file.fileno(), fcntl_mod.LOCK_UN)
 
 
 def _publish_staged_artifact(
@@ -186,6 +205,7 @@ async def _export_and_publish(
     ``final_path`` or in its sidecar is touched unless ``produce`` leaves a
     non-empty regular file behind.
     """
+    _require_publish_lock_support()
     final_path.parent.mkdir(parents=True, exist_ok=True)
     export_dir = Path(tempfile.mkdtemp(dir=final_path.parent, prefix=".containerspec-export-"))
     staged = export_dir / final_path.name
@@ -388,13 +408,38 @@ def _sidecar_exists(
     recorded_sha256 = data["artifact_sha256"]
     if not isinstance(recorded_sha256, str):
         return _integrity_failure("artifact_sha256_mismatch")
+    logger.debug(
+        "containerspec.cache.verify_start",
+        extra={"artifact": str(artifact), "expected_size": recorded_size},
+    )
+    verify_started = time.monotonic()
     try:
         actual_sha256 = file_sha256(artifact)
     except FileNotFoundError:
         return _miss("concurrent_update")
     except OSError as exc:
         return _mismatch("artifact_read_error", exc=exc)
-    if actual_sha256 != recorded_sha256:
+    duration_s = time.monotonic() - verify_started
+    matched = actual_sha256 == recorded_sha256
+    logger.debug(
+        "containerspec.cache.verify_complete",
+        extra={
+            "artifact": str(artifact),
+            "size": artifact_size,
+            "duration_s": round(duration_s, 3),
+            "matched": matched,
+        },
+    )
+    if duration_s >= _SLOW_VERIFY_SECONDS:
+        logger.warning(
+            "containerspec.cache.verify_slow",
+            extra={
+                "artifact": str(artifact),
+                "size": artifact_size,
+                "duration_s": round(duration_s, 3),
+            },
+        )
+    if not matched:
         return _mismatch("artifact_sha256_mismatch")
     try:
         if _changed_concurrently():
@@ -527,6 +572,9 @@ class FirecrackerRootfsTarget:
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return _sidecar_exists(self.path, hash, expected_params=self._target_params())
 
+    def preflight_export(self) -> None:
+        _require_publish_lock_support()
+
     async def export(
         self,
         *,
@@ -612,6 +660,9 @@ class OciTarget:
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return _sidecar_exists(self.path, hash)
+
+    def preflight_export(self) -> None:
+        _require_publish_lock_support()
 
     async def export(
         self,

@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol
+import logging
+from pathlib import Path
+from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
+
+from containerspec._staging import validate_and_hash_artifact
+from containerspec.rootfs import write_sidecar
+
+EXT4_IMAGE_BYTES = b"ext4-image-bytes"
+OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
 
 
 class _TerminalReporter(Protocol):
@@ -119,3 +127,50 @@ async def running_proc() -> tuple[MagicMock, asyncio.Event]:
     proc.kill = MagicMock(side_effect=_kill)
     proc.wait = AsyncMock(side_effect=_wait)
     return proc, started
+
+
+async def write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
+    """Write a stub ext4 image to a fresh staging destination."""
+    assert not Path(dest).exists()
+    Path(dest).write_bytes(EXT4_IMAGE_BYTES)
+
+
+async def write_oci_archive(**kwargs: object) -> None:
+    """Write a stub OCI archive to a fresh staging destination."""
+    output_path = kwargs["output_path"]
+    assert isinstance(output_path, str)
+    assert not Path(output_path).exists()
+    Path(output_path).write_bytes(OCI_ARCHIVE_BYTES)
+
+
+def write_artifact_sidecar(
+    sidecar_path: Path,
+    *,
+    artifact_path: Path,
+    hash_16: str,
+    spec_json: str = "{}",
+    target_params: dict[str, Any] | None = None,
+) -> None:
+    """Hash ``artifact_path`` and write a matching integrity sidecar at ``sidecar_path``."""
+    artifact_size, artifact_sha256 = validate_and_hash_artifact(artifact_path)
+    write_sidecar(
+        str(sidecar_path),
+        hash_16=hash_16,
+        spec_json=spec_json,
+        artifact_size=artifact_size,
+        artifact_sha256=artifact_sha256,
+        target_params=target_params,
+    )
+
+
+def log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
+    """Return all captured log records matching ``event``."""
+    return [rec for rec in caplog.records if rec.message == event]
+
+
+def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Return ``reason`` fields from captured ``containerspec.cache.integrity_failed`` records."""
+    return [
+        getattr(rec, "reason", "")
+        for rec in log_records(caplog, "containerspec.cache.integrity_failed")
+    ]

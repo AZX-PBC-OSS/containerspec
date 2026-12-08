@@ -1717,6 +1717,67 @@ class TestDockerBackend:
         ]
         assert secret not in str(getattr(err_log, "error", ""))
 
+    @pytest.mark.parametrize("tail_pad", [15, 45, 75, 95], ids=["pad15", "pad45", "pad75", "pad95"])
+    def test_format_docker_build_log_secret_spanning_truncation_boundary_leaks_no_suffix(
+        self, tail_pad: int
+    ) -> None:
+        from containerspec._process import bind_output_redaction
+        from containerspec.backends import _format_docker_build_log
+
+        secret = "".join(f"D{i:02d}X" for i in range(25))  # 100-char unique segments
+        assert len(secret) == 100
+
+        def log_gen() -> Iterator[dict[str, object]]:
+            yield {"stream": ("HEAD_NOISE_" * 15) + secret + ("p" * tail_pad) + "\n"}
+            yield {
+                "error": "TERMINAL_ERR",
+                "errorDetail": {"code": 7, "message": "TERMINAL_ERR"},
+            }
+
+        with bind_output_redaction({secret: "<redacted>"}):
+            text, rc = _format_docker_build_log(log_gen(), max_chars=120)
+
+        assert rc == 7
+        assert text is not None
+        assert len(text) <= 120
+        assert text.startswith("... (build log truncated)\n")
+        assert "TERMINAL_ERR" in text
+        if tail_pad <= 45:
+            assert "<redacted>" in text
+        for i in range(0, len(secret) - 9):
+            assert secret[i : i + 10] not in text
+
+    def test_format_docker_build_log_secret_split_across_stream_chunks_leaks_no_suffix(
+        self,
+    ) -> None:
+        from containerspec._process import bind_output_redaction
+        from containerspec.backends import _format_docker_build_log
+
+        secret = "".join(f"B{i:02d}Y" for i in range(25))  # 100-char secret
+        short_prefix = secret[:10]
+
+        def chunked_gen() -> Iterator[dict[str, object]]:
+            yield {"stream": "NOISE-" * 30}
+            for offset in range(0, len(secret), 11):
+                yield {"stream": secret[offset : offset + 11]}
+            yield {"stream": " post-secret\n"}
+            yield {
+                "error": "SPLIT_CHUNK_ERR",
+                "errorDetail": {"code": 13, "message": "SPLIT_CHUNK_ERR"},
+            }
+
+        with bind_output_redaction({short_prefix: "<short>", secret: "<redacted>"}):
+            text, rc = _format_docker_build_log(chunked_gen(), max_chars=120)
+
+        assert rc == 13
+        assert text is not None
+        assert len(text) <= 120
+        assert text.startswith("... (build log truncated)\n")
+        assert "<redacted> post-secret\nSPLIT_CHUNK_ERR" in text
+        assert "<short>" not in text
+        for i in range(0, len(secret) - 9):
+            assert secret[i : i + 10] not in text
+
 
 def _completed_proc(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
     return subprocess.CompletedProcess(

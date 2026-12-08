@@ -630,6 +630,169 @@ def test_check_latest_exits_zero_without_downgrade_when_committed_is_ahead(
 @pytest.mark.parametrize(
     ("committed_version", "latest_version"),
     [
+        ("0.15.0-rc1", "0.14.2"),
+        ("0.15.0", "0.14.2"),
+        ("0.14.2-rc.10", "0.14.2-rc.2"),
+        ("0.14.2+build.1", "0.14.2+build.2"),
+    ],
+    ids=[
+        "committed-prerelease-ahead-of-stable",
+        "committed-stable-ahead-of-older-stable",
+        "committed-numeric-prerelease-ahead-of-lower-rc",
+        "equal-precedence-different-build-metadata",
+    ],
+)
+def test_update_refuses_implicit_downgrade_when_committed_is_ahead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    committed_version: str,
+    latest_version: str,
+) -> None:
+    rel_committed = _make_release(committed_version)
+    rel_latest = _make_release(latest_version)
+    renderers = tmp_path / "renderers.py"
+    original_text = _render_sample_renderers(rel_committed)
+    renderers.write_text(original_text, encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={committed_version: rel_committed, latest_version: rel_latest},
+        latest_version=latest_version,
+    )
+
+    rc = uv_pins.main(["--update", "--renderers", str(renderers)])
+
+    assert rc == 1
+    assert renderers.read_text(encoding="utf-8") == original_text
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Refusing to downgrade" in captured.err
+    assert f"--update --version {latest_version}" in captured.err
+
+
+def test_update_with_explicit_version_allows_deliberate_downgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rel_newer = _make_release("0.15.0")
+    rel_older = _make_release("0.14.2")
+    renderers = tmp_path / "renderers.py"
+    renderers.write_text(_render_sample_renderers(rel_newer), encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.15.0": rel_newer, "0.14.2": rel_older},
+        latest_version="0.14.2",
+    )
+
+    rc = uv_pins.main(["--update", "--version", "0.14.2", "--renderers", str(renderers)])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "0.14.2" in captured.out
+    updated = uv_pins.read_committed_pins(renderers)
+    assert updated.version == "0.14.2"
+    assert updated.image_digest == rel_older.image_digest
+    assert updated.sha256 == rel_older.sha256
+
+
+def test_update_implicit_latest_is_noop_when_already_current(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rel = _make_release("0.14.0", published_at=_FRESH_PUBLISHED_AT)
+    renderers = tmp_path / "renderers.py"
+    original_text = _render_sample_renderers(rel)
+    renderers.write_text(original_text, encoding="utf-8")
+    _install_fake_upstream(monkeypatch, releases={"0.14.0": rel}, latest_version="0.14.0")
+
+    rc = uv_pins.main(["--update", "--renderers", str(renderers)])
+
+    assert rc == 0
+    assert renderers.read_text(encoding="utf-8") == original_text
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "already up to date with uv 0.14.0" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error"),
+    [
+        (
+            f"{'a' * 64}  uv-aarch64-unknown-linux-gnu.tar.gz\n".encode(),
+            "unexpected filename",
+        ),
+        (
+            f"{'a' * 64} *uv-x86_64-unknown-linux-musl.tar.gz\n".encode(),
+            "unexpected filename",
+        ),
+        (b"", "Empty checksum file"),
+        (b"   \n\t  \r\n", "Empty checksum file"),
+        (b"\xff\xfe\xfd", "Non-UTF-8 checksum file"),
+        (
+            f"{'a' * 63}  uv-x86_64-unknown-linux-gnu.tar.gz\n".encode(),
+            "Invalid SHA-256 hex digest",
+        ),
+        (
+            f"{'a' * 65}  uv-x86_64-unknown-linux-gnu.tar.gz\n".encode(),
+            "Invalid SHA-256 hex digest",
+        ),
+        (
+            f"{'g' * 64}  uv-x86_64-unknown-linux-gnu.tar.gz\n".encode(),
+            "Invalid SHA-256 hex digest",
+        ),
+    ],
+    ids=[
+        "mismatched-architecture-filename",
+        "mismatched-libc-binary-mode-filename",
+        "empty-payload",
+        "whitespace-only-payload",
+        "non-utf8-bytes",
+        "digest-too-short",
+        "digest-too-long",
+        "digest-non-hex",
+    ],
+)
+def test_fetch_tarball_sha256_rejects_mismatched_and_malformed_checksum_files(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    expected_error: str,
+) -> None:
+    expected_url = (
+        "https://github.com/astral-sh/uv/releases/download/0.14.0/"
+        "uv-x86_64-unknown-linux-gnu.tar.gz.sha256"
+    )
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeHTTPResponse:
+        assert req.full_url == expected_url
+        assert timeout == uv_pins.REQUEST_TIMEOUT_SECONDS
+        return _FakeHTTPResponse(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(uv_pins.PinError, match=expected_error):
+        uv_pins.fetch_tarball_sha256("0.14.0", "x86_64-unknown-linux-gnu")
+
+
+def test_fetch_tarball_sha256_accepts_matching_filename_and_normalizes_hex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_hex = "ab" * 32
+    payload = f"{expected_hex.upper()} *./uv-x86_64-unknown-linux-gnu.tar.gz\n".encode()
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _req, timeout=30: _FakeHTTPResponse(payload),
+    )
+
+    assert uv_pins.fetch_tarball_sha256("0.14.0", "x86_64-unknown-linux-gnu") == expected_hex
+
+
+@pytest.mark.parametrize(
+    ("committed_version", "latest_version"),
+    [
         ("0.14.2-rc1", "0.14.2"),
         ("0.14.2-rc.2", "0.14.2-rc.10"),
         ("0.14.2-1", "0.14.2-alpha"),

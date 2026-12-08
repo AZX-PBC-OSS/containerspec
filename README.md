@@ -64,8 +64,16 @@ or Buildah — and content-hashes the spec so the same configuration never
 rebuilds from scratch.
 
 Two specs that build the same layers in the same order produce the same content
-hash, regardless of output target. The hash is the cache key: `build()` skips
-the build entirely when the artifact already exists.
+hash whenever `pin_digest` / `client` digest resolution and `buildkit` mode
+match. The hash is the cache key for each target: `build()` skips the build
+entirely when the artifact already exists. Note that with default
+`pin_digest=True`, `DockerTarget` resolves the base image digest via the Docker
+client (unlike daemonless file targets or a bare `spec.tag()` without `client`,
+which hash the tag string), and `build()` derives `buildkit` from the selected
+backend (`DockerBackend` sets `buildkit=False`) whereas `tag()` and
+`content_hash()` default to `buildkit=True`. Pass the same `client` and
+`buildkit` mode as `build()`, or read `BuiltImage.tag` directly, when you need
+an exact tag match.
 
 ## Install
 
@@ -144,8 +152,8 @@ take packages raise `ValueError` if called with no arguments.
 | Method | Returns | Notes |
 |--------|---------|-------|
 | `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and an implicit multi-stage `uv` bootstrap for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`; explicit `with_stage()`/`copy_from_stage()` graphs still emit multi-stage `FROM` blocks). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
-| `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Resolves the base digest via `client` when `pin_digest=True` (degrades to the tag string if `client=None`). `buildkit=True` is the default; `buildkit=False` produces a distinct content hash matching `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes the backend's `supports_buildkit` setting (`True` by default for third-party `BuildBackend` implementations); callers matching a `DockerBackend` build should pass `buildkit=False` or use `BuiltImage.tag` returned by `build()`. |
-| `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. `buildkit=True` is the default; `buildkit=False` produces a distinct tag matching `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes the backend's `supports_buildkit` setting; callers matching a `DockerBackend` build should pass `buildkit=False` or use `BuiltImage.tag` returned by `build()`. |
+| `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Both `client` and `buildkit` affect the hash: when `pin_digest=True` (the default), passing a Docker `client` resolves the base image digest (matching `DockerTarget`), whereas `client=None` degrades to the tag string (matching daemonless targets); `buildkit=True` is the default, while `buildkit=False` produces a distinct hash matching `DockerBackend` (`supports_buildkit=False`). `build()` derives `buildkit` from the selected backend (`True` by default for third-party `BuildBackend` implementations). Callers needing an exact match with `build()` should pass the same `client` and `buildkit` mode, or read `BuiltImage.tag` directly. |
+| `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. Both `client` and `buildkit` affect the tag: with default `pin_digest=True`, `DockerTarget` resolves the base image digest via the Docker client unlike a bare `spec.tag()` without `client`, and `build()` derives `buildkit` from the selected backend (`False` for `DockerBackend`) whereas `tag()` defaults to `buildkit=True`. Callers needing an exact tag match should pass the same `client` and `buildkit` mode as `build()`, or read `BuiltImage.tag` directly. |
 | `build(target, *, client=None, backend=None)` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
 
 ### `StageSpec`
@@ -693,6 +701,37 @@ process is hard-killed (`SIGKILL` or host crash), leftover
 `containerspec-context-*` (in the system temp dir) or `.containerspec-export-*`
 (beside the target artifact) directories can be deleted safely once the process
 has exited and no build or abandoned worker is running.
+
+## Upgrading from 0.1.x to 0.2.0
+
+`0.2.0` introduces several intentional cache-integrity, safety, and error-handling
+changes that may affect existing `0.1.x` specs or build caches:
+
+- **Content-hash and tag recalculation:** Canonical payloads now include the
+  rendered Dockerfile identity (`render_sha256`). Existing `0.1.x` image tags
+  (`:sha-...`) recalculate on upgrade and trigger a one-time rebuild.
+- **File-target sidecar integrity:** Pre-`0.2.0` `{artifact}.containerspec.json`
+  sidecars lacking artifact size/SHA-256 integrity metadata (or required target
+  parameters) are treated as cache misses and rebuilt once to record verified
+  checksums.
+- **Persistent publication lockfile:** File targets (`OciTarget`,
+  `FirecrackerRootfsTarget`) now create a persistent sibling lockfile
+  `.{artifact}.containerspec.lock` on POSIX hosts to serialize concurrent
+  publications. Add `*.containerspec.lock` (and `.*.containerspec.lock`) to
+  `.gitignore` if exporting into a repository, and do not delete the lockfile
+  during active builds.
+- **Stricter `.user()` conflict checks:** `.user()` now fails when a conflicting
+  uid, gid, username, or home directory already exists in the base image rather
+  than silently swallowing conflicts (for example, Ubuntu 24.04's built-in
+  `ubuntu` user at uid/gid `1000`). To migrate: use
+  `.switch_user("1000:1000")` (passing `home=...` if subsequent layers need it)
+  to switch to an existing account, choose a non-conflicting uid/gid, or specify
+  `alpine=True` / `ImageSpec.from_registry(..., distro=...)` when base-image
+  detection needs an explicit distro.
+- **Unified build errors:** Failed builds raise `BuildError` (a `RuntimeError`
+  subclass) across all backends (`BuildKitBackend`, `BuildahBackend`,
+  `DockerBackend`, and file-target exports) rather than backend-specific
+  exceptions, with the underlying exception preserved on `__cause__`.
 
 ## License
 

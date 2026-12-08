@@ -1004,6 +1004,17 @@ def main(argv: list[str] | None = None) -> int:
                 if args.version is not None
                 else fetch_latest_release(github_token=github_token, now=now)
             )
+            if args.version is None:
+                if target_release.version == committed.version:
+                    print(f"{args.renderers} is already up to date with uv {committed.version}")
+                    return 0
+                if not _is_newer_version(target_release.version, committed.version):
+                    raise PinError(
+                        f"Refusing to downgrade uv from committed {committed.version} to "
+                        f"latest stable {target_release.version}. Pass "
+                        f"--update --version {target_release.version} to pin an older or "
+                        "non-newer release explicitly."
+                    )
             eligible_at = _release_eligible_at(
                 target_release,
                 min_age_hours=args.min_age_hours,

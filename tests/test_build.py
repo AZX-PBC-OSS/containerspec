@@ -29,19 +29,14 @@ from containerspec import (
     OciArtifact,
     OciTarget,
 )
-from containerspec._staging import validate_and_hash_artifact
-from containerspec.rootfs import write_sidecar
-from tests.conftest import make_proc
-
-
-async def _write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
-    Path(dest).write_bytes(b"ext4-image-bytes")
-
-
-async def _write_oci_archive(**kwargs: object) -> None:
-    output_path = kwargs["output_path"]
-    assert isinstance(output_path, str)
-    Path(output_path).write_bytes(b"oci-tar-bytes")
+from tests.conftest import (
+    EXT4_IMAGE_BYTES,
+    OCI_ARCHIVE_BYTES,
+    make_proc,
+    write_artifact_sidecar,
+    write_ext4_image,
+    write_oci_archive,
+)
 
 
 class TestBuildStringShortcut:
@@ -513,7 +508,7 @@ class TestBuildRootfsTarget:
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
         ):
             result = await spec.build(target, client=None, backend=backend)
 
@@ -524,7 +519,7 @@ class TestBuildRootfsTarget:
         assert kwargs["labels"] == {"containerspec.image_spec": spec._canonical_json(client=None)}
         assert kwargs["context_path"] == "."
         assert kwargs["pull"] is True
-        assert rootfs_path.read_bytes() == b"ext4-image-bytes"
+        assert rootfs_path.read_bytes() == EXT4_IMAGE_BYTES
         assert isinstance(result, FirecrackerRootfs)
         assert result.path == str(rootfs_path)
         assert result.hash == hash_16
@@ -545,7 +540,7 @@ class TestBuildRootfsTarget:
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
         ):
             result = await spec.build(target, client=None, backend=backend)
 
@@ -563,20 +558,18 @@ class TestBuildRootfsTarget:
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         hash_16 = spec.content_hash(client=None)[:16]
-        artifact_size, artifact_sha256 = validate_and_hash_artifact(rootfs_path)
-        write_sidecar(
-            str(tmp_path / "rootfs.ext4.containerspec.json"),
+        write_artifact_sidecar(
+            tmp_path / "rootfs.ext4.containerspec.json",
+            artifact_path=rootfs_path,
             hash_16=hash_16,
             spec_json=spec._canonical_json(client=None),
-            artifact_size=artifact_size,
-            artifact_sha256=artifact_sha256,
             target_params={"size_mb": 64, "converter": "mke2fs"},
         )
         backend = AsyncMock()
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
         ):
             result = await spec.build(target, client=None, backend=backend)
 
@@ -594,7 +587,7 @@ class TestBuildOciTarget:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         hash_16 = spec.content_hash(client=None)[:16]
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         result = await spec.build(target, client=None, backend=backend)
 
@@ -604,7 +597,7 @@ class TestBuildOciTarget:
         assert Path(kwargs["output_path"]).parent.parent == oci_path.parent
         assert "containerspec.image_spec" in kwargs["labels"]
         assert kwargs["pull"] is True
-        assert oci_path.read_bytes() == b"oci-tar-bytes"
+        assert oci_path.read_bytes() == OCI_ARCHIVE_BYTES
         assert (tmp_path / "tar.tar.containerspec.json").is_file()
         assert isinstance(result, OciArtifact)
         assert result.path == str(oci_path)
@@ -931,7 +924,7 @@ class TestBuildErrorHandling:
             path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="oci2rootfs"
         )
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         proc_tar_ok = make_proc(returncode=0)
         proc_convert_fail = make_proc(returncode=3, stderr=b"oci2rootfs: corrupt layer")
@@ -1035,7 +1028,7 @@ class TestBuildErrorHandling:
         oci_path = tmp_path / "image.tar"
         target = OciTarget(path=str(oci_path))
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         publish_started = threading.Event()
         release_publish = threading.Event()
@@ -1525,13 +1518,13 @@ class TestBuildDaemonlessPinDigestDefault:
         spec = ImageSpec.from_registry("python:3.12-slim")
         assert spec.pin_digest is True
         backend = AsyncMock()
-        backend.solve_and_export.side_effect = _write_oci_archive
+        backend.solve_and_export.side_effect = write_oci_archive
 
         result = await spec.build(OciTarget(path=str(oci_path)), client=None, backend=backend)
 
         assert isinstance(result, OciArtifact)
         assert result.path == str(oci_path)
-        assert oci_path.read_bytes() == b"oci-tar-bytes"
+        assert oci_path.read_bytes() == OCI_ARCHIVE_BYTES
         backend.solve_and_export.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1545,7 +1538,7 @@ class TestBuildDaemonlessPinDigestDefault:
 
         with (
             patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=_write_ext4_image),
+            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
         ):
             result = await spec.build(
                 FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64),
@@ -1555,7 +1548,7 @@ class TestBuildDaemonlessPinDigestDefault:
 
         assert isinstance(result, FirecrackerRootfs)
         assert result.path == str(rootfs_path)
-        assert rootfs_path.read_bytes() == b"ext4-image-bytes"
+        assert rootfs_path.read_bytes() == EXT4_IMAGE_BYTES
         backend.solve_and_export.assert_awaited_once()
 
 

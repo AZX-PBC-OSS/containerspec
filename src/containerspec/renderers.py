@@ -420,8 +420,15 @@ def render_layer(
     ctx: RenderContext,
     *,
     resolved_digests: Mapping[str, str] | None = None,
+    canonical_copy_sources: bool = False,
 ) -> list[str]:
-    """Render a single layer to Dockerfile lines using the current build context."""
+    """Render a single layer to Dockerfile lines using the current build context.
+
+    ``canonical_copy_sources`` renders ``COPY`` sources by their canonical,
+    host-path-independent identity instead of the caller's path; only the
+    canonical payload hash uses it, so ``to_dockerfile()`` keeps emitting the
+    paths the caller wrote.
+    """
     if isinstance(layer, AddPython):
         return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)
     if isinstance(layer, AptInstall):
@@ -465,7 +472,7 @@ def render_layer(
     if isinstance(layer, Healthcheck):
         return _render_healthcheck(layer)
     if isinstance(layer, Copy):
-        return _render_copy(layer)
+        return _render_copy(layer, canonical_copy_sources=canonical_copy_sources)
     if isinstance(layer, CopyFromStage):
         return _render_copy_from_stage(layer)
     if isinstance(layer, CopyFromImage):
@@ -876,9 +883,21 @@ def _format_copy_parts(
     return srcs_str, validated_dest, chown_flag, f'{src_repr}, "{validated_dest}"{chown_repr}'
 
 
-def _render_copy(layer: Copy) -> list[str]:
+def _render_copy(layer: Copy, *, canonical_copy_sources: bool = False) -> list[str]:
+    """Render a ``COPY`` layer, optionally by canonical source identity.
+
+    The raw sources are validated before any substitution: a host parent that
+    canonicalisation discards must still fail the allowlist, or the discarded
+    directory could smuggle a directive or shell metacharacter past it.
+    """
+    if canonical_copy_sources:
+        for raw_src in layer.src_paths:
+            validate_path(raw_src, field="copy src")
+        src = layer.canonical_src
+    else:
+        src = layer.src
     srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, prefix="copy"
+        src, layer.dest, layer.chown, prefix="copy"
     )
     return [
         f"# copy({comment_args})",

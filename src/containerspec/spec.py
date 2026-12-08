@@ -26,8 +26,8 @@ from containerspec._staging import (
     bind_staging_handoff,
     compile_glob_pattern,
     ensure_ignore_has_directory,
-    hash_paths,
-    hash_staged_paths,
+    hash_copy_sources,
+    hash_staged_copy_sources,
     make_copytree_ignore,
     remove_tree,
     remove_tree_async,
@@ -584,7 +584,11 @@ class ImageSpec:
         copy. Single-source destinations have no such rule.
 
         For cache busting, the source content is hashed and included in the
-        canonical payload. Two modes:
+        canonical payload. The hash covers source content, kind, and the name
+        each file contributes to the image, but never the host parent directory
+        a source happens to live in — so identical inputs staged from a fresh
+        scratch directory per run share a cache key, while distinct file
+        basenames still produce distinct ones. Two modes:
 
         1. Local source exists: ``copy("./app.py", "/app/app.py")`` — hashes the
            file or directory content automatically, and ``build()`` re-verifies the
@@ -654,7 +658,7 @@ class ImageSpec:
         if ignore_patterns:
             ensure_ignore_has_directory(src_paths)
         try:
-            computed = hash_paths(src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -666,10 +670,11 @@ class ImageSpec:
             Copy(
                 src=normalized_src,
                 dest=dest,
-                content_hash=computed,
+                content_hash=source_hash.digest,
                 chown=chown,
                 ignore=ignore_patterns,
                 auto_hashed=True,
+                src_is_dir=source_hash.src_is_dir,
             )
         )
 
@@ -843,6 +848,9 @@ class ImageSpec:
             include_header=True,
             stage_as=self.stage_name,
             resolved_digests=resolved_digests,
+            # Copy sources render canonically so this identity survives a fresh
+            # scratch parent per run; every other directive renders verbatim.
+            canonical_copy_sources=True,
         )
         render_sha256 = hashlib.sha256(
             ("\n".join(rendered_lines) + "\n").encode("utf-8")
@@ -1152,6 +1160,7 @@ class ImageSpec:
         include_header: bool,
         stage_as: str | None,
         resolved_digests: Mapping[str, str],
+        canonical_copy_sources: bool = False,
     ) -> list[str]:
         """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
         lines: list[str] = []
@@ -1168,7 +1177,16 @@ class ImageSpec:
         ctx = build_render_context(self, up_to=0, buildkit=buildkit)
         for i, layer in enumerate(self.layers):
             lines.append("")
-            lines.extend(render_layer(self, layer, i, ctx, resolved_digests=resolved_digests))
+            lines.extend(
+                render_layer(
+                    self,
+                    layer,
+                    i,
+                    ctx,
+                    resolved_digests=resolved_digests,
+                    canonical_copy_sources=canonical_copy_sources,
+                )
+            )
             ctx.update(layer)
         return lines
 
@@ -1358,7 +1376,7 @@ class ImageSpec:
                         staged_pairs = [
                             (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
                         ]
-                        staged_hash = hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                        staged_hash = hash_staged_copy_sources(staged_pairs, ignore=layer.ignore)
                         staged_hashes[hash_key] = staged_hash
                     if staged_hash != layer.content_hash:
                         raise ValueError(
@@ -1389,7 +1407,11 @@ class ImageSpec:
                             if tuple(sources) == expected.src_paths and dest == expected.dest:
                                 layer_map = layer_maps[copy_idx]
                                 copy_idx += 1
-                                new_sources = [layer_map.get(s, s) for s in sources]
+                                # '[[]' is the glob spelling of a literal '['; a backslash
+                                # would be consumed by Dockerfile parsing before glob evaluation.
+                                new_sources = [
+                                    layer_map.get(s, s).replace("[", "[[]") for s in sources
+                                ]
                                 rewritten_lines.append(
                                     " ".join(["COPY", *flags, *new_sources, dest])
                                 )

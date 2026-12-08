@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from containerspec._staging import canonical_copy_src
 from containerspec.validation import validate_uv_pin
 
 # Registry image that provides the uv/uvx binaries; a custom ``uv_version``
@@ -153,10 +154,28 @@ class Copy(Layer):
     chown: str | None = None
     ignore: tuple[str, ...] = ()
     auto_hashed: bool = field(default=False, repr=False, compare=False)
+    # Directory kind per source, recorded by construction-time hashing. Empty for
+    # sources given an explicit ``content_hash=``, which are never statted.
+    src_is_dir: tuple[bool, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def src_paths(self) -> tuple[str, ...]:
         return (self.src,) if isinstance(self.src, str) else self.src
+
+    @property
+    def canonical_src(self) -> str | tuple[str, ...]:
+        """Sources with host parent directories removed, for hashing and rendering.
+
+        An explicit ``content_hash=`` source is never statted, so it canonicalises
+        as a file: glob patterns stay verbatim and literal paths reduce to their
+        basename.
+        """
+        is_dir_flags = self.src_is_dir or (False,) * len(self.src_paths)
+        names = tuple(
+            canonical_copy_src(path, is_dir=is_dir, is_glob=not self.auto_hashed)
+            for path, is_dir in zip(self.src_paths, is_dir_flags, strict=True)
+        )
+        return names[0] if isinstance(self.src, str) else names
 
 
 @dataclass(frozen=True)
@@ -344,9 +363,10 @@ def layer_payload(
             hc_payload["retries"] = layer.retries
         return hc_payload
     if isinstance(layer, Copy):
+        canonical_src = layer.canonical_src
         copy_payload: dict[str, Any] = {
             "type": "copy",
-            "src": layer.src if isinstance(layer.src, str) else list(layer.src),
+            "src": canonical_src if isinstance(canonical_src, str) else list(canonical_src),
             "dest": layer.dest,
             "content_hash": layer.content_hash,
         }

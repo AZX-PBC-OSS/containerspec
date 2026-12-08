@@ -15,6 +15,7 @@ import struct
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
@@ -62,6 +63,30 @@ _ABORTED: Final[_Aborted] = _Aborted()
 def frame(data: bytes) -> bytes:
     """Length-prefix a byte sequence with a big-endian uint64."""
     return struct.pack(">Q", len(data)) + data
+
+
+def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) -> str:
+    """Return a copy source's host-path-independent identity.
+
+    Docker's ``COPY`` never carries a host parent into the image: a directory
+    source copies its *contents* (never the directory's own name), and a file
+    keeps its basename even into an existing directory destination without a
+    trailing ``/``. Canonical identity keeps exactly that, so identical inputs
+    staged from a fresh scratch directory per run share a cache key while
+    distinct basenames still produce distinct keys.
+
+    Glob sources are only possible with an explicit ``content_hash=``, where no
+    path is statted or hashed, so they stay verbatim instead of being mistaken
+    for a literal filename. Auto-hashed callers pass ``is_glob=False`` because
+    their paths identify real files, even when a POSIX filename contains glob
+    characters.
+    """
+    if is_dir:
+        return "."
+    if is_glob and any(char in src for char in "*?["):
+        return src
+    name = PurePosixPath(src.rstrip("/")).name
+    return name if name not in ("", ".", "..") else "."
 
 
 def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
@@ -370,12 +395,14 @@ def validate_tree_symlinks(root: Path, ignore: tuple[str, ...]) -> None:
             validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
 
 
-def hash_path_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> None:
-    """Hash a regular file or a directory tree into ``h`` without following symlinks.
+def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> bool:
+    """Hash a regular file or a directory tree into ``h``; return whether it is a directory.
 
     Symlinks inside a copied directory are hashed as links after containment is
     validated; a symlinked source root is rejected because staging would reproduce
-    a link pointing outside the build context.
+    a link pointing outside the build context. The kind is reported from the same
+    ``lstat`` that hashes the source, so canonical identity costs no extra syscall
+    and opens no stat race window.
     """
     p = Path(path)
     try:
@@ -389,49 +416,94 @@ def hash_path_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> Non
     if stat.S_ISLNK(st.st_mode):
         raise symlinked_source_error(path)
 
-    if stat.S_ISREG(st.st_mode):
-        hash_entry(h, rel_path="", full_path=p, st=st)
-        return
+    is_dir = stat.S_ISDIR(st.st_mode)
+    if not is_dir and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Unsupported file type for copy() hashing: {path}")
 
-    if stat.S_ISDIR(st.st_mode):
-        hash_entry(h, rel_path="", full_path=p, st=st)
-        root_real = os.path.realpath(p)
-        for rel, entry_path, entry_st in iter_tree_entries(p, ignore):
-            if stat.S_ISLNK(entry_st.st_mode):
-                validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
-            hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
-        return
+    hash_entry(h, rel_path="", full_path=p, st=st)
+    if not is_dir:
+        return False
 
-    raise ValueError(f"Unsupported file type for copy() hashing: {path}")
+    root_real = os.path.realpath(p)
+    for rel, entry_path, entry_st in iter_tree_entries(p, ignore):
+        if stat.S_ISLNK(entry_st.st_mode):
+            validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
+        hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
+    return True
 
 
 def hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
     """Compute a length-framed, mode-aware sha256 of a file or directory tree."""
     h = hashlib.sha256()
-    hash_path_into(path, h, ignore=ignore)
+    hash_source_into(path, h, ignore=ignore)
     return h.hexdigest()
 
 
-def hash_paths(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute a deterministic content hash across one or more copy sources."""
-    if len(paths) == 1:
-        return hash_path(paths[0], ignore=ignore)
+def _hash_source(path: str, *, ignore: tuple[str, ...]) -> tuple[bytes, bool]:
+    """Digest one copy source in isolation and report whether it is a directory."""
     h = hashlib.sha256()
-    for path in paths:
-        h.update(frame(os.fsencode(path)))
-        hash_path_into(path, h, ignore=ignore)
+    is_dir = hash_source_into(path, h, ignore=ignore)
+    return h.digest(), is_dir
+
+
+@dataclass(frozen=True)
+class CopySourceHash:
+    """A copy() source set's content digest plus each source's directory kind."""
+
+    digest: str
+    src_is_dir: tuple[bool, ...]
+
+
+def _combine_source_digests(
+    sources: Sequence[tuple[str, bytes, bool]],
+) -> str:
+    """Combine per-source digests under length-framed canonical identities.
+
+    A single source is the whole copy, so its digest is that source's content
+    digest alone (what ``hash_path()`` returns). Multiple sources must be told
+    apart by content, basename, and order, so each contributes its canonical
+    identity; each content digest is a fixed 32 bytes, so it needs no framing.
+
+    Both construction-time hashing and build-time re-verification of staged
+    sources combine here, which is what makes their framing identical by
+    construction for relocated copies.
+    """
+    if len(sources) == 1:
+        return sources[0][1].hex()
+    h = hashlib.sha256()
+    for src, digest, is_dir in sources:
+        h.update(frame(os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False))))
+        h.update(digest)
     return h.hexdigest()
 
 
-def hash_staged_paths(pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute the same deterministic content hash over staged paths."""
+def hash_copy_sources(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> CopySourceHash:
+    """Hash one or more copy() sources, capturing each source's directory kind."""
+    sources = [(path, *_hash_source(path, ignore=ignore)) for path in paths]
+    return CopySourceHash(
+        digest=_combine_source_digests(sources),
+        src_is_dir=tuple(is_dir for _, _, is_dir in sources),
+    )
+
+
+def hash_staged_copy_sources(
+    pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
+) -> str:
+    """Recompute a copy() source set's hash over its staged paths.
+
+    ``pairs`` holds each source as the caller wrote it beside the path it was
+    staged to, so the canonical identity matches construction-time hashing for
+    relocated sources while a changed source kind, content, or order still busts
+    the comparison. A single-source copy is its own identity, so its staged
+    content digest is compared directly.
+    """
     if len(pairs) == 1:
         return hash_path(str(pairs[0][1]), ignore=ignore)
-    h = hashlib.sha256()
-    for original_src, staged_path in pairs:
-        h.update(frame(os.fsencode(original_src)))
-        hash_path_into(str(staged_path), h, ignore=ignore)
-    return h.hexdigest()
+    sources = [
+        (original_src, *_hash_source(str(staged_path), ignore=ignore))
+        for original_src, staged_path in pairs
+    ]
+    return _combine_source_digests(sources)
 
 
 def staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:

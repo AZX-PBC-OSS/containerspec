@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -476,6 +477,50 @@ class TestImageSpecHash:
             spec.content_hash(client=None)
         with pytest.raises(ValueError, match=match):
             spec.tag("myapp", client=None)
+
+
+class TestCopyCanonicalRenderSha256:
+    """The canonical render identity must not track the scratch parent a source lives in."""
+
+    def _relocated_file(self, tmp_path: Path) -> tuple[str, str]:
+        paths: list[str] = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "app.py").write_text("print(1)\n")
+            paths.append(str(run / "app.py"))
+        return paths[0], paths[1]
+
+    def test_render_sha256_ignores_host_parent_while_dockerfile_keeps_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Relocated sources share a cache key; ``to_dockerfile()`` stays caller-faithful."""
+        first, second = self._relocated_file(tmp_path)
+        spec_1 = ImageSpec.from_registry("base", pin_digest=False).copy(first, "/app/app.py")
+        spec_2 = ImageSpec.from_registry("base", pin_digest=False).copy(second, "/app/app.py")
+
+        payload_1 = spec_1._canonical_payload(client=None)
+        payload_2 = spec_2._canonical_payload(client=None)
+        assert payload_1["render_sha256"] == payload_2["render_sha256"]
+        # The raw paths still render verbatim; build() rewrites them once staged.
+        assert f"COPY {first} /app/app.py" in spec_1.to_dockerfile()
+        assert f"COPY {second} /app/app.py" in spec_2.to_dockerfile()
+
+    def test_render_sha256_still_tracks_destination_and_chown(self, tmp_path: Path) -> None:
+        """Canonicalisation must only drop host parents, never other COPY semantics."""
+        src = tmp_path / "app.py"
+        src.write_text("print(1)\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        plain = base.copy(str(src), "/app/app.py")
+        other_dest = base.copy(str(src), "/srv/app.py")
+        chowned = base.copy(str(src), "/app/app.py", chown="1000:1000")
+
+        render_hashes = {
+            spec._canonical_payload(client=None)["render_sha256"]
+            for spec in (plain, other_dest, chowned)
+        }
+        assert len(render_hashes) == 3
+        assert len({spec.content_hash(client=None) for spec in (plain, other_dest, chowned)}) == 3
 
 
 class TestAddPythonUvPinHash:

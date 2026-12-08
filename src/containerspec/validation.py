@@ -27,13 +27,13 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@~/\[\]<>!~,^#-]*")
 #   name     — user/stage names: strict, no slash/glob.
 #   version  — tool versions: also allow ``/`` and ``@`` (nvm ``lts/hydrogen``,
 #              uv ``pypy@3.10``); glob ``*`` stays out (dangerous in shell RUN).
-#   path     — COPY paths: also allow leading ``.``, ``..``, and glob ``*``
-#              (``COPY . /app``, ``.env``, ``src/*.py``) — COPY is not shell.
+#   path     — COPY paths: also allow leading ``.``, ``..``, and glob syntax
+#              (``COPY . /app``, ``.env``, ``src/*.py``, ``src/app?.py``) — COPY is not shell.
 #   fs_path  — chown/workdir paths: NO glob/tilde, since those render into a
 #              shell-form RUN (or a directive) where the shell would expand them.
 _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
-_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*][A-Za-z0-9._/~*+-]*")
+_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 # Env var names: allow a leading underscore (``_JAVA_OPTIONS``).
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

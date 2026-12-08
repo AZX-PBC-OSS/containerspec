@@ -1000,6 +1000,41 @@ class TestPortableAndExpressiveBuilds:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_staged_literal_bracket_filename(self, tmp_path: Path, backend_name: str) -> None:
+        from containerspec import BuildError, ImageSpec
+
+        filename = "artifact[1].whl"
+        source = tmp_path / filename
+        source.write_bytes(b"literal-name\n")
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(str(source), "/app/")
+            .entrypoint([])
+        )
+        tag: str | None = None
+        saved_path: str | None = None
+        try:
+            try:
+                built = await spec.build(
+                    f"containerspec-test-literal-bracket-{backend_name}",
+                    backend=_make_backend(backend_name),
+                )
+            except BuildError as exc:
+                saved_path = exc.dockerfile_path
+                raise
+            tag = built.tag
+
+            result = _docker_run(tag, "cat", f"/app/{filename}", timeout=30)
+            assert result.returncode == 0, result.stderr.decode()
+            assert result.stdout == b"literal-name\n"
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+            if tag is not None:
+                _docker_rmi(tag)
+
+    @pytest.mark.asyncio
     async def test_portable_docker_backend_env_healthcheck_and_switch_user(self) -> None:
         from containerspec import DockerBackend, ImageSpec
 

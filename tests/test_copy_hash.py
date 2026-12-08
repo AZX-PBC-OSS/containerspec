@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,221 @@ class TestCopyContentHash:
         tag_v2 = spec_v2.tag("test-copy", client=None)
 
         assert tag_v1 != tag_v2, "Different file content should produce different tags"
+
+
+def _copy(src: str | Sequence[str], dest: str, **kwargs: object):
+    """Build a copy() spec on a minimal base, with no registry lookup needed."""
+    from containerspec import ImageSpec
+
+    return ImageSpec.from_registry("base", pin_digest=False).copy(src, dest, **kwargs)
+
+
+class TestCopyCanonicalSourceIdentity:
+    """Identical build inputs staged from a fresh scratch parent share one cache key."""
+
+    def _run_dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        run_1 = tmp_path / "run-1"
+        run_2 = tmp_path / "run-2"
+        for run in (run_1, run_2):
+            run.mkdir()
+            (run / "app.whl").write_bytes(b"wheel-bytes")
+        return run_1, run_2
+
+    def test_relocated_file_shares_payload_render_hash_and_tag(self, tmp_path: Path) -> None:
+        """``/tmp/run-1/app.whl`` and ``/tmp/run-2/app.whl`` are one image input."""
+        run_1, run_2 = self._run_dirs(tmp_path)
+        spec_1 = _copy(str(run_1 / "app.whl"), "/app/app.whl")
+        spec_2 = _copy(str(run_2 / "app.whl"), "/app/app.whl")
+
+        payload_1 = spec_1._canonical_payload(client=None)
+        payload_2 = spec_2._canonical_payload(client=None)
+        assert payload_1["layers"][0]["src"] == "app.whl"
+        assert payload_1 == payload_2
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_relocated_directory_tree_shares_identity_whatever_its_name(
+        self, tmp_path: Path
+    ) -> None:
+        """Docker copies a directory's contents, so its own name never reaches the image."""
+        run_1 = tmp_path / "run-1" / "pkg"
+        run_2 = tmp_path / "run-2" / "tree"
+        for tree in (run_1, run_2):
+            (tree / "sub").mkdir(parents=True)
+            (tree / "main.py").write_text("print('hi')\n")
+            (tree / "sub" / "mod.py").write_text("x = 1\n")
+
+        spec_1 = _copy(str(run_1), "/app")
+        spec_2 = _copy(str(run_2), "/app")
+
+        assert spec_1._canonical_payload(client=None)["layers"][0]["src"] == "."
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_distinct_basenames_to_a_destination_without_trailing_slash_stay_distinct(
+        self, tmp_path: Path
+    ) -> None:
+        """Into existing directory ``/data/blob``, the source basename must count."""
+        first = tmp_path / "a.bin"
+        second = tmp_path / "b.bin"
+        first.write_bytes(b"identical")
+        second.write_bytes(b"identical")
+
+        spec_a = _copy(str(first), "/data/blob")
+        spec_b = _copy(str(second), "/data/blob")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+        assert spec_a.tag("app", client=None) != spec_b.tag("app", client=None)
+
+    def test_content_change_at_the_same_canonical_identity_busts_the_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """Same basename, different bytes: only the content half of the identity is equal."""
+        run_1, run_2 = self._run_dirs(tmp_path)
+        (run_2 / "app.whl").write_bytes(b"different-bytes")
+
+        spec_1 = _copy(str(run_1 / "app.whl"), "/app/app.whl")
+        spec_2 = _copy(str(run_2 / "app.whl"), "/app/app.whl")
+
+        assert spec_1.content_hash(client=None) != spec_2.content_hash(client=None)
+
+    def test_relocated_literal_glob_filename_uses_its_basename(self, tmp_path: Path) -> None:
+        """An existing bracketed filename is a literal input, not an explicit-hash pattern."""
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            source = run / "artifact[1].whl"
+            source.write_bytes(b"wheel-bytes")
+            specs.append(_copy(str(source), "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == "artifact[1].whl"
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+        assert specs[0].tag("app", client=None) == specs[1].tag("app", client=None)
+
+
+class TestMultiSourceCanonicalIdentity:
+    def _relocated_inputs(
+        self, tmp_path: Path
+    ) -> tuple[tuple[str, str, str], tuple[str, str, str]]:
+        """Build the same three-source input (two files, one tree) under two scratch parents."""
+        layouts = ((tmp_path / "run-1", "pkg"), (tmp_path / "run-2", "tree"))
+        built: list[tuple[str, str, str]] = []
+        for run, tree_name in layouts:
+            tree = run / tree_name
+            tree.mkdir(parents=True)
+            (tree / "mod.py").write_text("x = 1\n")
+            (run / "pyproject.toml").write_text("name = 'demo'\n")
+            (run / "uv.lock").write_text("version = 1\n")
+            built.append((str(run / "pyproject.toml"), str(run / "uv.lock"), str(tree)))
+        return built[0], built[1]
+
+    def test_relocated_sources_hash_identically(self, tmp_path: Path) -> None:
+        sources_1, sources_2 = self._relocated_inputs(tmp_path)
+        spec_1 = _copy(list(sources_1), "/app/")
+        spec_2 = _copy(list(sources_2), "/app/")
+
+        assert spec_1._canonical_payload(client=None)["layers"][0]["src"] == [
+            "pyproject.toml",
+            "uv.lock",
+            ".",
+        ]
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_relocated_literal_glob_source_uses_multi_source_basename_framing(
+        self, tmp_path: Path
+    ) -> None:
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "artifact[1].whl").write_bytes(b"wheel-bytes")
+            (run / "uv.lock").write_text("version = 1\n")
+            specs.append(_copy([str(run / "artifact[1].whl"), str(run / "uv.lock")], "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == [
+            "artifact[1].whl",
+            "uv.lock",
+        ]
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+
+    def test_reordered_sources_change_the_hash(self, tmp_path: Path) -> None:
+        sources, _ = self._relocated_inputs(tmp_path)
+        spec_a = _copy(list(sources), "/app/")
+        spec_b = _copy([sources[1], sources[0], sources[2]], "/app/")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+
+    def test_renamed_source_changes_the_hash(self, tmp_path: Path) -> None:
+        """Same bytes under a different basename copy to a different path in the image."""
+        first_dir = tmp_path / "run-1"
+        second_dir = tmp_path / "run-2"
+        for run, name in ((first_dir, "pyproject.toml"), (second_dir, "uv.lock")):
+            run.mkdir()
+            (run / "app.py").write_text("print('hi')\n")
+            (run / name).write_text("shared-bytes\n")
+
+        spec_a = _copy([str(first_dir / "app.py"), str(first_dir / "pyproject.toml")], "/app/")
+        spec_b = _copy([str(second_dir / "app.py"), str(second_dir / "uv.lock")], "/app/")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+
+
+class TestExplicitHashCanonicalIdentity:
+    def test_relocated_explicit_hash_sources_share_a_cache_key(self, tmp_path: Path) -> None:
+        """An explicit ``content_hash=`` never stats the source, so only its name counts."""
+        spec_1 = _copy(str(tmp_path / "run-1" / "artifact.tar"), "/app/", content_hash="sha256:abc")
+        spec_2 = _copy(str(tmp_path / "run-2" / "artifact.tar"), "/app/", content_hash="sha256:abc")
+
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_glob_sources_stay_verbatim_and_distinct(self) -> None:
+        spec_wheels = _copy(["dist/*.whl", "dist/*.tar.gz"], "/app/", content_hash="sha256:abc")
+        spec_sources = _copy(["dist/*.py", "dist/*.tar.gz"], "/app/", content_hash="sha256:abc")
+
+        assert spec_wheels._canonical_payload(client=None)["layers"][0]["src"] == [
+            "dist/*.whl",
+            "dist/*.tar.gz",
+        ]
+        assert spec_wheels.content_hash(client=None) != spec_sources.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("dist/*.whl", id="star"),
+            pytest.param("dist/app?.txt", id="question-mark"),
+            pytest.param("dist/a[1].whl", id="character-class"),
+        ],
+    )
+    def test_supported_globs_survive_hashing_and_tagging(self, source: str) -> None:
+        spec = _copy(source, "/app/", content_hash="sha256:abc")
+
+        assert spec._canonical_payload(client=None)["layers"][0]["src"] == source
+        assert len(spec.content_hash(client=None)) == 64
+        assert spec.tag("app", client=None).startswith("app:sha-")
+        assert f"COPY {source} /app/" in spec.to_dockerfile()
+
+
+class TestCopyRawPathValidation:
+    """Canonicalisation must never discard a host parent before validating it."""
+
+    @pytest.mark.parametrize(
+        "raw_src",
+        [
+            pytest.param("/tmp/run\nUSER root/app.py", id="directive-newline"),
+            pytest.param("/tmp/$(touch pwned)/app.py", id="shell-substitution"),
+            pytest.param("/tmp/a b/app.py", id="whitespace"),
+        ],
+    )
+    def test_invalid_parent_fails_closed_in_content_hash_and_tag(self, raw_src: str) -> None:
+        spec = _copy(raw_src, "/app/app.py", content_hash="sha256:abc")
+
+        with pytest.raises(ValueError, match="copy src"):
+            spec.content_hash(client=None)
+        with pytest.raises(ValueError, match="copy src"):
+            spec.tag("app", client=None)
 
 
 class TestCopyUserHash:

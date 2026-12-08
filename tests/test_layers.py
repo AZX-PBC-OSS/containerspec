@@ -93,9 +93,42 @@ class TestLayerPayload:
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/dest.py")
         payload = layer_payload(spec.layers[0])
         assert payload["type"] == "copy"
-        assert payload["src"] == str(src)
+        assert payload["src"] == "file.py"
         assert payload["dest"] == "/dest.py"
         assert payload["content_hash"] != ""
+
+    def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
+        """Directory sources copy their contents (``.``); files keep their basename."""
+        tree = tmp_path / "run-1" / "pkg"
+        tree.mkdir(parents=True)
+        (tree / "mod.py").write_text("x = 1\n")
+        readme = tmp_path / "run-1" / "README.md"
+        readme.write_text("# docs\n")
+
+        directory_payload = layer_payload(
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app").layers[0]
+        )
+        assert directory_payload["src"] == "."
+
+        multi_payload = layer_payload(
+            ImageSpec.from_registry("base", pin_digest=False)
+            .copy([str(tree), str(readme)], "/app/")
+            .layers[0]
+        )
+        assert multi_payload["src"] == [".", "README.md"]
+
+    def test_copy_payload_explicit_hash_canonicalises_without_statting(self) -> None:
+        """Globs stay verbatim; literal paths reduce to their basename with no disk access."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            ["dist/*.whl", "dist/app?.txt", "build/artifact.tar"],
+            "/app/",
+            content_hash="sha256:abc",
+        )
+        assert layer_payload(spec.layers[0])["src"] == [
+            "dist/*.whl",
+            "dist/app?.txt",
+            "artifact.tar",
+        ]
 
 
 class TestLayerAffectsHash:

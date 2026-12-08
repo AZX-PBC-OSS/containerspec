@@ -126,6 +126,33 @@ class TestBuildStagedContextHandoff:
         backend.solve_and_export.assert_not_awaited()
 
 
+class TestBuildCopyCacheKey:
+    @pytest.mark.asyncio
+    async def test_relocated_copy_sources_hit_the_same_image_cache(self, tmp_path: Path) -> None:
+        """A fresh scratch parent per run must still be a cache hit, not a rebuild."""
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "app.py").write_text("print('hi')\n")
+            specs.append(
+                ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+                    str(run / "app.py"), "/app/app.py"
+                )
+            )
+        client = MagicMock()
+        image = MagicMock(id="sha256:built-image")
+        client.images.get.side_effect = [ImageNotFound("not found"), image, image]
+        backend = AsyncMock()
+
+        first = await specs[0].build("warden/test", client=client, backend=backend)
+        second = await specs[1].build("warden/test", client=client, backend=backend)
+
+        assert second.tag == first.tag
+        assert client.images.get.call_count == 3
+        backend.solve_and_export.assert_awaited_once()
+
+
 class TestBuildContextCleanup:
     @pytest.mark.asyncio
     async def test_removes_read_only_staged_tree(self, tmp_path: Path) -> None:

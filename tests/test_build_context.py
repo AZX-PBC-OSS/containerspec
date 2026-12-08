@@ -561,6 +561,71 @@ class TestStagedContextSymlinksAndIntegrity:
         assert _leaked_context_dirs() == before
 
 
+class TestMultiSourceStagedReverification:
+    """Staged re-verification must frame sources exactly as construction-time hashing did."""
+
+    def _spec(self, tmp_path: Path) -> tuple[ImageSpec, Path, Path, Path]:
+        run = tmp_path / "run"
+        first_tree = run / "pkg"
+        second_tree = run / "tree"
+        first_tree.mkdir(parents=True)
+        second_tree.mkdir()
+        (first_tree / "mod.py").write_text("x = 1\n")
+        (second_tree / "mod.py").write_text("x = 1\n")
+        lock = run / "uv.lock"
+        lock.write_text("version = 1\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(first_tree), str(second_tree), str(lock)], "/app/"
+        )
+        return spec, first_tree, second_tree, lock
+
+    def test_relocated_multi_source_copy_reverifies_and_stages_each_source(
+        self, tmp_path: Path
+    ) -> None:
+        """Two identically-named trees plus a file re-verify although they share an identity."""
+        spec, first_tree, second_tree, lock = self._spec(tmp_path)
+
+        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        try:
+            _, *staged_sources, dest = next(
+                line for line in dockerfile.splitlines() if line.startswith("COPY ")
+            ).split(" ")
+            assert dest == "/app/"
+            assert len(staged_sources) == 3
+            staged = [Path(context_dir) / source for source in staged_sources]
+            assert (staged[0] / "mod.py").read_text() == (first_tree / "mod.py").read_text()
+            assert (staged[1] / "mod.py").read_text() == (second_tree / "mod.py").read_text()
+            assert staged[2].read_text() == lock.read_text()
+        finally:
+            shutil.rmtree(context_dir, ignore_errors=True)
+
+    def test_mutated_multi_source_member_fails_reverification(self, tmp_path: Path) -> None:
+        """A tree that changed after construction must fail re-verification and clean up."""
+        spec, first_tree, _, _ = self._spec(tmp_path)
+        (first_tree / "mod.py").write_text("x = 2\n")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+    def test_multi_source_file_replaced_by_directory_fails_reverification(
+        self, tmp_path: Path
+    ) -> None:
+        """Source kind participates in identity even when the caller's path is unchanged."""
+        spec, _, _, lock = self._spec(tmp_path)
+        lock.unlink()
+        lock.mkdir()
+        (lock / "uv.lock").write_text("version = 1\n")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context(spec.to_dockerfile())
+
+        assert _leaked_context_dirs() == before
+
+
 class TestStagedContextIgnore:
     def test_relative_source_with_ignore_and_symlink_stages_from_caller_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -707,17 +772,17 @@ class TestStagedContextIgnore:
             .copy(str(src), "/c", ignore=["*.pyc"])
         )
 
-        real_hash_staged_paths = spec_module.hash_staged_paths
+        real_hash_staged_copy_sources = spec_module.hash_staged_copy_sources
         call_count = 0
 
-        def _spy_hash_staged_paths(
+        def _spy_hash_staged_copy_sources(
             pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
         ) -> str:
             nonlocal call_count
             call_count += 1
-            return real_hash_staged_paths(pairs, ignore=ignore)
+            return real_hash_staged_copy_sources(pairs, ignore=ignore)
 
-        monkeypatch.setattr(spec_module, "hash_staged_paths", _spy_hash_staged_paths)
+        monkeypatch.setattr(spec_module, "hash_staged_copy_sources", _spy_hash_staged_copy_sources)
 
         context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
         try:
@@ -748,17 +813,17 @@ class TestStagedContextIgnore:
         # forcing layer 2 to validate its expected hash against the cached digest.
         mod.write_text("v = 1\n")
 
-        real_hash_staged_paths = spec_module.hash_staged_paths
+        real_hash_staged_copy_sources = spec_module.hash_staged_copy_sources
         call_count = 0
 
-        def _spy_hash_staged_paths(
+        def _spy_hash_staged_copy_sources(
             pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
         ) -> str:
             nonlocal call_count
             call_count += 1
-            return real_hash_staged_paths(pairs, ignore=ignore)
+            return real_hash_staged_copy_sources(pairs, ignore=ignore)
 
-        monkeypatch.setattr(spec_module, "hash_staged_paths", _spy_hash_staged_paths)
+        monkeypatch.setattr(spec_module, "hash_staged_copy_sources", _spy_hash_staged_copy_sources)
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="changed after spec construction"):

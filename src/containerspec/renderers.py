@@ -74,7 +74,7 @@ from containerspec.validation import (
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
 
-NVM_VERSION = "0.40.6"
+NVM_VERSION = "0.41.0"
 
 
 def _nvm_install_script() -> str:

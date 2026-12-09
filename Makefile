@@ -75,8 +75,8 @@ build-check:
 		(cd "$$tmpdir" && "$$tmpdir/sdist-env/bin/python" -c "import importlib.metadata, containerspec; assert containerspec.__version__ == importlib.metadata.version(\"containerspec\")"); \
 	'
 
-security:
-	uv run --locked pip-audit
+security: lock-check
+	uv run --locked --all-extras pip-audit
 
 # `uv run --locked` only asserts uv.lock as part of the implicit sync that
 # UV_NO_SYNC disables, so it is inert in a `mise activate` shell. Assert the lock

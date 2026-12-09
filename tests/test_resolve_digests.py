@@ -500,7 +500,7 @@ class TestResolvedDigestsRenderingAndHashing:
     )
     def test_malformed_key_in_resolved_digests_raises_value_error(self, bad_ref: Any) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-        bad_map: Any = {bad_ref: "sha256:abc123"}
+        bad_map: Any = {bad_ref: _sha256_digest("ab")}
 
         with pytest.raises(ValueError):
             spec.to_dockerfile(resolved_digests=bad_map)

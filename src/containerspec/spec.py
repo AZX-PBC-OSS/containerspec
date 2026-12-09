@@ -76,7 +76,6 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
-    frozen_mapping,
     layer_payload,
     uv_image_ref,
 )
@@ -87,14 +86,15 @@ from containerspec.renderers import (
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
-    neutralize_lone_surrogates,
     require_buildkit_for_uv_version,
     validate_copy_dest,
-    validate_fs_path,
+    validate_env_mapping,
     validate_image_ref,
     validate_int,
     validate_name,
     validate_oci_digest,
+    validate_package,
+    validate_volume_path,
 )
 
 if TYPE_CHECKING:
@@ -177,6 +177,18 @@ def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
 def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
     """Expand a normalized COPY source into its individual source paths."""
     return (src,) if isinstance(src, str) else src
+
+
+def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple[str, ...] | None:
+    """Normalize a fluent command sequence, rejecting a bare ``str``/``bytes``."""
+    if commands is None:
+        return None
+    if isinstance(commands, str | bytes):
+        raise TypeError(
+            f"{method}() expects a sequence of command arguments, not a bare "
+            f"{type(commands).__name__}"
+        )
+    return tuple(commands)
 
 
 def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
@@ -316,12 +328,11 @@ class ImageSpec:
     def _with_packages(
         self,
         layer_cls: Callable[[tuple[str, ...]], AnyLayer],
-        method: str,
         packages: tuple[str, ...],
     ) -> ImageSpec:
-        if not packages:
-            raise ValueError(f"{method} requires at least one package")
-        return self._with(layer_cls(tuple(sorted(packages))))
+        # Validate before sorting so a non-str package raises ValueError
+        # instead of a sort TypeError; the layer then revalidates the frozen tuple.
+        return self._with(layer_cls(tuple(sorted(packages, key=validate_package))))
 
     def add_python(
         self,
@@ -365,7 +376,7 @@ class ImageSpec:
         )
 
     def apt_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(AptInstall, "apt_install", packages)
+        return self._with_packages(AptInstall, packages)
 
     def apt_update(self) -> ImageSpec:
         """Run apt-get update && apt-get dist-upgrade -y to bring base image to latest."""
@@ -380,10 +391,10 @@ class ImageSpec:
         )
 
     def apk_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(ApkInstall, "apk_install", packages)
+        return self._with_packages(ApkInstall, packages)
 
     def dnf_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(DnfInstall, "dnf_install", packages)
+        return self._with_packages(DnfInstall, packages)
 
     def dnf_update(self) -> ImageSpec:
         """Run dnf upgrade to bring base image to latest."""
@@ -391,7 +402,7 @@ class ImageSpec:
 
     def pacman_install(self, *packages: str) -> ImageSpec:
         """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
-        return self._with_packages(PacmanInstall, "pacman_install", packages)
+        return self._with_packages(PacmanInstall, packages)
 
     def pacman_update(self) -> ImageSpec:
         """Run pacman -Syu to bring Arch base to latest."""
@@ -403,11 +414,11 @@ class ImageSpec:
         Uses yay as the AUR helper. Requires yay installed (via run_commands or base image).
         Sorted within layer for hash stability.
         """
-        return self._with_packages(AurInstall, "aur_install", packages)
+        return self._with_packages(AurInstall, packages)
 
     def zypper_install(self, *packages: str) -> ImageSpec:
         """Install packages via zypper (openSUSE). Sorted within layer."""
-        return self._with_packages(ZypperInstall, "zypper_install", packages)
+        return self._with_packages(ZypperInstall, packages)
 
     def zypper_update(self) -> ImageSpec:
         """Run zypper update to bring openSUSE base to latest."""
@@ -415,24 +426,24 @@ class ImageSpec:
 
     def yarn_install(self, *packages: str) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node."""
-        return self._with_packages(YarnInstall, "yarn_install", packages)
+        return self._with_packages(YarnInstall, packages)
 
     def gem_install(self, *packages: str) -> ImageSpec:
         """Install Ruby gems. Requires Ruby in base image or installed via run_commands."""
-        return self._with_packages(GemInstall, "gem_install", packages)
+        return self._with_packages(GemInstall, packages)
 
     def go_install(self, *packages: str) -> ImageSpec:
         """Install Go packages. Requires Go in base image or installed via run_commands.
 
         Supports version pins (``pkg@v1.2.3``) and git URLs.
         """
-        return self._with_packages(GoInstall, "go_install", packages)
+        return self._with_packages(GoInstall, packages)
 
     def uv_pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvPipInstall, "uv_pip_install", packages)
+        return self._with_packages(UvPipInstall, packages)
 
     def pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PipInstall, "pip_install", packages)
+        return self._with_packages(PipInstall, packages)
 
     def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Set environment variables (ENV).
@@ -442,8 +453,12 @@ class ImageSpec:
         ``expand=True`` to allow intentional build-time variable expansion such
         as ``{"PATH": "/app/.venv/bin:$PATH"}``.
         """
-        sorted_vars = {k: vars[k] for k in sorted(vars)}
-        return self._with(Env(vars=frozen_mapping(sorted_vars), expand=expand))
+        # Validate before sorting so a non-str key raises ValueError instead
+        # of a sort TypeError; Env then freezes the validated, ordered mapping.
+        validated = validate_env_mapping(vars)
+        return self._with(
+            Env(vars={key: validated[key] for key in sorted(validated)}, expand=expand)
+        )
 
     def arg(
         self,
@@ -484,9 +499,7 @@ class ImageSpec:
         return self._with(Label(labels=labels))
 
     def run_commands(self, *commands: str) -> ImageSpec:
-        if not commands:
-            raise ValueError("run_commands requires at least one command")
-        return self._with(RunCommands(commands=tuple(commands)))
+        return self._with(RunCommands(commands=commands))
 
     def workdir(self, path: str) -> ImageSpec:
         """Set the working directory (WORKDIR).
@@ -532,17 +545,12 @@ class ImageSpec:
         whose home directory differs from ``/home/<user>`` and subsequent
         layers need the home path for caches or tool installs.
         """
-        if home is not None:
-            validate_fs_path(home, field="switch_user home")
         return self._with(SwitchUser(user=user, home=home))
 
     def entrypoint(self, commands: Sequence[str] | None) -> ImageSpec:
-        normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
-        return self._with(Entrypoint(commands=normalized))
+        return self._with(Entrypoint(commands=_normalize_commands(commands, method="entrypoint")))
 
     def expose(self, *ports: int) -> ImageSpec:
-        if not ports:
-            raise ValueError("expose requires at least one port")
         validated = tuple(
             sorted(
                 validate_int(p, field="expose port", min_value=1, max_value=65535) for p in ports
@@ -551,13 +559,11 @@ class ImageSpec:
         return self._with(Expose(ports=validated))
 
     def cmd(self, commands: Sequence[str] | None) -> ImageSpec:
-        normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
-        return self._with(Cmd(commands=normalized))
+        return self._with(Cmd(commands=_normalize_commands(commands, method="cmd")))
 
     def volume(self, *paths: str) -> ImageSpec:
-        if not paths:
-            raise ValueError("volume requires at least one path")
-        return self._with(Volume(paths=tuple(sorted(paths))))
+        validated = tuple(sorted(validate_volume_path(path, field="volume path") for path in paths))
+        return self._with(Volume(paths=validated))
 
     def healthcheck(
         self,
@@ -785,23 +791,23 @@ class ImageSpec:
         return self._with(NvmInstall(version=version))
 
     def npm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(NpmInstall, "npm_install", packages)
+        return self._with_packages(NpmInstall, packages)
 
     def pnpm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PnpmInstall, "pnpm_install", packages)
+        return self._with_packages(PnpmInstall, packages)
 
     def brew_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(BrewInstall, "brew_install", packages)
+        return self._with_packages(BrewInstall, packages)
 
     def rust_install(self) -> ImageSpec:
         """Install Rust via rustup. Sets PATH for cargo/rustc."""
         return self._with(RustInstall())
 
     def cargo_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(CargoInstall, "cargo_install", packages)
+        return self._with_packages(CargoInstall, packages)
 
     def uvx_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvxInstall, "uvx_install", packages)
+        return self._with_packages(UvxInstall, packages)
 
     def _validate_final_stage_name(self, stage_names: set[str]) -> None:
         if self.stage_name is None:
@@ -1457,10 +1463,7 @@ class ImageSpec:
 
         def _add_json_pair(key: str, raw: str) -> None:
             key_json = json.dumps(key)
-            normalized = neutralize_lone_surrogates(raw)
-            replacements[f"{key_json}: {json.dumps(normalized)}"] = f'{key_json}: "<redacted>"'
-            if normalized != raw:
-                replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
+            replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
 
         for spec in (*(s.spec for s in self._collect_stages()), self):
             for layer in spec.layers:
@@ -1472,23 +1475,16 @@ class ImageSpec:
                             if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
                                 _add_json_pair(k, v)
                 elif isinstance(layer, Arg) and layer.default:
-                    normalized = neutralize_lone_surrogates(layer.default)
                     formatted = format_directive_value(
-                        normalized, expand=layer.expand, quote_empty=True
+                        layer.default, expand=layer.expand, quote_empty=True
                     )
-                    _add_value("ARG", layer.name, normalized, formatted=formatted)
+                    _add_value("ARG", layer.name, layer.default, formatted=formatted)
                     if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
-                        layer.name, normalized
+                        layer.name, layer.default
                     ):
-                        candidates = (
-                            (normalized,)
-                            if normalized == layer.default
-                            else (normalized, layer.default)
+                        replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
+                            f'# arg("{layer.name}", "<redacted>")'
                         )
-                        for candidate in candidates:
-                            replacements[f'# arg("{layer.name}", {json.dumps(candidate)})'] = (
-                                f'# arg("{layer.name}", "<redacted>")'
-                            )
                         _add_json_pair("default", layer.default)
                 elif isinstance(layer, Label):
                     for k, v in layer.labels.items():

@@ -76,6 +76,14 @@ class TestImageSpecFluentApi:
         assert isinstance(spec.layers[0], Env)
         assert dict(spec.layers[0].vars) == {"A": "1", "B": "2"}
 
+    def test_env_allows_an_empty_mapping_and_freezes_it(self) -> None:
+        spec = ImageSpec.from_registry("base").env({})
+        layer = spec.layers[0]
+
+        assert isinstance(layer, Env)
+        assert isinstance(layer.vars, MappingProxyType)
+        assert dict(layer.vars) == {}
+
     def test_label_sorted_and_immutable(self) -> None:
         spec = ImageSpec.from_registry("base").label(
             {
@@ -562,3 +570,47 @@ class TestInputValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match=match):
             base.label({"org.example.note": bad_value})
+
+
+class TestFluentEagerValidation:
+    @pytest.mark.parametrize("method", ["entrypoint", "cmd"], ids=["entrypoint", "cmd"])
+    @pytest.mark.parametrize("commands", ["sh -c", b"sh -c"], ids=["str", "bytes"])
+    def test_command_methods_reject_a_bare_string(self, method: str, commands: str | bytes) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="expects a sequence of command arguments"):
+            getattr(base, method)(commands)
+
+    def test_env_rejects_a_non_mapping(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="env vars must be a mapping"):
+            base.env(["A=1"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_env_rejects_a_non_str_key_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="env key must be a str"):
+            base.env({1: "value", "A": "value"})  # type: ignore[dict-item]
+
+    def test_package_installers_reject_a_non_str_package_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="package name must be a str"):
+            base.apt_install("git", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="volume path must be a str"):
+            base.volume("/data", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_expose_rejects_a_non_int_port_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="expose port must be an int"):
+            base.expose(8080, "8000")  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_env_rejects_a_non_bool_expand_flag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="env expand must be a bool"):
+            base.env({"A": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_rejects_a_non_bool_alpine_flag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="user alpine must be a bool"):
+            base.user(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]

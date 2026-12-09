@@ -83,8 +83,10 @@ def neutralize_lone_surrogates(text: str) -> str:
     return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
-def validate_package(name: str) -> str:
+def validate_package(name: object) -> str:
     """Validate a package name against a safe pattern to prevent shell injection."""
+    if not isinstance(name, str):
+        raise ValueError(f"package name must be a str, got {type(name).__name__}: {name!r}")
     if not name:
         raise ValueError("Package name cannot be empty")
     if not _PKG_PATTERN.fullmatch(name):
@@ -166,7 +168,7 @@ def validate_fs_path(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_FS_PATH_PATTERN)
 
 
-def validate_env_key(value: str, *, field: str) -> str:
+def validate_env_key(value: object, *, field: str) -> str:
     """Validate an environment variable name (leading underscore allowed)."""
     return _validate(value, field=field, pattern=_ENV_KEY_PATTERN)
 
@@ -198,6 +200,20 @@ def validate_label_mapping(value: object) -> dict[str, str]:
         validated_items.append((key, val))
     validated_items.sort(key=lambda item: item[0])
     return dict(validated_items)
+
+
+def validate_env_mapping(value: object) -> dict[str, str]:
+    """Validate and lone-surrogate-normalize an ``ENV`` mapping, preserving order."""
+    if not isinstance(value, Mapping):
+        raise TypeError(f"env vars must be a mapping of str to str, got {type(value).__name__}")
+    raw_mapping = cast(Mapping[object, object], value)
+    validated: dict[str, str] = {}
+    for key, raw_value in raw_mapping.items():
+        key_name = validate_env_key(key, field="env key")
+        validated[key_name] = validate_directive_value(
+            raw_value, field=f"env value for {key_name!r}"
+        )
+    return validated
 
 
 def validate_image_ref(value: object, *, field: str) -> str:
@@ -245,6 +261,22 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
 def validate_user_spec(value: str, *, field: str) -> str:
     """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
     return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+
+
+def validate_volume_path(value: object, *, field: str) -> str:
+    """Validate a ``VOLUME`` path: a non-blank string (newlines are JSON-escaped)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value.strip():
+        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+    return value
+
+
+def validate_bool(value: object, *, field: str) -> bool:
+    """Require an actual ``bool`` flag, rejecting ints and other truthy values."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a bool, got {type(value).__name__}: {value!r}")
+    return value
 
 
 def validate_duration(value: str, *, field: str) -> str:

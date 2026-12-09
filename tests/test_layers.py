@@ -1,13 +1,49 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from containerspec import ImageSpec
-from containerspec.layers import AddPython, Layer, layer_payload
+from containerspec.layers import (
+    AddPython,
+    AnyLayer,
+    ApkInstall,
+    AptInstall,
+    Arg,
+    AurInstall,
+    BrewInstall,
+    CargoInstall,
+    Chown,
+    Cmd,
+    DnfInstall,
+    Entrypoint,
+    Env,
+    Expose,
+    GemInstall,
+    GoInstall,
+    Healthcheck,
+    Label,
+    Layer,
+    NpmInstall,
+    NvmInstall,
+    PacmanInstall,
+    PipInstall,
+    PnpmInstall,
+    RunCommands,
+    SwitchUser,
+    User,
+    UvPipInstall,
+    UvxInstall,
+    Volume,
+    Workdir,
+    YarnInstall,
+    ZypperInstall,
+    layer_payload,
+)
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -593,3 +629,355 @@ class TestAddPythonUvPinning:
             f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:{'ab' * 32} /uv /uvx /bin/"
             in dockerfile
         )
+
+
+_PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
+    (AptInstall, "apt_install"),
+    (ApkInstall, "apk_install"),
+    (DnfInstall, "dnf_install"),
+    (PacmanInstall, "pacman_install"),
+    (ZypperInstall, "zypper_install"),
+    (AurInstall, "aur_install"),
+    (UvPipInstall, "uv_pip_install"),
+    (PipInstall, "pip_install"),
+    (NpmInstall, "npm_install"),
+    (PnpmInstall, "pnpm_install"),
+    (BrewInstall, "brew_install"),
+    (CargoInstall, "cargo_install"),
+    (UvxInstall, "uvx_install"),
+    (YarnInstall, "yarn_install"),
+    (GemInstall, "gem_install"),
+    (GoInstall, "go_install"),
+]
+_PACKAGE_INSTALL_IDS = [label for _, label in _PACKAGE_INSTALL_LAYERS]
+
+
+class TestPackageInstallLayerValidation:
+    """Construction-time validation shared by all 16 package-install layers."""
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_accepts_a_valid_package_tuple(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        layer = layer_cls(("git", "curl"))
+
+        assert layer.packages == ("git", "curl")  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_rejects_a_non_tuple_package_container(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(TypeError, match=rf"{label} packages must be a tuple"):
+            layer_cls(["git"])  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_requires_at_least_one_package(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} requires at least one package"):
+            layer_cls(())
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize(
+        ("package", "match"),
+        [
+            pytest.param("git; rm -rf /", "Invalid package name", id="shell-metacharacters"),
+            pytest.param(123, "package name must be a str", id="non-str"),
+        ],
+    )
+    def test_rejects_an_invalid_package(
+        self, layer_cls: Callable[..., Layer], label: str, package: object, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer_cls((package,))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestEnvLayerValidation:
+    def test_rejects_non_mapping_vars(self) -> None:
+        with pytest.raises(TypeError, match="env vars must be a mapping"):
+            Env(["A"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="env expand must be a bool"):
+            Env({"A": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_allows_an_empty_mapping_and_freezes_it(self) -> None:
+        source: dict[str, str] = {}
+        layer = Env(source)
+        source["A"] = "1"
+
+        assert dict(layer.vars) == {}
+        with pytest.raises(TypeError):
+            cast(dict[str, str], layer.vars)["A"] = "1"
+
+    def test_preserves_direct_constructor_key_order(self) -> None:
+        layer = Env({"B": "2", "A": "1"})
+
+        assert list(layer.vars) == ["B", "A"]
+
+    @pytest.mark.parametrize(
+        "key", ["", "A B", "A=B", "A\nB"], ids=["empty", "space", "equals", "newline"]
+    )
+    def test_rejects_an_invalid_key(self, key: str) -> None:
+        with pytest.raises(ValueError, match="env key"):
+            Env({key: "value"})
+
+    def test_rejects_a_non_str_value(self) -> None:
+        with pytest.raises(ValueError, match="env value for 'PORT' must be a str"):
+            Env({"PORT": 8080})  # type: ignore[dict-item]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates_in_values(self) -> None:
+        layer = Env({"PASSWORD": "päss\udcff-token"})
+
+        assert layer.vars["PASSWORD"] == "päss\ufffd-token"
+
+
+class TestArgLayerValidation:
+    def test_rejects_an_invalid_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid arg name"):
+            Arg("BAD NAME")
+
+    def test_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="arg expand must be a bool"):
+            Arg("TOKEN", expand="yes")  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates_in_the_default(self) -> None:
+        layer = Arg("TOKEN", "päss\udcff")
+
+        assert layer.default == "päss\ufffd"
+
+
+class TestRunCommandsLayerValidation:
+    def test_rejects_a_non_tuple_command_container(self) -> None:
+        with pytest.raises(TypeError, match="run_commands commands must be a tuple"):
+            RunCommands(["echo hi"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands requires at least one command"):
+            RunCommands(())
+
+    def test_rejects_a_blank_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands command 0 cannot be blank"):
+            RunCommands(("   ",))
+
+    def test_rejects_a_non_str_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands command 1 must be a str"):
+            RunCommands(("echo hi", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates(self) -> None:
+        layer = RunCommands(("echo päss\udcff",))
+
+        assert layer.commands == ("echo päss\ufffd",)
+
+
+class TestPathAndUserLayerValidation:
+    def test_workdir_rejects_a_shell_metacharacter_path(self) -> None:
+        with pytest.raises(ValueError, match="Invalid workdir path"):
+            Workdir("/app; rm -rf /")
+
+    def test_chown_rejects_a_shell_metacharacter_path(self) -> None:
+        with pytest.raises(ValueError, match="Invalid chown path"):
+            Chown("/data; rm -rf /", uid=1000, gid=1000)
+
+    def test_chown_requires_uid_and_gid_together(self) -> None:
+        with pytest.raises(ValueError, match="uid and gid must both be specified"):
+            Chown("/data", uid=1000)
+
+    def test_user_rejects_an_invalid_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid user name"):
+            User(uid=1000, gid=1000, name="app; id")
+
+    def test_user_rejects_a_non_bool_alpine_flag(self) -> None:
+        with pytest.raises(ValueError, match="user alpine must be a bool"):
+            User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]
+
+    def test_switch_user_rejects_an_invalid_user_spec(self) -> None:
+        with pytest.raises(ValueError, match="Invalid switch_user user"):
+            SwitchUser("root; id")
+
+    def test_switch_user_rejects_an_invalid_home(self) -> None:
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
+            SwitchUser("1000:1000", home="/home/app\nUSER root")
+
+
+class TestCommandLayerValidation:
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_rejects_a_bare_string(self, layer_cls: Callable[..., Layer]) -> None:
+        with pytest.raises(TypeError, match="must be a tuple"):
+            layer_cls("sh -c")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_rejects_a_non_str_element(self, layer_cls: Callable[..., Layer]) -> None:
+        with pytest.raises(ValueError, match=r"commands\[1\] must be a str"):
+            layer_cls(("sh", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_allows_none_and_an_empty_tuple(self, layer_cls: Callable[..., Layer]) -> None:
+        assert layer_cls(None).commands is None  # type: ignore[attr-defined]
+        assert layer_cls(()).commands == ()  # type: ignore[attr-defined]
+
+
+class TestExposeLayerValidation:
+    def test_preserves_direct_constructor_port_order(self) -> None:
+        assert Expose((8080, 80)).ports == (8080, 80)
+
+    def test_rejects_a_non_tuple_port_container(self) -> None:
+        with pytest.raises(TypeError, match="expose ports must be a tuple"):
+            Expose([8080])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_port(self) -> None:
+        with pytest.raises(ValueError, match="expose requires at least one port"):
+            Expose(())
+
+    @pytest.mark.parametrize(
+        ("port", "match"),
+        [
+            pytest.param(0, "must be >= 1", id="zero"),
+            pytest.param(65536, "must be <= 65535", id="too-large"),
+            pytest.param(True, "must be an int", id="bool"),
+        ],
+    )
+    def test_rejects_an_invalid_port(self, port: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            Expose((port,))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestVolumeLayerValidation:
+    def test_preserves_direct_constructor_path_order(self) -> None:
+        assert Volume(("/data", "/cache")).paths == ("/data", "/cache")
+
+    def test_rejects_a_non_tuple_path_container(self) -> None:
+        with pytest.raises(TypeError, match="volume paths must be a tuple"):
+            Volume(["/data"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_path(self) -> None:
+        with pytest.raises(ValueError, match="volume requires at least one path"):
+            Volume(())
+
+    @pytest.mark.parametrize(
+        ("path", "match"),
+        [
+            pytest.param(1, "volume path must be a str", id="non-str"),
+            pytest.param("  ", "cannot be empty or whitespace-only", id="blank"),
+        ],
+    )
+    def test_rejects_an_invalid_path(self, path: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            Volume((path,))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_allows_a_non_blank_path_containing_a_newline(self) -> None:
+        path = "/data\ncache"
+        layer = Volume((path,))
+
+        assert layer.paths == (path,)
+
+
+class TestHealthcheckLayerValidation:
+    def test_rejects_a_non_tuple_exec_command(self) -> None:
+        with pytest.raises(TypeError, match="healthcheck command must be a tuple"):
+            Healthcheck(1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_an_empty_exec_command(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck command sequence cannot be empty"):
+            Healthcheck(())
+
+    def test_rejects_a_non_str_exec_element(self) -> None:
+        with pytest.raises(ValueError, match=r"healthcheck command\[1\] must be a str"):
+            Healthcheck(("true", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_blank_shell_command(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck command cannot be empty"):
+            Healthcheck("   ")
+
+    def test_rejects_an_invalid_duration(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck interval"):
+            Healthcheck("true", interval="10d")
+
+    def test_rejects_invalid_retries(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck retries must be >= 1"):
+            Healthcheck("true", retries=0)
+
+    def test_normalizes_lone_surrogates_in_a_shell_command(self) -> None:
+        layer = Healthcheck("true päss\udcff")
+
+        assert layer.cmd == "true päss\ufffd"
+
+
+class TestToolVersionLayerValidation:
+    @pytest.mark.parametrize(
+        ("layer_cls", "argument", "match"),
+        [
+            pytest.param(NvmInstall, "20; rm -rf /", "Invalid nvm version", id="nvm"),
+            pytest.param(AddPython, "3.12; rm -rf /", "Invalid add_python version", id="python"),
+        ],
+    )
+    def test_rejects_a_shell_metacharacter_version(
+        self, layer_cls: Callable[..., Layer], argument: str, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer_cls(argument)
+
+
+def test_directive_value_layers_store_neutralized_lone_surrogates() -> None:
+    """Directive layers neutralize lone surrogates once, at construction time."""
+    surrogate = "päss\udcff"
+    neutralized = "päss\ufffd"
+
+    assert Label({"com.example.note": surrogate}).labels["com.example.note"] == neutralized
+    assert Env({"A": surrogate}).vars["A"] == neutralized
+    assert Arg("A", surrogate).default == neutralized
+    assert RunCommands((f"echo {surrogate}",)).commands == (f"echo {neutralized}",)
+    assert Healthcheck(f"true {surrogate}").cmd == f"true {neutralized}"
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        pytest.param(Label({"com.example.note": "päss\udcff"}), id="label"),
+        pytest.param(Env({"PASSWORD": "päss\udcff"}), id="env"),
+        pytest.param(Arg("PASSWORD", "päss\udcff"), id="arg"),
+        pytest.param(RunCommands(("echo päss\udcff",)), id="run-commands"),
+        pytest.param(Healthcheck("true päss\udcff"), id="healthcheck"),
+    ],
+)
+def test_directive_surrogates_stay_consistent_across_render_and_canonical_json(
+    layer: AnyLayer,
+) -> None:
+    spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+
+    dockerfile = spec.to_dockerfile()
+    canonical = spec._canonical_json(client=None)
+
+    assert "\udcff" not in dockerfile
+    assert "\udcff" not in canonical
+    assert "päss\ufffd" in dockerfile
+    assert "\\ufffd" in canonical
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        pytest.param(Entrypoint(("päss\udcff",)), id="entrypoint"),
+        pytest.param(Cmd(("päss\udcff",)), id="cmd"),
+        pytest.param(Volume(("päss\udcff",)), id="volume"),
+        pytest.param(Healthcheck(("päss\udcff",)), id="healthcheck"),
+    ],
+)
+def test_exec_form_layers_preserve_lone_surrogates(layer: AnyLayer) -> None:
+    spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+
+    dockerfile = spec.to_dockerfile()
+    canonical = spec._canonical_json(client=None)
+
+    assert "\\udcff" in dockerfile
+    assert "\\ufffd" not in dockerfile
+    assert "\\udcff" in canonical
+    assert "\\ufffd" not in canonical

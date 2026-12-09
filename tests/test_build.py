@@ -635,16 +635,21 @@ class TestBuildOciTarget:
         assert result.hash == hash_16
 
 
-class TestToBuildDockerfile:
-    def test_pins_from_with_digest_when_pin_digest_true(self) -> None:
+class TestResolvedDigestsDockerfile:
+    @pytest.mark.asyncio
+    async def test_pins_from_with_digest_when_pin_digest_true(self) -> None:
         client = FakeDockerClient(registry_digests={"base": "sha256:abc123"})
         spec = ImageSpec.from_registry("base", pin_digest=True).uv_pip_install("vllm")
-        df = spec._to_build_dockerfile(client=client)
+        digests = await spec.resolve_digests(client=client)
+        df = spec.to_dockerfile(resolved_digests=digests)
         assert "FROM base@sha256:abc123" in df
 
-    def test_no_digest_pin_when_pin_digest_false(self) -> None:
+    @pytest.mark.asyncio
+    async def test_no_digest_pin_when_pin_digest_false(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
-        df = spec._to_build_dockerfile(client=FakeDockerClient())
+        digests = await spec.resolve_digests(client=FakeDockerClient())
+        assert digests == {}
+        df = spec.to_dockerfile(resolved_digests=digests)
         assert "FROM base\n" in df
         assert "@" not in df
 

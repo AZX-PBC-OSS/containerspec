@@ -230,7 +230,8 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="conflicts with an earlier stage"):
             direct.tag("myapp", client=None)
 
-    def test_to_build_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
+    @pytest.mark.asyncio
+    async def test_to_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
         client = MagicMock()
         client.images.get_registry_data.return_value = MagicMock(id="sha256:1111aaaa")
 
@@ -243,20 +244,22 @@ class TestMultiStageBuild:
             builder, "/build/out", "/app/out"
         )
 
-        df = runtime._to_build_dockerfile(client=client)
+        digests = await runtime.resolve_digests(client=client)
+        df = runtime.to_dockerfile(resolved_digests=digests)
         assert "FROM python:3.12-slim@sha256:1111aaaa AS builder\n" in df
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
 
-    def test_uv_version_resolves_across_child_and_main_stages(self) -> None:
+    @pytest.mark.asyncio
+    async def test_uv_version_resolves_across_child_and_main_stages(self) -> None:
         uv_digest = "sha256:" + "22" * 32
         base_digest = "sha256:" + "11" * 32
-        digests = {
+        digests_by_ref = {
             "python:3.12-slim": base_digest,
             "ghcr.io/astral-sh/uv:0.14.0": uv_digest,
         }
         client = MagicMock()
-        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests_by_ref[ref])
 
         base = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
@@ -270,7 +273,8 @@ class TestMultiStageBuild:
             .copy_from_stage(builder, "/opt/venv", "/opt/venv")
         )
 
-        df = runtime._to_build_dockerfile(client=client)
+        resolved = await runtime.resolve_digests(client=client)
+        df = runtime.to_dockerfile(resolved_digests=resolved)
 
         pinned_uv = f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
         assert df.count(pinned_uv) == 2
@@ -290,25 +294,28 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="requires BuildKit"):
             runtime.content_hash(client=None, buildkit=False)
 
-    def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
+    @pytest.mark.asyncio
+    async def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
         pinned_ref = "python:3.12-slim@sha256:deadbeef"
         builder = ImageSpec.from_registry(pinned_ref, pin_digest=True).with_stage("builder")
         runtime = ImageSpec.from_stage(builder)
 
-        df = runtime._to_build_dockerfile(client=client)
+        resolved = await runtime.resolve_digests(client=client)
+        assert resolved == {}
+        df = runtime.to_dockerfile(resolved_digests=resolved)
         assert f"FROM {pinned_ref} AS builder\n" in df
         assert "FROM builder\n" in df
         client.images.get_registry_data.assert_not_called()
 
-    def test_to_build_dockerfile_with_none_client_and_pin_digest_true_degrades_gracefully(
+    def test_to_dockerfile_without_resolved_digests_renders_tag_only(
         self,
     ) -> None:
         builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
         runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
             builder, "/out", "/out"
         )
-        df = runtime._to_build_dockerfile(client=None)
+        df = runtime.to_dockerfile()
         assert "FROM python:3.12-slim AS builder\n" in df
         assert "FROM python:3.12-slim\n" in df
 

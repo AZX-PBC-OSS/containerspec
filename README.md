@@ -84,7 +84,12 @@ pip install containerspec[build]   # + Docker image building (docker-py)
 
 Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
 needed for `DockerTarget` existence checks and `pin_digest=True` digest
-resolution. See [Installation](https://AZX-PBC-OSS.github.io/containerspec/getting-started/installation/)
+resolution. ContainerSpec also installs `tors`, which backs fast linear-time
+build-output redaction and sensitive-key matching for `ENV`/`ARG` names;
+prebuilt wheels cover macOS (x86_64 and arm64), Linux (glibc and musl, x86_64
+and aarch64), and Windows (x64 and arm64), while other platforms build it from
+the source distribution and need a Rust toolchain. See
+[Installation](https://AZX-PBC-OSS.github.io/containerspec/getting-started/installation/)
 for the full runtime requirements matrix (buildx, buildah, e2fsprogs, oci2rootfs).
 
 ## API reference
@@ -441,7 +446,7 @@ and a build does run, the rendered `COPY` names a host-derived staged path
 (`ctx_<source-hash>/…`), so that run's build context is specific to where the
 source lived on the host.
 For an auto-hashed source, changing its content, kind, mode bits, or image-facing
-basename does.
+basename does recalculate it.
 
 A source passed with an explicit `content_hash=` is never statted, so it
 canonicalises as a file: a directory keeps its basename instead of `"."`, and a
@@ -783,8 +788,8 @@ has exited and no build or abandoned worker is running.
 changes that may affect existing `0.1.x` specs or build caches:
 
 - **Content-hash and tag recalculation:** Canonical payloads now include the
-  rendered Dockerfile identity (`render_sha256`). Existing `0.1.x` image tags
-  (`:sha-...`) recalculate on upgrade and trigger a one-time rebuild.
+  canonical rendered instruction identity (`render_sha256`). Existing `0.1.x`
+  image tags (`:sha-...`) recalculate on upgrade and trigger a one-time rebuild.
 - **File-target sidecar integrity:** Pre-`0.2.0` `{artifact}.containerspec.json`
   sidecars lacking artifact size/SHA-256 integrity metadata (or required target
   parameters) are treated as cache misses and rebuilt once to record verified

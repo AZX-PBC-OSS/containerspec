@@ -30,7 +30,9 @@ as part of that sync. `mise activate` exports it into your shell, where it
 disables `--locked` for the `make` targets too. Run `mise run install` after
 switching branches or pulling dependency changes — before `mise run check` — or
 the gate will run against a stale environment; both `make check` and
-`mise run check` open with `lock-check`, so a stale lockfile still fails locally.
+`mise run check` open with `lock-check`, which asserts the lockfile and the
+synced `.venv` without mutating either, so a stale lockfile or an out-of-date
+environment still fails locally.
 
 Note that local development runs on Python 3.14 via `mise`, while the package
 itself supports Python 3.12+: pyright is configured with
@@ -44,7 +46,7 @@ task — `mise run check` runs the same gate as `make check`):
 
 ```bash
 make check         # non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)
-make lock-check    # assert uv.lock matches pyproject.toml (non-mutating)
+make lock-check    # assert uv.lock matches pyproject.toml and .venv matches the lock (non-mutating)
 make security      # pip-audit vulnerability scan (network-dependent; matches CI security job)
 make lint          # ruff check
 make format        # ruff format + auto-fix
@@ -127,22 +129,27 @@ Prerequisites for `make e2e-buildah`:
 `src/containerspec/renderers.py` pins the upstream `uv` version, GHCR image
 digest (`UV_IMAGE_DIGEST`), and all four Linux release tarball SHA-256 digests
 (`UV_SHA256`). The same version is pinned again in `mise.toml` and in every
-`astral-sh/setup-uv` step under `.github/workflows/`. Use `scripts/uv_pins.py`
-(Python 3.12+ stdlib only) to verify or refresh the whole set together:
+`astral-sh/setup-uv` step of every workflow under `.github/workflows/` (discovered
+by `.yml`/`.yaml` extension, so a new workflow is verified without editing the
+script). Use `scripts/uv_pins.py` (Python 3.12+ stdlib only) to verify or refresh
+the whole set together:
 
 ```bash
 python3 scripts/uv_pins.py --check                   # verify all 5 pins plus every companion version
 python3 scripts/uv_pins.py --check --check-latest    # also fail if an eligible newer uv release is available
 python3 scripts/uv_pins.py --check --verify-tarballs # also stream and hash each .tar.gz release archive
-python3 scripts/uv_pins.py --update                  # update to latest stable uv release atomically
-python3 scripts/uv_pins.py --update --version X.Y.Z  # update to a specific uv release atomically
+python3 scripts/uv_pins.py --update                  # update to the latest stable uv release
+python3 scripts/uv_pins.py --update --version X.Y.Z  # update to a specific uv release
 ```
 
 `--check` reports each companion pin that disagrees with `UV_VERSION` with its
-file and line, and `--update` rewrites `mise.toml` and the workflow `version:`
-entries in the same run as `renderers.py`. Passing `--renderers` explicitly
-verifies or updates only that file; pass `--root` to point the whole pin set at
-another repository tree.
+file and line, and `--update` rewrites `mise.toml`, the workflow `version:`
+entries, and `renderers.py` in the same run. Every rewritten file is verified
+before the first write and replaced atomically on its own, companion files first
+and `renderers.py` last, so a failed run leaves no partial file — but a run
+interrupted between replacements can leave the pin set at mixed versions until
+it is re-run. Passing `--renderers` without `--root` verifies or updates only
+that file; pass `--root` to point the whole pin set at another repository tree.
 
 New upstream `uv` releases are held behind a **72-hour minimum release-age
 cooldown** by default (`--min-age-hours 72`) so fresh releases can age before

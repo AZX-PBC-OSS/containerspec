@@ -1078,6 +1078,9 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
            to ``buildkit=True``.
 
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise.
+
         To match a build's exact hash, pass the same ``client`` and ``buildkit``
         mode that ``build()`` will use, or consume the hash/tag on the artifact
         returned by ``build()`` (for example ``BuiltImage.tag``) directly.
@@ -1099,6 +1102,9 @@ class ImageSpec:
            ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
            ``False`` for ``DockerBackend``), while ``tag()`` defaults to
            ``buildkit=True``.
+
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise.
 
         To match a build's exact tag, pass the same ``client`` and ``buildkit``
         mode that ``build()`` will use, or consume ``BuiltImage.tag`` directly

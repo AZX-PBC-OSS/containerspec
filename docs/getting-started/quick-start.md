@@ -10,6 +10,10 @@ error handling.
 pip install containerspec[build]   # spec + Docker image building (docker-py)
 ```
 
+Requires Python 3.12+. The install also pulls in `tors`, which provides the
+build-output redaction and sensitive-key matching; prebuilt wheels cover macOS
+(x86_64 and arm64), Linux (glibc and musl, x86_64 and aarch64), and Windows (x64
+and arm64), and other platforms need a Rust toolchain to build it from source.
 See [Installation](installation.md) for the full runtime requirements matrix
 (buildx, buildah, e2fsprogs, oci2rootfs).
 

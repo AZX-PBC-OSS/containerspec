@@ -484,8 +484,12 @@ class TestAddPythonUvPinning:
         )
         payload = _layer_payload(spec, "add_python")
 
-        assert payload["uv_digest"] == expected
-        assert "uv_image_digest" not in payload
+        assert payload == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+            "uv_digest": expected,
+        }
 
     def test_explicit_uv_digest_changes_hash_and_tag(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False).add_python(

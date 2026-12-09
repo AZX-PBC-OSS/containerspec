@@ -9,6 +9,15 @@ Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
 needed for `DockerTarget` existence checks and `pin_digest=True` digest
 resolution.
 
+## Python dependencies
+
+ContainerSpec always installs `tors>=0.23.4`, which backs fast linear-time
+build-output redaction and sensitive-key matching for `ENV`/`ARG` names.
+Prebuilt wheels are published for macOS (x86_64 and arm64), Linux (glibc and
+musl, x86_64 and aarch64), and Windows (x64 and arm64). A platform without a
+matching wheel builds `tors` from its source distribution, which requires a Rust
+toolchain.
+
 ## Runtime requirements
 
 ContainerSpec splits cleanly between local spec operations and build

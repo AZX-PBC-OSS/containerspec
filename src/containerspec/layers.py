@@ -276,12 +276,13 @@ def layer_payload(
         uv_version, uv_digest = validate_uv_pin(layer.uv_version, layer.uv_digest)
         if uv_version is not None:
             add_python_payload["uv_version"] = uv_version
+            if uv_digest is None and pin_digest and resolved_digests is not None:
+                uv_digest = resolved_digests.get(uv_image_ref(uv_version))
             if uv_digest is not None:
+                # One key for either digest source: an explicit pin and its
+                # registry-resolved equivalent render the same image reference,
+                # so they must share a cache key.
                 add_python_payload["uv_digest"] = uv_digest
-            elif pin_digest and resolved_digests is not None:
-                resolved = resolved_digests.get(uv_image_ref(uv_version))
-                if resolved is not None:
-                    add_python_payload["uv_image_digest"] = resolved
         return add_python_payload
     if isinstance(layer, AptInstall):
         return {"type": "apt_install", "packages": list(layer.packages)}

@@ -14,8 +14,8 @@ Describe how you tested these changes (commands run, tests added, etc.).
 ```bash
 make check
 # non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache):
-# uv lock --check, ruff check, ruff format --check, pyright, mkdocs build --strict,
-# pytest, build-check
+# uv lock --check, uv sync --locked --all-extras --check, ruff check,
+# ruff format --check, pyright, mkdocs build --strict, pytest, build-check
 
 make security
 # network-dependent dependency advisory scan (pip-audit; matches CI security job)

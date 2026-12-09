@@ -16,6 +16,8 @@ from typing import Any, Final, Literal
 
 import tors
 
+from containerspec.validation import neutralize_lone_surrogates
+
 logger = logging.getLogger("containerspec")
 
 # How long a child gets to honour SIGTERM before teardown escalates to SIGKILL.
@@ -29,12 +31,11 @@ _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
-# ``tors`` refuses to materialize a ``replace_many`` output above 32 MiB, so the
-# whole-text fast path is capped by a worst-case expansion bound instead.
+# ``tors`` refuses to materialize an expanded ``replace_many`` output above
+# 32 MiB, so the whole-text fast path is capped by a worst-case expansion bound.
 _REPLACE_MANY_OUTPUT_CEILING_BYTES: Final[int] = 32 * 1024 * 1024
 # Splice-based redaction window: bounds the match buffer of one ``find_iter`` pass.
 _REDACTION_WINDOW_CHARS: Final[int] = 1 << 20
-_LONE_SURROGATE_TRANSLATION: Final[dict[int, str]] = dict.fromkeys(range(0xD800, 0xE000), "\ufffd")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -72,7 +73,7 @@ def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
         # and values. Normalize rules exactly as buffered text is normalized so
         # such a value still matches instead of raising. Two raw keys that differ
         # only in their surrogates collapse to one rule; the later one wins.
-        filtered[_neutralize_lone_surrogates(key)] = _neutralize_lone_surrogates(value)
+        filtered[neutralize_lone_surrogates(key)] = neutralize_lone_surrogates(value)
     state: _OutputRedactor | None = None
     if filtered:
         pattern_names = tuple(filtered)
@@ -105,16 +106,6 @@ class RedactedText(str):
     """
 
 
-def _neutralize_lone_surrogates(text: str) -> str:
-    """Replace each lone surrogate with ``U+FFFD``, as ``tors.replace_many`` does.
-
-    ``tors.find``/``find_iter`` require strict UTF-8 text while
-    ``replace_many`` neutralizes lone surrogates one-for-one, so the splice paths
-    normalize the buffer up front to keep both application paths consistent.
-    """
-    return text.translate(_LONE_SURROGATE_TRANSLATION)
-
-
 def _commit_redactions(buf: str, redactor: _OutputRedactor, *, holdback: int) -> tuple[str, str]:
     """Redact the prefix of ``buf`` that later input can no longer extend.
 
@@ -123,7 +114,7 @@ def _commit_redactions(buf: str, redactor: _OutputRedactor, *, holdback: int) ->
     start. Returns the redacted prefix and the uncommitted remainder.
     """
     if not buf.isascii():
-        buf = _neutralize_lone_surrogates(buf)
+        buf = neutralize_lone_surrogates(buf)
     safe_end = len(buf) - holdback
     if safe_end <= 0:
         return "", buf

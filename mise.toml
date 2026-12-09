@@ -61,7 +61,7 @@ description = "Run pip-audit dependency vulnerability scan (requires network)"
 run = "make security"
 
 [tasks.lock-check]
-description = "Assert uv.lock matches pyproject.toml (non-mutating)"
+description = "Assert uv.lock matches pyproject.toml and .venv matches the lock (non-mutating)"
 run = "make lock-check"
 
 [tasks.check]

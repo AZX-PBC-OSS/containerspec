@@ -3,7 +3,7 @@
 help:
 	@echo "Available commands:"
 	@echo "  make install      - Install package and dev dependencies"
-	@echo "  make lock-check   - Assert uv.lock matches pyproject.toml (non-mutating)"
+	@echo "  make lock-check   - Assert uv.lock matches pyproject.toml and .venv matches the lock (non-mutating)"
 	@echo "  make check        - Run non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)"
 	@echo "  make security     - Run pip-audit dependency vulnerability scan (requires network)"
 	@echo "  make test         - Run unit tests (skips Docker and Buildah E2E tests by default)"
@@ -71,9 +71,11 @@ security:
 
 # `uv run --locked` only asserts uv.lock as part of the implicit sync that
 # UV_NO_SYNC disables, so it is inert in a `mise activate` shell. Assert the lock
-# explicitly so `make check` cannot go green over a manifest that moved.
+# and the environment it installs into explicitly, without mutating either, so
+# `make check` cannot go green over a manifest or `.venv` that moved.
 lock-check:
 	uv lock --check
+	uv sync --locked --all-extras --check
 
 check: lock-check lint format-check type-check docs-check test build-check
 

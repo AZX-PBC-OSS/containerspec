@@ -8,6 +8,7 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
+import tors
 
 from containerspec import BuildError, ImageSpec
 from containerspec._process import (
@@ -360,19 +361,32 @@ class TestOutputRedaction:
         assert redacted == text.replace("secret", replacement)
         assert "secret" not in redacted
 
-    def test_windowed_redaction_preserves_leftmost_longest_across_window_boundary(self) -> None:
-        # Long replacements lower the conservative fast-path limit, so this input
-        # exercises the real window edge.
-        ab_replacement = "<ab>" + "x" * 60
-        bcd_replacement = "<bcd>" + "y" * 60
-        rules = {"AB": ab_replacement, "BCD": bcd_replacement}
-        prefix = "x" * ((1 << 20) - 1)
-        text = prefix + "ABCD" + "tail"
+    def test_windowed_redaction_matches_replace_many_across_consecutive_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A forced tiny window must splice to the same result as one ``replace_many`` pass.
+
+        Patching both the window and the fast-path ceiling keeps this on the
+        windowed path regardless of the shipped constants, and the keys exercise
+        overlapping rules straddling a window edge plus a key longer than one
+        window.
+        """
+        rules = {
+            "AB": "<ab>",
+            "BCD": "<bcd>",
+            "WINDOW-SPANNING-SECRET": "<spanning>",
+        }
+        text = "AB" + "x" * 5 + "BCD" + "y" * 6 + "AB" * 3 + "WINDOW-SPANNING-SECRET" + "BCD"
+        monkeypatch.setattr("containerspec._process._REDACTION_WINDOW_CHARS", 8)
+        monkeypatch.setattr("containerspec._process._REPLACE_MANY_OUTPUT_CEILING_BYTES", 64)
 
         with bind_output_redaction(rules):
             redacted = redact_text(text)
 
-        assert redacted == prefix + ab_replacement + "CDtail"
+        assert redacted == tors.CompiledPatterns(list(rules)).replace_many(text, rules)
+        assert "WINDOW-SPANNING-SECRET" not in redacted
+        assert "ABCD" not in redacted
+        assert redacted.startswith("<ab>")
 
     def test_streaming_tail_neutralizes_lone_surrogates_across_feeds(self) -> None:
         with bind_output_redaction({"secret-value": "<redacted>"}):

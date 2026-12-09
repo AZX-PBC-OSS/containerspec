@@ -1622,6 +1622,43 @@ class TestBuildSecretRedaction:
                 Path(saved_path).unlink(missing_ok=True)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("directive", ["ENV", "ARG"], ids=["env", "arg"])
+    async def test_surrogateescaped_directive_values_are_redacted_in_build_errors(
+        self, directive: str
+    ) -> None:
+        """POSIX surrogateescape values remain buildable and redact after output decoding."""
+        secret = "päss\udcff-token"  # noqa: S105
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        spec = (
+            base.env({"PASSWORD": secret}) if directive == "ENV" else base.arg("PASSWORD", secret)
+        )
+        client = MagicMock()
+        client.images.get.side_effect = ImageNotFound("not found")
+        proc_fail = make_proc(
+            returncode=1,
+            stderr=f"{directive} PASSWORD={secret}".encode("utf-8", errors="surrogateescape"),
+        )
+
+        saved_path: str | None = None
+        try:
+            with (
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr == f"{directive} PASSWORD=<redacted>"
+            assert secret not in str(err)
+        finally:
+            if saved_path is not None:
+                Path(saved_path).unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
     async def test_short_bare_values_are_redacted_for_compound_credential_keys(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1860,7 +1897,7 @@ class TestBuildMultiStageDigestPinning:
         )
         canonical = json.loads(kwargs["labels"]["containerspec.image_spec"])
         add_python = next(layer for layer in canonical["layers"] if layer["type"] == "add_python")
-        assert add_python["uv_image_digest"] == uv_digest
+        assert add_python["uv_digest"] == uv_digest
 
     @pytest.mark.asyncio
     async def test_resolves_unique_registry_digests_once_and_pins_stages_and_final(self) -> None:

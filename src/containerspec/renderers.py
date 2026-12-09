@@ -705,8 +705,8 @@ def _render_env(layer: Env) -> list[str]:
         # directive) or a trailing backslash (a line-continuation that swallows
         # the next directive).
         validate_env_key(k, field="env key")
-        validate_directive_value(v, field=f"env value for {k!r}")
-        formatted = format_directive_value(v, expand=layer.expand)
+        validated = validate_directive_value(v, field=f"env value for {k!r}")
+        formatted = format_directive_value(validated, expand=layer.expand)
         lines.append(f"ENV {k}={formatted}")
     return lines
 
@@ -912,7 +912,7 @@ def _render_copy(layer: Copy, *, canonical_copy_sources: bool = False) -> list[s
         validate_path(raw_src, field="copy src")
     source = layer.canonical_src if canonical_copy_sources else layer.src
     # ``copy_src_tokens`` escapes glob syntax in a literal source name for the
-    # directive; the provenance comment keeps the name as the caller wrote it.
+    # directive; the provenance comment uses the selected raw or canonical spelling.
     _, dest, chown_flag, comment_args = _format_copy_parts(
         source, layer.dest, layer.chown, prefix="copy"
     )

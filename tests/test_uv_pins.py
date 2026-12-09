@@ -190,6 +190,8 @@ uv = "{version}"
 UV_NO_SYNC = "1"
 """
 
+_SETUP_UV_USES = "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0"
+
 _WORKFLOW_TEMPLATE = """name: CI
 
 on: push
@@ -201,7 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: {uses}
         with:
           enable-cache: true
           version: "{version}"
@@ -218,6 +220,7 @@ def _write_pin_tree(
     companion_version: str | None = None,
     mise_version: str | None = None,
     workflow_versions: dict[str, str] | None = None,
+    uses: str = _SETUP_UV_USES,
 ) -> Path:
     """Write a repository tree whose uv version pins can be pointed at ``root``."""
     fallback = companion_version if companion_version is not None else release.version
@@ -232,7 +235,7 @@ def _write_pin_tree(
     for name, version in versions.items():
         workflow = root / ".github" / "workflows" / name
         workflow.parent.mkdir(parents=True, exist_ok=True)
-        workflow.write_text(_WORKFLOW_TEMPLATE.format(version=version), encoding="utf-8")
+        workflow.write_text(_WORKFLOW_TEMPLATE.format(uses=uses, version=version), encoding="utf-8")
     return renderers
 
 
@@ -964,7 +967,7 @@ def test_check_latest_recommends_upgrade_for_strictly_newer_semver(
     assert "scripts/uv_pins.py --update" in captured.err
 
 
-def test_update_rewrites_all_pins_atomically_prints_golden_reminder_and_subsequent_check_passes(
+def test_single_file_update_rewrites_renderers_prints_golden_reminder_and_subsequent_check_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1063,7 +1066,7 @@ def test_check_and_update_cover_every_setup_uv_step_in_a_workflow(
     _write_pin_tree(root, rel_old)
     workflow = root / ".github" / "workflows" / "ci.yml"
     workflow.write_text(
-        _WORKFLOW_TEMPLATE.format(version=rel_old.version)
+        _WORKFLOW_TEMPLATE.format(uses=_SETUP_UV_USES, version=rel_old.version)
         + "\n"
         + "      - name: Install uv for release\n"
         + "        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\n"
@@ -1114,6 +1117,188 @@ def test_check_fails_closed_when_a_setup_uv_step_pins_no_version(
 
     assert rc == 1
     assert "astral-sh/setup-uv step pins no uv version" in capsys.readouterr().err
+
+
+def test_check_and_update_discover_a_newly_added_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A workflow this script has never seen must be verified and rewritten."""
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    root = tmp_path / "repo"
+    _write_pin_tree(root, rel_old)
+    nightly = root / ".github" / "workflows" / "nightly.yaml"
+    nightly.write_text(
+        _WORKFLOW_TEMPLATE.format(uses=_SETUP_UV_USES, version="0.13.12"), encoding="utf-8"
+    )
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_new},
+        latest_version="0.14.0",
+    )
+
+    rc_check = uv_pins.main(["--check", "--root", str(root)])
+
+    assert rc_check == 1
+    assert (
+        f"{nightly}:15: astral-sh/setup-uv version (step at line 12)='0.13.12'"
+        in capsys.readouterr().err
+    )
+
+    rc_update = uv_pins.main(["--update", "--version", "0.14.0", "--root", str(root)])
+
+    assert rc_update == 0
+    assert 'version: "0.14.0"' in nightly.read_text(encoding="utf-8")
+    assert uv_pins.main(["--check", "--root", str(root)]) == 0
+
+
+def test_check_ignores_workflows_without_a_setup_uv_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A workflow that never installs uv carries no pin, even if a comment names it."""
+    rel = _make_release("0.13.13")
+    root = tmp_path / "repo"
+    _write_pin_tree(root, rel)
+    (root / ".github" / "workflows" / "release-please.yml").write_text(
+        "# Runs the release job; astral-sh/setup-uv is deliberately absent here.\n"
+        "jobs:\n"
+        "  release:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7\n",
+        encoding="utf-8",
+    )
+    _install_fake_upstream(monkeypatch, releases={"0.13.13": rel}, latest_version="0.13.13")
+
+    rc = uv_pins.main(["--check", "--root", str(root)])
+
+    assert rc == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("quote", ['"', "'"], ids=["double", "single"])
+def test_check_and_update_recognize_quoted_setup_uv_uses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quote: str,
+) -> None:
+    """A quoted ``uses:`` value pins uv exactly like an unquoted one."""
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    root = tmp_path / "repo"
+    uses = f"{quote}astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9{quote} # v9.0.0"
+    _write_pin_tree(root, rel_old, uses=uses)
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_new},
+        latest_version="0.14.0",
+    )
+
+    assert uv_pins.main(["--check", "--root", str(root)]) == 0
+
+    assert uv_pins.main(["--update", "--version", "0.14.0", "--root", str(root)]) == 0
+    ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert f"uses: {uses}" in ci_text
+    assert ci_text.count('version: "0.14.0"') == 1
+
+
+def test_check_and_update_accept_version_before_uses_in_a_setup_uv_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """YAML mapping order does not move a step's version pin outside that step."""
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    root = tmp_path / "repo"
+    _write_pin_tree(root, rel_old)
+    ci = root / ".github" / "workflows" / "ci.yml"
+    ci.write_text(
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - name: Install uv\n"
+        "        with:\n"
+        '          version: "0.13.13"\n'
+        "        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\n",
+        encoding="utf-8",
+    )
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_new},
+        latest_version="0.14.0",
+    )
+
+    assert uv_pins.main(["--check", "--root", str(root)]) == 0
+
+    assert uv_pins.main(["--update", "--version", "0.14.0", "--root", str(root)]) == 0
+    assert 'version: "0.14.0"' in ci.read_text(encoding="utf-8")
+    assert uv_pins.main(["--check", "--root", str(root)]) == 0
+
+
+def test_check_fails_closed_on_unrecognized_setup_uv_syntax(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A reference the line scan cannot attribute to a step must fail, never be skipped."""
+    rel = _make_release("0.13.13")
+    root = tmp_path / "repo"
+    _write_pin_tree(root, rel)
+    ci = root / ".github" / "workflows" / "ci.yml"
+    ci.write_text(
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - {name: Install uv, uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9}\n",
+        encoding="utf-8",
+    )
+
+    rc = uv_pins.main(["--check", "--root", str(root)])
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert f"{ci}:4: unrecognized astral-sh/setup-uv reference" in err
+    assert "pins no uv version" not in err
+
+
+def test_update_fails_cleanly_when_a_companion_write_fails_mid_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A write failure mid-set exits as a contextual PinError and leaves renderers.py alone."""
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    root = tmp_path / "repo"
+    renderers = _write_pin_tree(root, rel_old)
+    renderers_before = renderers.read_text(encoding="utf-8")
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_new},
+        latest_version="0.14.0",
+    )
+    real_replace = os.replace
+
+    def fail_on_docs_workflow(src: Path, dst: Path) -> None:
+        if dst.name == "docs.yml":
+            raise OSError("simulated write failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_docs_workflow)
+
+    rc = uv_pins.main(["--update", "--version", "0.14.0", "--root", str(root)])
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Error: Unable to write" in err
+    assert "docs.yml" in err
+    assert "simulated write failure" in err
+    assert "Traceback" not in err
+    assert list(root.rglob(".uv-pins-*.tmp")) == []
+    assert renderers.read_text(encoding="utf-8") == renderers_before
 
 
 def test_update_rewrites_companion_pins_in_lockstep_and_preserves_other_content(
@@ -1202,8 +1387,7 @@ def test_update_writes_no_file_when_a_companion_pin_file_is_missing(
     root = tmp_path / "repo"
     renderers = _write_pin_tree(root, rel_old)
     renderers_before = renderers.read_text(encoding="utf-8")
-    mise_before = (root / "mise.toml").read_text(encoding="utf-8")
-    (root / ".github" / "workflows" / "publish.yml").unlink()
+    (root / "mise.toml").unlink()
     _install_fake_upstream(
         monkeypatch,
         releases={"0.13.13": rel_old, "0.14.0": rel_new},
@@ -1215,7 +1399,44 @@ def test_update_writes_no_file_when_a_companion_pin_file_is_missing(
     assert rc == 1
     assert "Unable to read" in capsys.readouterr().err
     assert renderers.read_text(encoding="utf-8") == renderers_before
-    assert (root / "mise.toml").read_text(encoding="utf-8") == mise_before
+
+
+def test_update_writes_no_file_when_a_later_companion_is_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Validation of a later workflow must precede the first companion write."""
+    rel_old = _make_release("0.13.13")
+    rel_new = _make_release("0.14.0")
+    root = tmp_path / "repo"
+    renderers = _write_pin_tree(root, rel_old)
+    paths = (
+        renderers,
+        root / "mise.toml",
+        root / ".github" / "workflows" / "ci.yml",
+        root / ".github" / "workflows" / "docs.yml",
+        root / ".github" / "workflows" / "publish.yml",
+    )
+    (root / ".github" / "workflows" / "docs.yml").write_text(
+        "jobs:\n"
+        "  docs:\n"
+        "    steps:\n"
+        "      - {uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9}\n",
+        encoding="utf-8",
+    )
+    before = {path: path.read_bytes() for path in paths}
+    _install_fake_upstream(
+        monkeypatch,
+        releases={"0.13.13": rel_old, "0.14.0": rel_new},
+        latest_version="0.14.0",
+    )
+
+    rc = uv_pins.main(["--update", "--version", "0.14.0", "--root", str(root)])
+
+    assert rc == 1
+    assert "unrecognized astral-sh/setup-uv reference" in capsys.readouterr().err
+    assert {path: path.read_bytes() for path in paths} == before
 
 
 def test_non_default_renderers_path_checks_and_updates_that_file_alone(
@@ -1355,8 +1576,8 @@ def test_update_preserves_annotations_multiline_dict_non_ascii_crlf_and_file_mod
         sha256=rel_new.sha256,
     )
 
-    changed = uv_pins.update_renderers_file(renderers, current, target)
-    assert changed is True
+    changed = uv_pins.apply_pin_update(renderers, current=current, target=target)
+    assert changed == [renderers]
     assert stat.S_IMODE(renderers.stat().st_mode) == 0o640
 
     raw_after = renderers.read_bytes()
@@ -1430,15 +1651,19 @@ def test_update_rejects_stale_current_and_cleans_up_on_replace_failure(
     )
 
     with pytest.raises(uv_pins.PinError, match="do not match expected current pins"):
-        uv_pins.update_renderers_file(renderers, stale_current, target)
+        uv_pins.apply_pin_update(renderers, current=stale_current, target=target)
     assert renderers.read_bytes() == original_bytes
 
     def fail_replace(_src: object, _dst: object) -> None:
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr(os, "replace", fail_replace)
-    with pytest.raises(OSError, match="simulated replace failure"):
-        uv_pins.update_renderers_file(renderers, actual_current, target)
+    with pytest.raises(uv_pins.PinError) as excinfo:
+        uv_pins.apply_pin_update(renderers, current=actual_current, target=target)
+
+    assert f"Unable to write {renderers}" in str(excinfo.value)
+    assert "simulated replace failure" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, OSError)
 
     assert renderers.read_bytes() == original_bytes
     assert stat.S_IMODE(renderers.stat().st_mode) == 0o640

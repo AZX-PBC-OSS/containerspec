@@ -13,6 +13,7 @@ A ``COPY`` source that names a real file is escaped by
 from __future__ import annotations
 
 import re
+from typing import Final
 
 # Defense-in-depth: rejects shell metacharacters (;, |, &, $, backtick, parens,
 # braces, spaces, quotes, glob chars) that would be dangerous if ever rendered
@@ -54,6 +55,12 @@ _UV_VERSION_PATTERN = re.compile(
     r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
+_LONE_SURROGATE_TRANSLATION: Final[dict[int, str]] = dict.fromkeys(range(0xD800, 0xE000), "\ufffd")
+
+
+def neutralize_lone_surrogates(text: str) -> str:
+    """Replace each lone surrogate with U+FFFD for consistent UTF-8 boundaries."""
+    return text.translate(_LONE_SURROGATE_TRANSLATION)
 
 
 def validate_package(name: str) -> str:
@@ -228,14 +235,14 @@ def require_buildkit_for_uv_version(uv_version: str | None, *, buildkit: bool) -
 
 
 def validate_directive_value(value: object, *, field: str) -> str:
-    """Validate a Dockerfile directive value against control characters and line continuation."""
+    """Validate a directive value and normalize it for strict UTF-8 rendering."""
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}")
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
         raise ValueError(f"Invalid {field}: control characters are not allowed")
     if value.rstrip(" ").endswith("\\"):
         raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
-    return value
+    return neutralize_lone_surrogates(value)
 
 
 def validate_int(value: object, *, field: str) -> int:

@@ -545,9 +545,27 @@ class TestAddPythonUvPinHash:
             "type": "add_python",
             "version": "3.12",
             "uv_version": "0.14.0",
-            "uv_image_digest": uv_digest,
+            "uv_digest": uv_digest,
         }
         client.images.get_registry_data.assert_called_once_with(self._UV_REF)
+
+    def test_explicit_and_resolved_uv_digest_share_the_cache_key(self) -> None:
+        """The same rendered reference must hash the same however its digest was pinned."""
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+        resolved = self._spec()
+        explicit = ImageSpec.from_registry(self._PINNED_BASE, pin_digest=True).add_python(
+            "3.12", uv_version="0.14.0", uv_digest=uv_digest
+        )
+
+        assert resolved.content_hash(client=client) == explicit.content_hash(client=client)
+        assert resolved.tag("warden/test", client=client) == explicit.tag(
+            "warden/test", client=client
+        )
+        assert resolved._to_build_dockerfile(client=client) == explicit._to_build_dockerfile(
+            client=client
+        )
 
     def test_build_dockerfile_pins_resolved_uv_digest(self) -> None:
         uv_digest = "sha256:" + "11" * 32

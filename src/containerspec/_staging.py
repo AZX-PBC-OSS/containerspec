@@ -225,8 +225,8 @@ def _validate_bracket_expressions(pattern: str, quoted: str, where: str) -> None
     """Reject character-class syntax ``_compile_ignore_rule`` would not reject.
 
     ``_compile_ignore_rule`` treats an unclosed ``[`` as a literal character, while
-    Docker (Go's ``filepath.Match``) rejects it, so unclosed classes must fail
-    closed here before the pattern is compiled. A class written ``[!...]`` is
+    Docker's pattern matcher rejects it, so unclosed classes must fail closed
+    here before the pattern is compiled. A class written ``[!...]`` is
     also rejected: Go matches a literal ``!`` there, but ``_compile_ignore_rule``
     would silently read it as negation, changing what the rule excludes.
     """
@@ -661,8 +661,8 @@ def staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str
     ``hash()`` cannot be used here: it is PYTHONHASHSEED-salted for ``str``, so
     it would emit a different Dockerfile, and therefore a different image, on
     every run of an otherwise identical build. When ``ignore`` is non-empty,
-    the sorted patterns are folded into the discriminator so two copies of the
-    same directory with different ignore filters stage separately.
+    the patterns are folded into the discriminator so two copies of the same
+    directory with different ignore filters stage separately.
     """
     key = src if not ignore else f"{src}\0" + "\0".join(ignore)
     digest = hashlib.sha256(os.fsencode(key)).hexdigest()[:8]

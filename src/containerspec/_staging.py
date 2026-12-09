@@ -686,9 +686,6 @@ def staged_name(
     src_hash: str | None = None,
     content_hash: str = "",
     ignore: tuple[str, ...] = (),
-    spec_idx: int = 0,
-    layer_idx: int = 0,
-    source_idx: int = 0,
     duplicate_index: int = 0,
 ) -> str:
     """Name a source under the staged build context, independent of host parents.
@@ -699,36 +696,23 @@ def staged_name(
     for BuildKit layer cache reuse. Files stage at ``ctx_<sha256>/<basename>``
     so ``COPY <file> /dest/`` and literal-glob escaping preserve the filename.
 
-    Auto-hashed sources (``src_hash`` provided) are addressed purely by their
-    per-source content digest, canonical identity, kind, and ignore patterns so
-    identical inputs across scratch paths share a staged name without
-    cross-stage bleed. When distinct host sources share identical content
-    within one build context, ``duplicate_index`` deterministically disambiguates
-    them without depending on host paths. Explicit-hash sources (``src_hash=None``)
-    fold in ``content_hash`` and ``(spec_idx, layer_idx, source_idx)`` so distinct
-    local files sharing an explicit hash never clobber each other while
-    relocated runs stay host-path-independent and disk-free.
+    Auto-hashed sources (``src_hash`` provided) are addressed by their per-source
+    content digest, canonical identity, kind, and ignore patterns. Explicit-hash
+    sources (``src_hash=None``) use the caller's ``content_hash`` under the same
+    position-independent scheme so adding or removing unrelated stages or earlier
+    layers never renames an untouched ``COPY`` source. When distinct host sources
+    collide on the same base key within one build context, ``duplicate_index``
+    deterministically disambiguates them without depending on host paths.
     """
     canonical = canonical_copy_src(src, is_dir=is_dir, is_glob=False)
     h = hashlib.sha256(b"containerspec.staged_name.v2\0")
-    kind = b"D" if is_dir else b"F"
-    if src_hash is not None:
-        h.update(b"A")
-        h.update(kind)
-        h.update(frame(os.fsencode(src_hash)))
-        h.update(frame(os.fsencode(canonical)))
-        h.update(struct.pack(">I", len(ignore)))
-        for pat in ignore:
-            h.update(frame(os.fsencode(pat)))
-    else:
-        h.update(b"E")
-        h.update(kind)
-        h.update(frame(os.fsencode(content_hash)))
-        h.update(frame(os.fsencode(canonical)))
-        h.update(struct.pack(">I", len(ignore)))
-        for pat in ignore:
-            h.update(frame(os.fsencode(pat)))
-        h.update(struct.pack(">QQQ", spec_idx, layer_idx, source_idx))
+    h.update(b"A" if src_hash is not None else b"E")
+    h.update(b"D" if is_dir else b"F")
+    h.update(frame(os.fsencode(src_hash if src_hash is not None else content_hash)))
+    h.update(frame(os.fsencode(canonical)))
+    h.update(struct.pack(">I", len(ignore)))
+    for pat in ignore:
+        h.update(frame(os.fsencode(pat)))
     if duplicate_index:
         h.update(struct.pack(">Q", duplicate_index))
     digest = h.hexdigest()

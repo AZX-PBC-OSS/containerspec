@@ -782,8 +782,8 @@ class TestCacheConsistency:
             (tree / "sub").mkdir(parents=True)
             (tree / "main.py").write_text(f"print('relocated-ok-{run_nonce}')\n")
             (tree / "sub" / "mod.py").write_text("VALUE = 7\n")
-            # Normalize mtimes bottom-up so both relocated trees represent the same
-            # unpacked/copied inputs; BuildKit includes mtime in COPY cache keys.
+            # Normalize mtimes bottom-up so both scratch directories have identical
+            # file metadata across builder versions.
             for entry in (tree / "main.py", tree / "sub" / "mod.py", tree / "sub", tree):
                 os.utime(entry, fixed_ts)
 
@@ -804,7 +804,7 @@ class TestCacheConsistency:
 
         spec_1 = base_1.env({"BUILD_VARIANT": "1"}).entrypoint([])
         spec_2 = base_2.env({"BUILD_VARIANT": "2"}).entrypoint([])
-        assert spec_1.tag(name_1, client=None) != spec_2.tag(name_2, client=None)
+        assert spec_1.tag(name_1, client=None) != spec_2.tag(name_1, client=None)
 
         built_1 = await spec_1.build(name_1, backend=_default_buildkit_backend())
         cached_1 = await (

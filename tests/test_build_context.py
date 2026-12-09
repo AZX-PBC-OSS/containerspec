@@ -171,12 +171,12 @@ class TestStagedContextDeterminism:
         assert "/" not in dir_a
 
         special_names = [
-            staged_name(special, basename=special, source_idx=idx)
+            staged_name(special, basename=special, duplicate_index=idx)
             for idx, special in enumerate(("", ".", ".."))
         ]
         assert len(set(special_names)) == 3
         for idx, (special, name) in enumerate(zip(("", ".", ".."), special_names, strict=True)):
-            assert name == staged_name(special, basename=special, source_idx=idx)
+            assert name == staged_name(special, basename=special, duplicate_index=idx)
             assert name.startswith("ctx_")
             assert len(name) == 4 + 64
             assert "/" not in name
@@ -1151,8 +1151,13 @@ class TestHostPathIndependentStaging:
             shutil.rmtree(ctx_1, ignore_errors=True)
             shutil.rmtree(ctx_2, ignore_errors=True)
 
+    @pytest.mark.parametrize(
+        "content_hash",
+        [None, "v1"],
+        ids=["auto_hashed", "explicit_hash"],
+    )
     def test_multi_source_colliding_basenames_with_different_contents_get_distinct_dirs(
-        self, tmp_path: Path
+        self, tmp_path: Path, content_hash: str | None
     ) -> None:
         dir_a = tmp_path / "a"
         dir_b = tmp_path / "b"
@@ -1164,7 +1169,7 @@ class TestHostPathIndependentStaging:
         file_b.write_text("from-b\n")
 
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            [str(file_a), str(file_b)], "/dest/"
+            [str(file_a), str(file_b)], "/dest/", content_hash=content_hash
         )
 
         ctx, df = spec._prepare_build_context()
@@ -1396,34 +1401,6 @@ class TestHostPathIndependentStaging:
             shutil.rmtree(ctx_1, ignore_errors=True)
             shutil.rmtree(ctx_2, ignore_errors=True)
 
-    def test_explicit_hash_multi_source_colliding_basenames_stage_distinctly(
-        self, tmp_path: Path
-    ) -> None:
-        dir_a = tmp_path / "a"
-        dir_b = tmp_path / "b"
-        dir_a.mkdir()
-        dir_b.mkdir()
-        file_a = dir_a / "f.txt"
-        file_b = dir_b / "f.txt"
-        file_a.write_text("from-a\n")
-        file_b.write_text("from-b\n")
-
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            [str(file_a), str(file_b)], "/dest/", content_hash="v1"
-        )
-
-        ctx, df = spec._prepare_build_context()
-        try:
-            tokens = _copy_targets(df)["/dest/"].split(" ")
-            assert len(tokens) == 2
-            assert tokens[0] != tokens[1]
-            assert tokens[0].endswith("/f.txt")
-            assert tokens[1].endswith("/f.txt")
-            assert (Path(ctx) / tokens[0]).read_text() == "from-a\n"
-            assert (Path(ctx) / tokens[1]).read_text() == "from-b\n"
-        finally:
-            shutil.rmtree(ctx, ignore_errors=True)
-
     def test_explicit_hash_cross_stage_same_hash_stages_distinctly(self, tmp_path: Path) -> None:
         stage_file = tmp_path / "stage-dir" / "f.txt"
         final_file = tmp_path / "final-dir" / "f.txt"
@@ -1437,8 +1414,8 @@ class TestHostPathIndependentStaging:
             .copy(str(stage_file), "/in/f.txt", content_hash="v1")
             .with_stage("builder")
         )
-        # Both specs place their explicit-hash copy at layer_idx=0, source_idx=0
-        # so spec_idx is the sole positional differentiator.
+        # Distinct host sources sharing an explicit hash and basename must
+        # receive distinct staged slots across stages without positional keys.
         spec = ImageSpec.from_stage(builder_stage).copy(
             str(final_file), "/out/f.txt", content_hash="v1"
         )
@@ -1453,3 +1430,82 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx) / targets["/out/f.txt"]).read_text() == "from-final\n"
         finally:
             shutil.rmtree(ctx, ignore_errors=True)
+
+    def test_explicit_hash_staged_path_is_invariant_to_unrelated_stages_and_layers(
+        self, tmp_path: Path
+    ) -> None:
+        """Adding or removing unrelated stages or earlier layers keeps explicit-hash COPY tokens identical."""
+        target_file = tmp_path / "data.txt"
+        target_file.write_text("payload\n")
+        target_dir = tmp_path / "pkg"
+        target_dir.mkdir()
+        (target_dir / "mod.py").write_text("x = 1\n")
+        unrelated_file = tmp_path / "other.txt"
+        unrelated_file.write_text("unrelated\n")
+
+        plain = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(target_file), "/app/data.txt", content_hash="v1-file")
+            .copy(str(target_dir), "/app/pkg", content_hash="v1-dir")
+        )
+
+        prep_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(str(unrelated_file), "/tmp/other.txt", content_hash="v1-other")
+            .with_stage("prep")
+        )
+        with_preceding_work = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .env({"UNRELATED": "1"})
+            .copy_from_stage(prep_stage, "/tmp/other.txt", "/tmp/other.txt")
+            .copy(str(target_file), "/app/data.txt", content_hash="v1-file")
+            .copy(str(target_dir), "/app/pkg", content_hash="v1-dir")
+        )
+
+        ctx_plain, df_plain = plain._prepare_build_context()
+        ctx_extra, df_extra = with_preceding_work._prepare_build_context()
+        try:
+            targets_plain = _copy_targets(df_plain)
+            targets_extra = _copy_targets(df_extra)
+            assert targets_plain["/app/data.txt"] == targets_extra["/app/data.txt"]
+            assert targets_plain["/app/pkg"] == targets_extra["/app/pkg"]
+        finally:
+            shutil.rmtree(ctx_plain, ignore_errors=True)
+            shutil.rmtree(ctx_extra, ignore_errors=True)
+
+    @pytest.mark.parametrize(
+        "explicit_first",
+        [False, True],
+        ids=["auto_first", "explicit_first"],
+    )
+    def test_mixed_auto_and_explicit_hash_same_source_stages_once_and_detects_mutation(
+        self, tmp_path: Path, explicit_first: bool
+    ) -> None:
+        """A source copied by both auto-hashed and explicit-hash layers stages once and stays verified."""
+        src = tmp_path / "app.py"
+        src.write_text("print('v1')\n")
+
+        base = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        if explicit_first:
+            spec = base.copy(str(src), "/explicit/app.py", content_hash="v1").copy(
+                str(src), "/auto/app.py"
+            )
+        else:
+            spec = base.copy(str(src), "/auto/app.py").copy(
+                str(src), "/explicit/app.py", content_hash="v1"
+            )
+
+        ctx, df = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(df)
+            assert targets["/auto/app.py"] == targets["/explicit/app.py"]
+            assert len(_staged_entries(ctx)) == 1
+            assert (Path(ctx) / targets["/auto/app.py"]).read_text() == "print('v1')\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+        # Post-construction mutation must still be caught by the auto-hashed layer
+        # even when the explicit-hash layer staged the shared slot first.
+        src.write_text("print('v2-mutated')\n")
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()

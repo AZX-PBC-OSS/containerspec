@@ -14,6 +14,7 @@ import pytest
 from containerspec import BuildError
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import (
+    _OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS,
     MissingToolError,
     check_buildah,
     check_mke2fs,
@@ -21,7 +22,7 @@ from containerspec.rootfs import (
     create_ext4,
     write_sidecar,
 )
-from tests.conftest import make_proc
+from tests.conftest import FakeClock, log_records, make_proc
 
 
 class TestCheckMke2fs:
@@ -55,7 +56,7 @@ class TestCreateExt4:
     @pytest.mark.asyncio
     async def test_calls_mke2fs_with_correct_args(self, mock_exec: MagicMock) -> None:
         mock_exec.return_value = make_proc(returncode=0)
-        with patch("containerspec.rootfs.check_mke2fs"):
+        with patch("containerspec.rootfs.check_mke2fs", autospec=True):
             await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
         cmd = list(mock_exec.call_args.args)
         assert "mke2fs" in cmd[0]
@@ -75,7 +76,7 @@ class TestCreateExt4:
         mock_exec.return_value = make_proc(returncode=1, stderr=b"mke2fs: bad blocks")
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("containerspec.rootfs.check_mke2fs"),
+            patch("containerspec.rootfs.check_mke2fs", autospec=True),
             pytest.raises(BuildError, match="mke2fs failed") as exc_info,
         ):
             await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
@@ -91,7 +92,7 @@ class TestCreateExt4:
         ]
         assert err.returncode == 1
         assert err.stderr == "mke2fs: bad blocks"
-        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.mke2fs.failed"]
+        (failed_log,) = log_records(caplog, "containerspec.mke2fs.failed")
         assert getattr(failed_log, "rc", None) == 1
         assert getattr(failed_log, "stderr", None) == "mke2fs: bad blocks"
 
@@ -103,7 +104,7 @@ class TestCreateExt4:
         mock_exec.return_value = make_proc(returncode=2, stderr=b"disk full error \xff")
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("containerspec.rootfs.check_mke2fs"),
+            patch("containerspec.rootfs.check_mke2fs", autospec=True),
             pytest.raises(BuildError, match="disk full error") as exc_info,
         ):
             await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
@@ -119,7 +120,7 @@ class TestCreateExt4:
         ]
         assert err.returncode == 2
         assert err.stderr == "disk full error \ufffd"
-        (failed_log,) = [r for r in caplog.records if r.message == "containerspec.mke2fs.failed"]
+        (failed_log,) = log_records(caplog, "containerspec.mke2fs.failed")
         assert getattr(failed_log, "rc", None) == 2
         assert getattr(failed_log, "stderr", None) == "disk full error \ufffd"
 
@@ -130,7 +131,7 @@ class TestCreateExt4:
     ) -> None:
         proc, started = running_proc
         mock_exec.return_value = proc
-        with patch("containerspec.rootfs.check_mke2fs"):
+        with patch("containerspec.rootfs.check_mke2fs", autospec=True):
             task = asyncio.create_task(
                 create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
             )
@@ -229,15 +230,34 @@ class TestWriteSidecar:
             write_sidecar(str(sidecar_path), hash_16="0123456789abcdef", spec_json="{}")
         assert list(tmp_path.iterdir()) == []
 
-    def test_closes_fd_and_removes_temp_file_when_fdopen_fails(self, tmp_path: Path) -> None:
+    def test_cleans_up_temp_file_when_write_fails(self, tmp_path: Path) -> None:
+        import tempfile
+
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"
+        real_ntf = tempfile.NamedTemporaryFile
+
+        def failing_ntf(*args: object, **kwargs: object) -> object:
+            handle = real_ntf(*args, **kwargs)  # type: ignore[call-overload]
+
+            class _FailingWriter:
+                name = handle.name
+
+                def __enter__(self) -> _FailingWriter:
+                    return self
+
+                def __exit__(self, *exc: object) -> None:
+                    handle.close()
+
+                def write(self, _data: str) -> int:
+                    raise OSError("disk full")
+
+            return _FailingWriter()
+
         with (
-            patch("containerspec.rootfs.os.fdopen", side_effect=OSError("fdopen failed")),
-            patch("containerspec.rootfs.os.close", wraps=os.close) as mock_close,
-            pytest.raises(OSError, match="fdopen failed"),
+            patch("containerspec.rootfs.tempfile.NamedTemporaryFile", side_effect=failing_ntf),
+            pytest.raises(OSError, match="disk full"),
         ):
             write_sidecar(str(sidecar_path), hash_16="0123456789abcdef", spec_json="{}")
-        mock_close.assert_called_once()
         assert list(tmp_path.iterdir()) == []
 
     def test_writes_non_ascii_utf8_spec_json(self, tmp_path: Path) -> None:
@@ -339,7 +359,11 @@ class TestConvertOciToRootfs:
         with (
             caplog.at_level(logging.DEBUG, logger="containerspec"),
             patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
-            patch("containerspec.rootfs.remove_tree_async", side_effect=tracking_remove),
+            patch(
+                "containerspec.rootfs.remove_tree_async",
+                autospec=True,
+                side_effect=tracking_remove,
+            ),
             pytest.raises(BuildError, match=r"oci2rootfs\.convert failed") as exc_info,
         ):
             await convert_oci_to_rootfs(
@@ -354,9 +378,7 @@ class TestConvertOciToRootfs:
         assert err.cmd == run_cmd
         assert err.returncode == 1
         assert err.stderr == "oci2rootfs boom"
-        (failed_log,) = [
-            r for r in caplog.records if r.message == "containerspec.oci2rootfs.convert.failed"
-        ]
+        (failed_log,) = log_records(caplog, "containerspec.oci2rootfs.convert.failed")
         assert getattr(failed_log, "rc", None) == 1
         assert getattr(failed_log, "stderr", None) == "oci2rootfs boom"
         container_name = run_cmd[run_cmd.index("--name") + 1]
@@ -390,9 +412,7 @@ class TestConvertOciToRootfs:
         assert err.cmd == list(mock_exec.call_args.args)
         assert err.returncode == 1
         assert err.stderr == "tar: bad archive"
-        (failed_log,) = [
-            r for r in caplog.records if r.message == "containerspec.oci2rootfs.extract.failed"
-        ]
+        (failed_log,) = log_records(caplog, "containerspec.oci2rootfs.extract.failed")
         assert getattr(failed_log, "rc", None) == 1
         assert getattr(failed_log, "stderr", None) == "tar: bad archive"
         mock_move.assert_not_called()
@@ -438,7 +458,11 @@ class TestConvertOciToRootfs:
 
         with (
             patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
-            patch("containerspec.rootfs.remove_tree_async", side_effect=tracking_remove),
+            patch(
+                "containerspec.rootfs.remove_tree_async",
+                autospec=True,
+                side_effect=tracking_remove,
+            ),
         ):
             task = asyncio.create_task(
                 convert_oci_to_rootfs(
@@ -497,15 +521,11 @@ class TestConvertOciToRootfs:
         assert err.cmd == list(mock_exec.call_args_list[1].args)
         assert err.returncode == 1
         assert err.stderr == "oci2rootfs boom"
-        (failed_log,) = [
-            r for r in caplog.records if r.message == "containerspec.oci2rootfs.convert.failed"
-        ]
+        (failed_log,) = log_records(caplog, "containerspec.oci2rootfs.convert.failed")
         assert getattr(failed_log, "rc", None) == 1
         assert getattr(failed_log, "stderr", None) == "oci2rootfs boom"
         assert not work_dir.exists()
-        assert not [
-            r for r in caplog.records if r.message == "containerspec.oci2rootfs.cleanup_failed"
-        ]
+        assert not log_records(caplog, "containerspec.oci2rootfs.cleanup_failed")
 
     @patch("shutil.move")
     @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
@@ -548,19 +568,13 @@ class TestConvertOciToRootfs:
             assert err.cmd == list(mock_exec.call_args_list[1].args)
             assert err.returncode == 1
             assert err.stderr == "oci2rootfs boom"
-            (failed_log,) = [
-                r for r in caplog.records if r.message == "containerspec.oci2rootfs.convert.failed"
-            ]
+            (failed_log,) = log_records(caplog, "containerspec.oci2rootfs.convert.failed")
             assert getattr(failed_log, "rc", None) == 1
             assert getattr(failed_log, "stderr", None) == "oci2rootfs boom"
-            (rm_failed_log,) = [
-                r for r in caplog.records if r.message == "containerspec.oci2rootfs.rm.failed"
-            ]
+            (rm_failed_log,) = log_records(caplog, "containerspec.oci2rootfs.rm.failed")
             assert getattr(rm_failed_log, "rc", None) == 1
             assert work_dir.exists()
-            (warning,) = [
-                r for r in caplog.records if r.message == "containerspec.oci2rootfs.cleanup_failed"
-            ]
+            (warning,) = log_records(caplog, "containerspec.oci2rootfs.cleanup_failed")
             assert getattr(warning, "work_dir", None) == str(work_dir)
             assert getattr(warning, "container", "").startswith("containerspec-oci2rootfs-")
             rm_error = getattr(warning, "error", "")
@@ -578,42 +592,42 @@ class TestConvertOciToRootfs:
         mock_exec: MagicMock,
         mock_move: MagicMock,
         running_proc: tuple[MagicMock, asyncio.Event],
+        fake_clock: FakeClock,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         work_dir = tmp_path / "oci2rootfs-retain-timeout"
         work_dir.mkdir()
         proc_ok = make_proc(returncode=0)
         proc_fail = make_proc(returncode=1, stderr=b"oci2rootfs boom")
-        hung_rm, _ = running_proc
+        hung_rm, rm_started = running_proc
         mock_exec.side_effect = [proc_ok, proc_fail, hung_rm]
-        monkeypatch.setattr("containerspec.rootfs._OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS", 0.05)
 
         try:
             with (
                 caplog.at_level(logging.DEBUG, logger="containerspec"),
                 patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
-                pytest.raises(BuildError, match=r"oci2rootfs\.convert failed") as exc_info,
             ):
-                await convert_oci_to_rootfs(
-                    oci_tar_path="/tmp/oci.tar", dest="/tmp/rootfs.ext4", size_mb=512
+                task = asyncio.create_task(
+                    convert_oci_to_rootfs(
+                        oci_tar_path="/tmp/oci.tar", dest="/tmp/rootfs.ext4", size_mb=512
+                    )
                 )
+                await asyncio.wait_for(rm_started.wait(), timeout=5)
+                fake_clock.advance(_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS)
+                with pytest.raises(BuildError, match=r"oci2rootfs\.convert failed") as exc_info:
+                    await asyncio.wait_for(task, timeout=5)
 
             err = exc_info.value
             assert err.cmd == list(mock_exec.call_args_list[1].args)
             assert err.returncode == 1
             assert err.stderr == "oci2rootfs boom"
-            (failed_log,) = [
-                r for r in caplog.records if r.message == "containerspec.oci2rootfs.convert.failed"
-            ]
+            (failed_log,) = log_records(caplog, "containerspec.oci2rootfs.convert.failed")
             assert getattr(failed_log, "rc", None) == 1
             assert getattr(failed_log, "stderr", None) == "oci2rootfs boom"
             assert work_dir.exists()
             hung_rm.terminate.assert_called_once_with()
-            (warning,) = [
-                r for r in caplog.records if r.message == "containerspec.oci2rootfs.cleanup_failed"
-            ]
+            (warning,) = log_records(caplog, "containerspec.oci2rootfs.cleanup_failed")
             assert getattr(warning, "work_dir", None) == str(work_dir)
             assert "timed out" in getattr(warning, "error", "")
         finally:
@@ -705,9 +719,7 @@ class TestConvertOciToRootfs:
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-        (failure,) = [
-            r for r in caplog.records if r.message == "containerspec.oci2rootfs.cleanup_failed"
-        ]
+        (failure,) = log_records(caplog, "containerspec.oci2rootfs.cleanup_failed")
         assert getattr(failure, "path", None) == str(work_dir)
         assert "denied" in getattr(failure, "error", "")
 
@@ -740,7 +752,7 @@ class TestConvertOciToRootfs:
         with (
             patch("containerspec.rootfs.tempfile.mkdtemp", return_value=str(work_dir)),
             patch("containerspec.rootfs.asyncio.create_subprocess_exec", side_effect=fake_exec),
-            patch("containerspec._staging.remove_tree", side_effect=gated_remove),
+            patch("containerspec._staging.remove_tree", autospec=True, side_effect=gated_remove),
         ):
             task = asyncio.create_task(
                 convert_oci_to_rootfs(

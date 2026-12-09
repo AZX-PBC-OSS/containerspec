@@ -10,6 +10,10 @@ error handling.
 pip install containerspec[build]   # spec + Docker image building (docker-py)
 ```
 
+Requires Python 3.12+. The install also pulls in `tors`, which provides the
+build-output redaction and sensitive-key matching; prebuilt wheels cover macOS
+(x86_64 and arm64), Linux (glibc and musl, x86_64 and aarch64), and Windows (x64
+and arm64), and other platforms need a Rust toolchain to build it from source.
 See [Installation](installation.md) for the full runtime requirements matrix
 (buildx, buildah, e2fsprogs, oci2rootfs).
 
@@ -53,9 +57,7 @@ oci = asyncio.run(spec.build(OciTarget(path="./myapp.tar")))
 print(oci.path, oci.hash)
 
 # 3. Firecracker rootfs — ext4 image, no Docker daemon (mke2fs converter).
-rootfs = asyncio.run(
-    spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
 
@@ -123,9 +125,7 @@ construction so stale tags are never built with different bytes:
 from containerspec import ImageSpec
 
 # ./app.py exists on disk; its content is hashed into the spec.
-spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app.py", "/app/app.py"
-)
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy("./app.py", "/app/app.py")
 ```
 
 When copying a directory, pass `ignore=` with glob exclusion patterns to exclude
@@ -176,10 +176,57 @@ target that stays inside the copied tree (`link -> target.txt`). Absolute
 targets, targets that escape the tree, and symlinked copy sources raise
 `ValueError`; pass the resolved target path instead of a symlink.
 
+### Host-path-independent source identity
+
+The canonical payload records what each source contributes to the image, never
+where it lives on the host: an auto-hashed directory source's identity is the
+literal `"."` (Docker `COPY <dir> <dest>` copies contents only) and a file
+source keeps its basename. Identical inputs staged from different scratch
+directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
+content hash and tag, so a build whose tag already exists returns that image
+after canonical rendering but without staging a build context or exporting an
+image. When the tag is missing and a build does run, the rendered `COPY` names
+a host-derived staged path (`ctx_<source-hash>/…`), so that run's build context
+is specific to where the source lived on the host. For an auto-hashed source in
+an otherwise unchanged copy layer, changing its content, kind, mode bits, or
+image-facing basename does recalculate it. A source passed with an explicit
+`content_hash=` is never statted, so it canonicalises as a file: a directory
+keeps its basename instead of `"."`, and a glob-like name keeps its full source
+text. Literal explicit-hash paths still discard their host parents.
+
+### Loading .dockerignore rules
+
+`load_dockerignore()` translates a Docker-style `.dockerignore` file into
+patterns for `copy(..., ignore=...)`:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+    ".", "/app", ignore=load_dockerignore("./.dockerignore")
+)
+```
+
+The supported subset mirrors Docker's parser: blank lines and column-1 `#`
+comments are skipped (an indented `#` is a literal rule); slash-free rules
+(`*.md`, `build`) match the copied root only — Docker's behaviour, distinct
+from `.gitignore` — while rules containing `/` or `**` are root-relative; a
+trailing `/` is dropped; `*` and `?` stay within one path segment, `**`
+crosses segments only when it is a whole path segment (`**/foo`, `foo/**`,
+`a/**/b`), and `[^...]` character classes are supported. Unsupported
+or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
+segments, `**` embedded in a path segment, degenerate rules, `[!...]`
+negation, unclosed or malformed character classes) fails closed with a
+`ValueError` citing `{path}:{lineno}`.
+A slash-free pattern passed straight to `copy(ignore=...)` instead matches
+entry basenames at any depth (see [copy() with content
+hashing](#copy-with-content-hashing)), so moving a rule between the two APIs
+can change what is excluded and hashed.
+
 ## Render a Dockerfile without Docker
 
-`to_dockerfile()`, `content_hash()`, and `tag()` are pure Python — no Docker
-daemon, no `docker buildx`, no `docker` Python package required (with
+`to_dockerfile()`, `content_hash()`, and `tag()` run locally in memory — no
+Docker daemon, no `docker buildx`, no `docker` Python package required (with
 `pin_digest=False`):
 
 ```python
@@ -208,9 +255,9 @@ or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
-BuildKit `--mount=type=cache` flags, and a digest-pinned
-`COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`
-for `add_python()`. When targeting non-BuildKit builders (such as Modal, Beam,
+BuildKit `--mount=type=cache` flags, and, for `add_python()` without a custom
+`uv_version`, a digest-pinned `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`.
+When targeting non-BuildKit builders (such as Modal, Beam,
 or legacy Docker), pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`,
 omit `--mount=type=cache` flags, and switch `add_python()` from
 `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download
@@ -238,9 +285,16 @@ print(spec.tag("myapp", buildkit=False))  # distinct hash/tag from buildkit=True
 
 Key portable rendering and user-switching behaviors:
 
-- **`add_python(version)`** installs Python via `uv` into `/opt/venv` when
-  running as root, or `{home}/.venv` when a non-root user is active (in both
-  BuildKit and portable modes). In `buildkit=False` mode, it downloads a
+- **`add_python(version, *, uv_version=None, uv_digest=None)`** installs Python via
+  `uv` into `/opt/venv` when running as root, or `{home}/.venv` when a non-root
+  user is active (in both BuildKit and portable modes). `uv_version=` selects a
+  specific `uv` release: `to_dockerfile()` keeps it tag-only unless `uv_digest=`
+  is supplied, and with `pin_digest=True` (the default) build-time
+  digest resolution pins its manifest when a Docker client is available;
+  `uv_digest=` pins that manifest explicitly, requires `uv_version=`, and always
+  stays pinned. An explicit `uv_version=` is rejected with `buildkit=False`,
+  which can only verify the
+  built-in tarball. In `buildkit=False` mode, it downloads a
   pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so
   hosted non-BuildKit remote builders (such as Modal and Beam) that reject
   external-image `COPY --from` work cleanly (inferring the distro family from
@@ -250,9 +304,11 @@ Key portable rendering and user-switching behaviors:
   image). BusyBox bases are rejected in both modes: uv-managed Python needs a
   glibc or musl loader that BusyBox does not provide — use an Alpine or
   Debian/Ubuntu base.
-- **Installer supply-chain boundary:** `add_python()` pins its `uv` bootstrap
-  by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in portable
-  mode). By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
+- **Installer supply-chain boundary:** default `add_python()` pins its `uv`
+  bootstrap by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in
+  portable mode). A custom `uv_version=` is digest-pinned only when `uv_digest=`
+  is supplied or build-time resolution succeeds; otherwise its BuildKit reference
+  remains tag-only. By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
@@ -331,21 +387,20 @@ exception chained on `__cause__`:
 import asyncio
 from containerspec import ImageSpec, BuildError
 
-spec = (
-    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-    .apk_install("this-package-definitely-does-not-exist-xyz")
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).apk_install(
+    "this-package-definitely-does-not-exist-xyz"
 )
 
 try:
     asyncio.run(spec.build("myapp"))
 except BuildError as e:
-    print(e)                  # Build failed for myapp:sha-<hash>: buildx failed with
-                              # exit code 1. Failed Dockerfile saved to
-                              # /tmp/containerspec-failed-<hash>-<random>.Dockerfile
+    print(e)  # Build failed for myapp:sha-<hash>: buildx failed with
+    # exit code 1. Failed Dockerfile saved to
+    # /tmp/containerspec-failed-<hash>-<random>.Dockerfile
     print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
-    print(e.cmd)              # redacted command list, e.g. ["docker", "buildx", ...]
-    print(e.returncode)       # subprocess / errorDetail code (or None)
-    print(e.stderr)           # captured stderr or docker-py build_log (or None)
+    print(e.cmd)  # redacted command list, e.g. ["docker", "buildx", ...]
+    print(e.returncode)  # subprocess / errorDetail code (or None)
+    print(e.stderr)  # captured stderr or docker-py build_log (or None)
     # e.__cause__ retains the original backend or target exception
 ```
 
@@ -390,6 +445,14 @@ worker completion.
     `BuildError` text, but remain baked into the built image.) Never pass
     secrets or credentials through `.env()` or other build layers.
 
+    Captured backend output is still scrubbed: rendered `ENV`/`ARG`
+    assignments are always redacted, and a bare echoed value is redacted when
+    its variable name contains a credential marker (`secret`, `token`, `key`,
+    `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, `cookie`, matched
+    ASCII case-insensitively) and has length >= 4, or when any value is 16+
+    characters. Because matching is by substring, a name such as
+    `TOKENIZER_PARALLELISM` is treated as a credential too.
+
 ## `build()` is async
 
 `ImageSpec.build()` is a coroutine — `await` it from an async context or wrap
@@ -406,6 +469,15 @@ spec_b = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_insta
 a, b = asyncio.run(asyncio.gather(spec_a.build("myapp"), spec_b.build("myapp")))
 assert a.tag != b.tag
 ```
+
+## Developing containerspec
+
+Local development is standardized on [mise](https://mise.jdx.dev/) with Python
+3.14. Run `mise trust` once per checkout, then `mise run install` — before
+`mise run check`, because `UV_NO_SYNC = "1"` means `uv run` never syncs
+implicitly. See
+[CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
+for the full workflow.
 
 ## Upgrading from 0.1.x to 0.2.0
 

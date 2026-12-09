@@ -13,19 +13,21 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast, overload
 
-from containerspec._process import RedactedText, bind_output_redaction, redact_text
+import tors
+
+from containerspec._process import RedactedText, bind_output_redaction, redact_cmd, redact_text
 from containerspec._staging import (
     StagingHandoff,
     bind_staging_handoff,
     compile_glob_pattern,
     ensure_ignore_has_directory,
-    hash_paths,
-    hash_staged_paths,
+    hash_copy_sources,
+    hash_staged_copy_sources,
     make_copytree_ignore,
     remove_tree,
     remove_tree_async,
@@ -38,6 +40,7 @@ from containerspec.backends import BuildError
 from containerspec.distros import validate_distro
 from containerspec.layers import (
     AddPython,
+    AnyLayer,
     ApkInstall,
     AptInstall,
     Arg,
@@ -56,7 +59,6 @@ from containerspec.layers import (
     GemInstall,
     GoInstall,
     Healthcheck,
-    Layer,
     NpmInstall,
     NvmInstall,
     PacmanInstall,
@@ -74,15 +76,16 @@ from containerspec.layers import (
     ZypperInstall,
     frozen_mapping,
     layer_payload,
+    uv_image_ref,
 )
 from containerspec.renderers import (
-    RenderContext,
     build_render_context,
     format_directive_value,
     render_layer,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
+    require_buildkit_for_uv_version,
     validate_copy_dest,
     validate_fs_path,
     validate_image_ref,
@@ -91,22 +94,38 @@ from containerspec.validation import (
 )
 
 if TYPE_CHECKING:
-    from containerspec.targets import BuildTarget
+    from containerspec.backends import BuildBackend
+    from containerspec.targets import (
+        BuildTarget,
+        BuiltImage,
+        DockerTarget,
+        FirecrackerRootfs,
+        FirecrackerRootfsTarget,
+        OciArtifact,
+        OciTarget,
+    )
 
 logger = logging.getLogger("containerspec")
 
-_SENSITIVE_KEY_MARKERS: Final[tuple[str, ...]] = (
-    "SECRET",
-    "TOKEN",
-    "KEY",
-    "PASS",
-    "PWD",
-    "CRED",
-    "AUTH",
-    "PRIVATE",
-    "CERT",
-    "DSN",
-    "COOKIE",
+# Credential markers matched as ASCII case-insensitive substrings of an
+# ``ENV``/``ARG`` name, so compound spellings such as ``PGPASSWORD``,
+# ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare values redacted.
+_SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
+    [
+        "secret",
+        "token",
+        "key",
+        "pass",
+        "pwd",
+        "cred",
+        "auth",
+        "private",
+        "cert",
+        "dsn",
+        "cookie",
+    ],
+    match_mode="substring",
+    case_insensitive=True,
 )
 _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 
@@ -151,26 +170,44 @@ def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
     return (src,) if isinstance(src, str) else src
 
 
+def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
+    """Return the tag-only image reference this layer wants pinned, if any.
+
+    Drives both digest resolution and the ``pin_digest_skipped`` warning so the
+    two never disagree about which layers need a registry lookup. uv images only
+    exist when BuildKit rendering copies them from the registry.
+    """
+    if isinstance(layer, CopyFromImage):
+        return None if "@" in layer.image else layer.image
+    if (
+        isinstance(layer, AddPython)
+        and buildkit
+        and layer.uv_version is not None
+        and layer.uv_digest is None
+    ):
+        return uv_image_ref(layer.uv_version)
+    return None
+
+
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
     """Save the Dockerfile of a failed build so an operator can reproduce it.
 
     Returns ``(path, write_error)``. A partially written file is removed on a
     best-effort basis.
     """
-    fd: int | None = None
     candidate_path: str | None = None
     try:
-        fd, candidate_path = tempfile.mkstemp(
-            suffix=".Dockerfile", prefix=f"containerspec-failed-{hash_16}-"
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = None
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".Dockerfile",
+            prefix=f"containerspec-failed-{hash_16}-",
+            delete=False,
+        ) as f:
+            candidate_path = f.name
             f.write(dockerfile)
         return candidate_path, None
     except OSError as err:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         if candidate_path is not None:
             with contextlib.suppress(OSError):
                 Path(candidate_path).unlink(missing_ok=True)
@@ -190,7 +227,7 @@ class ImageSpec:
 
     base: str
     pin_digest: bool = True
-    layers: tuple[Layer, ...] = ()
+    layers: tuple[AnyLayer, ...] = ()
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
     stage_name: str | None = None
@@ -242,7 +279,7 @@ class ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage."""
         validated_distro = validate_distro(distro)
         effective_distro = validated_distro if validated_distro is not None else stage.spec.distro
-        return cls(
+        spec = cls(
             base=stage.name,
             pin_digest=False,
             layers=(),
@@ -250,14 +287,32 @@ class ImageSpec:
             distro=effective_distro,
             stage_name=stage_name,
         )
+        spec._validate_final_stage_name({s.name for s in spec._collect_stages()})
+        return spec
 
-    def _with(self, layer: Layer) -> ImageSpec:
+    def _with(self, layer: AnyLayer) -> ImageSpec:
         return replace(self, layers=(*self.layers, layer))
 
     def _with_stage(self, stage: StageSpec) -> ImageSpec:
         return replace(self, stages=(*self.stages, stage))
 
-    def add_python(self, version: str) -> ImageSpec:
+    def _with_packages(
+        self,
+        layer_cls: Callable[[tuple[str, ...]], AnyLayer],
+        method: str,
+        packages: tuple[str, ...],
+    ) -> ImageSpec:
+        if not packages:
+            raise ValueError(f"{method} requires at least one package")
+        return self._with(layer_cls(tuple(sorted(packages))))
+
+    def add_python(
+        self,
+        version: str,
+        *,
+        uv_version: str | None = None,
+        uv_digest: str | None = None,
+    ) -> ImageSpec:
         """Install Python via uv and create a virtual environment.
 
         The environment is created at ``/opt/venv`` when running as root, or
@@ -268,18 +323,31 @@ class ImageSpec:
         intentionally rejected: the version renders into a shell-form ``RUN``
         line, where ``<``/``>`` would be interpreted as redirections.
 
-        BuildKit rendering copies ``uv``/``uvx`` from a digest-pinned
+        By default, BuildKit rendering copies ``uv``/``uvx`` from a digest-pinned
         ``ghcr.io/astral-sh/uv`` image; portable rendering downloads a
         SHA-256-verified ``uv`` release tarball. BusyBox bases are rejected at
         render time in both modes: uv-managed Python needs a glibc or musl loader
         that BusyBox does not provide.
+
+        ``uv_version`` selects a specific uv release instead of the built-in one (for
+        example ``"0.14.0"``). With ``pin_digest=True`` (the default), build-time
+        digest resolution pins its image manifest when a Docker client is
+        available; ``to_dockerfile()`` stays tag-only and network-free. ``uv_digest``
+        additionally pins that image's manifest digest, requires an explicit
+        ``uv_version``, and always stays pinned even with ``pin_digest=False``.
+        Both are validated here and rejected for portable rendering
+        (``buildkit=False``), which can only verify the built-in tarball.
         """
-        return self._with(AddPython(version=version))
+        return self._with(
+            AddPython(
+                version=version,
+                uv_version=uv_version,
+                uv_digest=uv_digest,
+            )
+        )
 
     def apt_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("apt_install requires at least one package")
-        return self._with(AptInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(AptInstall, "apt_install", packages)
 
     def apt_update(self) -> ImageSpec:
         """Run apt-get update && apt-get dist-upgrade -y to bring base image to latest."""
@@ -294,27 +362,18 @@ class ImageSpec:
         )
 
     def apk_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("apk_install requires at least one package")
-        return self._with(ApkInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(ApkInstall, "apk_install", packages)
 
     def dnf_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("dnf_install requires at least one package")
-        return self._with(DnfInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(DnfInstall, "dnf_install", packages)
 
     def dnf_update(self) -> ImageSpec:
         """Run dnf upgrade to bring base image to latest."""
         return self._with(RunCommands(commands=("dnf upgrade -y && dnf clean all",)))
 
     def pacman_install(self, *packages: str) -> ImageSpec:
-        """Install packages via pacman (Arch Linux). Sorted within layer.
-
-        Supports version pins (``pkg=1.2.3``), git AUR helpers, and exact versions.
-        """
-        if not packages:
-            raise ValueError("pacman_install requires at least one package")
-        return self._with(PacmanInstall(packages=tuple(sorted(packages))))
+        """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
+        return self._with_packages(PacmanInstall, "pacman_install", packages)
 
     def pacman_update(self) -> ImageSpec:
         """Run pacman -Syu to bring Arch base to latest."""
@@ -326,15 +385,11 @@ class ImageSpec:
         Uses yay as the AUR helper. Requires yay installed (via run_commands or base image).
         Sorted within layer for hash stability.
         """
-        if not packages:
-            raise ValueError("aur_install requires at least one package")
-        return self._with(AurInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(AurInstall, "aur_install", packages)
 
     def zypper_install(self, *packages: str) -> ImageSpec:
         """Install packages via zypper (openSUSE). Sorted within layer."""
-        if not packages:
-            raise ValueError("zypper_install requires at least one package")
-        return self._with(ZypperInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(ZypperInstall, "zypper_install", packages)
 
     def zypper_update(self) -> ImageSpec:
         """Run zypper update to bring openSUSE base to latest."""
@@ -342,34 +397,24 @@ class ImageSpec:
 
     def yarn_install(self, *packages: str) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node."""
-        if not packages:
-            raise ValueError("yarn_install requires at least one package")
-        return self._with(YarnInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(YarnInstall, "yarn_install", packages)
 
     def gem_install(self, *packages: str) -> ImageSpec:
         """Install Ruby gems. Requires Ruby in base image or installed via run_commands."""
-        if not packages:
-            raise ValueError("gem_install requires at least one package")
-        return self._with(GemInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(GemInstall, "gem_install", packages)
 
     def go_install(self, *packages: str) -> ImageSpec:
         """Install Go packages. Requires Go in base image or installed via run_commands.
 
         Supports version pins (``pkg@v1.2.3``) and git URLs.
         """
-        if not packages:
-            raise ValueError("go_install requires at least one package")
-        return self._with(GoInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(GoInstall, "go_install", packages)
 
     def uv_pip_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("uv_pip_install requires at least one package")
-        return self._with(UvPipInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(UvPipInstall, "uv_pip_install", packages)
 
     def pip_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("pip_install requires at least one package")
-        return self._with(PipInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(PipInstall, "pip_install", packages)
 
     def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Set environment variables (ENV).
@@ -456,13 +501,22 @@ class ImageSpec:
         return self._with(Entrypoint(commands=normalized))
 
     def expose(self, *ports: int) -> ImageSpec:
-        return self._with(Expose(ports=tuple(sorted(ports))))
+        if not ports:
+            raise ValueError("expose requires at least one port")
+        validated = tuple(
+            sorted(
+                validate_int(p, field="expose port", min_value=1, max_value=65535) for p in ports
+            )
+        )
+        return self._with(Expose(ports=validated))
 
     def cmd(self, commands: Sequence[str] | None) -> ImageSpec:
         normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
         return self._with(Cmd(commands=normalized))
 
     def volume(self, *paths: str) -> ImageSpec:
+        if not paths:
+            raise ValueError("volume requires at least one path")
         return self._with(Volume(paths=tuple(sorted(paths))))
 
     def healthcheck(
@@ -482,22 +536,9 @@ class ImageSpec:
         Pass a shell string for ``HEALTHCHECK CMD <cmd>`` or a sequence of strings
         for exec-form ``HEALTHCHECK CMD [...]``.
         """
-        if cmd is None:
-            if any(
-                opt is not None
-                for opt in (interval, timeout, start_period, start_interval, retries)
-            ):
-                raise ValueError("healthcheck(None) does not accept timing/retry options")
-            normalized_cmd: str | tuple[str, ...] | None = None
-        elif isinstance(cmd, str):
-            if not cmd or not cmd.strip():
-                raise ValueError("healthcheck command cannot be empty")
-            normalized_cmd = cmd
-        else:
-            cmd_tuple = tuple(cmd)
-            if not cmd_tuple:
-                raise ValueError("healthcheck command sequence cannot be empty")
-            normalized_cmd = cmd_tuple
+        normalized_cmd: str | tuple[str, ...] | None = (
+            cmd if cmd is None or isinstance(cmd, str) else tuple(cmd)
+        )
         return self._with(
             Healthcheck(
                 cmd=normalized_cmd,
@@ -526,7 +567,11 @@ class ImageSpec:
         copy. Single-source destinations have no such rule.
 
         For cache busting, the source content is hashed and included in the
-        canonical payload. Two modes:
+        canonical payload. The hash covers source content, kind, and the name
+        each file contributes to the image, but never the host parent directory
+        a source happens to live in — so identical inputs staged from a fresh
+        scratch directory per run share a cache key, while distinct file
+        basenames still produce distinct ones. Two modes:
 
         1. Local source exists: ``copy("./app.py", "/app/app.py")`` — hashes the
            file or directory content automatically, and ``build()`` re-verifies the
@@ -596,7 +641,7 @@ class ImageSpec:
         if ignore_patterns:
             ensure_ignore_has_directory(src_paths)
         try:
-            computed = hash_paths(src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -608,10 +653,11 @@ class ImageSpec:
             Copy(
                 src=normalized_src,
                 dest=dest,
-                content_hash=computed,
+                content_hash=source_hash.digest,
                 chown=chown,
                 ignore=ignore_patterns,
                 auto_hashed=True,
+                src_is_dir=source_hash.src_is_dir,
             )
         )
 
@@ -639,7 +685,8 @@ class ImageSpec:
             field="copy_from_stage dest",
             source_count=len(_copy_source_paths(normalized_src)),
         )
-        self._with_stage(stage)._collect_stages()
+        collected = self._with_stage(stage)._collect_stages()
+        self._validate_final_stage_name({s.name for s in collected})
 
         with_layer = self._with(
             CopyFromStage(
@@ -696,33 +743,32 @@ class ImageSpec:
         return self._with(NvmInstall(version=version))
 
     def npm_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("npm_install requires at least one package")
-        return self._with(NpmInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(NpmInstall, "npm_install", packages)
 
     def pnpm_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("pnpm_install requires at least one package")
-        return self._with(PnpmInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(PnpmInstall, "pnpm_install", packages)
 
     def brew_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("brew_install requires at least one package")
-        return self._with(BrewInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(BrewInstall, "brew_install", packages)
 
     def rust_install(self) -> ImageSpec:
         """Install Rust via rustup. Sets PATH for cargo/rustc."""
         return self._with(RustInstall())
 
     def cargo_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("cargo_install requires at least one package")
-        return self._with(CargoInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(CargoInstall, "cargo_install", packages)
 
     def uvx_install(self, *packages: str) -> ImageSpec:
-        if not packages:
-            raise ValueError("uvx_install requires at least one package")
-        return self._with(UvxInstall(packages=tuple(sorted(packages))))
+        return self._with_packages(UvxInstall, "uvx_install", packages)
+
+    def _validate_final_stage_name(self, stage_names: set[str]) -> None:
+        if self.stage_name is None:
+            return
+        validated_as = validate_name(self.stage_name, field="stage name")
+        if validated_as in stage_names:
+            raise ValueError(
+                f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
+            )
 
     def _build_canonical_payload(
         self,
@@ -734,6 +780,7 @@ class ImageSpec:
         warned_pin: list[bool],
     ) -> dict[str, Any]:
         stage_names = {s.name for s, _ in stages_with_hashes}
+        self._validate_final_stage_name(stage_names)
 
         if self.pin_digest and self.base in resolved_digests:
             base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
@@ -753,17 +800,19 @@ class ImageSpec:
         else:
             base_entry = {"ref": self.base}
 
-        if self.pin_digest and client is None and not warned_pin[0]:
-            for layer in self.layers:
-                if isinstance(layer, CopyFromImage) and "@" not in layer.image:
-                    warned_pin[0] = True
-                    logger.warning(
-                        "containerspec.hash.pin_digest_skipped",
-                        extra={
-                            "reason": "no client available for daemonless target, using tag string"
-                        },
-                    )
-                    break
+        if (
+            self.pin_digest
+            and client is None
+            and not warned_pin[0]
+            and any(
+                _unpinned_image_ref(layer, buildkit=buildkit) is not None for layer in self.layers
+            )
+        ):
+            warned_pin[0] = True
+            logger.warning(
+                "containerspec.hash.pin_digest_skipped",
+                extra={"reason": "no client available for daemonless target, using tag string"},
+            )
 
         from_ref = self.base
         if self.pin_digest and self.base in resolved_digests:
@@ -783,6 +832,9 @@ class ImageSpec:
             include_header=True,
             stage_as=self.stage_name,
             resolved_digests=resolved_digests,
+            # Copy sources render canonically so this identity survives a fresh
+            # scratch parent per run; every other directive renders verbatim.
+            canonical_copy_sources=True,
         )
         render_sha256 = hashlib.sha256(
             ("\n".join(rendered_lines) + "\n").encode("utf-8")
@@ -805,72 +857,6 @@ class ImageSpec:
                 {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
             ]
         return payload
-
-    def _collect_stages_with_hashes(
-        self,
-        *,
-        client: Any = None,
-        resolved_digests: dict[str, str] | None = None,
-        buildkit: bool = True,
-        _memo: dict[int, tuple[str, tuple[tuple[StageSpec, str], ...]]] | None = None,
-        _warned_pin: list[bool] | None = None,
-    ) -> tuple[tuple[StageSpec, str], ...]:
-        """Collect transitive stages in dependency order and hash each stage bottom-up once.
-
-        Raises ``ValueError`` if two stages share a name with different specs.
-        """
-        digests = resolved_digests if resolved_digests is not None else {}
-        memo = _memo if _memo is not None else {}
-        warned_pin = _warned_pin if _warned_pin is not None else [False]
-
-        ordered: list[tuple[StageSpec, str]] = []
-        seen: dict[str, str] = {}
-
-        def _add(stage: StageSpec, stage_hash: str) -> None:
-            if stage.name in seen:
-                if seen[stage.name] != stage_hash:
-                    raise ValueError(
-                        f"Conflicting duplicate stage name {stage.name!r}: "
-                        f"two stages share the name {stage.name!r} with different specs"
-                    )
-                return
-            seen[stage.name] = stage_hash
-            ordered.append((stage, stage_hash))
-
-        def _visit(stage: StageSpec) -> None:
-            spec_id = id(stage.spec)
-            if spec_id in memo:
-                stage_hash, dep_entries = memo[spec_id]
-                for dep_stage, dep_hash in dep_entries:
-                    _add(dep_stage, dep_hash)
-                _add(stage, stage_hash)
-                return
-
-            dep_entries = stage.spec._collect_stages_with_hashes(
-                client=client,
-                resolved_digests=digests,
-                buildkit=buildkit,
-                _memo=memo,
-                _warned_pin=warned_pin,
-            )
-            for dep_stage, dep_hash in dep_entries:
-                _add(dep_stage, dep_hash)
-
-            payload = stage.spec._build_canonical_payload(
-                client=client,
-                resolved_digests=digests,
-                buildkit=buildkit,
-                stages_with_hashes=dep_entries,
-                warned_pin=warned_pin,
-            )
-            stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
-            memo[spec_id] = (stage_hash, dep_entries)
-            _add(stage, stage_hash)
-
-        for stage in self.stages:
-            _visit(stage)
-
-        return tuple(ordered)
 
     def _collect_stages(
         self,
@@ -912,11 +898,51 @@ class ImageSpec:
 
         return tuple(ordered)
 
-    def _resolve_all_digests(self, *, client: Any) -> dict[str, str]:
+    def _hash_collected_stages(
+        self,
+        *,
+        client: Any,
+        resolved_digests: dict[str, str],
+        buildkit: bool,
+        warned_pin: list[bool],
+    ) -> tuple[tuple[StageSpec, str], ...]:
+        """Collect transitive stages in topological order and hash each stage once."""
+        stage_memo: dict[int, tuple[StageSpec, ...]] = {}
+        ordered_stages = self._collect_stages(_memo=stage_memo)
+        if not ordered_stages:
+            return ()
+
+        hashes_by_name: dict[str, str] = {}
+        result: list[tuple[StageSpec, str]] = []
+        for stage in ordered_stages:
+            dep_entries = tuple(
+                (dep, hashes_by_name[dep.name]) for dep in stage_memo[id(stage.spec)]
+            )
+            payload = stage.spec._build_canonical_payload(
+                client=client,
+                resolved_digests=resolved_digests,
+                buildkit=buildkit,
+                stages_with_hashes=dep_entries,
+                warned_pin=warned_pin,
+            )
+            stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
+            hashes_by_name[stage.name] = stage_hash
+            result.append((stage, stage_hash))
+        return tuple(result)
+
+    def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
         if client is None:
             return {}
         stages = self._collect_stages()
+        specs = (*(s.spec for s in stages), self)
+        if not buildkit:
+            # A portable custom uv pin is known to be invalid. Reject it before
+            # registry work so a registry failure cannot mask the actionable error.
+            for spec in specs:
+                for layer in spec.layers:
+                    if isinstance(layer, AddPython):
+                        require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
         stage_names = {s.name for s in stages}
         resolved: dict[str, str] = {}
 
@@ -926,14 +952,15 @@ class ImageSpec:
                 if digest is not None:
                     resolved[ref] = str(digest)
 
-        for spec in (*(s.spec for s in stages), self):
+        for spec in specs:
             if not spec.pin_digest:
                 continue
             if spec.base not in stage_names:
                 _resolve_ref(spec.base)
             for layer in spec.layers:
-                if isinstance(layer, CopyFromImage):
-                    _resolve_ref(layer.image)
+                ref = _unpinned_image_ref(layer, buildkit=buildkit)
+                if ref is not None:
+                    _resolve_ref(ref)
 
         return resolved
 
@@ -947,14 +974,14 @@ class ImageSpec:
         digests = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client)
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
         warned_pin = [False]
-        stages_with_hashes = self._collect_stages_with_hashes(
+        stages_with_hashes = self._hash_collected_stages(
             client=client,
             resolved_digests=digests,
             buildkit=buildkit,
-            _warned_pin=warned_pin,
+            warned_pin=warned_pin,
         )
         return self._build_canonical_payload(
             client=client,
@@ -1006,6 +1033,9 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
            to ``buildkit=True``.
 
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise.
+
         To match a build's exact hash, pass the same ``client`` and ``buildkit``
         mode that ``build()`` will use, or consume the hash/tag on the artifact
         returned by ``build()`` (for example ``BuiltImage.tag``) directly.
@@ -1028,6 +1058,9 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``tag()`` defaults to
            ``buildkit=True``.
 
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise.
+
         To match a build's exact tag, pass the same ``client`` and ``buildkit``
         mode that ``build()`` will use, or consume ``BuiltImage.tag`` directly
         from the result of ``build()``.
@@ -1038,14 +1071,18 @@ class ImageSpec:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker needed.
 
         With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
-        BuildKit ``--mount=type=cache`` flags, and digest-pinned
-        ``COPY --from=ghcr.io/astral-sh/uv:...`` for ``add_python()``.
+        BuildKit ``--mount=type=cache`` flags, and, for ``add_python()`` without a
+        custom ``uv_version``, digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
 
         With ``buildkit=False``, omits ``# syntax=docker/dockerfile:1.7``, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a
         SHA-256-verified tarball download (avoiding implicit BuildKit directives
         and implicit external-image ``COPY --from``). Explicit
         ``copy_from_image()`` layers still emit ``COPY --from=<image>``.
+
+        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
+        raises ``ValueError`` otherwise: portable rendering can only verify the
+        built-in uv tarball against its baked-in checksums.
         """
         return self._render_dockerfile(from_ref=self.base, buildkit=buildkit)
 
@@ -1059,7 +1096,7 @@ class ImageSpec:
         digests = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client)
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
         from_ref = self.base
         if self.pin_digest and self.base in digests:
@@ -1078,6 +1115,8 @@ class ImageSpec:
         include_header: bool,
         stage_as: str | None,
         resolved_digests: Mapping[str, str],
+        canonical_copy_sources: bool = False,
+        staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
     ) -> list[str]:
         """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
         lines: list[str] = []
@@ -1094,7 +1133,18 @@ class ImageSpec:
         ctx = build_render_context(self, up_to=0, buildkit=buildkit)
         for i, layer in enumerate(self.layers):
             lines.append("")
-            lines.extend(render_layer(self, layer, i, ctx, resolved_digests=resolved_digests))
+            lines.extend(
+                render_layer(
+                    self,
+                    layer,
+                    ctx,
+                    resolved_digests=resolved_digests,
+                    canonical_copy_sources=canonical_copy_sources,
+                    staged_copy_sources=(
+                        staged_copy_sources.get(i) if staged_copy_sources is not None else None
+                    ),
+                )
+            )
             ctx.update(layer)
         return lines
 
@@ -1103,24 +1153,22 @@ class ImageSpec:
         *,
         from_ref: str,
         buildkit: bool = True,
-        resolved_digests: dict[str, str] | None = None,
+        resolved_digests: Mapping[str, str] | None = None,
+        staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
-        digests = resolved_digests or {}
+        digests: Mapping[str, str] = resolved_digests or {}
         collected_stages = self._collect_stages()
-        if self.stage_name is not None:
-            validated_as = validate_name(self.stage_name, field="stage name")
-            if any(s.name == validated_as for s in collected_stages):
-                raise ValueError(
-                    f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
-                )
+        self._validate_final_stage_name({s.name for s in collected_stages})
 
         if not collected_stages:
+            final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
             lines = self._render_stage_body(
                 from_ref=from_ref,
                 buildkit=buildkit,
                 include_header=True,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                staged_copy_sources=final_staged,
             )
             return "\n".join(lines) + "\n"
 
@@ -1128,10 +1176,13 @@ class ImageSpec:
         if buildkit:
             lines.append("# syntax=docker/dockerfile:1.7")
 
-        for stage in collected_stages:
+        for stage_idx, stage in enumerate(collected_stages):
             stage_from = stage.spec.base
             if stage.spec.pin_digest and stage_from in digests:
                 stage_from = f"{stage_from}@{digests[stage_from]}"
+            stage_staged = (
+                staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
+            )
             lines.extend(
                 stage.spec._render_stage_body(
                     from_ref=stage_from,
@@ -1139,10 +1190,14 @@ class ImageSpec:
                     include_header=False,
                     stage_as=stage.name,
                     resolved_digests=digests,
+                    staged_copy_sources=stage_staged,
                 )
             )
             lines.append("")
 
+        final_staged = (
+            staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
+        )
         lines.extend(
             self._render_stage_body(
                 from_ref=from_ref,
@@ -1150,6 +1205,7 @@ class ImageSpec:
                 include_header=False,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                staged_copy_sources=final_staged,
             )
         )
         return "\n".join(lines) + "\n"
@@ -1161,8 +1217,7 @@ class ImageSpec:
         def _should_redact_bare(key: str, raw: str) -> bool:
             if len(raw) >= _BARE_REDACTION_MIN_LENGTH:
                 return True
-            upper_key = key.upper()
-            return len(raw) >= 4 and any(marker in upper_key for marker in _SENSITIVE_KEY_MARKERS)
+            return len(raw) >= 4 and _SENSITIVE_KEY_MATCHER.is_sensitive(key)
 
         def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
             replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"
@@ -1187,49 +1242,65 @@ class ImageSpec:
                     _add_value("ARG", layer.name, layer.default, formatted=formatted)
         return replacements
 
-    def _prepare_build_context(self, dockerfile: str) -> tuple[str, str]:
-        """Create a build context directory from Copy layers across all stages.
+    def _prepare_build_context(
+        self,
+        *,
+        buildkit: bool = True,
+        resolved_digests: Mapping[str, str] | None = None,
+    ) -> tuple[str, str]:
+        """Stage local ``Copy`` sources into a temp context and render the build Dockerfile.
 
-        Collects Copy layers from the main spec AND all transitive stage specs,
-        copies their local sources into a temp context directory (preserving
-        intra-tree symlinks so staged bytes match what was hashed), verifies
-        auto-hashed sources have not changed since spec construction, and rewrites
-        COPY lines in the Dockerfile to use context-relative paths.
+        Collects ``Copy`` layers from all transitive stage specs and the main
+        spec, copies their local sources into a temp context directory
+        (preserving intra-tree symlinks so staged bytes match what was hashed),
+        verifies auto-hashed sources have not changed since spec construction,
+        and renders the build Dockerfile directly from the domain model with
+        those staged context-relative source paths.
 
         A build context can only be staged from real local paths, so every source
         must exist on disk — an explicit ``content_hash=`` skips construction-time
         hashing, never build-time staging.
 
-        Returns ``(context_path, effective_dockerfile)``. The effective
-        Dockerfile is the one backends must build: rewritten when a staged
-        context was created, the input unchanged otherwise.
+        Returns ``(context_path, effective_dockerfile)``.
         """
-        copy_layers_in_order: list[Copy] = []
-        for stage in self._collect_stages():
-            copy_layers_in_order.extend(
-                layer for layer in stage.spec.layers if isinstance(layer, Copy)
-            )
-        copy_layers_in_order.extend(layer for layer in self.layers if isinstance(layer, Copy))
+        digests: Mapping[str, str] = resolved_digests or {}
+        from_ref = self.base
+        if self.pin_digest and self.base in digests:
+            from_ref = f"{self.base}@{digests[self.base]}"
 
-        if not copy_layers_in_order:
+        collected_stages = self._collect_stages()
+        all_specs = (*(stage.spec for stage in collected_stages), self)
+        copy_entries: list[tuple[int, int, Copy]] = [
+            (spec_idx, layer_idx, layer)
+            for spec_idx, spec in enumerate(all_specs)
+            for layer_idx, layer in enumerate(spec.layers)
+            if isinstance(layer, Copy)
+        ]
+
+        if not copy_entries:
+            dockerfile = self._render_dockerfile(
+                from_ref=from_ref,
+                buildkit=buildkit,
+                resolved_digests=digests,
+            )
             return ".", dockerfile
 
         started = time.monotonic()
         logger.debug(
             "containerspec.staging.start",
             extra={
-                "layer_count": len(copy_layers_in_order),
-                "source_count": sum(len(layer.src_paths) for layer in copy_layers_in_order),
+                "layer_count": len(copy_entries),
+                "source_count": sum(len(layer.src_paths) for _, _, layer in copy_entries),
             },
         )
 
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
         staged: set[str] = set()
-        layer_maps: list[dict[str, str]] = []
+        staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
         staged_hashes: dict[_StagedHashKey, str] = {}
 
         try:
-            for layer in copy_layers_in_order:
+            for spec_idx, layer_idx, layer in copy_entries:
                 src_stats: list[tuple[str, Path, os.stat_result]] = []
                 for src in layer.src_paths:
                     src_path = Path(src)
@@ -1285,7 +1356,7 @@ class ImageSpec:
                         staged_pairs = [
                             (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
                         ]
-                        staged_hash = hash_staged_paths(staged_pairs, ignore=layer.ignore)
+                        staged_hash = hash_staged_copy_sources(staged_pairs, ignore=layer.ignore)
                         staged_hashes[hash_key] = staged_hash
                     if staged_hash != layer.content_hash:
                         raise ValueError(
@@ -1294,46 +1365,18 @@ class ImageSpec:
                             "Reconstruct the ImageSpec to include the updated files."
                         )
 
-                layer_maps.append(layer_map)
-
-            rewritten_lines: list[str] = []
-            copy_idx = 0
-            for line in dockerfile.splitlines():
-                if line.startswith("COPY "):
-                    tokens = line.split(" ")
-                    flag_end = 1
-                    while flag_end < len(tokens) and tokens[flag_end].startswith("--"):
-                        flag_end += 1
-                    flags = tokens[1:flag_end]
-                    if (
-                        not any(f.startswith("--from=") for f in flags)
-                        and len(tokens) - flag_end >= 2
-                    ):
-                        sources = tokens[flag_end:-1]
-                        dest = tokens[-1]
-                        if copy_idx < len(copy_layers_in_order):
-                            expected = copy_layers_in_order[copy_idx]
-                            if tuple(sources) == expected.src_paths and dest == expected.dest:
-                                layer_map = layer_maps[copy_idx]
-                                copy_idx += 1
-                                new_sources = [layer_map.get(s, s) for s in sources]
-                                rewritten_lines.append(
-                                    " ".join(["COPY", *flags, *new_sources, dest])
-                                )
-                                continue
-                rewritten_lines.append(line)
-
-            if copy_idx != len(copy_layers_in_order):
-                raise RuntimeError(
-                    f"Failed to rewrite all COPY instructions in build context: "
-                    f"rewrote {copy_idx} of {len(copy_layers_in_order)} copy layers"
+                staged_by_spec[spec_idx][layer_idx] = tuple(
+                    layer_map[src] for src in layer.src_paths
                 )
 
-            rewritten_dockerfile = "\n".join(rewritten_lines) + (
-                "\n" if dockerfile.endswith("\n") else ""
+            dockerfile = self._render_dockerfile(
+                from_ref=from_ref,
+                buildkit=buildkit,
+                resolved_digests=digests,
+                staged_copy_sources=staged_by_spec,
             )
             df_path = Path(context_dir) / "Dockerfile"
-            df_path.write_text(rewritten_dockerfile, encoding="utf-8")
+            df_path.write_text(dockerfile, encoding="utf-8")
         except BaseException:
             remove_tree(context_dir)
             raise
@@ -1341,21 +1384,24 @@ class ImageSpec:
         logger.debug(
             "containerspec.staging.complete",
             extra={
-                "layer_count": len(copy_layers_in_order),
+                "layer_count": len(copy_entries),
                 "staged_count": len(staged),
                 "elapsed_seconds": round(time.monotonic() - started, 3),
             },
         )
-        return context_dir, rewritten_dockerfile
+        return context_dir, dockerfile
 
-    def _enrich_result(self, result: Any) -> Any:
+    def _enrich_result[T](self, result: T) -> T:
         from containerspec.targets import BuiltImage
 
         if isinstance(result, BuiltImage):
-            return replace(
-                result,
-                hf_home=self._resolve_hf_home(),
-                uid=self._resolve_uid(),
+            return cast(
+                T,
+                replace(
+                    result,
+                    hf_home=self._resolve_hf_home(),
+                    uid=self._resolve_uid(),
+                ),
             )
         return result
 
@@ -1365,54 +1411,49 @@ class ImageSpec:
                 return stage
         return None
 
-    def resolve_chown_uid_gid(
+    @overload
+    async def build(
         self,
-        chown: Chown,
+        target: str | DockerTarget,
         *,
-        index: int,
-        ctx: RenderContext | None = None,
-    ) -> tuple[int, int]:
-        """Resolve the uid/gid a ``chown`` layer applies, honouring the active user."""
-        if chown.uid is not None and chown.gid is not None:
-            return (
-                validate_int(chown.uid, field="chown uid"),
-                validate_int(chown.gid, field="chown gid"),
-            )
-        if chown.uid is not None or chown.gid is not None:
-            raise ValueError(
-                f'chown("{chown.path}"): uid and gid must both be specified or both omitted'
-            )
-        active_ctx = ctx if ctx is not None else build_render_context(self, up_to=index)
-        if not active_ctx.has_selected_user:
-            raise ValueError(
-                f'chown("{chown.path}"): no preceding .user() or .switch_user() layer. '
-                f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
-                f"explicitly."
-            )
-        if active_ctx.uid is None or active_ctx.gid is None:
-            if active_ctx.uid is None and active_ctx.gid is None:
-                unknown = "uid and gid"
-            elif active_ctx.uid is None:
-                unknown = "uid"
-            else:
-                unknown = "gid"
-            raise ValueError(
-                f'chown("{chown.path}"): the active user {active_ctx.user_directive!r} has no '
-                f"statically known numeric {unknown}. Pass uid= and gid= to .chown(), "
-                f"or switch with a numeric uid:gid."
-            )
-        return (
-            validate_int(active_ctx.uid, field="chown uid (from active user)"),
-            validate_int(active_ctx.gid, field="chown gid (from active user)"),
-        )
+        client: Any = None,
+        backend: BuildBackend | None = None,
+    ) -> BuiltImage: ...
+
+    @overload
+    async def build(
+        self,
+        target: FirecrackerRootfsTarget,
+        *,
+        client: Any = None,
+        backend: BuildBackend | None = None,
+    ) -> FirecrackerRootfs: ...
+
+    @overload
+    async def build(
+        self,
+        target: OciTarget,
+        *,
+        client: Any = None,
+        backend: BuildBackend | None = None,
+    ) -> OciArtifact: ...
+
+    @overload
+    async def build(
+        self,
+        target: BuildTarget,
+        *,
+        client: Any = None,
+        backend: BuildBackend | None = None,
+    ) -> object: ...
 
     async def build(
         self,
         target: str | BuildTarget,
         *,
         client: Any = None,
-        backend: Any = None,
-    ) -> Any:
+        backend: BuildBackend | None = None,
+    ) -> object:
         """Build an artifact for the given target.
 
         The build's content hash and tag depend on two runtime inputs:
@@ -1425,6 +1466,10 @@ class ImageSpec:
         2. ``buildkit`` mode: derived from ``backend.supports_buildkit`` (``True``
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
+
+        A spec with an explicit ``add_python(uv_version=...)`` requires a
+        BuildKit-capable backend and raises ``ValueError`` before staging or
+        backend execution otherwise.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /
@@ -1439,24 +1484,29 @@ class ImageSpec:
         from containerspec.backends import auto_detect_backend
         from containerspec.targets import AtomicCacheTarget, DockerTarget, PreflightTarget
 
-        if isinstance(target, str):
-            target = DockerTarget(name=target)
-        if client is None and target.needs_client:
+        resolved_target: BuildTarget = (
+            DockerTarget(name=target) if isinstance(target, str) else target
+        )
+        if client is None and resolved_target.needs_client:
             import docker
 
             client = await asyncio.to_thread(docker.from_env)
         if backend is None:
-            backend = await asyncio.to_thread(auto_detect_backend, target=target, client=client)
+            backend = await asyncio.to_thread(
+                auto_detect_backend, target=resolved_target, client=client
+            )
 
         use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-        resolved_digests = await asyncio.to_thread(self._resolve_all_digests, client=client)
+        resolved_digests = await asyncio.to_thread(
+            self._resolve_all_digests, client=client, buildkit=use_buildkit
+        )
         canonical = self._canonical_json(
             client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
         )
         hash_str = _hash_canonical_json(canonical)
         hash_16 = hash_str[:16]
-        tag = f"{target.name}:sha-{hash_16}"
-        target_name = type(target).__name__
+        tag = f"{resolved_target.name}:sha-{hash_16}"
+        target_name = type(resolved_target).__name__
 
         logger.info(
             "containerspec.build.start",
@@ -1501,14 +1551,14 @@ class ImageSpec:
                 stderr = exc.stderr
             error_extra: dict[str, Any] = {
                 "hash": hash_16,
-                "tag": tag,
+                "tag": redact_text(tag),
                 "target": target_name,
                 "error": summary,
             }
             if dockerfile_debug_path is not None:
                 error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
             if cmd is not None:
-                error_extra["cmd"] = cmd
+                error_extra["cmd"] = redact_cmd(cmd)
             if returncode is not None:
                 error_extra["rc"] = returncode
             if stderr is not None:
@@ -1536,7 +1586,7 @@ class ImageSpec:
             # Redact each not-yet-safe dynamic part before marking the composition.
             # The summary is already marked, so redacting the whole message would
             # transform it twice; leaving these parts unprocessed could leak paths.
-            safe_target_name = redact_text(target.name)
+            safe_target_name = redact_text(resolved_target.name)
             message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
             if dockerfile_write_error is not None:
                 safe_write_error = redact_text(str(dockerfile_write_error))
@@ -1556,46 +1606,46 @@ class ImageSpec:
 
         with bind_output_redaction(self._collect_output_redactions()):
             try:
-                if isinstance(target, AtomicCacheTarget):
-                    cached = await asyncio.to_thread(
-                        target.lookup_cache, hash=hash_16, client=client
+                if isinstance(resolved_target, AtomicCacheTarget):
+                    cached: object = await asyncio.to_thread(
+                        resolved_target.lookup_cache, hash=hash_16, client=client
                     )
                     if cached is not None:
                         logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
                         return self._enrich_result(cached)
-                elif await asyncio.to_thread(target.exists, hash=hash_16, client=client):
+                elif await asyncio.to_thread(resolved_target.exists, hash=hash_16, client=client):
                     logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
                     cached = await asyncio.to_thread(
-                        target.result_from_cache, hash=hash_16, client=client
+                        resolved_target.result_from_cache, hash=hash_16, client=client
                     )
                     return self._enrich_result(cached)
 
                 logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 
-                if isinstance(target, PreflightTarget):
+                if isinstance(resolved_target, PreflightTarget):
                     try:
-                        target.preflight_export()
+                        resolved_target.preflight_export()
                     except MissingToolError as e:
                         _emit_build_failed(e)
                         raise
                     except Exception as e:
                         raise _build_error(e) from e
 
-                dockerfile = self._to_build_dockerfile(
-                    client=client,
-                    buildkit=use_buildkit,
-                    resolved_digests=resolved_digests,
-                )
                 pull = not self.pin_digest
 
                 staging = StagingHandoff()
                 try:
                     context_path, dockerfile = await asyncio.to_thread(
-                        staging.stage, functools.partial(self._prepare_build_context, dockerfile)
+                        staging.stage,
+                        functools.partial(
+                            self._prepare_build_context,
+                            buildkit=use_buildkit,
+                            resolved_digests=resolved_digests,
+                        ),
                     )
                     try:
                         with bind_staging_handoff(staging):
-                            result = await target.export(
+                            result: object = await resolved_target.export(
                                 dockerfile=dockerfile,
                                 tag=tag,
                                 canonical_json=canonical,
@@ -1608,7 +1658,9 @@ class ImageSpec:
                         _emit_build_failed(e)
                         raise
                     except Exception as e:
-                        debug_path, write_err = _save_failed_dockerfile(dockerfile, hash_16=hash_16)
+                        debug_path, write_err = await asyncio.to_thread(
+                            _save_failed_dockerfile, dockerfile, hash_16=hash_16
+                        )
                         raise _build_error(
                             e,
                             dockerfile_debug_path=debug_path,
@@ -1627,7 +1679,7 @@ class ImageSpec:
                 if not failed_logged:
                     logger.info(
                         "containerspec.build.cancelled",
-                        extra={"hash": hash_16, "tag": tag, "target": target_name},
+                        extra={"hash": hash_16, "tag": redact_text(tag), "target": target_name},
                     )
                 raise
             except Exception as e:

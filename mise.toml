@@ -1,0 +1,81 @@
+# Local development toolchain. Every [tasks] entry delegates to its Makefile
+# target, so the Makefile is the single source of truth for the commands;
+# prefer `mise run <task>` (or the equivalent `make <target>`).
+# UV_NO_SYNC = "1" means `uv run` never implicitly syncs the environment, so
+# run `mise run install` (or `uv sync --locked --all-extras`) after pulling
+# dependency changes — before `mise run check`.
+
+[tools]
+python = "3.14"
+# Keep in step with `version` in src/containerspec/uv_pins.json and the
+# setup-uv `version:` entries in .github/workflows/; `uv run scripts/uv_pins.py
+# --check` enforces all of them together.
+uv = "0.13.13"
+
+[env]
+UV_NO_SYNC = "1"
+UV_PYTHON = "3.14"
+
+[tasks.install]
+description = "Install package and dev dependencies"
+run = "make install"
+
+[tasks.test]
+description = "Run unit tests (excludes Docker and Buildah E2E tests)"
+run = "make test"
+
+[tasks.e2e]
+description = "Run Docker integration tests (requires Docker, buildx docker-container, e2fsprogs)"
+run = "make e2e"
+
+[tasks.e2e-buildah]
+description = "Run Buildah integration tests (requires Linux Buildah and e2fsprogs)"
+run = "make e2e-buildah"
+
+[tasks.mutate]
+description = "Run mutation tests with pytest-gremlins"
+run = "make mutate"
+
+[tasks.lint]
+description = "Run ruff linter"
+run = "make lint"
+
+[tasks.format]
+description = "Format code with ruff"
+run = "make format"
+
+[tasks.format-check]
+description = "Verify ruff formatting without modifying files"
+run = "make format-check"
+
+[tasks.type-check]
+description = "Run pyright type checker"
+run = "make type-check"
+
+[tasks.docs-check]
+description = "Verify MkDocs documentation builds cleanly (--strict) in a temp dir"
+run = "make docs-check"
+
+[tasks.build-check]
+description = "Verify sdist/wheel contents and isolated installs in a temp dir"
+run = "make build-check"
+
+[tasks.security]
+description = "Run pip-audit dependency vulnerability scan (requires network)"
+run = "make security"
+
+[tasks.lock-check]
+description = "Assert uv.lock matches pyproject.toml and .venv matches the lock (non-mutating)"
+run = "make lock-check"
+
+[tasks.check]
+description = "Run non-mutating locked local CI gate (isolated uv build may fetch build deps on a cold cache)"
+run = "make check"
+
+[tasks.clean]
+description = "Clean build artifacts"
+run = "make clean"
+
+[tasks.build]
+description = "Build package"
+run = "make build"

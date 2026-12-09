@@ -9,16 +9,25 @@ Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
 needed for `DockerTarget` existence checks and `pin_digest=True` digest
 resolution.
 
+## Python dependencies
+
+ContainerSpec always installs `tors>=0.23.4`, which backs fast linear-time
+build-output redaction and sensitive-key matching for `ENV`/`ARG` names.
+Prebuilt wheels are published for macOS (x86_64 and arm64), Linux (glibc and
+musl, x86_64 and aarch64), and Windows (x64 and arm64). A platform without a
+matching wheel builds `tors` from its source distribution, which requires a Rust
+toolchain.
+
 ## Runtime requirements
 
-ContainerSpec splits cleanly between pure-Python spec operations and build
+ContainerSpec splits cleanly between local spec operations and build
 operations. You can generate Dockerfiles and content hashes with nothing
-installed but ContainerSpec itself; building requires external tools depending
-on the target and backend.
+installed but ContainerSpec and its Python dependencies; building requires
+external tools depending on the target and backend.
 
 | Operation | Requires | Docker daemon? |
 |-----------|----------|----------------|
-| `to_dockerfile()`, `content_hash()`, `tag()` | Pure Python (no Docker, no buildx) | No |
+| `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image (default `oci2rootfs:latest`) | Yes |

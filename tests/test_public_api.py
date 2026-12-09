@@ -66,6 +66,7 @@ class TestPublicApi:
             "DockerBackend",
             "BuildError",
             "MissingToolError",
+            "load_dockerignore",
         ]:
             assert name in containerspec.__all__, f"Missing from __all__: {name}"
             assert hasattr(containerspec, name), f"Missing export: {name}"

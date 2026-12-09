@@ -8,10 +8,16 @@ import contextlib
 import hashlib
 import logging
 import re
+import time
 from collections import deque
-from collections.abc import Coroutine, Generator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextvars import ContextVar
-from typing import Any, Final, Literal
+from dataclasses import dataclass
+from typing import Any, Final, Literal, Protocol, overload
+
+import tors
+
+from containerspec.validation import neutralize_lone_surrogates
 
 logger = logging.getLogger("containerspec")
 
@@ -26,9 +32,75 @@ _SPEC_LABEL_PREFIX = "containerspec.image_spec="
 _SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
-type _RedactorState = tuple[re.Pattern[str], dict[str, str], int]
+# ``tors`` refuses to materialize an expanded ``replace_many`` output above
+# 32 MiB, so the whole-text fast path is capped by a worst-case expansion bound.
+_REPLACE_MANY_OUTPUT_CEILING_BYTES: Final[int] = 32 * 1024 * 1024
+# Splice-based redaction window: bounds the match buffer of one ``find_iter`` pass.
+_REDACTION_WINDOW_CHARS: Final[int] = 1 << 20
 
-_output_redactor: ContextVar[_RedactorState | None] = ContextVar(
+
+class TimerHandle(Protocol):
+    """Cancellable handle returned by :meth:`Clock.call_at`."""
+
+    def cancel(self) -> object: ...
+
+
+class Clock(Protocol):
+    """Monotonic clock and timer seam for bounded waits and elapsed-time measurement."""
+
+    def now(self) -> float: ...
+    def call_at(self, when: float, callback: Callable[[], object]) -> TimerHandle: ...
+
+
+class _SystemClock:
+    """Default clock backed by the running event loop (or ``time.monotonic`` in sync code)."""
+
+    def now(self) -> float:
+        try:
+            return asyncio.get_running_loop().time()
+        except RuntimeError:
+            return time.monotonic()
+
+    def call_at(self, when: float, callback: Callable[[], object]) -> TimerHandle:
+        return asyncio.get_running_loop().call_at(when, callback)
+
+
+_SYSTEM_CLOCK: Final[_SystemClock] = _SystemClock()
+_clock: ContextVar[Clock | None] = ContextVar("containerspec_clock", default=None)
+
+
+def current_clock() -> Clock:
+    """Return the active clock for deadlines, timers, and elapsed-time measurement."""
+    return _clock.get() or _SYSTEM_CLOCK
+
+
+@contextlib.contextmanager
+def bind_clock(clock: Clock) -> Generator[None]:
+    """Bind a clock to the active execution context."""
+    token = _clock.set(clock)
+    try:
+        yield
+    finally:
+        _clock.reset(token)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _OutputRedactor:
+    """Build-scoped literal replacement rules, compiled once per binding.
+
+    ``tors.CompiledPatterns`` builds its automaton once here, and
+    ``whole_text_limit`` is the largest input whose worst-case output stays under
+    the library's 32 MiB ``replace_many`` ceiling.
+    """
+
+    patterns: tors.CompiledPatterns
+    pattern_names: tuple[str, ...]
+    replacements: dict[str, str]
+    max_key_len: int
+    whole_text_limit: int
+
+
+_output_redactor: ContextVar[_OutputRedactor | None] = ContextVar(
     "containerspec_output_redactor", default=None
 )
 
@@ -38,13 +110,30 @@ abandoned_tasks: set[asyncio.Task[Any]] = set()
 @contextlib.contextmanager
 def bind_output_redaction(replacements: Mapping[str, str]) -> Generator[None]:
     """Bind build-scoped literal replacement rules to the active async context."""
-    filtered = {k: v for k, v in replacements.items() if k}
-    state: _RedactorState | None = None
+    filtered: dict[str, str] = {}
+    for key, value in replacements.items():
+        if not key:
+            continue
+        # ``tors.CompiledPatterns`` requires strict UTF-8, while POSIX
+        # ``surrogateescape`` decoding can leave lone surrogates in ENV/ARG names
+        # and values. Normalize rules exactly as buffered text is normalized so
+        # such a value still matches instead of raising. Two raw keys that differ
+        # only in their surrogates collapse to one rule; the later one wins.
+        filtered[neutralize_lone_surrogates(key)] = neutralize_lone_surrogates(value)
+    state: _OutputRedactor | None = None
     if filtered:
-        ordered = sorted(filtered, key=len, reverse=True)
-        pattern = re.compile("|".join(re.escape(key) for key in ordered))
-        max_key_len = len(ordered[0])
-        state = (pattern, filtered, max_key_len)
+        pattern_names = tuple(filtered)
+        # A match consumes at least one character and emits at most
+        # ``max_replacement_bytes``, and untouched text costs at most four UTF-8
+        # bytes per code point, so this input length bounds the output size.
+        max_replacement_bytes = max(len(value.encode("utf-8")) for value in filtered.values())
+        state = _OutputRedactor(
+            patterns=tors.CompiledPatterns(list(pattern_names)),
+            pattern_names=pattern_names,
+            replacements=filtered,
+            max_key_len=max(len(key) for key in pattern_names),
+            whole_text_limit=_REPLACE_MANY_OUTPUT_CEILING_BYTES // (4 + max_replacement_bytes),
+        )
     token = _output_redactor.set(state)
     try:
         yield
@@ -63,47 +152,73 @@ class RedactedText(str):
     """
 
 
+def _commit_redactions(buf: str, redactor: _OutputRedactor, *, holdback: int) -> tuple[str, str]:
+    """Redact the prefix of ``buf`` that later input can no longer extend.
+
+    ``holdback`` trailing characters stay uncommitted because a key starting
+    inside the prefix can extend at most ``max_key_len - 1`` characters past its
+    start. Returns the redacted prefix and the uncommitted remainder.
+    """
+    if not buf.isascii():
+        buf = neutralize_lone_surrogates(buf)
+    safe_end = len(buf) - holdback
+    if safe_end <= 0:
+        return "", buf
+    out: list[str] = []
+    pos = 0
+    for start, end, pattern_index in redactor.patterns.find_iter(buf):
+        if start >= safe_end:
+            break
+        if start > pos:
+            out.append(buf[pos:start])
+        out.append(redactor.replacements[redactor.pattern_names[pattern_index]])
+        pos = end
+    if pos < safe_end:
+        out.append(buf[pos:safe_end])
+        pos = safe_end
+    return "".join(out), buf[pos:]
+
+
+def _redact_in_windows(text: str, redactor: _OutputRedactor) -> Generator[str]:
+    """Redact ``text`` window by window while bounding each match-search buffer.
+
+    Each window is spliced from its own matches, holding back the streaming
+    overlap so a key split by a window edge still matches whole.
+    """
+    pending = ""
+    for offset in range(0, len(text), _REDACTION_WINDOW_CHARS):
+        pending += text[offset : offset + _REDACTION_WINDOW_CHARS]
+        committed, pending = _commit_redactions(
+            pending, redactor, holdback=redactor.max_key_len - 1
+        )
+        if committed:
+            yield committed
+    committed, _ = _commit_redactions(pending, redactor, holdback=0)
+    if committed:
+        yield committed
+
+
 def redact_text(text: str) -> str:
     """Apply active build-scoped output redaction rules in a single pass.
 
     Text marked :class:`RedactedText` is returned unchanged so callers can pass
-    already-redacted output through without transforming it a second time.
+    already-redacted output through without transforming it a second time. Inputs
+    too large for one redaction are spliced window by window, avoiding
+    ``tors.replace_many``'s single-call ceiling with the same leftmost-longest
+    semantics.
     """
     if isinstance(text, RedactedText):
         return text
     state = _output_redactor.get()
     if state is None or not text:
         return text
-    pattern, mapping, _ = state
-    return RedactedText(pattern.sub(lambda match: mapping[match.group(0)], text))
-
-
-def _trim_utf8_tail(data: bytes, max_bytes: int) -> bytes:
-    """Keep at most the trailing ``max_bytes`` of valid UTF-8 without splitting a codepoint."""
-    if max_bytes <= 0:
-        return b""
-    if len(data) <= max_bytes:
-        return data
-    start = len(data) - max_bytes
-    while start < len(data) and (data[start] & 0xC0) == 0x80:
-        start += 1
-    return data[start:]
-
-
-def _trim_utf8_prefix(data: bytes, max_bytes: int) -> bytes:
-    """Keep at most the leading ``max_bytes`` of valid UTF-8 without splitting a codepoint."""
-    if max_bytes <= 0:
-        return b""
-    if len(data) <= max_bytes:
-        return data
-    end = max_bytes
-    while end > 0 and (data[end] & 0xC0) == 0x80:
-        end -= 1
-    return data[:end]
+    if len(text) <= state.whole_text_limit:
+        return RedactedText(state.patterns.replace_many(text, state.replacements))
+    return RedactedText("".join(_redact_in_windows(text, state)))
 
 
 class BoundedRedactingTail:
-    """Incrementally redact text and retain at most a bounded trailing window.
+    """Incrementally redact text and retain at most a bounded trailing character window.
 
     Applies active build-scoped output redaction before any eviction or final
     truncation, holding back at most ``max_key_len - 1`` trailing characters
@@ -117,16 +232,13 @@ class BoundedRedactingTail:
         self,
         *,
         max_size: int,
-        unit: Literal["chars", "utf8_bytes"] = "chars",
         truncated_prefix: str = _OUTPUT_TRUNCATED_PREFIX_STR,
     ) -> None:
         self._limit = max(0, max_size)
-        self._unit: Literal["chars", "utf8_bytes"] = unit
         self._truncated_prefix = truncated_prefix
         self._redactor = _output_redactor.get()
         self._pending: str = ""
         self._chunks: deque[str] = deque()
-        self._chunk_sizes: deque[int] = deque()
         self._buffered = 0
         self._truncated = False
         self._has_input = False
@@ -134,27 +246,6 @@ class BoundedRedactingTail:
     @property
     def has_input(self) -> bool:
         return self._has_input
-
-    def _measure(self, text: str) -> int:
-        if self._unit == "chars":
-            return len(text)
-        return len(text.encode("utf-8"))
-
-    def _trim_tail(self, text: str, max_units: int) -> tuple[str, int]:
-        if max_units <= 0 or not text:
-            return "", 0
-        if self._unit == "chars":
-            trimmed = text[-max_units:]
-            return trimmed, len(trimmed)
-        trimmed_bytes = _trim_utf8_tail(text.encode("utf-8"), max_units)
-        return trimmed_bytes.decode("utf-8"), len(trimmed_bytes)
-
-    def _trim_prefix(self, text: str, max_units: int) -> str:
-        if max_units <= 0 or not text:
-            return ""
-        if self._unit == "chars":
-            return text[:max_units]
-        return _trim_utf8_prefix(text.encode("utf-8"), max_units).decode("utf-8")
 
     def _ends_with_newline(self) -> bool:
         if self._pending:
@@ -169,41 +260,28 @@ class BoundedRedactingTail:
         if self._limit == 0:
             self._truncated = True
             return
-        chunk_size = self._measure(chunk)
-        if chunk_size > self._limit:
+        chunk_len = len(chunk)
+        if chunk_len > self._limit:
             self._chunks.clear()
-            self._chunk_sizes.clear()
             self._truncated = True
-            trimmed, trimmed_size = self._trim_tail(chunk, self._limit)
-            if trimmed:
-                self._chunks.append(trimmed)
-                self._chunk_sizes.append(trimmed_size)
-            self._buffered = trimmed_size
+            trimmed = chunk[-self._limit :]
+            self._chunks.append(trimmed)
+            self._buffered = len(trimmed)
             return
         self._chunks.append(chunk)
-        self._chunk_sizes.append(chunk_size)
-        self._buffered += chunk_size
+        self._buffered += chunk_len
         if self._buffered > self._limit:
             self._truncated = True
             overflow = self._buffered - self._limit
             while overflow > 0 and self._chunks:
                 head = self._chunks[0]
-                head_size = self._chunk_sizes[0]
-                if head_size <= overflow:
+                if len(head) <= overflow:
                     self._chunks.popleft()
-                    self._chunk_sizes.popleft()
-                    overflow -= head_size
-                    self._buffered -= head_size
+                    overflow -= len(head)
+                    self._buffered -= len(head)
                 else:
-                    keep = head_size - overflow
-                    trimmed, new_size = self._trim_tail(head, keep)
-                    if trimmed:
-                        self._chunks[0] = trimmed
-                        self._chunk_sizes[0] = new_size
-                    else:
-                        self._chunks.popleft()
-                        self._chunk_sizes.popleft()
-                    self._buffered -= head_size - new_size
+                    self._chunks[0] = head[overflow:]
+                    self._buffered -= overflow
                     overflow = 0
 
     def feed(self, text: str, *, ensure_newline: bool = False) -> None:
@@ -216,62 +294,60 @@ class BoundedRedactingTail:
         if self._limit == 0:
             self._truncated = True
             return
-        state = self._redactor
-        if state is None:
+        redactor = self._redactor
+        if redactor is None:
             self._append_redacted(text)
             return
-
-        pattern, mapping, max_key_len = state
-        buf = self._pending + text
-        overlap = max(0, max_key_len - 1)
-        safe_end = len(buf) - overlap
-        if safe_end <= 0:
-            self._pending = buf
-            return
-
-        out_parts: list[str] = []
-        pos = 0
-        for match in pattern.finditer(buf):
-            start = match.start()
-            if start >= safe_end:
-                break
-            if start > pos:
-                out_parts.append(buf[pos:start])
-            out_parts.append(mapping[match.group(0)])
-            pos = match.end()
-        if pos < safe_end:
-            out_parts.append(buf[pos:safe_end])
-            pos = safe_end
-        self._pending = buf[pos:]
-        if out_parts:
-            self._append_redacted("".join(out_parts))
+        committed, self._pending = _commit_redactions(
+            self._pending + text, redactor, holdback=redactor.max_key_len - 1
+        )
+        self._append_redacted(committed)
 
     def finish(self) -> str:
         """Flush any pending overlap through redaction and return the bounded tail.
 
-        The result is marked :class:`RedactedText`: redaction already ran while the
-        text was captured, before any truncation cut.
+        The result is marked :class:`RedactedText` only when an output redactor
+        was active at construction; otherwise a plain ``str`` is returned so
+        unredacted text is never marked as redacted.
         """
         if self._pending:
             pending = self._pending
             self._pending = ""
-            state = self._redactor
-            if state is not None:
-                pattern, mapping, _ = state
-                pending = pattern.sub(lambda match: mapping[match.group(0)], pending)
+            if self._redactor is not None:
+                pending, _ = _commit_redactions(pending, self._redactor, holdback=0)
             self._append_redacted(pending)
         if self._limit == 0:
             return ""
         data = "".join(self._chunks)
         if not self._truncated:
-            return RedactedText(data)
-        prefix = self._truncated_prefix
-        prefix_size = self._measure(prefix)
-        if prefix_size >= self._limit:
-            return RedactedText(self._trim_prefix(prefix, self._limit))
-        tail_budget = self._limit - prefix_size
-        tail, _ = self._trim_tail(data, tail_budget)
-        return RedactedText(prefix + tail)
+            result = data
+        else:
+            prefix = self._truncated_prefix
+            if len(prefix) >= self._limit:
+                result = prefix[: self._limit]
+            else:
+                tail_budget = self._limit - len(prefix)
+                result = prefix + data[-tail_budget:]
+        return RedactedText(result) if self._redactor is not None else result
+
+
+def redact_error(exc: BaseException) -> str:
+    """Format ``exc`` for logging with active output redaction applied at most once.
+
+    ``BuildError`` redacts its reason, command, and stderr at construction when
+    a redactor is active, so rebuilding part by part preserves ``RedactedText``
+    markers without double-redacting while still redacting a ``BuildError``
+    created before a redaction context was entered.
+    """
+    if not isinstance(exc, BuildError):
+        return redact_text(str(exc))
+    parts = [redact_text(exc.reason)]
+    if exc.cmd:
+        parts.append(f"Command: {' '.join(redact_text(arg) for arg in exc.cmd)}")
+    if exc.stderr:
+        parts.append(f"stderr:\n{redact_text(exc.stderr)}")
+    composed = "\n".join(parts)
+    return RedactedText(composed) if _output_redactor.get() is not None else composed
 
 
 def track_abandoned_task(
@@ -288,7 +364,7 @@ def track_abandoned_task(
             return
         exc = done_task.exception()
         if exc is not None:
-            logger.warning(event, extra={**extra, "error": str(exc)})
+            logger.warning(event, extra={**extra, "error": redact_error(exc)})
 
     abandoned_tasks.add(task)
     task.add_done_callback(_on_done)
@@ -303,20 +379,26 @@ def _redact_spec_label_value(raw_value: str) -> str:
 
 
 def redact_cmd(cmd: Sequence[str]) -> list[str]:
-    """Return a copy of ``cmd`` with ``containerspec.image_spec`` label payloads redacted.
+    """Return a copy of ``cmd`` with label payloads and active output rules redacted.
 
     The canonical spec JSON includes ``ENV`` values and ``ARG`` defaults, so
     emitting it verbatim in INFO logs or exception messages risks leaking
-    credentials and producing oversized log records.
+    credentials and producing oversized log records. Other arguments pass
+    through the active output redactor as well, so credentials in command flags
+    cannot bypass the build's redaction boundary.
     """
     redacted: list[str] = []
+    # Substituted label arguments are already safe; preserve that marker so a
+    # later output-redaction pass cannot rewrite ``<redacted sha256:...>``.
     redact_next_label = False
     for arg in cmd:
         if redact_next_label:
             redact_next_label = False
             if arg.startswith(_SPEC_LABEL_PREFIX):
                 payload = arg[len(_SPEC_LABEL_PREFIX) :]
-                redacted.append(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
+                redacted.append(
+                    RedactedText(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
+                )
             else:
                 redacted.append(arg)
             continue
@@ -326,10 +408,12 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             redacted.append(arg)
         elif arg.startswith(_SPEC_LABEL_FLAG_PREFIX):
             payload = arg[len(_SPEC_LABEL_FLAG_PREFIX) :]
-            redacted.append(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
+            redacted.append(
+                RedactedText(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
+            )
         else:
             redacted.append(arg)
-    return redacted
+    return [redact_text(arg) for arg in redacted]
 
 
 class BuildError(RuntimeError):
@@ -363,67 +447,83 @@ class BuildError(RuntimeError):
 async def wait_absorbing_cancel(
     task: asyncio.Task[Any],
     *,
-    deadline: float | None = None,
+    timeout: float | None = None,  # noqa: ASYNC109 -- Clock-backed bounded wait primitive; asyncio.timeout cannot absorb caller cancellation
 ) -> tuple[bool, bool]:
     """Wait for ``task`` without letting caller cancellation interrupt it.
 
-    Returns ``(completed, was_cancelled)``. When ``deadline`` (an event-loop
-    monotonic timestamp) is given and reached before ``task`` completes, returns
+    Returns ``(completed, was_cancelled)``. When ``timeout`` is given and
+    elapses on the active :class:`Clock` before ``task`` completes, returns
     ``(False, was_cancelled)`` without cancelling ``task`` — callers choose
     whether to cancel, escalate, or hand ``task`` off to background tracking.
     """
-    loop = asyncio.get_running_loop()
+    if timeout is not None and timeout <= 0:
+        return task.done(), False
+    if task.done():
+        return True, False
+
     was_cancelled = False
-    while not task.done():
-        remaining: float | None = None
-        if deadline is not None:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
+    if timeout is None:
+        while not task.done():
+            try:
+                await asyncio.wait({task}, return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                was_cancelled = True
+        return True, was_cancelled
+
+    clock = current_clock()
+    timed_out_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def _on_timeout() -> None:
+        if not timed_out_fut.done():
+            timed_out_fut.set_result(None)
+
+    timer = clock.call_at(clock.now() + timeout, _on_timeout)
+    try:
+        while not task.done():
+            if timed_out_fut.done():
                 return False, was_cancelled
-        try:
-            done, _ = await asyncio.wait({task}, timeout=remaining)
-            if not done:
-                return False, was_cancelled
-        except asyncio.CancelledError:
-            was_cancelled = True
-    return True, was_cancelled
+            try:
+                await asyncio.wait(
+                    {task, timed_out_fut},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError:
+                was_cancelled = True
+        return True, was_cancelled
+    finally:
+        timer.cancel()
 
 
 async def run_bounded_cleanup(
     coro: Coroutine[Any, Any, Any],
     *,
-    timeout: float,
-    reap_timeout: float | None = None,
+    timeout: float,  # noqa: ASYNC109 -- Clock-backed bounded teardown primitive; asyncio.timeout cannot absorb caller cancellation
     label: str = "cleanup",
 ) -> tuple[bool, bool, Exception | None]:
     """Run a teardown coroutine within ``timeout``, absorbing caller cancellation.
 
     If ``timeout`` expires before completion, cancels the teardown task and
-    waits up to ``reap_timeout`` for it to finish reaping its subprocess. If it
-    still has not settled, logs ``containerspec.cleanup.reap_slow``, tracks the
-    abandoned task, and returns so the caller is never hung indefinitely.
+    waits up to ``2 * TERMINATE_GRACE_SECONDS + 1.0`` for it to finish reaping
+    its subprocess. If it still has not settled, logs
+    ``containerspec.cleanup.reap_slow``, tracks the abandoned task, and returns
+    so the caller is never hung indefinitely.
 
     Returns ``(timed_out, was_cancelled, error)``. Non-``Exception``
     ``BaseException`` failures (e.g. ``KeyboardInterrupt``) are re-raised.
     """
-    loop = asyncio.get_running_loop()
     task = asyncio.create_task(coro)
-    completed, was_cancelled = await wait_absorbing_cancel(task, deadline=loop.time() + timeout)
+    completed, was_cancelled = await wait_absorbing_cancel(task, timeout=timeout)
     timed_out = not completed
 
     if timed_out and not task.done():
-        effective_reap_timeout = (
-            2 * TERMINATE_GRACE_SECONDS + 1.0 if reap_timeout is None else reap_timeout
-        )
+        reap_timeout = 2 * TERMINATE_GRACE_SECONDS + 1.0
         task.cancel()
-        reaped, cancelled_during_reap = await wait_absorbing_cancel(
-            task, deadline=loop.time() + effective_reap_timeout
-        )
+        reaped, cancelled_during_reap = await wait_absorbing_cancel(task, timeout=reap_timeout)
         was_cancelled = was_cancelled or cancelled_during_reap
         if not reaped:
             logger.warning(
                 "containerspec.cleanup.reap_slow",
-                extra={"label": label, "reap_timeout_seconds": effective_reap_timeout},
+                extra={"label": label, "reap_timeout_seconds": reap_timeout},
             )
             track_abandoned_task(
                 task,
@@ -446,11 +546,59 @@ async def run_bounded_cleanup(
     return timed_out, was_cancelled, err
 
 
+async def run_cleanup_command(
+    cmd: list[str],
+    *,
+    label: str,
+    timeout: float,  # noqa: ASYNC109 -- delegates to Clock-backed run_bounded_cleanup
+    ignore_stderr_markers: tuple[str, ...] = (),
+    log_extra: Mapping[str, Any] | None = None,
+) -> tuple[bool, bool, Exception | None]:
+    """Run a teardown subprocess within ``timeout``, absorbing caller cancellation.
+
+    Errors whose ``BuildError.stderr`` matches any entry in
+    ``ignore_stderr_markers`` (case-insensitively) are treated as benign and
+    suppressed. Unexpected errors and timeouts are logged once at ``WARNING``
+    with redacted command and error details. Returns ``(timed_out,
+    was_cancelled, error)``.
+    """
+    timed_out, was_cancelled, raw_err = await run_bounded_cleanup(
+        run_command(cmd, label=label),
+        timeout=timeout,
+        label=label,
+    )
+    err: Exception | None = (
+        BuildError(f"{label} timed out after {timeout:g}s", cmd=cmd) if timed_out else raw_err
+    )
+    if (
+        not timed_out
+        and ignore_stderr_markers
+        and isinstance(err, BuildError)
+        and err.stderr is not None
+        and any(marker in err.stderr.lower() for marker in ignore_stderr_markers)
+    ):
+        return False, was_cancelled, None
+    if err is not None:
+        event = (
+            f"containerspec.{label.split('.', 1)[0]}.cleanup_failed"
+            if "." in label
+            else "containerspec.cleanup.failed"
+        )
+        extra: dict[str, Any] = {
+            "label": label,
+            "cmd": redact_cmd(cmd),
+            "error": redact_error(err),
+        }
+        if log_extra:
+            extra.update(log_extra)
+        logger.warning(event, extra=extra)
+    return timed_out, was_cancelled, err
+
+
 async def terminate_process(
     proc: asyncio.subprocess.Process,
     *,
     label: str = "process",
-    grace_seconds: float | None = None,
 ) -> None:
     """Stop a child process and reap it, escalating to ``kill`` after a grace period.
 
@@ -458,19 +606,17 @@ async def terminate_process(
     again; without this a cancelled build leaves ``buildx``/``buildah``/``mke2fs``/
     ``tar``/``docker run`` running after the caller has gone.
     """
-    grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
     waiter = asyncio.create_task(proc.wait())
-    loop = asyncio.get_running_loop()
     was_cancelled = False
 
     with contextlib.suppress(ProcessLookupError):
         proc.terminate()
-    exited, cancelled = await wait_absorbing_cancel(waiter, deadline=loop.time() + grace)
+    exited, cancelled = await wait_absorbing_cancel(waiter, timeout=TERMINATE_GRACE_SECONDS)
     was_cancelled = was_cancelled or cancelled
     if not exited:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        exited, cancelled = await wait_absorbing_cancel(waiter, deadline=loop.time() + grace)
+        exited, cancelled = await wait_absorbing_cancel(waiter, timeout=TERMINATE_GRACE_SECONDS)
         was_cancelled = was_cancelled or cancelled
         if not exited:
             # The child may be stuck in the kernel; do not also leak our waiter.
@@ -479,7 +625,11 @@ async def terminate_process(
             was_cancelled = was_cancelled or cancelled
             logger.warning(
                 "containerspec.process.reap_failed",
-                extra={"pid": proc.pid, "grace_seconds": grace, "label": label},
+                extra={
+                    "pid": proc.pid,
+                    "grace_seconds": TERMINATE_GRACE_SECONDS,
+                    "label": label,
+                },
             )
     if exited:
         waiter.result()
@@ -487,85 +637,99 @@ async def terminate_process(
         raise asyncio.CancelledError
 
 
+@overload
+async def _read_stream_tail(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int,
+    redact: Literal[True] = ...,
+) -> str: ...
+
+
+@overload
+async def _read_stream_tail(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int,
+    redact: Literal[False],
+) -> bytes: ...
+
+
 async def _read_stream_tail(
     stream: asyncio.StreamReader | None,
     *,
     max_bytes: int,
     redact: bool = True,
-) -> bytes:
+) -> str | bytes:
     """Drain ``stream`` to EOF, keeping at most the trailing ``max_bytes`` bytes.
 
-    When ``redact`` is True (stderr), decodes incrementally and applies active
+    When ``redact`` is True (stderr), decodes incrementally, applies active
     output redaction before bounding so secrets spanning chunk or truncation
-    boundaries cannot leak suffixes. When False (stdout), preserves raw bytes
-    so machine-parsed subprocess output (such as Buildah container IDs and
-    mountpoints) is never altered by redaction rules.
+    boundaries cannot leak suffixes, and returns ``str`` (marked
+    :class:`RedactedText` only when a redactor was active). When False
+    (stdout), preserves raw ``bytes`` so machine-parsed subprocess output is
+    never altered by redaction rules.
     """
     if stream is None:
-        return b""
+        return "" if redact else b""
     limit = max(0, max_bytes)
     if redact:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         tail = BoundedRedactingTail(
             max_size=limit,
-            unit="utf8_bytes",
             truncated_prefix=_OUTPUT_TRUNCATED_PREFIX_STR,
         )
-        while True:
-            chunk = await stream.read(_STREAM_READ_CHUNK_BYTES)
-            if not chunk:
-                break
+        while chunk := await stream.read(_STREAM_READ_CHUNK_BYTES):
             decoded = decoder.decode(chunk, final=False)
             if decoded:
                 tail.feed(decoded)
         final_text = decoder.decode(b"", final=True)
         if final_text:
             tail.feed(final_text)
-        return tail.finish().encode("utf-8")
+        text = tail.finish()
+        if limit > 0 and not text.isascii() and len(text.encode("utf-8")) > limit:
+            body = text.removeprefix(_OUTPUT_TRUNCATED_PREFIX_STR)
+            if len(_OUTPUT_TRUNCATED_PREFIX) >= limit:
+                trimmed = _OUTPUT_TRUNCATED_PREFIX[:limit].decode("utf-8", errors="ignore")
+            else:
+                budget = limit - len(_OUTPUT_TRUNCATED_PREFIX)
+                used = 0
+                cut = len(body)
+                while cut > 0:
+                    ch_bytes = len(body[cut - 1].encode("utf-8"))
+                    if used + ch_bytes > budget:
+                        break
+                    used += ch_bytes
+                    cut -= 1
+                trimmed = _OUTPUT_TRUNCATED_PREFIX_STR + body[cut:]
+            return RedactedText(trimmed) if isinstance(text, RedactedText) else trimmed
+        return text
 
-    chunks: deque[bytes] = deque()
-    buffered = 0
+    buf = bytearray()
     truncated = False
-
-    while True:
-        chunk = await stream.read(_STREAM_READ_CHUNK_BYTES)
-        if not chunk:
-            break
+    while chunk := await stream.read(_STREAM_READ_CHUNK_BYTES):
         if limit == 0:
             truncated = True
             continue
-        if len(chunk) > limit:
-            chunks.clear()
-            chunks.append(chunk[-limit:])
-            buffered = limit
-            truncated = True
+        if len(chunk) >= limit:
+            if buf or len(chunk) > limit:
+                truncated = True
+            buf = bytearray(chunk[-limit:])
             continue
-        chunks.append(chunk)
-        buffered += len(chunk)
-        if buffered > limit:
+        buf.extend(chunk)
+        if len(buf) > limit:
             truncated = True
-            overflow = buffered - limit
-            while overflow > 0 and chunks:
-                head = chunks[0]
-                if len(head) <= overflow:
-                    chunks.popleft()
-                    overflow -= len(head)
-                    buffered -= len(head)
-                else:
-                    chunks[0] = head[overflow:]
-                    buffered -= overflow
-                    overflow = 0
+            del buf[: len(buf) - limit]
 
     if limit == 0:
         return b""
-    data = b"".join(chunks)
     if not truncated:
-        return data
+        return bytes(buf)
     prefix = _OUTPUT_TRUNCATED_PREFIX
     if len(prefix) >= limit:
         return prefix[:limit]
     tail_budget = limit - len(prefix)
-    return prefix + data[-tail_budget:]
+    return prefix + bytes(buf[-tail_budget:])
 
 
 async def communicate_and_check(
@@ -593,7 +757,7 @@ async def communicate_and_check(
     wait_task = asyncio.create_task(proc.wait())
     tasks: tuple[asyncio.Task[Any], ...] = (stdout_task, stderr_task, wait_task)
     try:
-        stdout, stderr, _ = await asyncio.gather(stdout_task, stderr_task, wait_task)
+        stdout, stderr_text, _ = await asyncio.gather(stdout_task, stderr_task, wait_task)
     except BaseException:
         for task in tasks:
             if not task.done():
@@ -609,10 +773,8 @@ async def communicate_and_check(
         raise
     rc = proc.returncode
     if rc == 0:
-        return rc, stdout, stderr
-    # stderr was redacted while ``_read_stream_tail`` drained it; mark the decoded
-    # text so ``BuildError`` does not run a second substitution pass over it.
-    err: str = RedactedText(stderr.decode(errors="replace")) if stderr else "(no stderr)"
+        return rc, stdout, stderr_text.encode("utf-8")
+    err: str = stderr_text if stderr_text else "(no stderr)"
     if rc is None:
         raise BuildError(
             f"{label} exited without a return code",
@@ -630,7 +792,7 @@ async def communicate_and_check(
             stderr=err,
             returncode=rc,
         )
-    return rc, stdout, stderr
+    return rc, stdout, stderr_text.encode("utf-8")
 
 
 async def run_command(

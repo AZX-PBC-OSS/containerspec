@@ -14,6 +14,7 @@ For custom tooling, use ``run_commands()`` directly.
 
 from __future__ import annotations
 
+from containerspec._staging import load_dockerignore
 from containerspec.backends import (
     BuildahBackend,
     BuildBackend,
@@ -123,6 +124,7 @@ __all__ = [
     "Workdir",
     "YarnInstall",
     "ZypperInstall",
+    "load_dockerignore",
 ]
 
 __version__ = "0.2.0"  # x-release-please-version

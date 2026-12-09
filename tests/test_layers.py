@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from containerspec import ImageSpec
-from containerspec.layers import Layer, layer_payload
+from containerspec.layers import AddPython, Layer, layer_payload
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -93,48 +93,43 @@ class TestLayerPayload:
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/dest.py")
         payload = layer_payload(spec.layers[0])
         assert payload["type"] == "copy"
-        assert payload["src"] == str(src)
+        assert payload["src"] == "file.py"
         assert payload["dest"] == "/dest.py"
         assert payload["content_hash"] != ""
 
+    def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
+        """Directory sources copy their contents (``.``); files keep their basename."""
+        tree = tmp_path / "run-1" / "pkg"
+        tree.mkdir(parents=True)
+        (tree / "mod.py").write_text("x = 1\n")
+        readme = tmp_path / "run-1" / "README.md"
+        readme.write_text("# docs\n")
 
-class TestLayerAffectsHash:
-    def test_run_commands_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.run_commands("echo hi").content_hash(
-            client=None
+        directory_payload = layer_payload(
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app").layers[0]
         )
+        assert directory_payload["src"] == "."
 
-    def test_expose_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.expose(8000).content_hash(client=None)
-
-    def test_cmd_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.cmd(["vllm"]).content_hash(client=None)
-
-    def test_volume_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.volume("/data").content_hash(client=None)
-
-    def test_copy_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.copy("./src", "/dest").content_hash(
-            client=None
+        multi_payload = layer_payload(
+            ImageSpec.from_registry("base", pin_digest=False)
+            .copy([str(tree), str(readme)], "/app/")
+            .layers[0]
         )
+        assert multi_payload["src"] == [".", "README.md"]
 
+    def test_copy_payload_explicit_hash_canonicalises_without_statting(self) -> None:
+        """Globs stay verbatim; literal paths reduce to their basename with no disk access."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            ["dist/*.whl", "dist/app?.txt", "build/artifact.tar"],
+            "/app/",
+            content_hash="sha256:abc",
+        )
+        assert layer_payload(spec.layers[0])["src"] == [
+            "dist/*.whl",
+            "dist/app?.txt",
+            "artifact.tar",
+        ]
 
-class TestLayerPayloadUnknown:
-    def test_unknown_layer_type_raises_typeerror(self) -> None:
-        @dataclass(frozen=True)
-        class Unknown(Layer):
-            pass
-
-        with pytest.raises(TypeError, match="Unknown layer type"):
-            layer_payload(Unknown())
-
-
-class TestNewLayerPayload:
     def test_brew_install_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq", "yq")
         assert _layer_payload(spec, "brew_install") == {
@@ -165,58 +160,6 @@ class TestNewLayerPayload:
             "packages": ["curl", "git"],
         }
 
-
-class TestNewLayerAffectsHash:
-    def test_brew_install_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.brew_install("jq").content_hash(client=None)
-
-    def test_nvm_install_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.nvm_install("20").content_hash(client=None)
-
-    def test_npm_install_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.npm_install("typescript").content_hash(
-            client=None
-        )
-
-    def test_dnf_install_affects_hash(self) -> None:
-        base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.content_hash(client=None) != base.dnf_install("git").content_hash(client=None)
-
-    def test_brew_different_packages_different_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq")
-        b = ImageSpec.from_registry("base", pin_digest=False).brew_install("yq")
-        assert a.content_hash(client=None) != b.content_hash(client=None)
-
-    def test_npm_reordered_same_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).npm_install("typescript", "prettier")
-        b = ImageSpec.from_registry("base", pin_digest=False).npm_install("prettier", "typescript")
-        assert a.content_hash(client=None) == b.content_hash(client=None)
-
-    def test_dnf_reordered_same_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).dnf_install("git", "curl")
-        b = ImageSpec.from_registry("base", pin_digest=False).dnf_install("curl", "git")
-        assert a.content_hash(client=None) == b.content_hash(client=None)
-
-    def test_brew_vs_apt_different_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq")
-        b = ImageSpec.from_registry("base", pin_digest=False).apt_install("jq")
-        assert a.content_hash(client=None) != b.content_hash(client=None)
-
-    def test_dnf_vs_apt_different_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).dnf_install("jq")
-        b = ImageSpec.from_registry("base", pin_digest=False).apt_install("jq")
-        assert a.content_hash(client=None) != b.content_hash(client=None)
-
-    def test_npm_vs_pip_different_hash(self) -> None:
-        a = ImageSpec.from_registry("base", pin_digest=False).npm_install("jq")
-        b = ImageSpec.from_registry("base", pin_digest=False).pip_install("jq")
-        assert a.content_hash(client=None) != b.content_hash(client=None)
-
-
-class TestExpressiveLayerPayloads:
     def test_arg_payload_and_hash(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         spec_no_default = base.arg("VERSION")
@@ -423,3 +366,201 @@ class TestExpressiveLayerPayloads:
         ignore_payload = _layer_payload(with_ignore, "copy")
         assert ignore_payload["ignore"] == ["*.pyc", "node_modules"]
         assert plain.content_hash(client=None) != with_ignore.content_hash(client=None)
+
+
+class TestLayerAffectsHash:
+    def test_run_commands_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.run_commands("echo hi").content_hash(
+            client=None
+        )
+
+    def test_expose_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.expose(8000).content_hash(client=None)
+
+    def test_cmd_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.cmd(["vllm"]).content_hash(client=None)
+
+    def test_volume_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.volume("/data").content_hash(client=None)
+
+    def test_copy_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.copy("./src", "/dest").content_hash(
+            client=None
+        )
+
+    def test_brew_install_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.brew_install("jq").content_hash(client=None)
+
+    def test_nvm_install_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.nvm_install("20").content_hash(client=None)
+
+    def test_npm_install_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.npm_install("typescript").content_hash(
+            client=None
+        )
+
+    def test_dnf_install_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.dnf_install("git").content_hash(client=None)
+
+    def test_brew_different_packages_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq")
+        b = ImageSpec.from_registry("base", pin_digest=False).brew_install("yq")
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_npm_reordered_same_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).npm_install("typescript", "prettier")
+        b = ImageSpec.from_registry("base", pin_digest=False).npm_install("prettier", "typescript")
+        assert a.content_hash(client=None) == b.content_hash(client=None)
+
+    def test_dnf_reordered_same_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).dnf_install("git", "curl")
+        b = ImageSpec.from_registry("base", pin_digest=False).dnf_install("curl", "git")
+        assert a.content_hash(client=None) == b.content_hash(client=None)
+
+    def test_brew_vs_apt_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).brew_install("jq")
+        b = ImageSpec.from_registry("base", pin_digest=False).apt_install("jq")
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_dnf_vs_apt_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).dnf_install("jq")
+        b = ImageSpec.from_registry("base", pin_digest=False).apt_install("jq")
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_npm_vs_pip_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).npm_install("jq")
+        b = ImageSpec.from_registry("base", pin_digest=False).pip_install("jq")
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+
+class TestLayerPayloadUnknown:
+    def test_unknown_layer_type_fails_exhaustive_match(self) -> None:
+        @dataclass(frozen=True)
+        class Unknown(Layer):
+            pass
+
+        with pytest.raises(AssertionError, match="unreachable"):
+            layer_payload(Unknown())  # type: ignore[arg-type]  # testing runtime exhaustiveness guard
+
+
+class TestAddPythonUvPinning:
+    """Payload, eager validation, and direct-construction behaviour of uv pins."""
+
+    def test_custom_uv_version_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+        assert _layer_payload(spec, "add_python") == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+        }
+
+    @pytest.mark.parametrize(
+        ("uv_digest", "expected"),
+        [
+            pytest.param("AB" * 32, "sha256:" + "ab" * 32, id="bare-hex"),
+            pytest.param("sha256:" + "CD" * 32, "sha256:" + "cd" * 32, id="prefixed-hex"),
+        ],
+    )
+    def test_explicit_uv_digest_payload_is_normalized(self, uv_digest: str, expected: str) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest=uv_digest
+        )
+        payload = _layer_payload(spec, "add_python")
+
+        assert payload == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+            "uv_digest": expected,
+        }
+
+    def test_explicit_uv_digest_changes_hash_and_tag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+        pinned = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="a" * 64
+        )
+
+        assert base.content_hash(client=None) != pinned.content_hash(client=None)
+        assert base.tag("warden/test", client=None) != pinned.tag("warden/test", client=None)
+
+    @pytest.mark.parametrize(
+        ("uv_version", "uv_digest", "match"),
+        [
+            pytest.param("latest", None, "Invalid add_python uv_version", id="floating-tag"),
+            pytest.param("v0.14.0", None, "Invalid add_python uv_version", id="v-prefix"),
+            pytest.param("0.14", None, "Invalid add_python uv_version", id="partial-version"),
+            pytest.param("0.14.0\n", None, "Invalid add_python uv_version", id="trailing-newline"),
+            pytest.param("0.14.0 ", None, "Invalid add_python uv_version", id="trailing-space"),
+            pytest.param(
+                "0.14.0; touch /pwned", None, "Invalid add_python uv_version", id="metacharacters"
+            ),
+            pytest.param("0.14.0", "0" * 63, "Invalid add_python uv_digest", id="short-digest"),
+            pytest.param("0.14.0", "0" * 65, "Invalid add_python uv_digest", id="long-digest"),
+            pytest.param(
+                "0.14.0", "SHA256:" + "0" * 64, "Invalid add_python uv_digest", id="upper-prefix"
+            ),
+            pytest.param(
+                "0.14.0", "0" * 64 + "\n", "Invalid add_python uv_digest", id="digest-newline"
+            ),
+        ],
+    )
+    def test_invalid_uv_pins_are_rejected_eagerly(
+        self, uv_version: str | None, uv_digest: str | None, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            ImageSpec.from_registry("base", pin_digest=False).add_python(
+                "3.12", uv_version=uv_version, uv_digest=uv_digest
+            )
+
+    def test_uv_digest_without_uv_version_is_rejected_eagerly(self) -> None:
+        with pytest.raises(ValueError, match="requires an explicit uv_version"):
+            ImageSpec.from_registry("base", pin_digest=False).add_python("3.12", uv_digest="a" * 64)
+
+    @pytest.mark.parametrize(
+        ("uv_version", "uv_digest", "field"),
+        [
+            pytest.param(14, None, "uv_version", id="integer-version"),
+            pytest.param("0.14.0", 64, "uv_digest", id="integer-digest"),
+        ],
+    )
+    def test_non_string_uv_pins_are_rejected_eagerly(
+        self, uv_version: object, uv_digest: object, field: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"add_python {field} must be a str"):
+            ImageSpec.from_registry("base", pin_digest=False).add_python(
+                "3.12",
+                uv_version=uv_version,  # type: ignore[arg-type]  # runtime type boundary
+                uv_digest=uv_digest,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_direct_add_python_layer_rejects_invalid_uv_version_eagerly(self) -> None:
+        with pytest.raises(ValueError, match="Invalid add_python uv_version"):
+            AddPython("3.12", uv_version="latest")
+
+    def test_direct_add_python_layer_rejects_digest_without_version_eagerly(self) -> None:
+        with pytest.raises(ValueError, match="requires an explicit uv_version"):
+            AddPython("3.12", uv_digest="a" * 64)
+
+    def test_direct_add_python_layer_normalizes_digest_eagerly(self) -> None:
+        layer = AddPython("3.12", uv_version="0.14.0", uv_digest="AB" * 32)
+        assert layer.uv_digest == f"sha256:{'ab' * 32}"
+        spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+        dockerfile = spec.to_dockerfile()
+
+        assert (
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:{'ab' * 32} /uv /uvx /bin/"
+            in dockerfile
+        )

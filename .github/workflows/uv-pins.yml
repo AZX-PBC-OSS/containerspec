@@ -3,8 +3,11 @@ name: Verify uv pins
 on:
   pull_request:
     paths:
-      - src/containerspec/renderers.py
+      - src/containerspec/uv_pins.json
       - scripts/uv_pins.py
+      - mise.toml
+      - .github/workflows/*.yml
+      - .github/workflows/*.yaml
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -25,14 +28,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          version: "0.13.13"
+
       - name: Verify committed uv pins
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/uv_pins.py --check
+        run: uv run scripts/uv_pins.py --check
 
       - name: Verify committed uv pins and check for newer upstream release
         if: github.event_name != 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/uv_pins.py --check --check-latest
+        run: uv run scripts/uv_pins.py --check --check-latest

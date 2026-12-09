@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -160,7 +162,7 @@ class TestImageSpecHash:
         assert payload["distro"] == "alpine"
 
     def test_distro_none_omitted_from_payload(self) -> None:
-        """Backward-compat contract: distro-less specs keep their pre-fix payload shape."""
+        """Distro-less specs omit the distro key from the canonical payload."""
         payload = ImageSpec.from_registry("base", pin_digest=False)._canonical_payload(client=None)
         assert "distro" not in payload
 
@@ -401,51 +403,6 @@ class TestImageSpecHash:
         monkeypatch.setitem(distros.DISTRO_PROFILES, "alpine", updated_alpine)
         assert alpine_via_apk.content_hash(client=None) != hash_before
 
-    def test_uvx_install_render_change_updates_content_hash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Any change to _render_uvx_install output must invalidate the cache key."""
-        from containerspec import renderers
-
-        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uvx_install("ruff")
-        hash_before = spec.content_hash(client=None)
-        real_render = renderers._render_uvx_install
-
-        def patched_render(layer: object, ctx: object) -> list[str]:
-            return [*real_render(layer, ctx), "# uvx-render-bump"]  # type: ignore[arg-type]
-
-        monkeypatch.setattr(renderers, "_render_uvx_install", patched_render)
-        assert spec.content_hash(client=None) != hash_before
-
-    def test_cache_mount_render_change_updates_content_hash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Any change to _cache_mount flags must invalidate the cache key."""
-        from containerspec import renderers
-
-        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uv_pip_install(
-            "httpx"
-        )
-        hash_before = spec.content_hash(client=None)
-        real_cache_mount = renderers._cache_mount
-
-        def patched_cache_mount(
-            target: str,
-            ctx: object,
-            *,
-            sharing: str = "locked",
-            root_only: bool = False,
-        ) -> str:
-            return real_cache_mount(
-                target,
-                ctx,  # type: ignore[arg-type]
-                sharing="shared",
-                root_only=root_only,
-            )
-
-        monkeypatch.setattr(renderers, "_cache_mount", patched_cache_mount)
-        assert spec.content_hash(client=None) != hash_before
-
     @pytest.mark.parametrize(
         ("spec", "match"),
         [
@@ -462,9 +419,23 @@ class TestImageSpecHash:
             pytest.param(
                 ImageSpec.from_registry("alpine:3.20", pin_digest=False)
                 .switch_user("1000:1000")
-                .uv_pip_install("httpx"),
+                .add_python("3.12"),
                 "Cannot determine home directory",
                 id="numeric-user-without-home",
+            ),
+            pytest.param(
+                ImageSpec(
+                    base="app",
+                    pin_digest=False,
+                    stages=(
+                        ImageSpec.from_registry(
+                            "debian:bookworm-slim", pin_digest=False
+                        ).with_stage("app"),
+                    ),
+                    stage_name="app",
+                ),
+                "conflicts with an earlier stage",
+                id="duplicate-final-stage-name",
             ),
         ],
     )
@@ -475,6 +446,170 @@ class TestImageSpecHash:
             spec.content_hash(client=None)
         with pytest.raises(ValueError, match=match):
             spec.tag("myapp", client=None)
+
+
+class TestCopyCanonicalRenderSha256:
+    """The canonical render identity must not track the scratch parent a source lives in."""
+
+    def _relocated_file(self, tmp_path: Path) -> tuple[str, str]:
+        paths: list[str] = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "app.py").write_text("print(1)\n")
+            paths.append(str(run / "app.py"))
+        return paths[0], paths[1]
+
+    def test_render_sha256_ignores_host_parent_while_dockerfile_keeps_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Relocated sources share a cache key; ``to_dockerfile()`` stays caller-faithful."""
+        first, second = self._relocated_file(tmp_path)
+        spec_1 = ImageSpec.from_registry("base", pin_digest=False).copy(first, "/app/app.py")
+        spec_2 = ImageSpec.from_registry("base", pin_digest=False).copy(second, "/app/app.py")
+
+        payload_1 = spec_1._canonical_payload(client=None)
+        payload_2 = spec_2._canonical_payload(client=None)
+        assert payload_1["render_sha256"] == payload_2["render_sha256"]
+        # The raw paths still render as written (this name has no glob characters
+        # to escape); build() rewrites them once staged.
+        assert f"COPY {first} /app/app.py" in spec_1.to_dockerfile()
+        assert f"COPY {second} /app/app.py" in spec_2.to_dockerfile()
+
+    def test_render_sha256_still_tracks_destination_and_chown(self, tmp_path: Path) -> None:
+        """Canonicalisation must only drop host parents, never other COPY semantics."""
+        src = tmp_path / "app.py"
+        src.write_text("print(1)\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        plain = base.copy(str(src), "/app/app.py")
+        other_dest = base.copy(str(src), "/srv/app.py")
+        chowned = base.copy(str(src), "/app/app.py", chown="1000:1000")
+
+        render_hashes = {
+            spec._canonical_payload(client=None)["render_sha256"]
+            for spec in (plain, other_dest, chowned)
+        }
+        assert len(render_hashes) == 3
+        assert len({spec.content_hash(client=None) for spec in (plain, other_dest, chowned)}) == 3
+
+
+class TestAddPythonUvPinHash:
+    _PINNED_BASE = "base@sha256:" + "0" * 64
+    _UV_REF = "ghcr.io/astral-sh/uv:0.14.0"
+
+    def _spec(self, *, pin_digest: bool = True) -> ImageSpec:
+        return ImageSpec.from_registry(self._PINNED_BASE, pin_digest=pin_digest).add_python(
+            "3.12", uv_version="0.14.0"
+        )
+
+    def test_tag_only_uv_version_resolves_digest_into_payload(self) -> None:
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+
+        payload = self._spec()._canonical_payload(client=client)
+        layer = next(entry for entry in payload["layers"] if entry["type"] == "add_python")
+
+        assert layer == {
+            "type": "add_python",
+            "version": "3.12",
+            "uv_version": "0.14.0",
+            "uv_digest": uv_digest,
+        }
+        client.images.get_registry_data.assert_called_once_with(self._UV_REF)
+
+    def test_explicit_and_resolved_uv_digest_share_the_cache_key(self) -> None:
+        """The same rendered reference must hash the same however its digest was pinned."""
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+        resolved = self._spec()
+        explicit = ImageSpec.from_registry(self._PINNED_BASE, pin_digest=True).add_python(
+            "3.12", uv_version="0.14.0", uv_digest=uv_digest
+        )
+
+        assert resolved.content_hash(client=client) == explicit.content_hash(client=client)
+        assert resolved.tag("warden/test", client=client) == explicit.tag(
+            "warden/test", client=client
+        )
+        assert resolved._to_build_dockerfile(client=client) == explicit._to_build_dockerfile(
+            client=client
+        )
+
+    def test_build_dockerfile_pins_resolved_uv_digest(self) -> None:
+        uv_digest = "sha256:" + "11" * 32
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+
+        df = self._spec()._to_build_dockerfile(client=client)
+
+        assert f"COPY --from={self._UV_REF}@{uv_digest} /uv /uvx /bin/" in df
+
+    def test_resolved_uv_digest_changes_content_hash(self) -> None:
+        def _client(uv_digest: str) -> MagicMock:
+            client = MagicMock()
+            client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
+            return client
+
+        first = self._spec().content_hash(client=_client("sha256:" + "11" * 32))
+        second = self._spec().content_hash(client=_client("sha256:" + "22" * 32))
+
+        assert first != second
+
+    def test_pin_digest_false_skips_uv_registry_lookup(self) -> None:
+        client = MagicMock()
+
+        self._spec(pin_digest=False).content_hash(client=client)
+
+        client.images.get_registry_data.assert_not_called()
+
+    def test_explicit_uv_digest_skips_uv_registry_lookup(self) -> None:
+        client = MagicMock()
+        spec = ImageSpec.from_registry(self._PINNED_BASE, pin_digest=True).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="a" * 64
+        )
+
+        spec.content_hash(client=client)
+
+        client.images.get_registry_data.assert_not_called()
+
+    def test_offline_tag_only_uv_version_warns_pin_digest_skipped_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = self._spec()
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            content_hash = spec.content_hash(client=None)
+
+        assert len(content_hash) == 64
+        assert "COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/" in spec.to_dockerfile()
+        skipped = [
+            record
+            for record in caplog.records
+            if record.message == "containerspec.hash.pin_digest_skipped"
+        ]
+        assert len(skipped) == 1
+
+    def test_equivalent_digest_spellings_share_a_cache_key(self) -> None:
+        bare = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="AB" * 32
+        )
+        prefixed = ImageSpec.from_registry("base", pin_digest=False).add_python(
+            "3.12", uv_version="0.14.0", uv_digest="sha256:" + "ab" * 32
+        )
+
+        assert bare.content_hash(client=None) == prefixed.content_hash(client=None)
+
+    def test_custom_uv_version_fails_closed_without_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base").add_python("3.12", uv_version="0.14.0")
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = RuntimeError("registry unavailable")
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.content_hash(client=client, buildkit=False)
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.tag("warden/test", client=client, buildkit=False)
+        client.images.get_registry_data.assert_not_called()
 
 
 class TestGoldenHash:

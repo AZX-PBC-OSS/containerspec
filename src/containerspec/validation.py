@@ -5,19 +5,22 @@ image references are interpolated into shell-form ``RUN`` lines and Dockerfile
 directives, so a spec built from untrusted input could otherwise inject commands
 or directives at build time. Each field kind has a narrow allowlist; unsafe
 input is rejected with a clear ``ValueError`` rather than silently quoted.
+
+A ``COPY`` source that names a real file is escaped by
+:func:`escape_copy_literal` so Docker's glob parser reads it as a literal name.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Final
 
-# Defense-in-depth: rejects shell metacharacters (;, |, &, $, backtick, parens,
-# braces, spaces, quotes, glob chars) that would be dangerous if ever rendered
-# into shell-form RUN. PEP 508 / npm semver characters (>=, <, >, !, ~, ,, ^, #)
-# and a leading @ (npm scoped packages) are allowed because install renderers
-# emit exec-form RUN, which bypasses the shell entirely — arguments are passed
-# as literal JSON-array strings with no shell interpretation.
-_PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@~/\[\]<>!~,^#-]*")
+# Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
+# metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
+# semver characters ([], >=, <, >, !, ~, ,, ^, #) and a leading @ (npm scoped
+# packages) stay allowed because install renderers emit exec-form RUN, which
+# bypasses the shell and passes each argument as a literal JSON-array string.
+_PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 
 # The remaining fields render into shell-form RUN lines and COPY/WORKDIR/FROM/ENV
 # directives, so they must never carry shell metacharacters, whitespace, or
@@ -27,13 +30,13 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@~/\[\]<>!~,^#-]*")
 #   name     — user/stage names: strict, no slash/glob.
 #   version  — tool versions: also allow ``/`` and ``@`` (nvm ``lts/hydrogen``,
 #              uv ``pypy@3.10``); glob ``*`` stays out (dangerous in shell RUN).
-#   path     — COPY paths: also allow leading ``.``, ``..``, and glob ``*``
-#              (``COPY . /app``, ``.env``, ``src/*.py``) — COPY is not shell.
+#   path     — COPY paths: also allow leading ``.``, ``..``, and glob syntax
+#              (``COPY . /app``, ``.env``, ``src/*.py``, ``src/app?.py``) — COPY is not shell.
 #   fs_path  — chown/workdir paths: NO glob/tilde, since those render into a
 #              shell-form RUN (or a directive) where the shell would expand them.
 _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
-_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*][A-Za-z0-9._/~*+-]*")
+_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 # Env var names: allow a leading underscore (``_JAVA_OPTIONS``).
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -43,6 +46,22 @@ _IMAGE_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
 _DURATION_PATTERN = re.compile(r"(?:\d+(?:ns|us|µs|ms|s|m|h))+", re.ASCII)
+# Explicit uv toolchain pins: a released semver tag and an optional OCI manifest
+# digest. Matched with ``fullmatch`` (never a trailing-``$``), so a trailing
+# newline cannot smuggle a second Dockerfile line past the allowlist, and
+# ``re.ASCII`` keeps Unicode digits out of ``[0-9]``.
+_UV_VERSION_PATTERN = re.compile(
+    r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII
+)
+_UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
+_LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
+
+
+def neutralize_lone_surrogates(text: str) -> str:
+    """Replace each lone surrogate with U+FFFD for consistent UTF-8 boundaries."""
+    if text.isascii():
+        return text
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
 def validate_package(name: str) -> str:
@@ -100,6 +119,27 @@ def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
     return validated
 
 
+# Docker evaluates COPY sources as Go glob patterns, and BuildKit resolves a
+# literal ``*`` or ``?`` only from the backslash-escaped character-class form:
+# ``[*]``/``[?]`` match on the classic builder but make BuildKit look for a path
+# that does not exist. Dockerfile parsing consumes one backslash, so the emitted
+# token doubles it (``[\\*]``), which both builders read as a literal
+# character-class member. ``[[]`` needs no backslash and is unambiguous on both.
+_COPY_LITERAL_ESCAPES = str.maketrans({"[": "[[]", "*": "[\\\\*]", "?": "[\\\\?]"})
+
+
+def escape_copy_literal(path: str) -> str:
+    """Escape glob metacharacters so Docker reads ``path`` as a literal COPY source.
+
+    ``COPY artifact[1].whl /app/`` makes Docker copy whatever that pattern
+    matches — ``artifact1.whl`` included — instead of the file actually named
+    ``artifact[1].whl``. The pattern spellings of a literal ``[``, ``*``, and ``?``
+    are ``[[]``, ``[\\*]``, and ``[\\?]``; the doubled backslash survives Dockerfile
+    parsing and is understood by BuildKit and the classic builder alike.
+    """
+    return path.translate(_COPY_LITERAL_ESCAPES)
+
+
 def validate_fs_path(value: str, *, field: str) -> str:
     """Validate a chown/workdir path — no glob/tilde (renders into shell form)."""
     return _validate(value, field=field, pattern=_FS_PATH_PATTERN)
@@ -115,13 +155,8 @@ def validate_image_ref(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
 
 
-def validate_chown(value: str, *, field: str) -> str:
-    """Validate a COPY --chown user[:group] / uid[:gid] specification."""
-    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
-
-
 def validate_user_spec(value: str, *, field: str) -> str:
-    """Validate a USER directive user[:group] / uid[:gid] specification."""
+    """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
     return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
 
 
@@ -130,19 +165,92 @@ def validate_duration(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_DURATION_PATTERN)
 
 
-def validate_directive_value(value: object, *, field: str) -> str:
-    """Validate a Dockerfile directive value against control characters and line continuation."""
+def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:
+    """Validate an explicit uv release version such as ``0.14.0`` or ``0.14.0-rc.1``.
+
+    Only full release tags are accepted: floating tags (``latest``), ``v``
+    prefixes, and partial versions are rejected because they render into the
+    ``COPY --from`` image reference the build pulls.
+    """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
-        raise ValueError(f"Invalid {field}: control characters are not allowed")
-    if value.rstrip(" ").endswith("\\"):
-        raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not _UV_VERSION_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be a full uv release version like "
+            f"'0.14.0' or '0.14.0-rc.1' matching {_UV_VERSION_PATTERN.pattern}"
+        )
     return value
 
 
-def validate_int(value: object, *, field: str) -> int:
-    """Require an actual ``int`` (bool excluded) for uid/gid/port fields.
+def normalize_uv_digest(value: object, *, field: str = "add_python uv_digest") -> str:
+    """Validate an OCI manifest digest and normalize it to lowercase ``sha256:<hex>``.
+
+    Accepts a bare 64-character hex digest or the ``sha256:``-prefixed spelling in
+    either hex case, so callers can paste a digest from ``docker inspect`` or a
+    registry response without rewriting it.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    match = _UV_DIGEST_PATTERN.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be a sha256 digest of 64 hex characters, "
+            "with or without the 'sha256:' prefix"
+        )
+    return f"sha256:{match.group(1).lower()}"
+
+
+def validate_uv_pin(uv_version: object, uv_digest: object) -> tuple[str | None, str | None]:
+    """Validate and normalize an ``add_python`` uv toolchain pin.
+
+    Returns ``(uv_version, normalized_uv_digest)``. A digest without a version is
+    rejected: the digest pins a manifest, but only the version says which uv
+    release the build installs, so a mismatched pair would silently run a
+    different toolchain than the caller asked for.
+    """
+    if uv_digest is not None and uv_version is None:
+        raise ValueError(
+            "add_python uv_digest requires an explicit uv_version — pass uv_version=... "
+            "and uv_digest=... together, or omit both to use the built-in pin"
+        )
+    return (
+        None if uv_version is None else validate_uv_version(uv_version),
+        None if uv_digest is None else normalize_uv_digest(uv_digest),
+    )
+
+
+def require_buildkit_for_uv_version(uv_version: str | None, *, buildkit: bool) -> None:
+    """Reject custom uv pins when portable rendering cannot verify their tarballs."""
+    if uv_version is not None and not buildkit:
+        raise ValueError(
+            "add_python(uv_version=...) requires BuildKit: portable (buildkit=False) "
+            "rendering downloads a SHA-256-verified uv release tarball, so a custom uv "
+            "version cannot be verified. Build with a BuildKit-capable backend (BuildKit "
+            "or Buildah), or omit both uv_version and uv_digest to use the built-in pin."
+        )
+
+
+def validate_directive_value(value: object, *, field: str) -> str:
+    """Validate a directive value and normalize it for strict UTF-8 rendering."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+        raise ValueError(
+            f"Invalid {field}: control characters and Unicode line separators are not allowed"
+        )
+    if value.rstrip(" ").endswith("\\"):
+        raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
+    return neutralize_lone_surrogates(value)
+
+
+def validate_int(
+    value: object,
+    *,
+    field: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Require an actual ``int`` (bool excluded) within optional inclusive bounds.
 
     These render into shell-form ``RUN`` lines and ``USER``/``EXPOSE``
     directives protected only by type annotations — a string smuggled in by an
@@ -150,4 +258,8 @@ def validate_int(value: object, *, field: str) -> int:
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field} must be an int, got {type(value).__name__}: {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{field} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{field} must be <= {max_value}, got {value}")
     return value

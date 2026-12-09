@@ -1,27 +1,11 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import CopyFromStage, ImageSpec, StageSpec
-
-
-def _count_payload_builds(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
-    """Count canonical-payload builds while the real implementation still runs."""
-    builds = 0
-    build_payload = ImageSpec._build_canonical_payload
-
-    def counted_build_payload(self: ImageSpec, **kwargs: Any) -> dict[str, Any]:
-        nonlocal builds
-        builds += 1
-        return build_payload(self, **kwargs)
-
-    monkeypatch.setattr(ImageSpec, "_build_canonical_payload", counted_build_payload)
-    return lambda: builds
+from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
 
 
 class TestMultiStageBuild:
@@ -145,6 +129,22 @@ class TestMultiStageBuild:
         assert final.distro == "debian"
         assert "groupadd -g 1000 svc" in final.to_dockerfile()
 
+    def test_from_stage_distro_override_clears_parent_inferred_distro(self) -> None:
+        alpine_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("ca-certificates")
+            .with_stage("alpine")
+        )
+        busybox_child = ImageSpec.from_stage(alpine_stage, distro="busybox").add_python("3.12")
+        with pytest.raises(ValueError, match="not supported on BusyBox"):
+            busybox_child.to_dockerfile(buildkit=False)
+
+        debian_child = ImageSpec.from_stage(alpine_stage, distro="debian").user(
+            uid=1000, gid=1000, name="svc"
+        )
+        assert "groupadd -g 1000 svc" in debian_child.to_dockerfile()
+        assert "addgroup" not in debian_child.to_dockerfile()
+
     def test_transitive_stages_emitted_in_dependency_order_and_deduplicated(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
         deps = ImageSpec.from_stage(base).run_commands("echo deps").with_stage("deps")
@@ -175,6 +175,26 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
             spec.copy_from_stage(builder_b, "/b/dist", "/srv/b")
 
+    def test_conflicting_stage_with_different_copy_hashing_mode_raises(self, tmp_path) -> None:
+        """Metadata used by canonical Copy identity must participate in stage conflict checks."""
+        source = tmp_path / "artifact[1].whl"
+        source.write_bytes(b"wheel-bytes")
+        auto = ImageSpec.from_registry("base", pin_digest=False).copy(str(source), "/app/")
+        auto_layer = auto.layers[0]
+        assert isinstance(auto_layer, Copy)
+        explicit = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(source), "/app/", content_hash=auto_layer.content_hash
+        )
+        assert auto.content_hash(client=None) != explicit.content_hash(client=None)
+        first = auto.with_stage("builder")
+        second = explicit.with_stage("builder")
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            first, "/app/", "/first/"
+        )
+
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
+            runtime.copy_from_stage(second, "/app/", "/second/")
+
     def test_conflicting_transitive_stage_name_raises(self) -> None:
         shared_a = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
@@ -194,9 +214,21 @@ class TestMultiStageBuild:
 
     def test_final_stage_name_colliding_with_earlier_stage_raises(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("app")
-        final = ImageSpec.from_stage(base, stage_name="app")
         with pytest.raises(ValueError, match="conflicts with an earlier stage"):
-            final.to_dockerfile()
+            ImageSpec.from_stage(base, stage_name="app")
+
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            ImageSpec.from_registry(
+                "debian:bookworm-slim", pin_digest=False, stage_name="app"
+            ).copy_from_stage(base, "/out", "/out")
+
+        direct = ImageSpec(base="app", pin_digest=False, stages=(base,), stage_name="app")
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            direct.to_dockerfile()
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            direct.content_hash(client=None)
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            direct.tag("myapp", client=None)
 
     def test_to_build_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
         client = MagicMock()
@@ -215,6 +247,48 @@ class TestMultiStageBuild:
         assert "FROM python:3.12-slim@sha256:1111aaaa AS builder\n" in df
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
+
+    def test_uv_version_resolves_across_child_and_main_stages(self) -> None:
+        uv_digest = "sha256:" + "22" * 32
+        base_digest = "sha256:" + "11" * 32
+        digests = {
+            "python:3.12-slim": base_digest,
+            "ghcr.io/astral-sh/uv:0.14.0": uv_digest,
+        }
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
+
+        base = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("base")
+        )
+        builder = ImageSpec.from_stage(base).with_stage("builder")
+        runtime = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .copy_from_stage(builder, "/opt/venv", "/opt/venv")
+        )
+
+        df = runtime._to_build_dockerfile(client=client)
+
+        pinned_uv = f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
+        assert df.count(pinned_uv) == 2
+        refs = [call.args[0] for call in client.images.get_registry_data.call_args_list]
+        assert refs.count("ghcr.io/astral-sh/uv:0.14.0") == 1
+
+    def test_uv_version_in_a_child_stage_fails_closed_without_buildkit(self) -> None:
+        builder = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).copy_from_stage(
+            builder, "/opt/venv", "/opt/venv"
+        )
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
 
     def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
@@ -238,8 +312,8 @@ class TestMultiStageBuild:
         assert "FROM python:3.12-slim AS builder\n" in df
         assert "FROM python:3.12-slim\n" in df
 
-    def test_deep_linear_stage_chain_hashes_each_stage_once_and_warns_once(
-        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    def test_deep_linear_stage_chain_hashes_deterministically_and_warns_once(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
         stage_count = 15
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).workdir("/s0")
@@ -247,22 +321,17 @@ class TestMultiStageBuild:
             stage = spec.with_stage(f"stage_{i - 1}")
             spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
 
-        payload_builds = _count_payload_builds(monkeypatch)
-
         with caplog.at_level(logging.WARNING, logger="containerspec"):
             digest = spec.content_hash(client=None)
 
         assert len(digest) == 64
-        # One payload per distinct spec: the 15 staged specs plus the final spec.
-        assert payload_builds() == stage_count + 1
+        assert digest == spec.content_hash(client=None)
         pin_warnings = [
             rec for rec in caplog.records if rec.message == "containerspec.hash.pin_digest_skipped"
         ]
-        assert len(pin_warnings) == 1
+        assert len(pin_warnings) == 2  # once per content_hash() call
 
-    def test_deep_linear_stage_chain_with_client_hashes_each_stage_once(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_deep_linear_stage_chain_with_client_resolves_root_base_once(self) -> None:
         stage_count = 15
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).workdir("/s0")
         for i in range(1, stage_count + 1):
@@ -271,19 +340,13 @@ class TestMultiStageBuild:
 
         client = MagicMock()
         client.images.get_registry_data.return_value = MagicMock(id="sha256:aaa111")
-        payload_builds = _count_payload_builds(monkeypatch)
 
         digest = spec.content_hash(client=client)
 
         assert len(digest) == 64
-        # Digest resolution walks stage names structurally without pre-hashing
-        # the stage graph, so each distinct spec still builds its payload once.
-        assert payload_builds() == stage_count + 1
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
 
-    def test_stage_shared_by_sibling_branches_is_hashed_once(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_stage_shared_by_sibling_branches_deduplicates_in_payload_and_dockerfile(self) -> None:
         shared = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).run_commands(
             "echo shared"
         )
@@ -291,12 +354,10 @@ class TestMultiStageBuild:
         right = ImageSpec.from_stage(shared.with_stage("shared")).with_stage("right")
         spec = ImageSpec.from_stage(left).copy_from_stage(right, "/out", "/out")
 
-        payload_builds = _count_payload_builds(monkeypatch)
-        spec.content_hash(client=None)
-
-        # shared + left + right + the root spec; the shared sub-tree is memoised
-        # across the two branches instead of being hashed once per branch.
-        assert payload_builds() == 4
+        payload = spec._canonical_payload(client=None)
+        stage_names = [entry["name"] for entry in payload["stages"]]
+        assert stage_names == ["shared", "left", "right"]
+        assert spec.to_dockerfile().count("AS shared") == 1
 
     def test_stage_resolved_digest_change_busts_parent_hash_and_matches_stages_payload(
         self,

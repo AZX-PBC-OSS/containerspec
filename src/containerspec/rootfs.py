@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -13,13 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from containerspec._process import (
-    BuildError,
-    RedactedText,
-    communicate_and_check,
-    run_bounded_cleanup,
-    run_command,
-)
+from containerspec._process import run_cleanup_command, run_command
 from containerspec._staging import remove_tree_async
 
 logger = logging.getLogger("containerspec")
@@ -54,12 +47,7 @@ async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     check_mke2fs()
     size_arg = f"{size_mb}M"
     cmd = ["mke2fs", "-t", "ext4", "-d", rootfs_dir, dest, size_arg]
-    logger.info(
-        "containerspec.rootfs.create",
-        extra={"dest": dest, "size_mb": size_mb, "rootfs_dir": rootfs_dir},
-    )
     await run_command(cmd, label="mke2fs")
-    logger.info("containerspec.rootfs.complete", extra={"dest": dest})
 
 
 def write_sidecar(
@@ -89,47 +77,32 @@ def write_sidecar(
         data["artifact_sha256"] = artifact_sha256
     if target_params is not None:
         data["target_params"] = target_params
-    fd, tmp_path = tempfile.mkstemp(
-        dir=os.path.dirname(path) or ".", prefix=".containerspec-", suffix=".tmp"
-    )
+    tmp_path: str | None = None
     try:
-        try:
-            f = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
-        with f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(path) or ".",
+            prefix=".containerspec-",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
             json.dump(data, f, sort_keys=True)
         os.replace(tmp_path, path)
     except BaseException:
-        Path(tmp_path).unlink(missing_ok=True)
+        if tmp_path is not None:
+            Path(tmp_path).unlink(missing_ok=True)
         raise
     logger.debug("containerspec.sidecar.written", extra={"path": path, "hash": hash_16})
 
 
-async def _remove_docker_container(container_name: str) -> None:
-    """Force-remove a named container, ignoring the already-removed case."""
-    cmd = ["docker", "rm", "-f", container_name]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    rc, _, stderr = await communicate_and_check(proc, cmd=cmd, label="oci2rootfs.rm", check=False)
-    if rc != 0:
-        # ``communicate_and_check`` already redacted stderr; mark it so
-        # ``BuildError`` does not run a second substitution pass over it.
-        err_text = (
-            RedactedText(stderr.decode(errors="replace").strip()) if stderr else "(no stderr)"
-        )
-        if "no such container" not in err_text.lower():
-            raise BuildError(
-                f"oci2rootfs.rm failed with exit code {rc}",
-                cmd=cmd,
-                stderr=err_text,
-                returncode=rc,
-            )
+def _init_oci2rootfs_work_dirs(work_dir: str) -> tuple[str, str]:
+    oci_dir = f"{work_dir}/oci"
+    output_dir = f"{work_dir}/output"
+    Path(oci_dir).mkdir()
+    Path(output_dir).mkdir()
+    return oci_dir, output_dir
 
 
 async def convert_oci_to_rootfs(
@@ -152,10 +125,7 @@ async def convert_oci_to_rootfs(
     container_exited_cleanly = False
     primary_failed = False
     try:
-        oci_dir = f"{work_dir}/oci"
-        output_dir = f"{work_dir}/output"
-        Path(oci_dir).mkdir()
-        Path(output_dir).mkdir()
+        oci_dir, output_dir = await asyncio.to_thread(_init_oci2rootfs_work_dirs, work_dir)
 
         extract_cmd = ["tar", "xf", oci_tar_path, "-C", oci_dir]
         await run_command(extract_cmd, label="oci2rootfs.extract")
@@ -177,16 +147,11 @@ async def convert_oci_to_rootfs(
             "--size",
             size_str,
         ]
-        logger.info(
-            "containerspec.oci2rootfs.run",
-            extra={"converter_image": converter_image, "container": container_name},
-        )
         container_started = True
         await run_command(convert_cmd, label="oci2rootfs.convert")
         container_exited_cleanly = True
 
-        shutil.move(f"{output_dir}/rootfs.ext4", dest)
-        logger.info("containerspec.oci2rootfs.complete", extra={"dest": dest})
+        await asyncio.to_thread(shutil.move, f"{output_dir}/rootfs.ext4", dest)
     except BaseException:
         primary_failed = True
         raise
@@ -198,32 +163,16 @@ async def convert_oci_to_rootfs(
             # work tree: reaping the `docker run` CLI alone does not stop a
             # container whose PID 1 ignores SIGTERM. If removal fails or times
             # out, retain work_dir rather than unlinking beneath a live mount.
-            timed_out, rm_cancelled, rm_err = await run_bounded_cleanup(
-                _remove_docker_container(container_name),
-                timeout=_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+            _, rm_cancelled, rm_err = await run_cleanup_command(
+                ["docker", "rm", "-f", container_name],
                 label="oci2rootfs.rm",
+                timeout=_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+                ignore_stderr_markers=("no such container",),
+                log_extra={"container": container_name, "work_dir": work_dir},
             )
             cancelled_during_cleanup = cancelled_during_cleanup or rm_cancelled
-            if timed_out:
+            if rm_err is not None:
                 container_removed = False
-                logger.warning(
-                    "containerspec.oci2rootfs.cleanup_failed",
-                    extra={
-                        "container": container_name,
-                        "work_dir": work_dir,
-                        "error": f"docker rm -f timed out after {_OCI2ROOTFS_CLEANUP_TIMEOUT_SECONDS:g}s",
-                    },
-                )
-            elif rm_err is not None:
-                container_removed = False
-                logger.warning(
-                    "containerspec.oci2rootfs.cleanup_failed",
-                    extra={
-                        "container": container_name,
-                        "work_dir": work_dir,
-                        "error": str(rm_err),
-                    },
-                )
         if container_removed:
             try:
                 await remove_tree_async(work_dir, event_prefix="containerspec.oci2rootfs")

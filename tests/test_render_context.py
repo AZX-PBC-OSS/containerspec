@@ -233,6 +233,22 @@ class TestRenderContextToolPaths:
             line for line in df.split("\n") if "pnpm" in line and "--mount=type=cache" in line
         )
         assert '"pnpm", "add"' in pnpm_add_line
+        assert "ENV PNPM_HOME=/opt/pnpm" in df
+
+    def test_pnpm_install_non_root_uses_user_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .pnpm_install("react")
+        )
+        df = spec.to_dockerfile()
+        assert "ENV PNPM_HOME=/home/warden/.local/share/pnpm" in df
+        assert "ENV PATH=/home/warden/.local/share/pnpm/bin:$PATH" in df
+        assert "/opt/pnpm" not in df
+        assert (
+            "--mount=type=cache,target=/home/warden/.local/share/pnpm/store,"
+            "sharing=locked,uid=1000,gid=1000"
+        ) in df
 
     def test_brew_writes_shellenv_to_user_home(self) -> None:
         spec = (
@@ -350,14 +366,39 @@ class TestSwitchUserRenderContext:
         assert "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000 [" in df
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000" in df
 
-    def test_switch_user_numeric_without_home_raises_when_home_needed(self) -> None:
-        spec = (
+    def test_switch_user_numeric_without_home_omits_cache_mount_and_raises_when_home_required(
+        self,
+    ) -> None:
+        # Package installs with optional home cache mounts degrade cleanly under
+        # buildkit=True by omitting the cache mount instead of crashing.
+        install_spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("1000:1000")
             .uv_pip_install("httpx")
+            .pip_install("rich")
+            .npm_install("typescript")
+            .yarn_install("eslint")
+            .go_install("github.com/junegunn/fzf@latest")
         )
-        with pytest.raises(ValueError, match="Cannot determine home directory"):
-            spec.to_dockerfile()
+        install_df = install_spec.to_dockerfile(buildkit=True)
+        assert "--mount=type=cache" not in install_df
+        assert 'RUN ["uv", "pip", "install", "httpx"]' in install_df
+        assert 'RUN ["pip", "install", "--no-cache-dir", "rich"]' in install_df
+
+        # Layers that actually install into $HOME still fail closed without home=.
+        for spec in (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000")
+            .add_python("3.12"),
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000")
+            .nvm_install("22"),
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("1000:1000")
+            .pnpm_install("react"),
+        ):
+            with pytest.raises(ValueError, match="Cannot determine home directory"):
+                spec.to_dockerfile()
 
         # Layers that do not need home still render cleanly
         chown_spec = (
@@ -399,7 +440,7 @@ class TestSwitchUserRenderContext:
         )
 
     def test_switch_user_back_to_root_resets_context(self) -> None:
-        for root_spec in ("root", "0", "0:0"):
+        for root_spec in ("root", "0", "0:0", "00", "00:00"):
             spec = (
                 ImageSpec.from_registry("base", pin_digest=False)
                 .user(uid=1000, gid=1000, name="warden")
@@ -412,6 +453,18 @@ class TestSwitchUserRenderContext:
             assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked [" in after_switch
             assert "USER root" not in after_switch
             assert "USER 1000:1000" not in after_switch
+
+    def test_switch_user_zero_uid_with_non_zero_gid_is_still_root(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("00:1000")
+            .uv_pip_install("httpx")
+            .chown("/data", uid=1000, gid=1000)
+        )
+        df = spec.to_dockerfile()
+        after_switch = df.split("USER 00:1000\n", 1)[1]
+        assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked [" in after_switch
+        assert "USER root" not in after_switch
 
     def test_from_stage_inherits_non_root_user_context(self) -> None:
         base_stage = (

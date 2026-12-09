@@ -14,11 +14,11 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      UV_PYTHON: "3.12"
+      UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -28,12 +28,13 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
+          version: "0.13.13"
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.14
 
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --all-extras
 
       - name: Lint with ruff
         run: uv run --no-sync ruff check .
@@ -41,37 +42,21 @@ jobs:
       - name: Check formatting
         run: uv run --no-sync ruff format --check .
 
-      - name: Build docs (strict)
-        run: uv run --no-sync mkdocs build --strict
-
-  typecheck:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      UV_PYTHON: "3.12"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Install dependencies
-        run: uv sync --locked --group dev
-
       - name: Type check with pyright
         run: uv run --no-sync pyright
+
+      - name: Build docs (strict)
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          uv run --no-sync mkdocs build --strict --site-dir "$tmpdir"
 
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
     env:
@@ -86,21 +71,22 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
+          version: "0.13.13"
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --all-extras
 
       - name: Run tests
-        run: uv run --no-sync pytest tests/
+        run: uv run --no-sync pytest tests/ -m "not e2e and not buildah_e2e" -n 4 --max-worker-restart=0 --fail-on-skip -rs
 
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      UV_PYTHON: "3.12"
+      UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -110,22 +96,22 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
+          version: "0.13.13"
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.14
 
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --all-extras
 
       - name: Run pip-audit
         run: uv run --no-sync pip-audit
 
-  integration:
+  build:
     runs-on: ubuntu-latest
-    needs: [lint, typecheck, test, security]
-    timeout-minutes: 20
+    timeout-minutes: 10
     env:
-      UV_PYTHON: "3.12"
+      UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -135,12 +121,36 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
+          version: "0.13.13"
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.14
+
+      - name: Verify package build and isolated installs
+        run: make build-check
+
+  integration:
+    runs-on: ubuntu-latest
+    needs: [checks, test, security]
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          version: "0.13.13"
+
+      - name: Set up Python
+        run: uv python install 3.14
 
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --all-extras
 
       - name: Install e2fsprogs and Buildah
         run: |
@@ -171,33 +181,11 @@ jobs:
       - name: Run Docker integration tests
         env:
           CONTAINERSPEC_E2E: "1"
-        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
+        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
       - name: Run Buildah integration tests
         env:
           CONTAINERSPEC_BUILDAH_E2E: "1"
           STORAGE_DRIVER: "vfs"
           BUILDAH_ISOLATION: "chroot"
-        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
-
-  build:
-    runs-on: ubuntu-latest
-    needs: [lint, typecheck, test, security]
-    timeout-minutes: 10
-    env:
-      UV_PYTHON: "3.12"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Verify package build and isolated installs
-        run: make build-check
+        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs

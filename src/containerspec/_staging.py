@@ -1,10 +1,9 @@
-"""Build-context hashing, ignore matching, symlink validation, staging handoff, and cleanup."""
+"""Build-context hashing, ignore matching, ``.dockerignore`` loading, symlink validation, staging handoff, and cleanup."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import hashlib
 import logging
 import os
@@ -15,10 +14,16 @@ import struct
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
-from containerspec._process import track_abandoned_task, wait_absorbing_cancel
+from containerspec._process import (
+    current_clock,
+    redact_text,
+    track_abandoned_task,
+    wait_absorbing_cancel,
+)
 
 logger = logging.getLogger("containerspec")
 
@@ -62,6 +67,35 @@ _ABORTED: Final[_Aborted] = _Aborted()
 def frame(data: bytes) -> bytes:
     """Length-prefix a byte sequence with a big-endian uint64."""
     return struct.pack(">Q", len(data)) + data
+
+
+def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) -> str:
+    """Return a copy source's host-path-independent identity.
+
+    Docker's ``COPY`` never carries a host parent into the image: a directory
+    source copies its *contents* (never the directory's own name), and a file
+    keeps its basename even into an existing directory destination without a
+    trailing ``/``. Canonical identity keeps exactly that, so identical inputs
+    staged from a fresh scratch directory per run share a cache key while
+    distinct basenames still produce distinct keys.
+
+    Glob sources are only possible with an explicit ``content_hash=``, where no
+    path is statted or hashed, so they stay verbatim instead of being mistaken
+    for a literal filename. Auto-hashed callers pass ``is_glob=False`` because
+    their paths identify real files, even when a POSIX filename contains glob
+    characters.
+    """
+    if is_dir:
+        return "."
+    if is_glob and any(char in src for char in "*?["):
+        return src
+    name = PurePosixPath(src.rstrip("/")).name
+    if name in ("", ".", ".."):
+        return "."
+    # The discarded absolute parent made a leading sign valid. Restore a safe
+    # relative spelling: ``./`` stops ``-`` becoming a COPY option and keeps
+    # both sign-prefixed basenames inside the source allowlist.
+    return f"./{name}" if name.startswith(("-", "+")) else name
 
 
 def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
@@ -127,68 +161,228 @@ def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool]:
     return clean_pat, dir_only, root_anchored
 
 
-@functools.lru_cache(maxsize=256)
-def _compile_ignore_rule(pattern: str) -> tuple[re.Pattern[str], bool, bool]:
-    """Compile and cache an ignore pattern into ``(regex, dir_only, root_anchored)``."""
+type _CompiledIgnoreRule = tuple[re.Pattern[str], bool, bool]
+
+
+def _escape_char_class_char(ch: str) -> str:
+    """Escape a literal character for safe inclusion inside a Python ``[...]`` regex class."""
+    if ch in r"\[]^-&~|":
+        return "\\" + ch
+    return ch
+
+
+def _parse_char_class(pattern: str, start: int, *, strict_docker: bool) -> tuple[str, int]:
+    """Parse a glob ``[...]`` character class into ``(regex_fragment, next_index)``."""
+    n = len(pattern)
+    j = start + 1
+    negated = False
+    if j < n and pattern[j] == "!":
+        if strict_docker:
+            raise ValueError(
+                "character class starts with '[!'; Docker negates character classes "
+                "with '[^...]' and '[!...' is not supported"
+            )
+        negated = True
+        j += 1
+    elif j < n and pattern[j] == "^":
+        negated = True
+        j += 1
+
+    # In copy() glob mode an unclosed '[' is a literal character (like fnmatch);
+    # Docker's matcher rejects unclosed classes instead.
+    if not strict_docker:
+        probe = j + 1 if (j < n and pattern[j] == "]") else j
+        if pattern.find("]", probe) == -1:
+            return re.escape("["), start + 1
+
+    regex_items: list[str] = []
+    closed = False
+    while j < n:
+        ch = pattern[j]
+        if ch == "]" and regex_items:
+            closed = True
+            j += 1
+            break
+        if ch == "]":
+            if strict_docker:
+                raise ValueError("malformed character class")
+            # POSIX glob allows a leading ']' as a literal member (e.g. `[]]`, `[^]]`).
+        elif ch == "-":
+            raise ValueError("malformed character class")
+
+        lo = ch
+        j += 1
+        if j < n and pattern[j] == "-":
+            j += 1
+            if j >= n or pattern[j] in "]-":
+                raise ValueError("malformed character class")
+            hi = pattern[j]
+            if ord(lo) > ord(hi):
+                raise ValueError(f"bad character range {lo}-{hi}")
+            regex_items.append(f"{_escape_char_class_char(lo)}-{_escape_char_class_char(hi)}")
+            j += 1
+        else:
+            regex_items.append(_escape_char_class_char(lo))
+
+    if not closed:
+        raise ValueError("character class is never closed")
+
+    inner = "".join(regex_items)
+    if negated:
+        return f"[^{inner}/]", j
+    return f"(?!/)([{inner}])", j
+
+
+def _compile_ignore_rule(pattern: str, *, strict_docker: bool = False) -> _CompiledIgnoreRule:
+    """Compile an ignore pattern into ``(regex, dir_only, root_anchored)``."""
     clean_pat, dir_only, root_anchored = normalize_glob_pattern(pattern)
     i = 0
     n = len(clean_pat)
     parts: list[str] = ["^"]
-    while i < n:
-        ch = clean_pat[i]
-        if ch == "*":
-            if i + 1 < n and clean_pat[i + 1] == "*":
-                j = i + 2
-                while j < n and clean_pat[j] == "*":
-                    j += 1
-                if j < n and clean_pat[j] == "/":
-                    parts.append("(?:.*/)?")
-                    i = j + 1
+    try:
+        while i < n:
+            ch = clean_pat[i]
+            if ch == "*":
+                if i + 1 < n and clean_pat[i + 1] == "*":
+                    j = i + 2
+                    while j < n and clean_pat[j] == "*":
+                        j += 1
+                    if j < n and clean_pat[j] == "/":
+                        parts.append("(?:.*/)?")
+                        i = j + 1
+                    else:
+                        parts.append(".*")
+                        i = j
                 else:
-                    parts.append(".*")
-                    i = j
-            else:
-                parts.append("[^/]*")
+                    parts.append("[^/]*")
+                    i += 1
+            elif ch == "?":
+                parts.append("[^/]")
                 i += 1
-        elif ch == "?":
-            parts.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and clean_pat[j] in ("!", "^"):
-                j += 1
-            if j < n and clean_pat[j] == "]":
-                j += 1
-            while j < n and clean_pat[j] != "]":
-                j += 1
-            if j >= n:
+            elif ch == "[":
+                fragment, i = _parse_char_class(clean_pat, i, strict_docker=strict_docker)
+                parts.append(fragment)
+            else:
                 parts.append(re.escape(ch))
                 i += 1
-            else:
-                inner = clean_pat[i + 1 : j]
-                negated = False
-                if inner.startswith(("!", "^")):
-                    negated = True
-                    inner = inner[1:]
-                inner = inner.replace("\\", "\\\\")
-                if negated:
-                    parts.append(f"[^{inner}/]")
-                else:
-                    parts.append(f"(?!/)([{inner}])")
-                i = j + 1
-        else:
-            parts.append(re.escape(ch))
-            i += 1
-    parts.append("$")
-    try:
+        parts.append("$")
         return re.compile("".join(parts)), dir_only, root_anchored
-    except re.error as exc:
+    except (ValueError, re.error) as exc:
         raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+
+
+def _compile_ignore_rules(patterns: tuple[str, ...]) -> tuple[_CompiledIgnoreRule, ...]:
+    """Compile an ignore pattern tuple once for reuse across a tree walk."""
+    return tuple(_compile_ignore_rule(raw) for raw in patterns)
+
+
+def _matches_compiled_rules(
+    rel_posix: str,
+    name: str,
+    rules: tuple[_CompiledIgnoreRule, ...],
+    *,
+    is_dir: bool = False,
+) -> bool:
+    for regex, dir_only, root_anchored in rules:
+        if dir_only and not is_dir:
+            continue
+        target = rel_posix if root_anchored else name
+        if regex.match(target) is not None:
+            return True
+    return False
 
 
 def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     """Compile a segment-aware glob pattern into an anchored regular expression."""
     return _compile_ignore_rule(pattern)[0]
+
+
+def _translate_dockerignore_rule(rule: str, where: str) -> str:
+    """Validate one ``.dockerignore`` rule and translate it to a pattern for ``ignore=``.
+
+    ``where`` is the ``{path}:{lineno}`` prefix used for every diagnostic.
+    """
+    if rule.startswith("!"):
+        raise ValueError(f"{where}: negation rules starting with '!' are not supported: {rule!r}")
+    if "\\" in rule:
+        raise ValueError(f"{where}: backslash escapes are not supported: {rule!r}")
+
+    segments = [segment for segment in rule.split("/") if segment not in ("", ".")]
+    if ".." in segments:
+        raise ValueError(f"{where}: '..' path segments are not supported: {rule!r}")
+    for segment in segments:
+        # Docker's ``**`` wildcard spans directories only as a whole segment
+        # (``**/foo``, ``foo/**``, ``a/**/b``); embedded in a segment it would
+        # compile to a cross-directory run that silently over-excludes.
+        if "**" in segment and segment != "**":
+            raise ValueError(
+                f"{where}: '**' must be a whole path segment, not part of {segment!r}: {rule!r}"
+            )
+    if not segments:
+        raise ValueError(f"{where}: rule {rule!r} does not name any path after normalization")
+
+    translated = "/".join(segments)
+    # Docker rules without a slash are matched against paths relative to the
+    # context root only, while an unanchored copy() pattern would match the
+    # basename at any depth — anchor them explicitly.
+    if translated != "**" and "/" not in translated:
+        translated = f"/{translated}"
+
+    try:
+        _compile_ignore_rule(translated, strict_docker=True)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+    return translated
+
+
+def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    """Read a ``.dockerignore`` file into patterns for ``copy(..., ignore=...)``.
+
+    Example:
+
+        spec.copy(".", "/app", ignore=load_dockerignore("./.dockerignore"))
+
+    Supported Docker semantics:
+
+    - Blank lines and column-1 ``#`` comments are skipped; an indented ``#`` is
+      a literal rule, as in Docker.
+    - Rules match relative to the copied directory's root. A rule without a
+      slash (``*.md``, ``build``) matches the root only — Docker's behaviour,
+      distinct from ``.gitignore`` — while rules containing ``/`` or ``**`` are
+      root-relative, so ``**/*.md`` matches at any depth.
+    - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
+      rule to directories. ``./foo`` normalizes to ``foo`` and redundant
+      slashes collapse.
+    - ``*`` and ``?`` stay within one path segment, ``**`` matches across
+      segments only when it is a whole path segment (``**/foo``, ``foo/**``,
+      ``a/**/b``), and ``[^...]`` character classes are supported.
+
+    Args:
+        path: Path to the ``.dockerignore`` file.
+
+    Returns:
+        Translated ignore patterns in file order, ready to pass to ``ImageSpec.copy()``.
+
+    Raises:
+        ValueError: Fail-closed on unsupported Docker syntax — leading ``!``
+            negation, backslash escapes, ``..`` path segments, ``**`` embedded in
+            a path segment, degenerate rules (``.``, ``/``, or empty after
+            normalization), ``[!...]`` character-class negation, and unclosed or
+            malformed character classes. Diagnostics cite ``{path}:{lineno}``.
+
+    File read and decode errors (``FileNotFoundError``, ``UnicodeDecodeError``)
+    propagate unchanged.
+    """
+    file_path = os.fspath(path)
+    patterns: list[str] = []
+    for lineno, raw in enumerate(Path(file_path).read_text(encoding="utf-8-sig").splitlines(), 1):
+        if raw.startswith("#"):
+            continue
+        rule = raw.strip()
+        if not rule:
+            continue
+        patterns.append(_translate_dockerignore_rule(rule, f"{file_path}:{lineno}"))
+    return tuple(patterns)
 
 
 def is_ignored(
@@ -208,29 +402,25 @@ def is_ignored(
     """
     if not patterns:
         return False
-    for raw in patterns:
-        regex, dir_only, root_anchored = _compile_ignore_rule(raw)
-        if dir_only and not is_dir:
-            continue
-        target = rel_posix if root_anchored else name
-        if regex.match(target) is not None:
-            return True
-    return False
+    return _matches_compiled_rules(rel_posix, name, _compile_ignore_rules(patterns), is_dir=is_dir)
 
 
 def make_copytree_ignore(
     root: Path, patterns: tuple[str, ...]
 ) -> Callable[[str | os.PathLike[str], list[str]], set[str]]:
-    """Build a ``shutil.copytree`` ignore callback backed by ``is_ignored``."""
+    """Build a ``shutil.copytree`` ignore callback with patterns compiled once."""
+    rules = _compile_ignore_rules(patterns)
 
     def _ignore(directory: str | os.PathLike[str], names: list[str]) -> set[str]:
+        if not rules:
+            return set()
         dir_path = Path(directory)
         ignored: set[str] = set()
         for name in names:
             entry_path = dir_path / name
             entry_st = os.lstat(entry_path)
             rel = entry_path.relative_to(root).as_posix()
-            if is_ignored(rel, name, patterns, is_dir=stat.S_ISDIR(entry_st.st_mode)):
+            if _matches_compiled_rules(rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)):
                 ignored.add(name)
         return ignored
 
@@ -337,6 +527,7 @@ def iter_tree_entries(
     Ignored directories are pruned so their whole subtree stays out of the result,
     and walk errors propagate instead of silently truncating the tree.
     """
+    rules = _compile_ignore_rules(ignore)
     entries: list[tuple[str, Path, os.stat_result]] = []
     for dir_path, dirs, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
         current = Path(dir_path)
@@ -346,7 +537,9 @@ def iter_tree_entries(
             entry_path = current / name
             entry_st = os.lstat(entry_path)
             rel = entry_path.relative_to(root).as_posix()
-            if is_ignored(rel, name, ignore, is_dir=stat.S_ISDIR(entry_st.st_mode)):
+            if rules and _matches_compiled_rules(
+                rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)
+            ):
                 continue
             kept_dirs.append(name)
             entries.append((rel, entry_path, entry_st))
@@ -355,7 +548,9 @@ def iter_tree_entries(
             entry_path = current / name
             entry_st = os.lstat(entry_path)
             rel = entry_path.relative_to(root).as_posix()
-            if is_ignored(rel, name, ignore, is_dir=stat.S_ISDIR(entry_st.st_mode)):
+            if rules and _matches_compiled_rules(
+                rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)
+            ):
                 continue
             entries.append((rel, entry_path, entry_st))
     entries.sort(key=lambda entry: os.fsencode(entry[0]))
@@ -370,12 +565,14 @@ def validate_tree_symlinks(root: Path, ignore: tuple[str, ...]) -> None:
             validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
 
 
-def hash_path_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> None:
-    """Hash a regular file or a directory tree into ``h`` without following symlinks.
+def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> bool:
+    """Hash a regular file or a directory tree into ``h``; return whether it is a directory.
 
     Symlinks inside a copied directory are hashed as links after containment is
     validated; a symlinked source root is rejected because staging would reproduce
-    a link pointing outside the build context.
+    a link pointing outside the build context. The kind is reported from the same
+    ``lstat`` that hashes the source, so canonical identity costs no extra syscall
+    and opens no stat race window.
     """
     p = Path(path)
     try:
@@ -389,49 +586,94 @@ def hash_path_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> Non
     if stat.S_ISLNK(st.st_mode):
         raise symlinked_source_error(path)
 
-    if stat.S_ISREG(st.st_mode):
-        hash_entry(h, rel_path="", full_path=p, st=st)
-        return
+    is_dir = stat.S_ISDIR(st.st_mode)
+    if not is_dir and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Unsupported file type for copy() hashing: {path}")
 
-    if stat.S_ISDIR(st.st_mode):
-        hash_entry(h, rel_path="", full_path=p, st=st)
-        root_real = os.path.realpath(p)
-        for rel, entry_path, entry_st in iter_tree_entries(p, ignore):
-            if stat.S_ISLNK(entry_st.st_mode):
-                validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
-            hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
-        return
+    hash_entry(h, rel_path="", full_path=p, st=st)
+    if not is_dir:
+        return False
 
-    raise ValueError(f"Unsupported file type for copy() hashing: {path}")
+    root_real = os.path.realpath(p)
+    for rel, entry_path, entry_st in iter_tree_entries(p, ignore):
+        if stat.S_ISLNK(entry_st.st_mode):
+            validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
+        hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
+    return True
 
 
 def hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
     """Compute a length-framed, mode-aware sha256 of a file or directory tree."""
     h = hashlib.sha256()
-    hash_path_into(path, h, ignore=ignore)
+    hash_source_into(path, h, ignore=ignore)
     return h.hexdigest()
 
 
-def hash_paths(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute a deterministic content hash across one or more copy sources."""
-    if len(paths) == 1:
-        return hash_path(paths[0], ignore=ignore)
+def _hash_source(path: str, *, ignore: tuple[str, ...]) -> tuple[bytes, bool]:
+    """Digest one copy source in isolation and report whether it is a directory."""
     h = hashlib.sha256()
-    for path in paths:
-        h.update(frame(os.fsencode(path)))
-        hash_path_into(path, h, ignore=ignore)
+    is_dir = hash_source_into(path, h, ignore=ignore)
+    return h.digest(), is_dir
+
+
+@dataclass(frozen=True)
+class CopySourceHash:
+    """A copy() source set's content digest plus each source's directory kind."""
+
+    digest: str
+    src_is_dir: tuple[bool, ...]
+
+
+def _combine_source_digests(
+    sources: Sequence[tuple[str, bytes, bool]],
+) -> str:
+    """Combine per-source digests under length-framed canonical identities.
+
+    A single source is the whole copy, so its digest is that source's content
+    digest alone (what ``hash_path()`` returns). Multiple sources must be told
+    apart by content, basename, and order, so each contributes its canonical
+    identity; each content digest is a fixed 32 bytes, so it needs no framing.
+
+    Both construction-time hashing and build-time re-verification of staged
+    sources combine here, which is what makes their framing identical by
+    construction for relocated copies.
+    """
+    if len(sources) == 1:
+        return sources[0][1].hex()
+    h = hashlib.sha256()
+    for src, digest, is_dir in sources:
+        h.update(frame(os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False))))
+        h.update(digest)
     return h.hexdigest()
 
 
-def hash_staged_paths(pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()) -> str:
-    """Compute the same deterministic content hash over staged paths."""
+def hash_copy_sources(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> CopySourceHash:
+    """Hash one or more copy() sources, capturing each source's directory kind."""
+    sources = [(path, *_hash_source(path, ignore=ignore)) for path in paths]
+    return CopySourceHash(
+        digest=_combine_source_digests(sources),
+        src_is_dir=tuple(is_dir for _, _, is_dir in sources),
+    )
+
+
+def hash_staged_copy_sources(
+    pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
+) -> str:
+    """Recompute a copy() source set's hash over its staged paths.
+
+    ``pairs`` holds each source as the caller wrote it beside the path it was
+    staged to, so the canonical identity matches construction-time hashing for
+    relocated sources while a changed source kind, content, or order still busts
+    the comparison. A single-source copy is its own identity, so its staged
+    content digest is compared directly.
+    """
     if len(pairs) == 1:
         return hash_path(str(pairs[0][1]), ignore=ignore)
-    h = hashlib.sha256()
-    for original_src, staged_path in pairs:
-        h.update(frame(os.fsencode(original_src)))
-        hash_path_into(str(staged_path), h, ignore=ignore)
-    return h.hexdigest()
+    sources = [
+        (original_src, *_hash_source(str(staged_path), ignore=ignore))
+        for original_src, staged_path in pairs
+    ]
+    return _combine_source_digests(sources)
 
 
 def staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:
@@ -448,8 +690,8 @@ def staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str
     ``hash()`` cannot be used here: it is PYTHONHASHSEED-salted for ``str``, so
     it would emit a different Dockerfile, and therefore a different image, on
     every run of an otherwise identical build. When ``ignore`` is non-empty,
-    the sorted patterns are folded into the discriminator so two copies of the
-    same directory with different ignore filters stage separately.
+    the patterns are folded into the discriminator so two copies of the same
+    directory with different ignore filters stage separately.
     """
     key = src if not ignore else f"{src}\0" + "\0".join(ignore)
     digest = hashlib.sha256(os.fsencode(key)).hexdigest()[:8]
@@ -484,12 +726,10 @@ def remove_tree(path: str, *, event_prefix: str = "containerspec.context") -> No
     directory permission repair pass and retries once. Anything still present
     afterwards is logged at ``WARNING``.
     """
-    norm_root = os.path.normpath(path)
-    root_prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+    norm_root = Path(os.path.normpath(path))
 
     def _is_within_root(candidate: str) -> bool:
-        norm_candidate = os.path.normpath(candidate)
-        return norm_candidate == norm_root or norm_candidate.startswith(root_prefix)
+        return Path(os.path.normpath(candidate)).is_relative_to(norm_root)
 
     def _repair_and_retry(
         function: Callable[..., Any], failed_path: str, exc: BaseException
@@ -499,7 +739,7 @@ def remove_tree(path: str, *, event_prefix: str = "containerspec.context") -> No
             raise exc
         parent = os.path.dirname(failed_path)
         if (
-            os.path.normpath(failed_path) != norm_root
+            Path(os.path.normpath(failed_path)) != norm_root
             and _is_within_root(parent)
             and not os.path.islink(parent)
         ):
@@ -533,7 +773,10 @@ def remove_tree(path: str, *, event_prefix: str = "containerspec.context") -> No
     ):
         logger.warning(
             f"{event_prefix}.cleanup_failed",
-            extra={"path": path, "error": str(last_err) if last_err else "path still present"},
+            extra={
+                "path": path,
+                "error": redact_text(str(last_err)) if last_err else "path still present",
+            },
         )
         return
     logger.debug(f"{event_prefix}.cleaned", extra={"path": path})
@@ -543,28 +786,26 @@ async def remove_tree_async(
     path: str,
     *,
     event_prefix: str = "containerspec.context",
-    timeout: float | None = None,
 ) -> None:
     """Remove ``path`` on a worker thread with a bounded caller wait.
 
-    Absorbs repeated caller cancellation up to ``timeout`` so cleanup completes
-    before returning in the common case. If a large or stalled filesystem takes
-    longer than ``timeout``, logs ``{event_prefix}.cleanup_slow`` and hands the
-    running worker task off to background tracking so the caller is never hung
-    indefinitely; only invoked once exclusive ownership of ``path`` has passed
-    to teardown (zero active borrowers).
+    Absorbs repeated caller cancellation up to ``TREE_CLEANUP_TIMEOUT_SECONDS``
+    so cleanup completes before returning in the common case. If a large or
+    stalled filesystem takes longer, logs ``{event_prefix}.cleanup_slow`` and
+    hands the running worker task off to background tracking so the caller is
+    never hung indefinitely; only invoked once exclusive ownership of ``path``
+    has passed to teardown (zero active borrowers).
     """
-    effective_timeout = TREE_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
-    loop = asyncio.get_running_loop()
-    started = loop.time()
+    clock = current_clock()
+    started = clock.now()
     task = asyncio.create_task(asyncio.to_thread(remove_tree, path, event_prefix=event_prefix))
     completed, was_cancelled = await wait_absorbing_cancel(
-        task, deadline=started + effective_timeout
+        task, timeout=TREE_CLEANUP_TIMEOUT_SECONDS
     )
     if completed:
         task.result()
     else:
-        elapsed = round(loop.time() - started, 3)
+        elapsed = round(clock.now() - started, 3)
         logger.warning(
             f"{event_prefix}.cleanup_slow",
             extra={"path": path, "elapsed_seconds": elapsed},
@@ -683,13 +924,16 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
 
     try:
         await asyncio.shield(worker)
-    except asyncio.CancelledError:
+    except BaseException:
         abort_before_start.set()
-        track_abandoned_task(
-            worker,
-            event="containerspec.build.abandoned_worker_failed",
-            extra={"context_path": context_path},
-        )
+        if not worker.done():
+            track_abandoned_task(
+                worker,
+                event="containerspec.build.abandoned_worker_failed",
+                extra={"context_path": context_path},
+            )
+        elif not worker.cancelled():
+            worker.exception()
         raise
 
     result = worker.result()

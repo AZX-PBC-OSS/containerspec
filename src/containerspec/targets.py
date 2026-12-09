@@ -9,7 +9,6 @@ import logging
 import os
 import stat
 import tempfile
-import time
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +19,12 @@ try:
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None
 
-from containerspec._process import track_abandoned_task, wait_absorbing_cancel
+from containerspec._process import (
+    current_clock,
+    redact_text,
+    track_abandoned_task,
+    wait_absorbing_cancel,
+)
 from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
 from containerspec.rootfs import (
     check_mke2fs,
@@ -241,7 +245,7 @@ async def _export_and_publish(
         hash_task = asyncio.create_task(_run_hashing())
         try:
             artifact_size, artifact_sha256 = await asyncio.shield(hash_task)
-        except asyncio.CancelledError:
+        except BaseException:
             if not hash_task.done():
                 hashing_abandoned = True
                 track_abandoned_task(
@@ -253,19 +257,31 @@ async def _export_and_publish(
                 hash_task.exception()
             raise
 
-        loop = asyncio.get_running_loop()
-        started = loop.time()
+        clock = current_clock()
+        started = clock.now()
         finalization = asyncio.create_task(_run_finalization(artifact_size, artifact_sha256))
-        completed, was_cancelled = await wait_absorbing_cancel(
-            finalization, deadline=started + ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
-        )
-        if completed or finalization.done():
+        try:
+            completed, was_cancelled = await wait_absorbing_cancel(
+                finalization, timeout=ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
+            )
+        except BaseException:
+            if not finalization.done():
+                finalization_abandoned = True
+                track_abandoned_task(
+                    finalization,
+                    event="containerspec.export.finalization_failed",
+                    extra={"path": str(final_path), "export_dir": str(export_dir)},
+                )
+            elif not finalization.cancelled():
+                finalization.exception()
+            raise
+        if completed:
             finalization.result()
             if was_cancelled:
                 raise asyncio.CancelledError
         else:
             finalization_abandoned = True
-            elapsed = round(loop.time() - started, 3)
+            elapsed = round(clock.now() - started, 3)
             logger.warning(
                 "containerspec.export.finalization_slow",
                 extra={
@@ -326,7 +342,7 @@ def _sidecar_exists(
         # The artifact or its metadata is missing, unreadable, or does not match its record.
         extra: dict[str, object] = {"artifact": artifact_path, "hash": hash_16, "reason": reason}
         if exc is not None:
-            extra["error"] = str(exc)
+            extra["error"] = redact_text(str(exc))
             if isinstance(exc, OSError) and exc.errno is not None:
                 extra["errno"] = exc.errno
         logger.warning("containerspec.cache.integrity_failed", extra=extra)
@@ -410,14 +426,15 @@ def _sidecar_exists(
         "containerspec.cache.verify_start",
         extra={"artifact": str(artifact), "hash": hash_16, "size": recorded_size},
     )
-    verify_started = time.monotonic()
+    clock = current_clock()
+    verify_started = clock.now()
     try:
         actual_sha256 = file_sha256(artifact)
     except FileNotFoundError:
         return _miss("concurrent_update")
     except OSError as exc:
         return _mismatch("artifact_read_error", exc=exc)
-    elapsed_seconds = time.monotonic() - verify_started
+    elapsed_seconds = clock.now() - verify_started
     matched = actual_sha256 == recorded_sha256
     logger.debug(
         "containerspec.cache.verify_complete",
@@ -467,7 +484,7 @@ def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
         # build must not fail because the daemon could not report its ID.
         logger.warning(
             "containerspec.docker.digest_unavailable",
-            extra={"tag": tag, "error": str(exc)},
+            extra={"tag": tag, "error": redact_text(str(exc))},
         )
         return None
     return _extract_image_id(image)
@@ -549,6 +566,17 @@ class FirecrackerRootfsTarget:
     size_mb: int = 1024
     converter: str = "mke2fs"
     converter_image: str = "oci2rootfs:latest"
+
+    def __post_init__(self) -> None:
+        if self.converter not in ("mke2fs", "oci2rootfs"):
+            raise ValueError(
+                f"FirecrackerRootfsTarget converter must be 'mke2fs' or 'oci2rootfs', "
+                f"got {self.converter!r}"
+            )
+        if type(self.size_mb) is not int or self.size_mb <= 0:
+            raise ValueError(
+                f"FirecrackerRootfsTarget size_mb must be a positive integer, got {self.size_mb!r}"
+            )
 
     @property
     def name(self) -> str:

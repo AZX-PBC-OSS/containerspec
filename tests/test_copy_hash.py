@@ -4,45 +4,279 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import warnings
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.conftest import staged_relative_files
 
-class TestCopyContentHash:
-    @pytest.mark.asyncio
-    async def test_copy_content_change_busts_cache(self, tmp_path: Path) -> None:
-        """Changing a copied file's content produces a different hash -> different tag."""
-        from containerspec import ImageSpec
+if TYPE_CHECKING:
+    from containerspec import ImageSpec
 
-        app_py = tmp_path / "app.py"
-        app_py.write_text("print('v1')")
-        spec_v1 = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-            .copy(str(app_py), "/app/app.py")
-            .entrypoint([])
-        )
-        tag_v1 = spec_v1.tag("test-copy", client=None)
 
-        app_py.write_text("print('v2')")
-        spec_v2 = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-            .copy(str(app_py), "/app/app.py")
-            .entrypoint([])
-        )
-        tag_v2 = spec_v2.tag("test-copy", client=None)
+def _copy(src: str | Sequence[str], dest: str, **kwargs: Any) -> ImageSpec:
+    """Build a copy() spec on a minimal base, with no registry lookup needed."""
+    from containerspec import ImageSpec
 
-        assert tag_v1 != tag_v2, "Different file content should produce different tags"
+    return ImageSpec.from_registry("base", pin_digest=False).copy(src, dest, **kwargs)
+
+
+class TestCopyCanonicalSourceIdentity:
+    """Identical build inputs staged from a fresh scratch parent share one cache key."""
+
+    def _run_dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        run_1 = tmp_path / "run-1"
+        run_2 = tmp_path / "run-2"
+        for run in (run_1, run_2):
+            run.mkdir()
+            (run / "app.whl").write_bytes(b"wheel-bytes")
+        return run_1, run_2
+
+    def test_relocated_file_shares_payload_render_hash_and_tag(self, tmp_path: Path) -> None:
+        """``/tmp/run-1/app.whl`` and ``/tmp/run-2/app.whl`` are one image input."""
+        run_1, run_2 = self._run_dirs(tmp_path)
+        spec_1 = _copy(str(run_1 / "app.whl"), "/app/app.whl")
+        spec_2 = _copy(str(run_2 / "app.whl"), "/app/app.whl")
+
+        payload_1 = spec_1._canonical_payload(client=None)
+        payload_2 = spec_2._canonical_payload(client=None)
+        assert payload_1["layers"][0]["src"] == "app.whl"
+        assert payload_1 == payload_2
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    @pytest.mark.parametrize(
+        "filename",
+        [pytest.param("-app.py", id="dash"), pytest.param("+app.py", id="plus")],
+    )
+    def test_leading_sign_file_basenames_share_relocated_identity(
+        self, tmp_path: Path, filename: str
+    ) -> None:
+        """A valid absolute source must not become invalid when reduced to its basename."""
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            source = run / filename
+            source.write_text("print('hi')\n")
+            specs.append(_copy(str(source), "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == f"./{filename}"
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+        assert specs[0].tag("app", client=None) == specs[1].tag("app", client=None)
+
+    def test_relocated_directory_tree_shares_identity_whatever_its_name(
+        self, tmp_path: Path
+    ) -> None:
+        """Docker copies a directory's contents, so its own name never reaches the image."""
+        run_1 = tmp_path / "run-1" / "pkg"
+        run_2 = tmp_path / "run-2" / "tree"
+        for tree in (run_1, run_2):
+            (tree / "sub").mkdir(parents=True)
+            (tree / "main.py").write_text("print('hi')\n")
+            (tree / "sub" / "mod.py").write_text("x = 1\n")
+
+        spec_1 = _copy(str(run_1), "/app")
+        spec_2 = _copy(str(run_2), "/app")
+
+        assert spec_1._canonical_payload(client=None)["layers"][0]["src"] == "."
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_distinct_basenames_to_a_destination_without_trailing_slash_stay_distinct(
+        self, tmp_path: Path
+    ) -> None:
+        """Into existing directory ``/data/blob``, the source basename must count."""
+        first = tmp_path / "a.bin"
+        second = tmp_path / "b.bin"
+        first.write_bytes(b"identical")
+        second.write_bytes(b"identical")
+
+        spec_a = _copy(str(first), "/data/blob")
+        spec_b = _copy(str(second), "/data/blob")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+        assert spec_a.tag("app", client=None) != spec_b.tag("app", client=None)
+
+    def test_content_change_at_the_same_canonical_identity_busts_the_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """Same basename, different bytes: only the content half of the identity is equal."""
+        run_1, run_2 = self._run_dirs(tmp_path)
+        (run_2 / "app.whl").write_bytes(b"different-bytes")
+
+        spec_1 = _copy(str(run_1 / "app.whl"), "/app/app.whl")
+        spec_2 = _copy(str(run_2 / "app.whl"), "/app/app.whl")
+
+        assert spec_1.content_hash(client=None) != spec_2.content_hash(client=None)
+
+    def test_relocated_literal_glob_filename_uses_its_basename(self, tmp_path: Path) -> None:
+        """An existing bracketed filename is a literal input, not an explicit-hash pattern."""
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            source = run / "artifact[1].whl"
+            source.write_bytes(b"wheel-bytes")
+            specs.append(_copy(str(source), "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == "artifact[1].whl"
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+        assert specs[0].tag("app", client=None) == specs[1].tag("app", client=None)
+
+    def test_canonical_render_escapes_a_literal_bracket_source_like_the_dockerfile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """For an already-canonical source the hashed render is the emitted Dockerfile."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "artifact[1].whl").write_bytes(b"wheel-bytes")
+        spec = _copy("artifact[1].whl", "/app/")
+
+        dockerfile = spec.to_dockerfile()
+
+        assert "COPY artifact[[]1].whl /app/" in dockerfile
+        render_sha256 = spec._canonical_payload(client=None)["render_sha256"]
+        assert render_sha256 == hashlib.sha256(dockerfile.encode("utf-8")).hexdigest()
+
+
+class TestMultiSourceCanonicalIdentity:
+    def _relocated_inputs(
+        self, tmp_path: Path
+    ) -> tuple[tuple[str, str, str], tuple[str, str, str]]:
+        """Build the same three-source input (two files, one tree) under two scratch parents."""
+        layouts = ((tmp_path / "run-1", "pkg"), (tmp_path / "run-2", "tree"))
+        built: list[tuple[str, str, str]] = []
+        for run, tree_name in layouts:
+            tree = run / tree_name
+            tree.mkdir(parents=True)
+            (tree / "mod.py").write_text("x = 1\n")
+            (run / "pyproject.toml").write_text("name = 'demo'\n")
+            (run / "uv.lock").write_text("version = 1\n")
+            built.append((str(run / "pyproject.toml"), str(run / "uv.lock"), str(tree)))
+        return built[0], built[1]
+
+    def test_relocated_sources_hash_identically(self, tmp_path: Path) -> None:
+        sources_1, sources_2 = self._relocated_inputs(tmp_path)
+        spec_1 = _copy(list(sources_1), "/app/")
+        spec_2 = _copy(list(sources_2), "/app/")
+
+        assert spec_1._canonical_payload(client=None)["layers"][0]["src"] == [
+            "pyproject.toml",
+            "uv.lock",
+            ".",
+        ]
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_relocated_literal_glob_source_uses_multi_source_basename_framing(
+        self, tmp_path: Path
+    ) -> None:
+        specs = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "artifact[1].whl").write_bytes(b"wheel-bytes")
+            (run / "uv.lock").write_text("version = 1\n")
+            specs.append(_copy([str(run / "artifact[1].whl"), str(run / "uv.lock")], "/app/"))
+
+        assert specs[0]._canonical_payload(client=None)["layers"][0]["src"] == [
+            "artifact[1].whl",
+            "uv.lock",
+        ]
+        assert specs[0].content_hash(client=None) == specs[1].content_hash(client=None)
+
+    def test_reordered_sources_change_the_hash(self, tmp_path: Path) -> None:
+        sources, _ = self._relocated_inputs(tmp_path)
+        spec_a = _copy(list(sources), "/app/")
+        spec_b = _copy([sources[1], sources[0], sources[2]], "/app/")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+
+    def test_renamed_source_changes_the_hash(self, tmp_path: Path) -> None:
+        """Same bytes under a different basename copy to a different path in the image."""
+        first_dir = tmp_path / "run-1"
+        second_dir = tmp_path / "run-2"
+        for run, name in ((first_dir, "pyproject.toml"), (second_dir, "uv.lock")):
+            run.mkdir()
+            (run / "app.py").write_text("print('hi')\n")
+            (run / name).write_text("shared-bytes\n")
+
+        spec_a = _copy([str(first_dir / "app.py"), str(first_dir / "pyproject.toml")], "/app/")
+        spec_b = _copy([str(second_dir / "app.py"), str(second_dir / "uv.lock")], "/app/")
+
+        assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
+
+
+class TestExplicitHashCanonicalIdentity:
+    def test_relocated_explicit_hash_sources_share_a_cache_key(self, tmp_path: Path) -> None:
+        """An explicit ``content_hash=`` never stats the source, so only its name counts."""
+        spec_1 = _copy(str(tmp_path / "run-1" / "artifact.tar"), "/app/", content_hash="sha256:abc")
+        spec_2 = _copy(str(tmp_path / "run-2" / "artifact.tar"), "/app/", content_hash="sha256:abc")
+
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
+
+    def test_glob_sources_stay_verbatim_and_distinct(self) -> None:
+        spec_wheels = _copy(["dist/*.whl", "dist/*.tar.gz"], "/app/", content_hash="sha256:abc")
+        spec_sources = _copy(["dist/*.py", "dist/*.tar.gz"], "/app/", content_hash="sha256:abc")
+
+        assert spec_wheels._canonical_payload(client=None)["layers"][0]["src"] == [
+            "dist/*.whl",
+            "dist/*.tar.gz",
+        ]
+        assert spec_wheels.content_hash(client=None) != spec_sources.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("dist/*.whl", id="star"),
+            pytest.param("dist/app?.txt", id="question-mark"),
+            pytest.param("dist/a[1].whl", id="character-class"),
+        ],
+    )
+    def test_supported_globs_survive_hashing_and_tagging(self, source: str) -> None:
+        spec = _copy(source, "/app/", content_hash="sha256:abc")
+
+        assert spec._canonical_payload(client=None)["layers"][0]["src"] == source
+        assert len(spec.content_hash(client=None)) == 64
+        assert spec.tag("app", client=None).startswith("app:sha-")
+        assert f"COPY {source} /app/" in spec.to_dockerfile()
+
+
+class TestCopyRawPathValidation:
+    """Canonicalisation must never discard a host parent before validating it."""
+
+    @pytest.mark.parametrize(
+        "raw_src",
+        [
+            pytest.param("/tmp/run\nUSER root/app.py", id="directive-newline"),
+            pytest.param("/tmp/$(touch pwned)/app.py", id="shell-substitution"),
+            pytest.param("/tmp/a b/app.py", id="whitespace"),
+        ],
+    )
+    def test_invalid_parent_fails_closed_in_content_hash_and_tag(self, raw_src: str) -> None:
+        spec = _copy(raw_src, "/app/app.py", content_hash="sha256:abc")
+
+        with pytest.raises(ValueError, match="copy src"):
+            spec.content_hash(client=None)
+        with pytest.raises(ValueError, match="copy src"):
+            spec.tag("app", client=None)
 
 
 class TestCopyUserHash:
     def test_copy_with_explicit_hash(self) -> None:
         """copy() with content_hash= doesn't require file to exist."""
         from containerspec import ImageSpec
+        from containerspec.layers import Copy
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
             "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
+        assert isinstance(spec.layers[0], Copy)
         assert spec.layers[0].content_hash == "sha256:abc123"
 
     def test_copy_explicit_hash_in_payload(self) -> None:
@@ -126,16 +360,6 @@ class TestValidationErrors:
 
         with pytest.raises(ValueError, match="outside the copied directory"):
             ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
-
-    def test_build_error_has_context(self) -> None:
-        """BuildError includes cmd and stderr for diagnostics."""
-        from containerspec.backends import BuildError
-
-        err = BuildError("test failed", cmd=["docker", "build"], stderr="some error")
-        assert err.cmd == ["docker", "build"]
-        assert err.stderr == "some error"
-        assert "docker build" in str(err)
-        assert "some error" in str(err)
 
 
 class TestHashPathIntegrity:
@@ -495,13 +719,22 @@ class TestCopyIgnoreHashing:
             pytest.param("a\\b.txt", "a\\b.txt", True, id="backslash-is-literal"),
             pytest.param("(a)+$^", "(a)+$^", True, id="metacharacters-match-literally"),
             pytest.param("(a)+$^", "aa", False, id="metacharacters-are-not-a-regex"),
+            pytest.param("[]]", "]", True, id="literal-closing-bracket-class-matches"),
+            pytest.param("[]]", "a", False, id="literal-closing-bracket-class-spares-other"),
+            pytest.param("[^]]", "a", True, id="negated-closing-bracket-class-matches"),
+            pytest.param("[^]]", "]", False, id="negated-closing-bracket-class-spares-bracket"),
+            pytest.param("[[a]", "[", True, id="nested-open-bracket-class-matches-bracket"),
+            pytest.param("[[a]", "a", True, id="nested-open-bracket-class-matches-letter"),
+            pytest.param("[[a]", "b", False, id="nested-open-bracket-class-spares-other"),
         ],
     )
     def test_ignore_pattern_matrix(
         self, tmp_path: Path, pattern: str, rel_path: str, ignored: bool
     ) -> None:
         """Every documented glob branch excludes exactly the entries it should."""
-        assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
 
     @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//"])
     def test_malformed_glob_pattern_raises_at_construction(
@@ -689,3 +922,228 @@ class TestCopyIgnoreHashing:
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(pipe), "/app/pipe", ignore=["*.tmp"]
             )
+
+
+class TestLoadDockerignore:
+    """load_dockerignore() translates .dockerignore rules into copy() ignore patterns."""
+
+    @staticmethod
+    def _write(tmp_path: Path, text: str) -> Path:
+        path = tmp_path / ".dockerignore"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _project_tree(tmp_path: Path) -> Path:
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "README.md").write_text("root readme\n")
+        (project / "sub" / "NOTES.md").write_text("nested notes\n")
+        return project
+
+    def test_translates_rules_to_root_anchored_patterns_in_file_order(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(
+            tmp_path, "# build artifacts\n*.md\nbuild/\n**\n**/*.md\n./src/gen.py\na//b\n"
+        )
+        assert load_dockerignore(path) == (
+            "/*.md",
+            "/build",
+            "**",
+            "**/*.md",
+            "src/gen.py",
+            "a/b",
+        )
+
+    def test_skips_blank_lines_and_column_one_comments_only(self, tmp_path: Path) -> None:
+        """An indented ``#`` is a literal rule, exactly as Docker parses it."""
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "\n   \n# comment\n   # indented is a rule\n*.log\n")
+        assert load_dockerignore(path) == ("/# indented is a rule", "/*.log")
+
+    def test_strips_utf8_bom(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = tmp_path / ".dockerignore"
+        path.write_bytes(b"\xef\xbb\xbf*.log\n")
+        assert load_dockerignore(path) == ("/*.log",)
+
+    @pytest.mark.parametrize(
+        ("rule", "problem"),
+        [
+            pytest.param("!keep.txt", "negation rules starting with '!'", id="negation"),
+            pytest.param("a\\b.txt", "backslash escapes", id="backslash-escape"),
+            pytest.param("src/../secrets", "'..' path segments", id="parent-segment"),
+            pytest.param(
+                "a**b.txt", "'**' must be a whole path segment", id="embedded-double-star"
+            ),
+            pytest.param("**.*", "'**' must be a whole path segment", id="double-star-prefix-glob"),
+            pytest.param("foo**", "'**' must be a whole path segment", id="trailing-double-star"),
+            pytest.param(".", "does not name any path", id="bare-dot"),
+            pytest.param("/", "does not name any path", id="bare-slash"),
+            pytest.param("./", "does not name any path", id="dot-slash"),
+            pytest.param("[!a-z]*", "'[!'", id="bang-class-negation"),
+            pytest.param("[a-z", "never closed", id="unclosed-bracket"),
+            pytest.param("[z-a]*", "bad character range", id="reversed-range"),
+            pytest.param("[a-]*", "malformed character class", id="trailing-range-hyphen"),
+            pytest.param("[-a]*", "malformed character class", id="leading-range-hyphen"),
+            pytest.param("[]a]*", "malformed character class", id="leading-closing-bracket"),
+        ],
+    )
+    def test_unsupported_rules_fail_closed_with_path_and_line(
+        self, tmp_path: Path, rule: str, problem: str
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "# header\n\n" + rule + "\n")
+        with pytest.raises(ValueError, match=re.escape(f"{path}:3") + ".*" + re.escape(problem)):
+            load_dockerignore(path)
+
+    def test_root_only_rule_ignores_root_markdown_but_not_nested(self, tmp_path: Path) -> None:
+        """Docker's slash-free ``*.md`` is root-anchored: nested markdown still ships."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = self._project_tree(tmp_path)
+        dockerignore = self._write(tmp_path, "*.md\n")
+
+        def copy_project() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=load_dockerignore(dockerignore)
+            )
+
+        spec_before = copy_project()
+        staged = staged_relative_files(spec_before)
+        assert "project/README.md" not in staged
+        assert "project/sub/NOTES.md" in staged
+        assert "project/main.py" in staged
+
+        # Root markdown is out of the hash; nested markdown is still in it.
+        (project / "README.md").write_text("root readme v2\n")
+        assert copy_project().content_hash(client=None) == spec_before.content_hash(client=None)
+        (project / "sub" / "NOTES.md").write_text("nested notes v2\n")
+        assert copy_project().content_hash(client=None) != spec_before.content_hash(client=None)
+
+    def test_double_star_rule_ignores_nested_markdown(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = self._project_tree(tmp_path)
+        dockerignore = self._write(tmp_path, "**/*.md\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = staged_relative_files(spec)
+        assert "project/README.md" not in staged
+        assert "project/sub/NOTES.md" not in staged
+        assert "project/main.py" in staged
+
+        (project / "sub" / "NOTES.md").write_text("nested notes v2\n")
+        spec_after = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+        assert spec.content_hash(client=None) == spec_after.content_hash(client=None)
+
+    def test_whole_segment_double_star_rules_exclude_through_staging_and_hashing(
+        self, tmp_path: Path
+    ) -> None:
+        """``**`` spans directories only as a whole segment, in every position."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "a" / "x" / "y").mkdir(parents=True)
+        (project / "sub").mkdir()
+        for name in (
+            "keep.txt",
+            "skip.txt",
+            "sub/skip.txt",
+            "sub/deep.txt",
+            "a/b.txt",
+            "a/x/b.txt",
+            "a/x/y/b.txt",
+        ):
+            (project / name).write_text(name + "\n")
+        dockerignore = self._write(tmp_path, "**/skip.txt\nsub/**\na/**/b.txt\n")
+        patterns = load_dockerignore(dockerignore)
+
+        def copy_project() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=patterns
+            )
+
+        spec_before = copy_project()
+        staged = staged_relative_files(spec_before)
+        assert "project/keep.txt" in staged
+        assert "project/skip.txt" not in staged
+        assert "project/sub/skip.txt" not in staged
+        assert "project/sub/deep.txt" not in staged
+        assert "project/a/b.txt" not in staged
+        assert "project/a/x/b.txt" not in staged
+        assert "project/a/x/y/b.txt" not in staged
+
+        (project / "a" / "x" / "b.txt").write_text("excluded change\n")
+        assert copy_project().content_hash(client=None) == spec_before.content_hash(client=None)
+        (project / "keep.txt").write_text("included change\n")
+        assert copy_project().content_hash(client=None) != spec_before.content_hash(client=None)
+
+    def test_build_rule_prunes_root_subtree_but_keeps_src_build(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "src" / "build").mkdir(parents=True)
+        (project / "build").mkdir()
+        (project / "build" / "out.js").write_text("root build\n")
+        (project / "src" / "build" / "keep.js").write_text("nested build\n")
+        dockerignore = self._write(tmp_path, "build/\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = staged_relative_files(spec)
+        assert "project/build/out.js" not in staged
+        assert "project/src/build/keep.js" in staged
+
+    def test_bom_comments_and_blank_lines_flow_through_copy(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "debug.log").write_text("noisy\n")
+
+        dockerignore = tmp_path / ".dockerignore"
+        dockerignore.write_bytes(b"\xef\xbb\xbf# logs\n\n*.log\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = staged_relative_files(spec)
+        assert "project/main.py" in staged
+        assert "project/debug.log" not in staged
+
+    def test_character_class_rules_work_through_copy(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "main.py").write_text("print('ok')\n")
+        (project / "main.pyc").write_bytes(b"root pyc")
+        (project / "main.pyo").write_bytes(b"root pyo")
+        (project / "Top.txt").write_text("capitalised\n")
+        (project / "sub" / "mod.pyc").write_bytes(b"nested pyc")
+        (project / "sub" / "Mod.txt").write_text("nested capitalised\n")
+        dockerignore = self._write(tmp_path, "*.py[co]\n[^a-z]*\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=load_dockerignore(dockerignore)
+        )
+
+        staged = staged_relative_files(spec)
+        assert staged == {"project/main.py", "project/sub/mod.pyc", "project/sub/Mod.txt"}

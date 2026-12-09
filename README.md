@@ -29,10 +29,10 @@ docker_image = (
     .entrypoint([])
 )
 
-# Pure Python, no Docker required:
-print(docker_image.to_dockerfile())                # BuildKit Dockerfile (default)
+# Local only, no Docker required:
+print(docker_image.to_dockerfile())  # BuildKit Dockerfile (default)
 print(docker_image.to_dockerfile(buildkit=False))  # plain portable Dockerfile
-print(docker_image.tag("warden/vllm"))             # warden/vllm:sha-<16 hex chars>
+print(docker_image.tag("warden/vllm"))  # warden/vllm:sha-<16 hex chars>
 
 # Build it (requires `pip install containerspec[build]` + docker buildx):
 built = asyncio.run(docker_image.build("warden/vllm"))
@@ -48,9 +48,7 @@ rootfs_spec = (
     .entrypoint([])
 )
 
-rootfs = asyncio.run(
-    rootfs_spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(rootfs_spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
 
@@ -84,7 +82,12 @@ pip install containerspec[build]   # + Docker image building (docker-py)
 
 Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
 needed for `DockerTarget` existence checks and `pin_digest=True` digest
-resolution. See [Installation](https://AZX-PBC-OSS.github.io/containerspec/getting-started/installation/)
+resolution. ContainerSpec also installs `tors`, which backs fast linear-time
+build-output redaction and sensitive-key matching for `ENV`/`ARG` names;
+prebuilt wheels cover macOS (x86_64 and arm64), Linux (glibc and musl, x86_64
+and aarch64), and Windows (x64 and arm64), while other platforms build it from
+the source distribution and need a Rust toolchain. See
+[Installation](https://AZX-PBC-OSS.github.io/containerspec/getting-started/installation/)
 for the full runtime requirements matrix (buildx, buildah, e2fsprogs, oci2rootfs).
 
 ## API reference
@@ -112,7 +115,7 @@ take packages raise `ValueError` if called with no arguments.
 | `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted. Uses a dnf cache mount. |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
-| `add_python(version)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. With `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
+| `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy` and a uv cache mount. Packages sorted. |
 | `pip_install(*packages)` | `ImageSpec` | Standard `pip install`. Packages sorted. |
 
@@ -143,7 +146,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` at build time when `pin_digest=True` and a Docker client resolves the digest). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -151,7 +154,7 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned) for `add_python()`; pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and an implicit multi-stage `uv` bootstrap for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`; explicit `with_stage()`/`copy_from_stage()` graphs still emit multi-stage `FROM` blocks). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
+| `to_dockerfile(*, buildkit=True)` | `str` | Renders a Dockerfile. Pure — no Docker needed. Uses the base tag as-is (digest pinning happens at build time). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and, for `add_python()` without a custom `uv_version`, `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned); pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and an implicit multi-stage `uv` bootstrap for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`; explicit `with_stage()`/`copy_from_stage()` graphs still emit multi-stage `FROM` blocks). Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
 | `content_hash(*, client=None, buildkit=True)` | `str` | Full sha256 hex (64 chars) of the canonical payload. Both `client` and `buildkit` affect the hash: when `pin_digest=True` (the default), passing a Docker `client` resolves the base image digest (matching `DockerTarget`), whereas `client=None` degrades to the tag string (matching daemonless targets); `buildkit=True` is the default, while `buildkit=False` produces a distinct hash matching `DockerBackend` (`supports_buildkit=False`). `build()` derives `buildkit` from the selected backend (`True` by default for third-party `BuildBackend` implementations). Callers needing an exact match with `build()` should pass the same `client` and `buildkit` mode, or read `BuiltImage.tag` directly. |
 | `tag(name, *, client=None, buildkit=True)` | `str` | `{name}:sha-{hash[:16]}` without building. Both `client` and `buildkit` affect the tag: with default `pin_digest=True`, `DockerTarget` resolves the base image digest via the Docker client unlike a bare `spec.tag()` without `client`, and `build()` derives `buildkit` from the selected backend (`False` for `DockerBackend`) whereas `tag()` defaults to `buildkit=True`. Callers needing an exact tag match should pass the same `client` and `buildkit` mode as `build()`, or read `BuiltImage.tag` directly. |
 | `build(target, *, client=None, backend=None)` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
@@ -353,10 +356,10 @@ for you:
 from containerspec import ImageSpec
 
 # ./app.py exists on disk; its content is hashed into the spec.
-spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app.py", "/app/app.py"
-)
-print(spec.layers[0].content_hash)  # sha256 hex of framed kind, path, mode, size, and contents
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy("./app.py", "/app/app.py")
+# The layer digest covers framed kind, mode, size, and contents; the spec's
+# canonical payload separately includes the image-facing source name.
+print(spec.layers[0].content_hash)
 ```
 
 Editing `./app.py` and rebuilding produces a different hash, so `build()`
@@ -421,6 +424,70 @@ except FileNotFoundError as e:
     # that exists, or pass content_hash= explicitly: copy('/nonexistent',
     # '/app/x', content_hash='sha256:...')
 ```
+
+### Host-path-independent source identity
+
+The canonical payload records what each source contributes to the image, never
+where it lives on the host: an auto-hashed directory source's identity is the
+literal `"."` (Docker `COPY <dir> <dest>` copies contents only, never the
+directory's own name) and a file source keeps its basename. Two specs built
+from identical inputs staged from different scratch directories —
+`/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
+`./build-b/out.whl` — share one content hash and tag, so for an otherwise
+unchanged copy layer, moving a source between host directories (including
+relative subdirectories) does not recalculate the content hash. A build whose
+tag already exists therefore returns that image after canonical rendering but
+without staging a build context or exporting an image. When the tag is missing
+and a build does run, the rendered `COPY` names a host-derived staged path
+(`ctx_<source-hash>/…`), so that run's build context is specific to where the
+source lived on the host.
+For an auto-hashed source, changing its content, kind, mode bits, or image-facing
+basename does recalculate it.
+
+A source passed with an explicit `content_hash=` is never statted, so it
+canonicalises as a file: a directory keeps its basename instead of `"."`, and a
+name containing a glob character (`artifact[1].whl`) is treated as a pattern and
+kept verbatim. Literal explicit-hash paths still discard their host parents;
+glob-like spellings retain the full source text, so relocating those can
+recalculate the cache key.
+
+A rendered `COPY` escapes glob syntax in an auto-hashed source name —
+`artifact[1].whl` becomes `artifact[[]1].whl` — so Docker copies the file with
+that literal name instead of whatever the pattern happens to match. An
+explicit-`content_hash=` source is a pattern and keeps its glob spelling.
+
+### Loading .dockerignore rules
+
+`load_dockerignore()` translates a Docker-style `.dockerignore` file into
+patterns for `copy(..., ignore=...)`:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+    ".", "/app", ignore=load_dockerignore("./.dockerignore")
+)
+```
+
+The supported subset mirrors Docker's parser: blank lines and column-1 `#`
+comments are skipped (an indented `#` is a literal rule, as in Docker); rules
+match relative to the copied directory's root, with slash-free rules (`*.md`,
+`build`) matching the root only — Docker's behaviour, distinct from
+`.gitignore` — while rules containing `/` or `**` are root-relative, so
+`**/*.md` matches at any depth; a trailing `/` is dropped (Docker ignores it
+rather than restricting the rule to directories); `*` and `?` stay within one
+path segment, `**` crosses segments only when it is a whole path segment
+(`**/foo`, `foo/**`, `a/**/b`), and `[^...]` character classes are supported. A
+slash-free pattern passed straight to `copy(ignore=...)` instead
+matches entry basenames at any depth (see the `copy()` row above), so moving a
+rule between the two APIs can change what is excluded and hashed.
+
+Unsupported or ambiguous syntax fails closed with a `ValueError` citing
+`{path}:{lineno}`: leading `!` negation, backslash escapes, `..` path
+segments, `**` embedded in a path segment (`a**b.txt`), degenerate rules (`.`,
+`/`, or empty after normalization), `[!...]` character-class negation, and
+unclosed or malformed character classes. File read and decode errors
+(`FileNotFoundError`, `UnicodeDecodeError`) propagate unchanged.
 
 ### Symlinks in copied directories
 
@@ -508,7 +575,7 @@ guessing.
 
 | Operation | Requires | Docker daemon? |
 |-----------|----------|----------------|
-| `to_dockerfile()`, `content_hash()`, `tag()` | Pure Python (no Docker, no buildx) | No |
+| `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image | Yes |
@@ -544,9 +611,7 @@ spec = (
 )
 
 # mke2fs converter (default): needs e2fsprogs on the host, no Docker daemon.
-rootfs = asyncio.run(
-    spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 
 # oci2rootfs converter: needs a Docker daemon + an oci2rootfs image, no host e2fsprogs.
 rootfs = asyncio.run(
@@ -625,9 +690,8 @@ post-`build.start` non-cancellation failure emits a terminal
 import asyncio
 from containerspec import ImageSpec, BuildError
 
-spec = (
-    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-    .apk_install("this-package-definitely-does-not-exist-xyz")
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).apk_install(
+    "this-package-definitely-does-not-exist-xyz"
 )
 
 try:
@@ -637,9 +701,9 @@ except BuildError as e:
     # Build failed for myapp:sha-<hash>: buildx failed with exit code 1.
     # Failed Dockerfile saved to /tmp/containerspec-failed-<hash>-<suffix>.Dockerfile
     print("dockerfile:", e.dockerfile_path)  # saved path, or None if not written
-    print("cmd:", e.cmd)                     # redacted argv list, or None
-    print("returncode:", e.returncode)       # exit / errorDetail code, or None
-    print("stderr:", e.stderr)               # captured stderr / build_log, or None
+    print("cmd:", e.cmd)  # redacted argv list, or None
+    print("returncode:", e.returncode)  # exit / errorDetail code, or None
+    print("stderr:", e.stderr)  # captured stderr / build_log, or None
     # e.__cause__ retains the original backend or target exception
 ```
 
@@ -661,9 +725,11 @@ instructions rather than running directly without recreating the build context.
 > metadata labels, and saved debug Dockerfiles. For captured backend output
 > (`BuildError` and build logs), `containerspec.image_spec` label payloads and
 > rendered `ENV`/`ARG` directive assignments are always redacted; bare values
-> echoed outside directive lines are scrubbed when the variable name contains a
-> sensitive keyword (`SECRET`, `TOKEN`, `KEY`, `PASS`, `PWD`, `CRED`, `AUTH`,
-> `PRIVATE`, `CERT`, `DSN`, `COOKIE`) with length >= 4, or for any value of
+> echoed outside directive lines are scrubbed when the variable name contains,
+> ASCII case-insensitively, one of `secret`, `token`, `key`, `pass`, `pwd`,
+> `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie` with length >= 4 — so
+> `PGPASSWORD`, `SSL_CERTIFICATE`, and `HF_TOKEN` are scrubbed, as is any name
+> that merely contains a marker (`TOKENIZER_PARALLELISM`) — or for any value of
 > length >= 16 (so normal values like `TERM=linux` or `PORT=8000` do not corrupt
 > unrelated failure diagnostics).
 
@@ -715,8 +781,8 @@ has exited and no build or abandoned worker is running.
 changes that may affect existing `0.1.x` specs or build caches:
 
 - **Content-hash and tag recalculation:** Canonical payloads now include the
-  rendered Dockerfile identity (`render_sha256`). Existing `0.1.x` image tags
-  (`:sha-...`) recalculate on upgrade and trigger a one-time rebuild.
+  canonical rendered instruction identity (`render_sha256`). Existing `0.1.x`
+  image tags (`:sha-...`) recalculate on upgrade and trigger a one-time rebuild.
 - **File-target sidecar integrity:** Pre-`0.2.0` `{artifact}.containerspec.json`
   sidecars lacking artifact size/SHA-256 integrity metadata (or required target
   parameters) are treated as cache misses and rebuilt once to record verified
@@ -739,6 +805,17 @@ changes that may affect existing `0.1.x` specs or build caches:
   subclass) across all backends (`BuildKitBackend`, `BuildahBackend`,
   `DockerBackend`, and file-target exports) rather than backend-specific
   exceptions, with the underlying exception preserved on `__cause__`.
+
+## Development
+
+Local development is standardized on [mise](https://mise.jdx.dev/) with Python
+3.14 and uv 0.13.13 (`mise.toml`); every `mise` task runs its `make` target.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow — in short:
+
+```bash
+mise trust && mise run install   # run install before check: UV_NO_SYNC = "1"
+mise run check                   # lock, lint, format, type-check, docs, tests, build
+```
 
 ## License
 

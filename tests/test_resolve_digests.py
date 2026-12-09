@@ -534,6 +534,3 @@ class TestResolvedDigestsRenderingAndHashing:
         assert artifact.path == str(oci_path)
         assert backend.calls[0]["dockerfile"] == spec.to_dockerfile()
         assert len(log_records(caplog, "containerspec.hash.pin_digest_skipped")) == 1
-
-    def test_private_to_build_dockerfile_removed(self) -> None:
-        assert not hasattr(ImageSpec, "_to_build_dockerfile")

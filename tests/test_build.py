@@ -1755,6 +1755,37 @@ class TestBuildMultiStageDigestPinning:
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
 
+    @pytest.mark.asyncio
+    async def test_staged_build_pins_resolved_digests_and_matches_precomputed_tag(
+        self, tmp_path: Path
+    ) -> None:
+        app_file = tmp_path / "app.py"
+        app_file.write_text("print('hello')\n")
+
+        digests = {
+            "python:3.12-slim": "sha256:1111aaaa",
+            "ghcr.io/acme/assets:latest": "sha256:3333cccc",
+        }
+        client = FakeDockerClient(registry_digests=digests)
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .copy_from_image("ghcr.io/acme/assets:latest", "/assets", "/srv/assets")
+            .copy(str(app_file), "/app/app.py")
+        )
+        resolved = await spec.resolve_digests(client=client)
+        expected_tag = spec.tag("warden/app", resolved_digests=resolved)
+
+        backend = FakeBackend(supports_buildkit=True)
+        result = await spec.build("warden/app", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        df = backend.calls[0]["dockerfile"]
+        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+        assert "COPY ctx_" in df
+        assert " /app/app.py" in df
+
 
 class TestCustomCacheTargetDispatch:
     @pytest.mark.asyncio

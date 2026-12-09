@@ -313,8 +313,10 @@ Key portable rendering and user-switching behaviors:
   `uv` into `/opt/venv` when running as root, or `{home}/.venv` when a non-root
   user is active (in both BuildKit and portable modes). `uv_version=` selects a
   specific `uv` release: `to_dockerfile()` keeps it tag-only unless `uv_digest=`
-  is supplied, and with `pin_digest=True` (the default) build-time
-  digest resolution pins its manifest when a Docker client is available;
+  or a covering `resolved_digests=` mapping (for example from
+  `await spec.resolve_digests(...)`) is supplied, and with `pin_digest=True`
+  (the default) build-time digest resolution pins its manifest when a Docker
+  client is available;
   `uv_digest=` pins that manifest explicitly, requires `uv_version=`, and always
   stays pinned. An explicit `uv_version=` is rejected with `buildkit=False`,
   which can only verify the
@@ -330,8 +332,9 @@ Key portable rendering and user-switching behaviors:
   Debian/Ubuntu base.
 - **Installer supply-chain boundary:** default `add_python()` pins its `uv`
   bootstrap by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in
-  portable mode). A custom `uv_version=` is digest-pinned only when `uv_digest=`
-  is supplied or build-time resolution succeeds; otherwise its BuildKit reference
+  portable mode). A custom `uv_version=` is digest-pinned when `uv_digest=` is
+  supplied, when rendered with a covering `resolved_digests=` mapping, or when
+  build-time resolution succeeds; otherwise its BuildKit reference
   remains tag-only. By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.

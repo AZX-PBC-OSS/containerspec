@@ -689,6 +689,7 @@ def staged_name(
     spec_idx: int = 0,
     layer_idx: int = 0,
     source_idx: int = 0,
+    duplicate_index: int = 0,
 ) -> str:
     """Name a source under the staged build context, independent of host parents.
 
@@ -701,8 +702,10 @@ def staged_name(
     Auto-hashed sources (``src_hash`` provided) are addressed purely by their
     per-source content digest, canonical identity, kind, and ignore patterns so
     identical inputs across scratch paths share a staged name without
-    cross-stage bleed. Explicit-hash sources (``src_hash=None``) fold in
-    ``content_hash`` and ``(spec_idx, layer_idx, source_idx)`` so distinct
+    cross-stage bleed. When distinct host sources share identical content
+    within one build context, ``duplicate_index`` deterministically disambiguates
+    them without depending on host paths. Explicit-hash sources (``src_hash=None``)
+    fold in ``content_hash`` and ``(spec_idx, layer_idx, source_idx)`` so distinct
     local files sharing an explicit hash never clobber each other while
     relocated runs stay host-path-independent and disk-free.
     """
@@ -726,6 +729,8 @@ def staged_name(
         for pat in ignore:
             h.update(frame(os.fsencode(pat)))
         h.update(struct.pack(">QQQ", spec_idx, layer_idx, source_idx))
+    if duplicate_index:
+        h.update(struct.pack(">Q", duplicate_index))
     digest = h.hexdigest()
     if is_dir or not basename or basename in (".", ".."):
         return f"ctx_{digest}"

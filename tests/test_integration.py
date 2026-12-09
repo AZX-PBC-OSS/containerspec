@@ -771,47 +771,70 @@ class TestCacheConsistency:
     async def test_relocated_identical_directory_builds_end_to_end(
         self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
     ) -> None:
-        """Relocated directories with distinct basenames share tags and build cleanly."""
+        """Relocated directories share tags and hit BuildKit's COPY layer cache on a tag miss."""
         from containerspec import ImageSpec
 
+        run_nonce = uuid.uuid4().hex
         worker_1 = tmp_path / "run-1" / "worker-r1"
         worker_2 = tmp_path / "run-2" / "worker-r2"
+        fixed_ts = (1_700_000_000, 1_700_000_000)
         for tree in (worker_1, worker_2):
             (tree / "sub").mkdir(parents=True)
-            (tree / "main.py").write_text("print('relocated-ok')\n")
+            (tree / "main.py").write_text(f"print('relocated-ok-{run_nonce}')\n")
             (tree / "sub" / "mod.py").write_text("VALUE = 7\n")
+            # Normalize mtimes bottom-up so both relocated trees represent the same
+            # unpacked/copied inputs; BuildKit includes mtime in COPY cache keys.
+            for entry in (tree / "main.py", tree / "sub" / "mod.py", tree / "sub", tree):
+                os.utime(entry, fixed_ts)
 
-        spec_1 = (
+        base_1 = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
             .copy(str(worker_1), "/app")
-            .entrypoint([])
+            .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
         )
-        spec_2 = (
+        base_2 = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
             .copy(str(worker_2), "/app")
-            .entrypoint([])
+            .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
         )
 
         name_1 = docker_tag_factory("containerspec-test-reloc-a")
         name_2 = docker_tag_factory("containerspec-test-reloc-b")
-        assert spec_1.tag(name_1, client=None) == spec_2.tag(name_1, client=None)
+        assert base_1.tag(name_1, client=None) == base_2.tag(name_1, client=None)
+
+        spec_1 = base_1.env({"BUILD_VARIANT": "1"}).entrypoint([])
+        spec_2 = base_2.env({"BUILD_VARIANT": "2"}).entrypoint([])
+        assert spec_1.tag(name_1, client=None) != spec_2.tag(name_2, client=None)
 
         built_1 = await spec_1.build(name_1, backend=_default_buildkit_backend())
-        cached_2 = await spec_2.build(name_1, backend=_FailOnRebuildBackend(supports_buildkit=True))
-        assert cached_2.tag == built_1.tag
+        cached_1 = await (
+            base_2.env({"BUILD_VARIANT": "1"})
+            .entrypoint([])
+            .build(name_1, backend=_FailOnRebuildBackend(supports_buildkit=True))
+        )
+        assert cached_1.tag == built_1.tag
 
-        # Also build spec_2 under a fresh tag so BuildKit executes the staged COPY end-to-end.
+        # Trailing ENV forces a tag miss so BuildKit must execute from worker_2.
+        # Because staged COPY paths are host-path-independent, BuildKit hits cache
+        # on COPY + RUN and preserves the exact random /etc/layer-id from built_1.
         built_2 = await spec_2.build(name_2, backend=_default_buildkit_backend())
-        check = _docker_run(
+        check_1 = _docker_run(built_1.tag, "cat", "/etc/layer-id", timeout=30)
+        check_2 = _docker_run(
             built_2.tag,
             "sh",
             "-c",
-            "cat /app/main.py && cat /app/sub/mod.py && test ! -e /app/worker-r2",
+            "cat /etc/layer-id && echo '---' && cat /app/main.py "
+            "&& cat /app/sub/mod.py && test ! -e /app/worker-r2",
             timeout=30,
         )
-        assert check.returncode == 0, check.stderr.decode()
-        assert b"relocated-ok" in check.stdout
-        assert b"VALUE = 7" in check.stdout
+        assert check_1.returncode == 0, check_1.stderr.decode()
+        assert check_2.returncode == 0, check_2.stderr.decode()
+        layer_id_1 = check_1.stdout.decode().strip()
+        layer_id_2, rest = check_2.stdout.decode().split("---\n", 1)
+        assert layer_id_1
+        assert layer_id_2.strip() == layer_id_1
+        assert f"relocated-ok-{run_nonce}" in rest
+        assert "VALUE = 7" in rest
 
 
 class TestMultiStageBuild:

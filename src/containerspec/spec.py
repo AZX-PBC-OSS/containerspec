@@ -1450,6 +1450,10 @@ class ImageSpec:
             if _should_redact_bare(key, raw):
                 _add_bare_value(raw, formatted=formatted)
 
+        def _add_json_pair(key: str, raw: str) -> None:
+            key_json = json.dumps(key)
+            replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
+
         for spec in (*(s.spec for s in self._collect_stages()), self):
             for layer in spec.layers:
                 if isinstance(layer, Env):
@@ -1457,11 +1461,19 @@ class ImageSpec:
                         if v:
                             formatted = format_directive_value(v, expand=layer.expand)
                             _add_value("ENV", k, v, formatted=formatted)
+                            if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
+                                _add_json_pair(k, v)
                 elif isinstance(layer, Arg) and layer.default:
                     formatted = format_directive_value(
                         layer.default, expand=layer.expand, quote_empty=True
                     )
                     _add_value("ARG", layer.name, layer.default, formatted=formatted)
+                    if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
+                        layer.name, layer.default
+                    ):
+                        replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
+                            f'# arg("{layer.name}", "<redacted>")'
+                        )
                 elif isinstance(layer, Label):
                     for k, v in layer.labels.items():
                         if (
@@ -1471,6 +1483,7 @@ class ImageSpec:
                         ):
                             formatted = format_directive_value(v, expand=False, always_quote=True)
                             replacements[f"LABEL {k}={formatted}"] = f"LABEL {k}=<redacted>"
+                            _add_json_pair(k, v)
                             if len(v) >= 4:
                                 _add_bare_value(v, formatted=formatted)
         return replacements
@@ -1522,7 +1535,7 @@ class ImageSpec:
         )
 
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-        staged: set[str] = set()
+        staged: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
         staged_names: dict[tuple[str, bool, tuple[str, ...]], str] = {}
         staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
         staged_hashes: dict[_StagedHashKey, str] = {}
@@ -1552,17 +1565,24 @@ class ImageSpec:
                 layer_staged: list[str] = []
                 for source_idx, (src, src_path, st) in enumerate(src_stats):
                     is_dir = stat.S_ISDIR(st.st_mode)
+                    source_key = (src, is_dir, layer.ignore)
                     if layer.auto_hashed and source_idx < len(layer.src_hashes):
-                        dest_name = staged_name(
-                            src,
-                            basename=src_path.name,
-                            is_dir=is_dir,
-                            src_hash=layer.src_hashes[source_idx],
-                            ignore=layer.ignore,
-                        )
+                        duplicate_index = 0
+                        while True:
+                            dest_name = staged_name(
+                                src,
+                                basename=src_path.name,
+                                is_dir=is_dir,
+                                src_hash=layer.src_hashes[source_idx],
+                                ignore=layer.ignore,
+                                duplicate_index=duplicate_index,
+                            )
+                            owner = staged.get(dest_name)
+                            if owner is None or owner == source_key:
+                                break
+                            duplicate_index += 1
                     else:
-                        dedup_key = (src, is_dir, layer.ignore)
-                        existing_name = staged_names.get(dedup_key)
+                        existing_name = staged_names.get(source_key)
                         if existing_name is not None:
                             dest_name = existing_name
                         else:
@@ -1576,12 +1596,13 @@ class ImageSpec:
                                 layer_idx=layer_idx,
                                 source_idx=source_idx,
                             )
-                            staged_names[dedup_key] = dest_name
+                            staged_names[source_key] = dest_name
                     layer_staged.append(dest_name)
-                    # The same staged source may be copied to several destinations;
-                    # stage it once.
+                    # The same source copied to several destinations stages once;
+                    # distinct host sources with equal content get distinct slots
+                    # so each keeps its own metadata and mutation re-hash.
                     if dest_name not in staged:
-                        staged.add(dest_name)
+                        staged[dest_name] = source_key
                         ctx_dest = Path(context_dir) / dest_name
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
                         if is_dir:

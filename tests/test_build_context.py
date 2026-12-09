@@ -1315,3 +1315,141 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx) / staged_src).read_text() == "print('manual')\n"
         finally:
             shutil.rmtree(ctx, ignore_errors=True)
+
+    @pytest.mark.parametrize("as_dir", [False, True], ids=["file", "directory"])
+    def test_mutation_of_duplicate_content_source_is_detected(
+        self, tmp_path: Path, as_dir: bool
+    ) -> None:
+        if as_dir:
+            first = tmp_path / "build" / "tree"
+            second = tmp_path / "dist" / "tree"
+            for root in (first, second):
+                root.mkdir(parents=True)
+                (root / "payload.txt").write_text("v1\n")
+        else:
+            first = tmp_path / "build" / "payload.txt"
+            second = tmp_path / "dist" / "payload.txt"
+            for path in (first, second):
+                path.parent.mkdir(parents=True)
+                path.write_text("v1\n")
+
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(first), "/one")
+            .copy(str(second), "/two")
+        )
+
+        mutated = second / "payload.txt" if as_dir else second
+        mutated.write_text("v2-mutated\n")
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+    def test_distinct_identical_content_sources_preserve_mtime_and_relocation_invariance(
+        self, tmp_path: Path
+    ) -> None:
+        def make_workspace(root: Path) -> tuple[Path, Path]:
+            first = root / "first" / "payload.txt"
+            second = root / "second" / "payload.txt"
+            first.parent.mkdir(parents=True)
+            second.parent.mkdir(parents=True)
+            first.write_text("same-bytes\n")
+            second.write_text("same-bytes\n")
+            os.utime(first, (1_700_000_100, 1_700_000_100))
+            os.utime(second, (1_700_000_200, 1_700_000_200))
+            return first, second
+
+        first_1, second_1 = make_workspace(tmp_path / "worker-r1")
+        first_2, second_2 = make_workspace(tmp_path / "worker-r2")
+
+        spec_1 = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(first_1), "/one")
+            .copy(str(second_1), "/two")
+            .copy(str(second_1), "/two-again")
+            .copy(str(first_1), "/one-again")
+        )
+        spec_2 = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(first_2), "/one")
+            .copy(str(second_2), "/two")
+            .copy(str(second_2), "/two-again")
+            .copy(str(first_2), "/one-again")
+        )
+
+        ctx_1, df_1 = spec_1._prepare_build_context()
+        ctx_2, df_2 = spec_2._prepare_build_context()
+        try:
+            targets_1 = _copy_targets(df_1)
+            assert targets_1["/one"] != targets_1["/two"]
+            assert targets_1["/one"] == targets_1["/one-again"]
+            assert targets_1["/two"] == targets_1["/two-again"]
+            assert len(_staged_entries(ctx_1)) == 2
+
+            staged_first = Path(ctx_1) / targets_1["/one"]
+            staged_second = Path(ctx_1) / targets_1["/two"]
+            assert int(os.stat(staged_first).st_mtime) == 1_700_000_100
+            assert int(os.stat(staged_second).st_mtime) == 1_700_000_200
+
+            assert self._copy_lines(df_1) == self._copy_lines(df_2)
+        finally:
+            shutil.rmtree(ctx_1, ignore_errors=True)
+            shutil.rmtree(ctx_2, ignore_errors=True)
+
+    def test_explicit_hash_multi_source_colliding_basenames_stage_distinctly(
+        self, tmp_path: Path
+    ) -> None:
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        file_a = dir_a / "f.txt"
+        file_b = dir_b / "f.txt"
+        file_a.write_text("from-a\n")
+        file_b.write_text("from-b\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(file_a), str(file_b)], "/dest/", content_hash="v1"
+        )
+
+        ctx, df = spec._prepare_build_context()
+        try:
+            tokens = _copy_targets(df)["/dest/"].split(" ")
+            assert len(tokens) == 2
+            assert tokens[0] != tokens[1]
+            assert tokens[0].endswith("/f.txt")
+            assert tokens[1].endswith("/f.txt")
+            assert (Path(ctx) / tokens[0]).read_text() == "from-a\n"
+            assert (Path(ctx) / tokens[1]).read_text() == "from-b\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+    def test_explicit_hash_cross_stage_same_hash_stages_distinctly(self, tmp_path: Path) -> None:
+        stage_file = tmp_path / "stage-dir" / "f.txt"
+        final_file = tmp_path / "final-dir" / "f.txt"
+        stage_file.parent.mkdir()
+        final_file.parent.mkdir()
+        stage_file.write_text("from-stage\n")
+        final_file.write_text("from-final\n")
+
+        builder_stage = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(stage_file), "/in/f.txt", content_hash="v1")
+            .with_stage("builder")
+        )
+        # Both specs place their explicit-hash copy at layer_idx=0, source_idx=0
+        # so spec_idx is the sole positional differentiator.
+        spec = ImageSpec.from_stage(builder_stage).copy(
+            str(final_file), "/out/f.txt", content_hash="v1"
+        )
+
+        ctx, df = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(df)
+            assert targets["/in/f.txt"] != targets["/out/f.txt"]
+            assert targets["/in/f.txt"].endswith("/f.txt")
+            assert targets["/out/f.txt"].endswith("/f.txt")
+            assert (Path(ctx) / targets["/in/f.txt"]).read_text() == "from-stage\n"
+            assert (Path(ctx) / targets["/out/f.txt"]).read_text() == "from-final\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)

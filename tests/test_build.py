@@ -1640,6 +1640,78 @@ class TestBuildSecretRedaction:
             assert secret not in str(err)
         assert_no_secret_in_logs(caplog, forbidden)
 
+    @pytest.mark.asyncio
+    async def test_json_comment_lines_redact_unicode_and_short_sensitive_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Rendered ``# label(...)`` and ``# env(...)`` JSON comments scrub unicode and short secrets."""
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .label(
+                {
+                    "com.example.api_token": "café-label-secret",
+                    "com.example.short_key": "ab",
+                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
+                    "org.opencontainers.image.version": "1.2.3",
+                }
+            )
+            .env(
+                {
+                    "API_TOKEN": "café-env-secret",
+                    "DB_KEY": "xy",
+                    "CUSTOM_BLOB": "café-long-opaque-blob-16",
+                    "PORT": "8000",
+                }
+            )
+            .arg("BUILD_TOKEN", "café-arg-secret")
+        )
+        rendered_comments = [
+            line
+            for line in spec.to_dockerfile().splitlines()
+            if line.startswith(("# label(", "# env(", "# arg("))
+        ]
+        assert len(rendered_comments) == 3
+
+        client = FakeDockerClient()
+        stderr_payload = ("\n".join(rendered_comments) + "\n").encode("utf-8")
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert '"com.example.api_token": "<redacted>"' in err.stderr
+        assert '"com.example.short_key": "<redacted>"' in err.stderr
+        assert '"org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>"' in err.stderr
+        assert '"org.opencontainers.image.version": "1.2.3"' in err.stderr
+        assert '"API_TOKEN": "<redacted>"' in err.stderr
+        assert '"DB_KEY": "<redacted>"' in err.stderr
+        assert '"CUSTOM_BLOB": "<redacted>"' in err.stderr
+        assert '"PORT": "8000"' in err.stderr
+        assert '# arg("BUILD_TOKEN", "<redacted>")' in err.stderr
+
+        forbidden = (
+            "café-label-secret",
+            r"caf\u00e9-label-secret",
+            "café-env-secret",
+            r"caf\u00e9-env-secret",
+            "café-long-opaque-blob-16",
+            r"caf\u00e9-long-opaque-blob-16",
+            "café-arg-secret",
+            r"caf\u00e9-arg-secret",
+            '"com.example.short_key": "ab"',
+            '"DB_KEY": "xy"',
+        )
+        for secret in forbidden:
+            assert secret not in err.stderr
+            assert secret not in str(err)
+        assert_no_secret_in_logs(caplog, forbidden)
+
 
 class TestBuildDaemonlessPinDigestDefault:
     @pytest.mark.asyncio

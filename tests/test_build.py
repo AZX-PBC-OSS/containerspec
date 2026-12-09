@@ -635,16 +635,21 @@ class TestBuildOciTarget:
         assert result.hash == hash_16
 
 
-class TestToBuildDockerfile:
-    def test_pins_from_with_digest_when_pin_digest_true(self) -> None:
+class TestResolvedDigestsDockerfile:
+    @pytest.mark.asyncio
+    async def test_pins_from_with_digest_when_pin_digest_true(self) -> None:
         client = FakeDockerClient(registry_digests={"base": "sha256:abc123"})
         spec = ImageSpec.from_registry("base", pin_digest=True).uv_pip_install("vllm")
-        df = spec._to_build_dockerfile(client=client)
+        digests = await spec.resolve_digests(client=client)
+        df = spec.to_dockerfile(resolved_digests=digests)
         assert "FROM base@sha256:abc123" in df
 
-    def test_no_digest_pin_when_pin_digest_false(self) -> None:
+    @pytest.mark.asyncio
+    async def test_no_digest_pin_when_pin_digest_false(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
-        df = spec._to_build_dockerfile(client=FakeDockerClient())
+        digests = await spec.resolve_digests(client=FakeDockerClient())
+        assert digests == {}
+        df = spec.to_dockerfile(resolved_digests=digests)
         assert "FROM base\n" in df
         assert "@" not in df
 
@@ -1749,6 +1754,37 @@ class TestBuildMultiStageDigestPinning:
         df = backend.calls[0]["dockerfile"]
         assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
         assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+
+    @pytest.mark.asyncio
+    async def test_staged_build_pins_resolved_digests_and_matches_precomputed_tag(
+        self, tmp_path: Path
+    ) -> None:
+        app_file = tmp_path / "app.py"
+        app_file.write_text("print('hello')\n")
+
+        digests = {
+            "python:3.12-slim": "sha256:1111aaaa",
+            "ghcr.io/acme/assets:latest": "sha256:3333cccc",
+        }
+        client = FakeDockerClient(registry_digests=digests)
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .copy_from_image("ghcr.io/acme/assets:latest", "/assets", "/srv/assets")
+            .copy(str(app_file), "/app/app.py")
+        )
+        resolved = await spec.resolve_digests(client=client)
+        expected_tag = spec.tag("warden/app", resolved_digests=resolved)
+
+        backend = FakeBackend(supports_buildkit=True)
+        result = await spec.build("warden/app", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        df = backend.calls[0]["dockerfile"]
+        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+        assert "COPY ctx_" in df
+        assert " /app/app.py" in df
 
 
 class TestCustomCacheTargetDispatch:

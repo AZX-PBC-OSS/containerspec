@@ -518,7 +518,8 @@ class TestAddPythonUvPinHash:
         }
         client.images.get_registry_data.assert_called_once_with(self._UV_REF)
 
-    def test_explicit_and_resolved_uv_digest_share_the_cache_key(self) -> None:
+    @pytest.mark.asyncio
+    async def test_explicit_and_resolved_uv_digest_share_the_cache_key(self) -> None:
         """The same rendered reference must hash the same however its digest was pinned."""
         uv_digest = "sha256:" + "11" * 32
         client = MagicMock()
@@ -528,20 +529,25 @@ class TestAddPythonUvPinHash:
             "3.12", uv_version="0.14.0", uv_digest=uv_digest
         )
 
+        resolved_digests = await resolved.resolve_digests(client=client)
         assert resolved.content_hash(client=client) == explicit.content_hash(client=client)
+        assert resolved.content_hash(resolved_digests=resolved_digests) == explicit.content_hash(
+            client=None
+        )
         assert resolved.tag("warden/test", client=client) == explicit.tag(
             "warden/test", client=client
         )
-        assert resolved._to_build_dockerfile(client=client) == explicit._to_build_dockerfile(
-            client=client
-        )
+        assert resolved.to_dockerfile(resolved_digests=resolved_digests) == explicit.to_dockerfile()
 
-    def test_build_dockerfile_pins_resolved_uv_digest(self) -> None:
+    @pytest.mark.asyncio
+    async def test_to_dockerfile_pins_resolved_uv_digest(self) -> None:
         uv_digest = "sha256:" + "11" * 32
         client = MagicMock()
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=uv_digest)
 
-        df = self._spec()._to_build_dockerfile(client=client)
+        spec = self._spec()
+        resolved_digests = await spec.resolve_digests(client=client)
+        df = spec.to_dockerfile(resolved_digests=resolved_digests)
 
         assert f"COPY --from={self._UV_REF}@{uv_digest} /uv /uvx /bin/" in df
 

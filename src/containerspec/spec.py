@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast, overload
@@ -91,6 +92,7 @@ from containerspec.validation import (
     validate_image_ref,
     validate_int,
     validate_name,
+    validate_oci_digest,
 )
 
 if TYPE_CHECKING:
@@ -187,6 +189,14 @@ def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
     ):
         return uv_image_ref(layer.uv_version)
     return None
+
+
+def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
+    """Validate a digest returned by a registry client or resolver, failing closed."""
+    try:
+        return validate_oci_digest(digest, field=f"resolved digest for {ref!r}")
+    except ValueError as err:
+        raise RuntimeError(f"Digest resolution failed for {ref!r}: {err}") from err
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -331,12 +341,13 @@ class ImageSpec:
 
         ``uv_version`` selects a specific uv release instead of the built-in one (for
         example ``"0.14.0"``). With ``pin_digest=True`` (the default), build-time
-        digest resolution pins its image manifest when a Docker client is
-        available; ``to_dockerfile()`` stays tag-only and network-free. ``uv_digest``
-        additionally pins that image's manifest digest, requires an explicit
-        ``uv_version``, and always stays pinned even with ``pin_digest=False``.
-        Both are validated here and rejected for portable rendering
-        (``buildkit=False``), which can only verify the built-in tarball.
+        digest resolution (or :meth:`resolve_digests` passed into
+        :meth:`to_dockerfile`, :meth:`content_hash`, or :meth:`tag`) pins its image
+        manifest; without ``resolved_digests=``, :meth:`to_dockerfile` stays tag-only
+        and network-free. ``uv_digest`` additionally pins that image's manifest digest,
+        requires an explicit ``uv_version``, and always stays pinned even with
+        ``pin_digest=False``. Both are validated here and rejected for portable
+        rendering (``buildkit=False``), which can only verify the built-in tarball.
         """
         return self._with(
             AddPython(
@@ -711,8 +722,9 @@ class ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
         Emits ``COPY --from=<image>`` in both ``buildkit=True`` and
-        ``buildkit=False`` modes (or ``COPY --from=<image>@sha256:...`` at build
-        time when ``pin_digest=True`` and a Docker client resolves the digest).
+        ``buildkit=False`` modes (or ``COPY --from=<image>@<digest>`` when
+        ``pin_digest=True`` and digests are resolved via ``build()`` or passed to
+        ``to_dockerfile(resolved_digests=...)``).
         This is supported by BuildKit and classic Docker (including
         ``DockerBackend``), but rejected by remote builders that disallow
         external-image ``COPY --from``.
@@ -770,11 +782,26 @@ class ImageSpec:
                 f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
             )
 
+    def _pinned_from_ref(
+        self,
+        resolved_digests: Mapping[str, str],
+        *,
+        stage_names: set[str],
+    ) -> str:
+        if (
+            self.pin_digest
+            and "@" not in self.base
+            and self.base not in stage_names
+            and self.base in resolved_digests
+        ):
+            return f"{self.base}@{resolved_digests[self.base]}"
+        return self.base
+
     def _build_canonical_payload(
         self,
         *,
         client: Any,
-        resolved_digests: dict[str, str],
+        resolved_digests: Mapping[str, str],
         buildkit: bool,
         stages_with_hashes: tuple[tuple[StageSpec, str], ...],
         warned_pin: list[bool],
@@ -782,22 +809,16 @@ class ImageSpec:
         stage_names = {s.name for s, _ in stages_with_hashes}
         self._validate_final_stage_name(stage_names)
 
-        if self.pin_digest and self.base in resolved_digests:
+        base_is_unpinned = self.pin_digest and "@" not in self.base and self.base not in stage_names
+        if base_is_unpinned and self.base in resolved_digests:
             base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
-        elif (
-            self.pin_digest
-            and client is None
-            and "@" not in self.base
-            and self.base not in stage_names
-        ):
-            if not warned_pin[0]:
+        else:
+            if base_is_unpinned and client is None and not warned_pin[0]:
                 warned_pin[0] = True
                 logger.warning(
                     "containerspec.hash.pin_digest_skipped",
                     extra={"reason": "no client available for daemonless target, using tag string"},
                 )
-            base_entry = {"ref": self.base}
-        else:
             base_entry = {"ref": self.base}
 
         if (
@@ -805,7 +826,9 @@ class ImageSpec:
             and client is None
             and not warned_pin[0]
             and any(
-                _unpinned_image_ref(layer, buildkit=buildkit) is not None for layer in self.layers
+                (ref := _unpinned_image_ref(layer, buildkit=buildkit)) is not None
+                and ref not in resolved_digests
+                for layer in self.layers
             )
         ):
             warned_pin[0] = True
@@ -814,9 +837,7 @@ class ImageSpec:
                 extra={"reason": "no client available for daemonless target, using tag string"},
             )
 
-        from_ref = self.base
-        if self.pin_digest and self.base in resolved_digests:
-            from_ref = f"{self.base}@{resolved_digests[self.base]}"
+        from_ref = self._pinned_from_ref(resolved_digests, stage_names=stage_names)
 
         layers = [
             layer_payload(
@@ -902,7 +923,7 @@ class ImageSpec:
         self,
         *,
         client: Any,
-        resolved_digests: dict[str, str],
+        resolved_digests: Mapping[str, str],
         buildkit: bool,
         warned_pin: list[bool],
     ) -> tuple[tuple[StageSpec, str], ...]:
@@ -930,11 +951,15 @@ class ImageSpec:
             result.append((stage, stage_hash))
         return tuple(result)
 
-    def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
-        """Resolve registry digests once for all unique pinned image refs across stages and self."""
-        if client is None:
-            return {}
+    def _collect_unpinned_refs(self, *, buildkit: bool) -> tuple[str, ...]:
+        """Collect deduplicated unpinned image refs eligible for digest pinning.
+
+        Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
+        layers across all collected stages and ``self`` before returning.
+        """
         stages = self._collect_stages()
+        stage_names = {s.name for s in stages}
+        self._validate_final_stage_name(stage_names)
         specs = (*(s.spec for s in stages), self)
         if not buildkit:
             # A portable custom uv pin is known to be invalid. Reject it before
@@ -943,35 +968,163 @@ class ImageSpec:
                 for layer in spec.layers:
                     if isinstance(layer, AddPython):
                         require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
-        stage_names = {s.name for s in stages}
-        resolved: dict[str, str] = {}
 
-        def _resolve_ref(ref: str) -> None:
-            if "@" not in ref and ref not in resolved:
-                digest = client.images.get_registry_data(ref).id
-                if digest is not None:
-                    resolved[ref] = str(digest)
+        seen: set[str] = set()
+        ordered: list[str] = []
 
-        for spec in specs:
+        def _add(ref: str, *, field: str) -> None:
+            if "@" not in ref and ref not in seen:
+                validate_image_ref(ref, field=field)
+                seen.add(ref)
+                ordered.append(ref)
+
+        def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
             if not spec.pin_digest:
-                continue
-            if spec.base not in stage_names:
-                _resolve_ref(spec.base)
+                return
+            if spec.base not in visible_stages:
+                _add(spec.base, field="base image")
             for layer in spec.layers:
                 ref = _unpinned_image_ref(layer, buildkit=buildkit)
                 if ref is not None:
-                    _resolve_ref(ref)
+                    _add(ref, field="image reference")
 
+        prior_stage_names: set[str] = set()
+        for stage in stages:
+            _collect_from_spec(stage.spec, prior_stage_names)
+            prior_stage_names.add(stage.name)
+        _collect_from_spec(self, prior_stage_names)
+
+        return tuple(ordered)
+
+    def _validate_resolved_digests(
+        self,
+        resolved_digests: object,
+        *,
+        buildkit: bool,
+    ) -> dict[str, str]:
+        """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+        if not isinstance(resolved_digests, Mapping):
+            raise ValueError(
+                "resolved_digests must be a mapping of image ref to digest, "
+                f"got {type(resolved_digests).__name__}"
+            )
+        mapping = cast(Mapping[object, object], resolved_digests)
+        validated: dict[str, str] = {}
+        for ref, digest in mapping.items():
+            if not isinstance(ref, str):
+                raise ValueError(
+                    f"resolved_digests keys must be str, got {type(ref).__name__}: {ref!r}"
+                )
+            validated_ref = validate_image_ref(ref, field="resolved_digests image ref")
+            validated_digest = validate_oci_digest(
+                digest, field=f"resolved_digests digest for {validated_ref!r}"
+            )
+            validated[validated_ref] = validated_digest
+
+        required_refs = self._collect_unpinned_refs(buildkit=buildkit)
+        missing = [ref for ref in required_refs if ref not in validated]
+        if missing:
+            missing_str = ", ".join(repr(ref) for ref in missing)
+            raise ValueError(
+                f"resolved_digests is missing digest(s) for unpinned image reference(s): "
+                f"{missing_str}"
+            )
+        return validated
+
+    async def resolve_digests(
+        self,
+        *,
+        client: Any = None,
+        resolver: Callable[[str], str | Awaitable[str]] | None = None,
+        buildkit: bool = True,
+    ) -> dict[str, str]:
+        """Resolve manifest digests for all eligible unpinned image references.
+
+        Collects every unique unpinned image reference across all transitive build
+        stages and this spec (base images, ``copy_from_image()`` references, and
+        custom ``add_python(uv_version=...)`` images when ``buildkit=True`` for specs
+        with ``pin_digest=True``) and resolves each unique reference once.
+
+        Pass the returned mapping into :meth:`to_dockerfile`, :meth:`content_hash`,
+        or :meth:`tag` via ``resolved_digests=`` to render digest-pinned Dockerfiles
+        and compute matching content hashes for external builders without coupling
+        rendering to network I/O.
+
+        Args:
+            client: A Docker SDK client exposing ``client.images.get_registry_data(ref)``.
+                Blocking lookups are offloaded via ``asyncio.to_thread``. Mutually
+                exclusive with ``resolver``.
+            resolver: A sync or async callable accepting an image reference ``str``
+                and returning an OCI digest string (e.g. ``"sha256:..."``). Sync
+                callables are offloaded via ``asyncio.to_thread``. Mutually exclusive
+                with ``client``.
+            buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
+                rendering (``False``). Custom ``add_python(uv_version=...)`` layers
+                require ``buildkit=True`` and raise ``ValueError`` before any I/O.
+
+        Returns:
+            A fresh ``dict[str, str]`` mapping each resolved image reference to its
+            validated OCI digest.
+
+        Raises:
+            ValueError: If neither or both of ``client`` and ``resolver`` are given,
+                or if ``buildkit=False`` is incompatible with custom ``uv_version``.
+            TypeError: If ``resolver`` is not callable.
+            RuntimeError: If the client or resolver returns ``None``, an empty string,
+                a non-string, or a malformed OCI digest. Provider exceptions propagate
+                unchanged.
+        """
+        if (client is None) == (resolver is None):
+            raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
+        if resolver is not None and not callable(resolver):
+            raise TypeError(
+                f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"
+            )
+
+        refs = self._collect_unpinned_refs(buildkit=buildkit)
+        if not refs:
+            return {}
+
+        resolved: dict[str, str] = {}
+        if resolver is not None:
+            is_async = inspect.iscoroutinefunction(resolver)
+            for ref in refs:
+                raw: object
+                if is_async:
+                    raw = resolver(ref)
+                else:
+                    raw = await asyncio.to_thread(resolver, ref)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                resolved[ref] = _validate_resolved_provider_digest(ref, raw)
+        else:
+            for ref in refs:
+                registry_data = await asyncio.to_thread(client.images.get_registry_data, ref)
+                raw_digest: object = getattr(registry_data, "id", None)
+                resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
+
+        return resolved
+
+    def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
+        """Resolve registry digests once for all unique pinned image refs across stages and self."""
+        if client is None:
+            return {}
+        refs = self._collect_unpinned_refs(buildkit=buildkit)
+        resolved: dict[str, str] = {}
+        for ref in refs:
+            registry_data = client.images.get_registry_data(ref)
+            raw_digest: object = getattr(registry_data, "id", None)
+            resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
         return resolved
 
     def _canonical_payload(
         self,
         *,
         client: Any,
-        resolved_digests: dict[str, str] | None = None,
+        resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> dict[str, Any]:
-        digests = (
+        digests: Mapping[str, str] = (
             resolved_digests
             if resolved_digests is not None
             else self._resolve_all_digests(client=client, buildkit=buildkit)
@@ -995,7 +1148,7 @@ class ImageSpec:
         self,
         *,
         client: Any,
-        resolved_digests: dict[str, str] | None = None,
+        resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
         return _serialize_canonical_payload(
@@ -1008,7 +1161,7 @@ class ImageSpec:
         self,
         *,
         client: Any = None,
-        resolved_digests: dict[str, str] | None = None,
+        resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
         return _hash_canonical_json(
@@ -1017,17 +1170,29 @@ class ImageSpec:
             )
         )
 
-    def content_hash(self, *, client: Any = None, buildkit: bool = True) -> str:
+    def content_hash(
+        self,
+        *,
+        client: Any = None,
+        buildkit: bool = True,
+        resolved_digests: Mapping[str, str] | None = None,
+    ) -> str:
         """Return the SHA-256 content hash for this spec.
 
         Two inputs affect the computed hash and must match how ``build()`` runs
         if you precompute a hash ahead of time:
 
-        1. ``client`` and base digest pinning: when ``pin_digest=True`` (the
-           default), ``build()`` resolves registry manifest digests through
-           ``client`` for Docker-client targets (such as ``DockerTarget``),
-           whereas daemonless targets or calling ``content_hash()`` with
-           ``client=None`` hash the raw image tag string without pinning.
+        1. ``client`` / ``resolved_digests`` and base digest pinning: when
+           ``pin_digest=True`` (the default), ``build()`` resolves registry
+           manifest digests through ``client`` for Docker-client targets (such as
+           ``DockerTarget``), whereas daemonless targets or calling
+           ``content_hash()`` with neither ``client`` nor ``resolved_digests``
+           hash the raw image tag string without pinning. Passing
+           ``resolved_digests=`` (for example from :meth:`resolve_digests`)
+           validates and uses those digests directly without network I/O,
+           producing the exact same hash as passing a ``client`` returning those
+           digests. Passing both ``client`` and ``resolved_digests`` raises
+           ``ValueError``.
         2. ``buildkit`` mode: ``build()`` derives ``buildkit`` from
            ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
@@ -1036,23 +1201,45 @@ class ImageSpec:
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
         raises ``ValueError`` otherwise.
 
-        To match a build's exact hash, pass the same ``client`` and ``buildkit``
-        mode that ``build()`` will use, or consume the hash/tag on the artifact
-        returned by ``build()`` (for example ``BuiltImage.tag``) directly.
+        To match a build's exact hash, pass the same ``client`` (or
+        ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
+        consume the hash/tag on the artifact returned by ``build()`` (for example
+        ``BuiltImage.tag``) directly.
         """
-        return self._content_hash(client=client, buildkit=buildkit)
+        if client is not None and resolved_digests is not None:
+            raise ValueError(
+                "content_hash() accepts either 'client' or 'resolved_digests', not both"
+            )
+        digests = (
+            self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
+            if resolved_digests is not None
+            else None
+        )
+        return self._content_hash(client=client, resolved_digests=digests, buildkit=buildkit)
 
-    def tag(self, name: str, *, client: Any = None, buildkit: bool = True) -> str:
+    def tag(
+        self,
+        name: str,
+        *,
+        client: Any = None,
+        buildkit: bool = True,
+        resolved_digests: Mapping[str, str] | None = None,
+    ) -> str:
         """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
 
         Two inputs affect the computed tag and must match how ``build()`` runs
         if you precompute a tag ahead of time:
 
-        1. ``client`` and base digest pinning: when ``pin_digest=True`` (the
-           default), ``build()`` resolves registry manifest digests through
-           ``client`` for Docker-client targets (such as ``DockerTarget``),
-           whereas daemonless targets or calling ``tag()`` with ``client=None``
-           hash the raw image tag string without pinning.
+        1. ``client`` / ``resolved_digests`` and base digest pinning: when
+           ``pin_digest=True`` (the default), ``build()`` resolves registry
+           manifest digests through ``client`` for Docker-client targets (such as
+           ``DockerTarget``), whereas daemonless targets or calling ``tag()``
+           with neither ``client`` nor ``resolved_digests`` hash the raw image
+           tag string without pinning. Passing ``resolved_digests=`` (for example
+           from :meth:`resolve_digests`) validates and uses those digests directly
+           without network I/O, producing the exact same tag as passing a
+           ``client`` returning those digests. Passing both ``client`` and
+           ``resolved_digests`` raises ``ValueError``.
         2. ``buildkit`` mode: ``build()`` derives ``buildkit`` from
            ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
            ``False`` for ``DockerBackend``), while ``tag()`` defaults to
@@ -1061,14 +1248,24 @@ class ImageSpec:
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
         raises ``ValueError`` otherwise.
 
-        To match a build's exact tag, pass the same ``client`` and ``buildkit``
-        mode that ``build()`` will use, or consume ``BuiltImage.tag`` directly
-        from the result of ``build()``.
+        To match a build's exact tag, pass the same ``client`` (or
+        ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
+        consume ``BuiltImage.tag`` directly from the result of ``build()``.
         """
-        return f"{name}:sha-{self.content_hash(client=client, buildkit=buildkit)[:16]}"
+        if client is not None and resolved_digests is not None:
+            raise ValueError("tag() accepts either 'client' or 'resolved_digests', not both")
+        return (
+            f"{name}:sha-"
+            f"{self.content_hash(client=client, buildkit=buildkit, resolved_digests=resolved_digests)[:16]}"
+        )
 
-    def to_dockerfile(self, *, buildkit: bool = True) -> str:
-        """Generate a Dockerfile from the layer sequence. Pure — no Docker needed.
+    def to_dockerfile(
+        self,
+        *,
+        buildkit: bool = True,
+        resolved_digests: Mapping[str, str] | None = None,
+    ) -> str:
+        """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
         With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
         BuildKit ``--mount=type=cache`` flags, and, for ``add_python()`` without a
@@ -1080,32 +1277,25 @@ class ImageSpec:
         and implicit external-image ``COPY --from``). Explicit
         ``copy_from_image()`` layers still emit ``COPY --from=<image>``.
 
+        When ``resolved_digests`` is ``None`` (default), unpinned image references
+        render tag-only. Pass a validated mapping (for example from
+        :meth:`resolve_digests`) via ``resolved_digests=`` to emit digest-pinned
+        ``FROM`` and ``COPY --from`` references across all stages and layers where
+        ``pin_digest=True``. Every entry is validated as a valid image reference
+        and OCI digest, and every eligible unpinned reference in the spec must be
+        present (extra valid entries are allowed); malformed or incomplete
+        mappings raise ``ValueError``.
+
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
         raises ``ValueError`` otherwise: portable rendering can only verify the
         built-in uv tarball against its baked-in checksums.
         """
-        return self._render_dockerfile(from_ref=self.base, buildkit=buildkit)
-
-    def _to_build_dockerfile(
-        self,
-        *,
-        client: Any,
-        buildkit: bool = True,
-        resolved_digests: dict[str, str] | None = None,
-    ) -> str:
         digests = (
-            resolved_digests
+            self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client, buildkit=buildkit)
+            else None
         )
-        from_ref = self.base
-        if self.pin_digest and self.base in digests:
-            from_ref = f"{self.base}@{digests[self.base]}"
-        return self._render_dockerfile(
-            from_ref=from_ref,
-            buildkit=buildkit,
-            resolved_digests=digests,
-        )
+        return self._render_dockerfile(buildkit=buildkit, resolved_digests=digests)
 
     def _render_stage_body(
         self,
@@ -1151,14 +1341,15 @@ class ImageSpec:
     def _render_dockerfile(
         self,
         *,
-        from_ref: str,
         buildkit: bool = True,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
         digests: Mapping[str, str] = resolved_digests or {}
         collected_stages = self._collect_stages()
-        self._validate_final_stage_name({s.name for s in collected_stages})
+        stage_names = {s.name for s in collected_stages}
+        self._validate_final_stage_name(stage_names)
+        from_ref = self._pinned_from_ref(digests, stage_names=stage_names)
 
         if not collected_stages:
             final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
@@ -1176,10 +1367,9 @@ class ImageSpec:
         if buildkit:
             lines.append("# syntax=docker/dockerfile:1.7")
 
+        prior_stage_names: set[str] = set()
         for stage_idx, stage in enumerate(collected_stages):
-            stage_from = stage.spec.base
-            if stage.spec.pin_digest and stage_from in digests:
-                stage_from = f"{stage_from}@{digests[stage_from]}"
+            stage_from = stage.spec._pinned_from_ref(digests, stage_names=prior_stage_names)
             stage_staged = (
                 staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
             )
@@ -1194,6 +1384,7 @@ class ImageSpec:
                 )
             )
             lines.append("")
+            prior_stage_names.add(stage.name)
 
         final_staged = (
             staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
@@ -1263,11 +1454,6 @@ class ImageSpec:
 
         Returns ``(context_path, effective_dockerfile)``.
         """
-        digests: Mapping[str, str] = resolved_digests or {}
-        from_ref = self.base
-        if self.pin_digest and self.base in digests:
-            from_ref = f"{self.base}@{digests[self.base]}"
-
         collected_stages = self._collect_stages()
         all_specs = (*(stage.spec for stage in collected_stages), self)
         copy_entries: list[tuple[int, int, Copy]] = [
@@ -1279,9 +1465,8 @@ class ImageSpec:
 
         if not copy_entries:
             dockerfile = self._render_dockerfile(
-                from_ref=from_ref,
                 buildkit=buildkit,
-                resolved_digests=digests,
+                resolved_digests=resolved_digests,
             )
             return ".", dockerfile
 
@@ -1370,9 +1555,8 @@ class ImageSpec:
                 )
 
             dockerfile = self._render_dockerfile(
-                from_ref=from_ref,
                 buildkit=buildkit,
-                resolved_digests=digests,
+                resolved_digests=resolved_digests,
                 staged_copy_sources=staged_by_spec,
             )
             df_path = Path(context_dir) / "Dockerfile"
@@ -1497,8 +1681,10 @@ class ImageSpec:
             )
 
         use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-        resolved_digests = await asyncio.to_thread(
-            self._resolve_all_digests, client=client, buildkit=use_buildkit
+        resolved_digests: dict[str, str] | None = (
+            await asyncio.to_thread(self._resolve_all_digests, client=client, buildkit=use_buildkit)
+            if client is not None
+            else None
         )
         canonical = self._canonical_json(
             client=client, resolved_digests=resolved_digests, buildkit=use_buildkit

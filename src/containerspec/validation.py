@@ -40,8 +40,14 @@ _PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 # Env var names: allow a leading underscore (``_JAVA_OPTIONS``).
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# Image references (FROM): registry/repo:tag@digest — allow ``:`` and ``@``.
-_IMAGE_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
+# Image references (FROM): registry/repo:tag[@oci-digest].
+# Allows standard image reference characters plus an optional OCI digest suffix.
+_OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"[a-z0-9]+(?:[+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+", re.ASCII
+)
+_IMAGE_REF_PATTERN = re.compile(
+    rf"[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@{_OCI_DIGEST_PATTERN.pattern})?", re.ASCII
+)
 # User/group specs (USER / COPY --chown): user, uid, user:group, uid:gid.
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
@@ -153,6 +159,18 @@ def validate_env_key(value: str, *, field: str) -> str:
 def validate_image_ref(value: str, *, field: str) -> str:
     """Validate a FROM image reference against directive injection."""
     return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
+
+
+def validate_oci_digest(value: object, *, field: str = "digest") -> str:
+    """Validate an OCI digest string (``<algorithm>:<encoded>``)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value or not _OCI_DIGEST_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must match OCI digest grammar "
+            "(<algorithm>:<encoded>, e.g. 'sha256:...')"
+        )
+    return value
 
 
 def validate_user_spec(value: str, *, field: str) -> str:

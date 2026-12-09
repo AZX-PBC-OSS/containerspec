@@ -175,7 +175,7 @@ class FakeDockerImage:
 class FakeRegistryData:
     """Minimal registry data object returned by ``FakeDockerClient.images.get_registry_data``."""
 
-    id: str | None = None
+    id: Any = None
 
 
 class _FakeDockerImages:
@@ -183,14 +183,14 @@ class _FakeDockerImages:
         self,
         *,
         local_images: dict[str, str | None] | None = None,
-        registry_digests: dict[str, str] | None = None,
+        registry_digests: dict[str, Any] | None = None,
         on_build: Callable[..., Any] | None = None,
         get_error: BaseException | None = None,
         registry_error: BaseException | None = None,
         build_error: BaseException | None = None,
     ) -> None:
         self.local_images: dict[str, str | None] = dict(local_images or {})
-        self.registry_digests: dict[str, str] = dict(registry_digests or {})
+        self.registry_digests: dict[str, Any] = dict(registry_digests or {})
         self._on_build = on_build
         self._get_error = get_error
         self._registry_error = registry_error
@@ -236,7 +236,7 @@ class FakeDockerClient:
         self,
         *,
         local_images: dict[str, str | None] | None = None,
-        registry_digests: dict[str, str] | None = None,
+        registry_digests: dict[str, Any] | None = None,
         on_build: Callable[..., Any] | None = None,
         get_error: BaseException | None = None,
         registry_error: BaseException | None = None,

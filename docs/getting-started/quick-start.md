@@ -251,6 +251,31 @@ survive Docker build-time substitution intact. Pass `expand=True` to opt in to
 build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)`
 or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
+### Digest-pinned Dockerfiles for external builders
+
+To render a digest-pinned Dockerfile and matching content hash/tag for an
+external builder (without coupling `to_dockerfile()` to network I/O), resolve
+digests once via `await spec.resolve_digests(...)` using either a Docker
+`client=` or a custom sync/async `resolver=`, then pass `resolved_digests=` to
+`to_dockerfile()`, `content_hash()`, and `tag()`:
+
+```python
+import asyncio
+from containerspec import ImageSpec
+
+spec = ImageSpec.from_registry("python:3.12-slim").add_python("3.12")
+
+# Pass either client=docker.from_env() or resolver=<sync-or-async callable>:
+digests = asyncio.run(spec.resolve_digests(resolver=lookup_oci_digest))
+
+pinned_dockerfile = spec.to_dockerfile(resolved_digests=digests)
+pinned_tag = spec.tag("myapp", resolved_digests=digests)
+```
+
+Every entry in `resolved_digests` is validated as a safe image reference and
+OCI digest, and every eligible unpinned reference in the spec must be present
+(extra valid entries are allowed so related specs can share one resolved map).
+
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
@@ -288,8 +313,10 @@ Key portable rendering and user-switching behaviors:
   `uv` into `/opt/venv` when running as root, or `{home}/.venv` when a non-root
   user is active (in both BuildKit and portable modes). `uv_version=` selects a
   specific `uv` release: `to_dockerfile()` keeps it tag-only unless `uv_digest=`
-  is supplied, and with `pin_digest=True` (the default) build-time
-  digest resolution pins its manifest when a Docker client is available;
+  or a covering `resolved_digests=` mapping (for example from
+  `await spec.resolve_digests(...)`) is supplied, and with `pin_digest=True`
+  (the default) build-time digest resolution pins its manifest when a Docker
+  client is available;
   `uv_digest=` pins that manifest explicitly, requires `uv_version=`, and always
   stays pinned. An explicit `uv_version=` is rejected with `buildkit=False`,
   which can only verify the
@@ -305,8 +332,9 @@ Key portable rendering and user-switching behaviors:
   Debian/Ubuntu base.
 - **Installer supply-chain boundary:** default `add_python()` pins its `uv`
   bootstrap by digest (`@sha256:...` in BuildKit mode, SHA-256 checksums in
-  portable mode). A custom `uv_version=` is digest-pinned only when `uv_digest=`
-  is supplied or build-time resolution succeeds; otherwise its BuildKit reference
+  portable mode). A custom `uv_version=` is digest-pinned when `uv_digest=` is
+  supplied, when rendered with a covering `resolved_digests=` mapping, or when
+  build-time resolution succeeds; otherwise its BuildKit reference
   remains tag-only. By contrast, `nvm_install()`, `rust_install()`, and `brew_install()`
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
@@ -322,17 +350,20 @@ Key portable rendering and user-switching behaviors:
   `uid=`/`gid=` it raises `ValueError` when no user was selected, or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
-- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True)`
-  and `tag(name, *, client=None, buildkit=True)` depend on both `client` and
-  `buildkit`. With default `pin_digest=True`, passing a Docker `client` resolves
-  the base digest (matching `DockerTarget`), whereas `client=None` hashes the
-  tag string (matching daemonless targets); `buildkit=True` is the default,
-  while `buildkit=False` produces a distinct content hash and tag matching
-  `DockerBackend` (`supports_buildkit=False`). `build()` automatically passes
-  the backend's `supports_buildkit` setting (`True` by default for third-party
-  `BuildBackend` implementations; `False` for `DockerBackend`). Callers needing
-  an exact tag match should pass the same `client` and `buildkit` mode as
-  `build()`, or read `BuiltImage.tag` returned by `build()`.
+- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None)`
+  and `tag(name, *, client=None, buildkit=True, resolved_digests=None)` depend
+  on both digest pinning and `buildkit`. With default `pin_digest=True`,
+  passing a Docker `client` resolves registry digests (matching `DockerTarget`),
+  passing `resolved_digests=` uses pre-resolved digests directly with no
+  network I/O (matching `client=` byte-for-byte; passing both raises
+  `ValueError`), and omitting both hashes the tag string (matching daemonless
+  targets); `buildkit=True` is the default, while `buildkit=False` produces a
+  distinct content hash and tag matching `DockerBackend`
+  (`supports_buildkit=False`). `build()` automatically passes the backend's
+  `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
+  implementations; `False` for `DockerBackend`). Callers needing an exact tag
+  match should pass the same `client` (or `resolved_digests`) and `buildkit`
+  mode as `build()`, or read `BuiltImage.tag` returned by `build()`.
   `auto_detect_backend()` checks `docker buildx version` and falls back to
   `DockerBackend` when `docker` or `buildx` is unavailable.
 

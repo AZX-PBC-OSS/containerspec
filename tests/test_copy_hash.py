@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -505,8 +506,17 @@ class TestHashPathIntegrity:
         assert name_a.startswith("ctx_")
         assert name_a.endswith(f"/{non_utf8}")
 
-    def test_live_non_utf8_filename_in_tree_hashes_deterministically(self, tmp_path: Path) -> None:
-        """A directory containing raw non-UTF-8 filenames hashes without encoding errors."""
+    def test_tree_hash_is_deterministic_for_non_utf8_names_when_supported(
+        self, tmp_path: Path
+    ) -> None:
+        """A directory with a raw non-UTF-8 filename hashes without encoding errors.
+
+        APFS and similar filesystems reject invalid UTF-8 directory entries, so
+        where the raw name cannot exist the same tree with a UTF-8 name still
+        proves the walk hashes deterministically. The surrogate-escaped name
+        itself is covered on every platform by
+        ``test_non_utf8_posix_name_hashes_and_stages_via_fsencode``.
+        """
         from containerspec._staging import hash_path
 
         tree = tmp_path / "tree"
@@ -516,7 +526,10 @@ class TestHashPathIntegrity:
         try:
             entry.write_bytes(b"v1")
         except OSError as exc:
-            pytest.skip(f"filesystem rejects non-UTF-8 filenames: {exc}")
+            if exc.errno != errno.EILSEQ:
+                raise
+            entry = tree / "cafe.txt"
+            entry.write_bytes(b"v1")
 
         h1 = hash_path(str(tree))
         entry.write_bytes(b"v2")

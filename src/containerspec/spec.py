@@ -985,7 +985,8 @@ class ImageSpec:
         """Collect deduplicated unpinned image refs eligible for digest pinning.
 
         Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
-        layers across all collected stages and ``self`` before returning.
+        layers across all collected stages and ``self`` before returning. Every encountered
+        image reference is validated, including already-pinned references that need no lookup.
         """
         stages = self._collect_stages()
         stage_names = {s.name for s in stages}
@@ -1002,21 +1003,23 @@ class ImageSpec:
         seen: set[str] = set()
         ordered: list[str] = []
 
-        def _add(ref: str, *, field: str) -> None:
-            if "@" not in ref and ref not in seen:
-                validate_image_ref(ref, field=field)
+        def _add(ref: str, *, field: str, eligible: bool) -> None:
+            validate_image_ref(ref, field=field)
+            if eligible and "@" not in ref and ref not in seen:
                 seen.add(ref)
                 ordered.append(ref)
 
         def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
-            if not spec.pin_digest:
-                return
             if spec.base not in visible_stages:
-                _add(spec.base, field="base image")
+                _add(spec.base, field="base image", eligible=spec.pin_digest)
             for layer in spec.layers:
-                ref = _unpinned_image_ref(layer, buildkit=buildkit)
+                ref = (
+                    layer.image
+                    if isinstance(layer, CopyFromImage)
+                    else _unpinned_image_ref(layer, buildkit=buildkit)
+                )
                 if ref is not None:
-                    _add(ref, field="image reference")
+                    _add(ref, field="image reference", eligible=spec.pin_digest)
 
         prior_stage_names: set[str] = set()
         for stage in stages:

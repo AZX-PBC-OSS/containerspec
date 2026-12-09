@@ -6,6 +6,9 @@ import pytest
 
 from containerspec import ImageSpec
 from containerspec.layers import AnyLayer, Copy, CopyFromImage, CopyFromStage, Healthcheck
+from tests.conftest import _sha256_digest
+
+_PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
 
 
 class TestDockerfile:
@@ -395,6 +398,19 @@ class TestDockerfile:
         """A FROM image ref with a newline must not inject a directive."""
         spec = ImageSpec.from_registry("base\nUSER root", pin_digest=False)
         with pytest.raises(ValueError, match="Invalid base image"):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            pytest.param("python:3.12-slim@sha256:no", id="wrong-length"),
+            pytest.param("python:3.12-slim@sha256:" + "A" * 64, id="uppercase-hex"),
+        ],
+    )
+    def test_base_image_ref_rejects_malformed_digest_payload(self, ref: str) -> None:
+        """A digest-pinned base must carry a valid registered-algorithm payload."""
+        spec = ImageSpec.from_registry(ref, pin_digest=False)
+        with pytest.raises(ValueError, match="Invalid base image digest"):
             spec.to_dockerfile()
 
     def test_stage_name_rejects_newline_injection(self) -> None:
@@ -1221,14 +1237,12 @@ class TestDockerfileExpressiveness:
 
     def test_copy_from_image_renders_in_both_buildkit_modes(self) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_image(
-            "ghcr.io/astral-sh/uv:0.13.7@sha256:abc123",
+            _PINNED_UV_COPY_IMAGE,
             ["/uv", "/uvx"],
             "/bin/",
             chown="0:0",
         )
-        expected_line = (
-            "COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:abc123 --chown=0:0 /uv /uvx /bin/"
-        )
+        expected_line = f"COPY --from={_PINNED_UV_COPY_IMAGE} --chown=0:0 /uv /uvx /bin/"
         df_bk = spec.to_dockerfile(buildkit=True)
         df_plain = spec.to_dockerfile(buildkit=False)
 
@@ -1240,16 +1254,22 @@ class TestDockerfileExpressiveness:
 
     def test_copy_from_image_renders_without_registering_stage(self) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_image(
-            "ghcr.io/astral-sh/uv:0.13.7@sha256:abc123",
+            _PINNED_UV_COPY_IMAGE,
             ["/uv", "/uvx"],
             "/bin/",
             chown="0:0",
         )
         df = spec.to_dockerfile()
         assert df.count("\nFROM ") == 1
-        assert (
-            "COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:abc123 --chown=0:0 /uv /uvx /bin/" in df
+        assert f"COPY --from={_PINNED_UV_COPY_IMAGE} --chown=0:0 /uv /uvx /bin/" in df
+
+    def test_copy_from_image_rejects_malformed_digest_payload(self) -> None:
+        """A digest-pinned COPY --from image must carry a valid digest payload."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.0@sha256:no", "/bin/tool", "/usr/local/bin/tool"
         )
+        with pytest.raises(ValueError, match="Invalid copy_from_image image digest"):
+            spec.to_dockerfile()
 
     def test_copy_from_image_rejects_bad_inputs(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

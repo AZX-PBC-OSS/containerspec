@@ -1,0 +1,178 @@
+"""Behavioural tests for the pure validation helpers used at rendering boundaries."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from containerspec.validation import (
+    validate_image_ref,
+    validate_name,
+    validate_oci_digest,
+    validate_path,
+    validate_version,
+)
+from tests.conftest import _sha256_digest
+
+_SHA256_DIGEST = _sha256_digest("ab")
+_SHA512_DIGEST = "sha512:" + "cd" * 64
+_BLAKE3_DIGEST = "blake3:" + "ef" * 32
+
+_VALID_OCI_DIGESTS = [
+    pytest.param(_SHA256_DIGEST, id="sha256"),
+    pytest.param("sha256:" + "0123456789abcdef" * 4, id="sha256-mixed-hex"),
+    pytest.param(_SHA512_DIGEST, id="sha512"),
+    pytest.param(_BLAKE3_DIGEST, id="blake3"),
+    pytest.param("sha256+b64:AbCdEf0123_-=", id="extension-plus"),
+    pytest.param("sha512.v2:0123456789abcdef==", id="extension-dot"),
+    pytest.param("sha384:" + "d" * 96, id="unregistered-hex-algorithm"),
+    pytest.param(
+        "multihash+base58:QmRZxt2b1FVZPNqd8hsiykDL3TdBDeTSPX9Kv46HmX4Gx8",
+        id="extension-multihash",
+    ),
+]
+
+_INVALID_OCI_DIGESTS = [
+    pytest.param(None, id="none"),
+    pytest.param("", id="empty"),
+    pytest.param("   ", id="whitespace"),
+    pytest.param(123, id="int"),
+    pytest.param(b"sha256:ab", id="bytes"),
+    pytest.param("abc123", id="missing-algorithm"),
+    pytest.param("sha256:", id="missing-encoded"),
+    pytest.param(":abc123", id="empty-algorithm"),
+    pytest.param("SHA256:" + "ab" * 32, id="uppercase-algorithm"),
+    pytest.param("sha256:abc 123", id="space-in-encoded"),
+    pytest.param("sha256:abc123\n", id="trailing-newline"),
+    pytest.param("sha256:abc123\nRUN evil", id="directive-injection"),
+    pytest.param("sha256:abc@sha256:def", id="at-sign-in-encoded"),
+    pytest.param("sha256:" + "a" * 63, id="sha256-too-short"),
+    pytest.param("sha256:" + "a" * 65, id="sha256-too-long"),
+    pytest.param("sha512:" + "a" * 127, id="sha512-too-short"),
+    pytest.param("sha512:" + "a" * 129, id="sha512-too-long"),
+    pytest.param("blake3:" + "a" * 63, id="blake3-too-short"),
+    pytest.param("blake3:" + "a" * 65, id="blake3-too-long"),
+    pytest.param("sha256:" + "A" * 64, id="sha256-uppercase-hex"),
+    pytest.param("sha512:" + "A" * 128, id="sha512-uppercase-hex"),
+    pytest.param("blake3:" + "A" * 64, id="blake3-uppercase-hex"),
+    pytest.param("sha256:" + "g" * 64, id="sha256-non-hex"),
+]
+
+_VALID_IMAGE_REFS = [
+    pytest.param("python:3.12-slim", id="tag-only"),
+    pytest.param("ghcr.io/acme/tools:1.2", id="registry-tag"),
+    pytest.param("localhost:5000/alpine:3.20", id="registry-port"),
+    pytest.param(f"python:3.12-slim@{_SHA256_DIGEST}", id="sha256-pinned"),
+    pytest.param(f"localhost:5000/alpine:3.20@{_SHA512_DIGEST}", id="sha512-pinned"),
+    pytest.param(f"img@{_BLAKE3_DIGEST}", id="blake3-pinned"),
+    pytest.param(
+        "ghcr.io/acme/tools:1.2@sha256+b64:AbCdEf0123_-=", id="extension-algorithm-pinned"
+    ),
+]
+
+_SCALAR_VALIDATORS: list[Callable[..., str]] = [
+    validate_name,
+    validate_version,
+    validate_path,
+]
+
+
+@pytest.mark.parametrize("digest", _VALID_OCI_DIGESTS)
+def test_accepts_valid_oci_digest_unchanged(digest: str) -> None:
+    assert validate_oci_digest(digest) == digest
+
+
+@pytest.mark.parametrize("digest", _INVALID_OCI_DIGESTS)
+def test_rejects_invalid_oci_digest(digest: Any) -> None:
+    with pytest.raises(ValueError):
+        validate_oci_digest(digest)
+
+
+@pytest.mark.parametrize(
+    ("digest", "algorithm", "length"),
+    [
+        pytest.param("sha256:" + "a" * 63, "sha256", 64, id="sha256-too-short"),
+        pytest.param("sha256:" + "g" * 64, "sha256", 64, id="sha256-non-hex"),
+        pytest.param("sha512:" + "A" * 128, "sha512", 128, id="sha512-uppercase-hex"),
+        pytest.param("blake3:" + "a" * 65, "blake3", 64, id="blake3-too-long"),
+    ],
+)
+def test_registered_digest_error_names_algorithm_and_length(
+    digest: str, algorithm: str, length: int
+) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        validate_oci_digest(digest)
+
+    message = str(exc_info.value)
+    assert algorithm in message
+    assert str(length) in message
+    assert "lowercase hex" in message
+
+
+def test_oci_digest_error_names_the_field() -> None:
+    with pytest.raises(ValueError, match="resolved digest for 'base'"):
+        validate_oci_digest("sha256:no", field="resolved digest for 'base'")
+
+
+@pytest.mark.parametrize("ref", _VALID_IMAGE_REFS)
+def test_accepts_valid_image_ref_unchanged(ref: str) -> None:
+    assert validate_image_ref(ref, field="base image") == ref
+
+
+@pytest.mark.parametrize(
+    ("ref", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param(b"python:3.12", "must be a str", id="bytes"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("python:3.12\nUSER root", "Invalid base image", id="newline-injection"),
+        pytest.param("python:3.12 --platform=linux", "Invalid base image", id="space-injection"),
+        pytest.param("python:3.12@", "Invalid base image digest", id="missing-digest"),
+        pytest.param("python:3.12@sha256:", "Invalid base image digest", id="missing-encoded"),
+        pytest.param("python:3.12@sha256:no", "Invalid base image digest", id="wrong-length"),
+        pytest.param(
+            "python:3.12@sha256:" + "A" * 64,
+            "Invalid base image digest",
+            id="uppercase-hex",
+        ),
+        pytest.param(
+            "python:3.12@sha256:" + "a" * 63,
+            "Invalid base image digest",
+            id="sha256-too-short",
+        ),
+    ],
+)
+def test_rejects_invalid_image_ref(ref: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_image_ref(ref, field="base image")
+
+
+def test_image_ref_digest_error_names_algorithm_and_length() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        validate_image_ref("python:3.12@sha256:no", field="copy_from_image image")
+
+    message = str(exc_info.value)
+    assert "Invalid copy_from_image image digest" in message
+    assert "sha256" in message
+    assert "64 lowercase hex" in message
+
+
+@pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
+@pytest.mark.parametrize("bad", [None, 123, b"app", ["app"]], ids=["none", "int", "bytes", "list"])
+def test_scalar_validators_reject_non_str(validate: Callable[..., str], bad: Any) -> None:
+    with pytest.raises(ValueError, match="must be a str"):
+        validate(bad, field="field")
+
+
+@pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
+def test_scalar_validators_reject_empty_value(validate: Callable[..., str]) -> None:
+    with pytest.raises(ValueError, match="cannot be empty"):
+        validate("", field="field")
+
+
+@pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
+def test_scalar_validators_return_valid_value(validate: Callable[..., str]) -> None:
+    assert validate("app-1", field="field") == "app-1"

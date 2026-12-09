@@ -44,14 +44,23 @@ _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # OCI / Docker LABEL keys: ASCII alphanumeric start/end with ``.``, ``_``, ``/``,
 # or ``-`` separators (covers reverse-DNS OCI keys and Kubernetes slashed keys).
 _LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", re.ASCII)
-# Image references (FROM): registry/repo:tag[@oci-digest].
-# Allows standard image reference characters plus an optional OCI digest suffix.
+# Image references (FROM): registry/repo:tag, optionally followed by ``@<oci-digest>``.
+# The digest suffix is validated separately by :func:`validate_oci_digest` so the
+# OCI digest grammar has a single source of truth.
+_IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", re.ASCII)
+# OCI digest: ``<algorithm>:<encoded>``. Registered algorithms are additionally
+# checked against their exact payload by :func:`validate_oci_digest`.
 _OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[a-z0-9]+(?:[+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+", re.ASCII
 )
-_IMAGE_REF_PATTERN = re.compile(
-    rf"[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@{_OCI_DIGEST_PATTERN.pattern})?", re.ASCII
-)
+# The OCI Image Spec (descriptor.md) fixes the payload of each registered digest
+# algorithm to its lowercase hex digest length; extension algorithms are not listed.
+_OCI_DIGEST_HEX_LENGTHS: Final[Mapping[str, int]] = {
+    "sha256": 64,
+    "sha512": 128,
+    "blake3": 64,
+}
+_LOWERCASE_HEX_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-f0-9]+", re.ASCII)
 # User/group specs (USER / COPY --chown): user, uid, user:group, uid:gid.
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
@@ -85,7 +94,9 @@ def validate_package(name: str) -> str:
     return name
 
 
-def _validate(value: str, *, field: str, pattern: re.Pattern[str]) -> str:
+def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
     if not value:
         raise ValueError(f"{field} cannot be empty")
     if not pattern.fullmatch(value):
@@ -189,19 +200,44 @@ def validate_label_mapping(value: object) -> dict[str, str]:
     return dict(validated_items)
 
 
-def validate_image_ref(value: str, *, field: str) -> str:
-    """Validate a FROM image reference against directive injection."""
-    return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
+def validate_image_ref(value: object, *, field: str) -> str:
+    """Validate a FROM image reference against directive injection.
+
+    Any ``@<digest>`` suffix is delegated to :func:`validate_oci_digest`, so an
+    image reference inherits the strict registered-algorithm payload checks.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+    name, separator, digest = value.partition("@")
+    _validate(name, field=field, pattern=_IMAGE_NAME_PATTERN)
+    if separator:
+        validate_oci_digest(digest, field=f"{field} digest")
+    return value
 
 
 def validate_oci_digest(value: object, *, field: str = "digest") -> str:
-    """Validate an OCI digest string (``<algorithm>:<encoded>``)."""
+    """Validate an OCI digest string (``<algorithm>:<encoded>``).
+
+    Registered algorithms (``sha256``, ``sha512``, ``blake3``) must carry exactly
+    their lowercase hex payload, as the OCI Image Spec requires. Unregistered or
+    extension algorithms keep the generic OCI grammar so newer algorithms still
+    pass through.
+    """
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value or not _OCI_DIGEST_PATTERN.fullmatch(value):
         raise ValueError(
             f"Invalid {field}: {value!r}. Must match OCI digest grammar "
             "(<algorithm>:<encoded>, e.g. 'sha256:...')"
+        )
+    algorithm, _, encoded = value.partition(":")
+    expected_length = _OCI_DIGEST_HEX_LENGTHS.get(algorithm)
+    if expected_length is not None and (
+        len(encoded) != expected_length or _LOWERCASE_HEX_PATTERN.fullmatch(encoded) is None
+    ):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Algorithm {algorithm!r} requires exactly "
+            f"{expected_length} lowercase hex characters ([a-f0-9])"
         )
     return value
 

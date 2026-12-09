@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import ImageSpec
+from tests.conftest import _sha256_digest
 
 
 class TestImageSpecHash:
@@ -62,8 +63,8 @@ class TestImageSpecHash:
     def test_pin_digest_resolved_digest_feeds_hash(self) -> None:
         client = MagicMock()
         client.images.get_registry_data.side_effect = [
-            MagicMock(id="sha256:aaa111"),
-            MagicMock(id="sha256:bbb222"),
+            MagicMock(id=_sha256_digest("aa")),
+            MagicMock(id=_sha256_digest("bb")),
         ]
         a = ImageSpec.from_registry("base", pin_digest=True)
         b = ImageSpec.from_registry("base", pin_digest=True)
@@ -185,7 +186,7 @@ class TestImageSpecHash:
 
     def test_multistage_content_hash_resolves_shared_base_once(self) -> None:
         client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:abc123")
+        client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("ab"))
         stage = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
         runtime = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_stage(
             stage, "/out", "/out"
@@ -241,9 +242,10 @@ class TestImageSpecHash:
         assert spec.content_hash(client=None, buildkit=False) != before
 
     def test_copy_from_image_pins_digest_in_payload_and_hash(self) -> None:
+        assets_digest = _sha256_digest("a5")
         digests = {
-            "python:3.12-slim": "sha256:base1111",
-            "ghcr.io/acme/assets:latest": "sha256:assets1111",
+            "python:3.12-slim": _sha256_digest("ba"),
+            "ghcr.io/acme/assets:latest": assets_digest,
         }
         client = MagicMock()
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
@@ -255,10 +257,10 @@ class TestImageSpecHash:
         copy_layer = next(
             layer for layer in payload["layers"] if layer["type"] == "copy_from_image"
         )
-        assert copy_layer["image_digest"] == "sha256:assets1111"
+        assert copy_layer["image_digest"] == assets_digest
         h1 = spec.content_hash(client=client)
 
-        digests["ghcr.io/acme/assets:latest"] = "sha256:assets2222"
+        digests["ghcr.io/acme/assets:latest"] = _sha256_digest("a6")
         h2 = spec.content_hash(client=client)
         assert h1 != h2
 

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
+from tests.conftest import _sha256_digest
 
 
 class TestMultiStageBuild:
@@ -233,7 +234,7 @@ class TestMultiStageBuild:
     @pytest.mark.asyncio
     async def test_to_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
         client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:1111aaaa")
+        client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("11"))
 
         builder = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
@@ -246,8 +247,9 @@ class TestMultiStageBuild:
 
         digests = await runtime.resolve_digests(client=client)
         df = runtime.to_dockerfile(resolved_digests=digests)
-        assert "FROM python:3.12-slim@sha256:1111aaaa AS builder\n" in df
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        base_digest = _sha256_digest("11")
+        assert f"FROM python:3.12-slim@{base_digest} AS builder\n" in df
+        assert f"FROM python:3.12-slim@{base_digest}\n" in df
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
 
     @pytest.mark.asyncio
@@ -297,7 +299,7 @@ class TestMultiStageBuild:
     @pytest.mark.asyncio
     async def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
-        pinned_ref = "python:3.12-slim@sha256:deadbeef"
+        pinned_ref = f"python:3.12-slim@{_sha256_digest('de')}"
         builder = ImageSpec.from_registry(pinned_ref, pin_digest=True).with_stage("builder")
         runtime = ImageSpec.from_stage(builder)
 
@@ -346,7 +348,7 @@ class TestMultiStageBuild:
             spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
 
         client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:aaa111")
+        client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("aa"))
 
         digest = spec.content_hash(client=client)
 
@@ -370,8 +372,8 @@ class TestMultiStageBuild:
         self,
     ) -> None:
         digests = {
-            "node:22": "sha256:builder1111",
-            "nginx:alpine": "sha256:runtime1111",
+            "node:22": _sha256_digest("b1"),
+            "nginx:alpine": _sha256_digest("a1"),
         }
         client = MagicMock()
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
@@ -390,7 +392,7 @@ class TestMultiStageBuild:
         assert payload_1["stages"][0]["hash"] == builder.content_hash(client=client)
         hash_1 = runtime.content_hash(client=client)
 
-        digests["node:22"] = "sha256:builder2222"
+        digests["node:22"] = _sha256_digest("b2")
         payload_2 = runtime._canonical_payload(client=client)
         assert payload_2["stages"][0]["hash"] == builder.content_hash(client=client)
         assert payload_2["stages"][0]["hash"] != payload_1["stages"][0]["hash"]

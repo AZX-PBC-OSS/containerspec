@@ -25,6 +25,11 @@ EXT4_IMAGE_BYTES = b"ext4-image-bytes"
 OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
 
 
+def _sha256_digest(byte_pair: str) -> str:
+    """Build a well-formed synthetic sha256 digest from a repeated hex byte pair."""
+    return "sha256:" + byte_pair * 32
+
+
 class _FakeTimerHandle:
     """Cancellable timer handle returned by ``FakeClock.call_at``."""
 

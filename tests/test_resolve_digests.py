@@ -13,7 +13,13 @@ from typing import Any
 import pytest
 
 from containerspec import ImageSpec, OciTarget
-from tests.conftest import FakeBackend, FakeDockerClient, log_records, write_oci_archive
+from tests.conftest import (
+    FakeBackend,
+    FakeDockerClient,
+    _sha256_digest,
+    log_records,
+    write_oci_archive,
+)
 
 _MALFORMED_DIGESTS = [
     pytest.param(None, id="none"),
@@ -29,7 +35,15 @@ _MALFORMED_DIGESTS = [
     pytest.param("sha256:abc123\n", id="trailing-newline"),
     pytest.param("sha256:abc123\nRUN evil", id="directive-injection"),
     pytest.param("sha256:abc@sha256:def", id="at-sign-in-encoded"),
+    pytest.param("sha256:" + "a" * 63, id="sha256-too-short"),
+    pytest.param("sha256:" + "a" * 65, id="sha256-too-long"),
+    pytest.param("sha512:" + "a" * 127, id="sha512-too-short"),
+    pytest.param("sha256:" + "A" * 64, id="sha256-uppercase-hex"),
+    pytest.param("blake3:" + "ab" * 31, id="blake3-too-short"),
 ]
+
+
+_PINNED_BASE = f"python:3.12-slim@{_sha256_digest('de')}"
 
 
 class _CustomRegistryError(Exception):
@@ -60,11 +74,11 @@ def _multistage_spec() -> ImageSpec:
 
 
 _MULTISTAGE_DIGESTS: dict[str, str] = {
-    "python:3.12-slim": "sha256:1111aaaa",
-    "ghcr.io/astral-sh/uv:0.14.0": "sha256:" + "22" * 32,
-    "node:22-slim": "sha256:3333cccc",
-    "ghcr.io/acme/tools:1.2": "sha256:4444dddd",
-    "ghcr.io/acme/runtime:2.0": "sha256:5555eeee",
+    "python:3.12-slim": _sha256_digest("11"),
+    "ghcr.io/astral-sh/uv:0.14.0": _sha256_digest("22"),
+    "node:22-slim": _sha256_digest("33"),
+    "ghcr.io/acme/tools:1.2": _sha256_digest("44"),
+    "ghcr.io/acme/runtime:2.0": _sha256_digest("55"),
 }
 
 
@@ -136,28 +150,28 @@ class TestResolveDigests:
         class _AsyncCallable:
             async def __call__(self, ref: str) -> str:
                 seen.append(f"async:{ref}")
-                return "sha256:async_1111"
+                return _sha256_digest("a1")
 
         class _SyncCallable:
             def __call__(self, ref: str) -> str:
                 seen.append(f"sync:{ref}")
-                return "sha256:sync_2222"
+                return _sha256_digest("52")
 
         async def _inner(ref: str) -> str:
             seen.append(f"wrapped:{ref}")
-            return "sha256:wrapped_3333"
+            return _sha256_digest("a3")
 
         def _sync_returning_coro(ref: str) -> Awaitable[str]:
             return _inner(ref)
 
         assert await spec.resolve_digests(resolver=_AsyncCallable()) == {
-            "python:3.12-slim": "sha256:async_1111"
+            "python:3.12-slim": _sha256_digest("a1")
         }
         assert await spec.resolve_digests(resolver=_SyncCallable()) == {
-            "python:3.12-slim": "sha256:sync_2222"
+            "python:3.12-slim": _sha256_digest("52")
         }
         assert await spec.resolve_digests(resolver=_sync_returning_coro) == {
-            "python:3.12-slim": "sha256:wrapped_3333"
+            "python:3.12-slim": _sha256_digest("a3")
         }
         assert seen == [
             "async:python:3.12-slim",
@@ -168,8 +182,8 @@ class TestResolveDigests:
     @pytest.mark.asyncio
     async def test_returns_fresh_dict_and_skips_already_pinned_or_unpinned_specs(self) -> None:
         pinned_spec = (
-            ImageSpec.from_registry("python:3.12-slim@sha256:deadbeef", pin_digest=True)
-            .copy_from_image("ghcr.io/acme/tools:1.0@sha256:cafe1234", "/a", "/b")
+            ImageSpec.from_registry(_PINNED_BASE, pin_digest=True)
+            .copy_from_image(f"ghcr.io/acme/tools:1.0@{_sha256_digest('ca')}", "/a", "/b")
             .add_python("3.12", uv_version="0.14.0", uv_digest="11" * 32)
         )
         unpinned_spec = (
@@ -189,12 +203,32 @@ class TestResolveDigests:
 
         mutable_spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
         client_with_digest = FakeDockerClient(
-            registry_digests={"python:3.12-slim": "sha256:abc123"}
+            registry_digests={"python:3.12-slim": _sha256_digest("ab")}
         )
         d1 = await mutable_spec.resolve_digests(client=client_with_digest)
-        d1["python:3.12-slim"] = "sha256:tampered"
+        d1["python:3.12-slim"] = _sha256_digest("ef")
         d2 = await mutable_spec.resolve_digests(client=client_with_digest)
-        assert d2 == {"python:3.12-slim": "sha256:abc123"}
+        assert d2 == {"python:3.12-slim": _sha256_digest("ab")}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pin_digest", [True, False], ids=["pinned", "unpinned"])
+    @pytest.mark.parametrize("location", ["base", "copy"], ids=["base-image", "copy-image"])
+    async def test_rejects_malformed_already_pinned_image_refs_without_resolving(
+        self, pin_digest: bool, location: str
+    ) -> None:
+        pinned_ref = "ghcr.io/acme/tools:1.0@sha256:no"
+        if location == "base":
+            spec = ImageSpec.from_registry(pinned_ref, pin_digest=pin_digest)
+        else:
+            spec = ImageSpec.from_registry(
+                "python:3.12-slim", pin_digest=pin_digest
+            ).copy_from_image(pinned_ref, "/bin/tool", "/usr/local/bin/tool")
+        client = FakeDockerClient(registry_digests={"python:3.12-slim": _sha256_digest("ab")})
+
+        with pytest.raises(ValueError, match="sha256"):
+            await spec.resolve_digests(client=client)
+
+        assert client.images.registry_calls == []
 
     @pytest.mark.asyncio
     async def test_requires_exactly_one_of_client_or_resolver(self) -> None:
@@ -321,20 +355,24 @@ class TestResolvedDigestsRenderingAndHashing:
 
         assert built.tag == tag_from_resolved
         assert backend.calls[0]["dockerfile"] == df_from_resolved
-        assert "FROM python:3.12-slim@sha256:1111aaaa AS pybase\n" in df_from_resolved
-        assert "FROM node:22-slim@sha256:3333cccc AS assets\n" in df_from_resolved
+        py_digest = _MULTISTAGE_DIGESTS["python:3.12-slim"]
+        node_digest = _MULTISTAGE_DIGESTS["node:22-slim"]
+        tools_digest = _MULTISTAGE_DIGESTS["ghcr.io/acme/tools:1.2"]
+        runtime_digest = _MULTISTAGE_DIGESTS["ghcr.io/acme/runtime:2.0"]
+        uv_digest = _MULTISTAGE_DIGESTS["ghcr.io/astral-sh/uv:0.14.0"]
+        assert f"FROM python:3.12-slim@{py_digest} AS pybase\n" in df_from_resolved
+        assert f"FROM node:22-slim@{node_digest} AS assets\n" in df_from_resolved
         assert "FROM pybase AS derived\n" in df_from_resolved
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df_from_resolved
+        assert f"FROM python:3.12-slim@{py_digest}\n" in df_from_resolved
+        assert f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/" in (
+            df_from_resolved
+        )
         assert (
-            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{_MULTISTAGE_DIGESTS['ghcr.io/astral-sh/uv:0.14.0']} /uv /uvx /bin/"
+            f"COPY --from=ghcr.io/acme/tools:1.2@{tools_digest} /bin/tool /usr/local/bin/tool"
             in df_from_resolved
         )
         assert (
-            "COPY --from=ghcr.io/acme/tools:1.2@sha256:4444dddd /bin/tool /usr/local/bin/tool"
-            in df_from_resolved
-        )
-        assert (
-            "COPY --from=ghcr.io/acme/runtime:2.0@sha256:5555eeee /lib/ext.so /usr/lib/ext.so"
+            f"COPY --from=ghcr.io/acme/runtime:2.0@{runtime_digest} /lib/ext.so /usr/lib/ext.so"
             in df_from_resolved
         )
 
@@ -346,8 +384,8 @@ class TestResolvedDigestsRenderingAndHashing:
             .copy_from_image("ghcr.io/acme/tools:1.0", "/bin/tool", "/usr/local/bin/tool")
         )
         digests = {
-            "python:3.12-slim": "sha256:aaaa1111",
-            "ghcr.io/acme/tools:1.0": "sha256:bbbb2222",
+            "python:3.12-slim": _sha256_digest("aa"),
+            "ghcr.io/acme/tools:1.0": _sha256_digest("bb"),
         }
         client = FakeDockerClient(registry_digests=digests)
         resolved = await spec.resolve_digests(client=client, buildkit=False)
@@ -369,19 +407,19 @@ class TestResolvedDigestsRenderingAndHashing:
     def test_extra_valid_entries_are_allowed_and_do_not_change_output(self) -> None:
         stage = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("builder")
         spec = (
-            ImageSpec.from_registry("python:3.12-slim@sha256:deadbeef", pin_digest=True)
+            ImageSpec.from_registry(_PINNED_BASE, pin_digest=True)
             .copy_from_stage(stage, "/dist", "/dist")
             .copy_from_image("ghcr.io/acme/tools:1.0", "/bin/tool", "/usr/local/bin/tool")
         )
         minimal = {
-            "node:22-slim": "sha256:1111aaaa",
-            "ghcr.io/acme/tools:1.0": "sha256:2222bbbb",
+            "node:22-slim": _sha256_digest("11"),
+            "ghcr.io/acme/tools:1.0": _sha256_digest("22"),
         }
         shared_lockfile = {
             **minimal,
-            "unused:latest": "sha256:9999ffff",
-            "builder": "sha256:8888eeee",
-            "python:3.12-slim@sha256:deadbeef": "sha256:7777dddd",
+            "unused:latest": _sha256_digest("99"),
+            "builder": _sha256_digest("88"),
+            _PINNED_BASE: _sha256_digest("77"),
         }
 
         assert spec.to_dockerfile(resolved_digests=shared_lockfile) == spec.to_dockerfile(
@@ -404,7 +442,7 @@ class TestResolvedDigestsRenderingAndHashing:
         digests = {
             "python:3.12-slim": "sha256+b64:AbCdEf0123_-=",
             "ghcr.io/acme/tools:1.0": "sha512.v2:0123456789abcdef==",
-            "ghcr.io/astral-sh/uv:0.14.0": "sha256:11223344",
+            "ghcr.io/astral-sh/uv:0.14.0": _sha256_digest("12"),
         }
 
         resolved = await spec.resolve_digests(resolver=lambda ref: digests[ref])
@@ -420,7 +458,7 @@ class TestResolvedDigestsRenderingAndHashing:
 
     def test_missing_eligible_ref_raises_value_error_naming_missing_refs(self) -> None:
         spec = _multistage_spec()
-        partial = {"python:3.12-slim": "sha256:1111aaaa"}
+        partial = {"python:3.12-slim": _sha256_digest("11")}
 
         for call in (
             lambda: spec.to_dockerfile(resolved_digests=partial),
@@ -475,7 +513,7 @@ class TestResolvedDigestsRenderingAndHashing:
     def test_malformed_digest_in_resolved_digests_raises_value_error(self, bad_digest: Any) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
         bad_map: Any = {
-            "python:3.12-slim": "sha256:1111aaaa",
+            "python:3.12-slim": _sha256_digest("11"),
             "extra:1.0": bad_digest,
         }
 
@@ -500,13 +538,13 @@ class TestResolvedDigestsRenderingAndHashing:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         spec = (
-            ImageSpec.from_registry("python:3.12-slim@sha256:deadbeef", pin_digest=True)
+            ImageSpec.from_registry(_PINNED_BASE, pin_digest=True)
             .add_python("3.12", uv_version="0.14.0")
             .copy_from_image("ghcr.io/acme/tools:1.0", "/bin/tool", "/usr/local/bin/tool")
         )
         digests = {
-            "ghcr.io/astral-sh/uv:0.14.0": "sha256:" + "11" * 32,
-            "ghcr.io/acme/tools:1.0": "sha256:2222bbbb",
+            "ghcr.io/astral-sh/uv:0.14.0": _sha256_digest("22"),
+            "ghcr.io/acme/tools:1.0": _sha256_digest("33"),
         }
 
         with caplog.at_level(logging.WARNING, logger="containerspec"):

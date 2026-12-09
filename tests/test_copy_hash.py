@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -17,33 +18,7 @@ if TYPE_CHECKING:
     from containerspec import ImageSpec
 
 
-class TestCopyContentHash:
-    @pytest.mark.asyncio
-    async def test_copy_content_change_busts_cache(self, tmp_path: Path) -> None:
-        """Changing a copied file's content produces a different hash -> different tag."""
-        from containerspec import ImageSpec
-
-        app_py = tmp_path / "app.py"
-        app_py.write_text("print('v1')")
-        spec_v1 = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-            .copy(str(app_py), "/app/app.py")
-            .entrypoint([])
-        )
-        tag_v1 = spec_v1.tag("test-copy", client=None)
-
-        app_py.write_text("print('v2')")
-        spec_v2 = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-            .copy(str(app_py), "/app/app.py")
-            .entrypoint([])
-        )
-        tag_v2 = spec_v2.tag("test-copy", client=None)
-
-        assert tag_v1 != tag_v2, "Different file content should produce different tags"
-
-
-def _copy(src: str | Sequence[str], dest: str, **kwargs: object):
+def _copy(src: str | Sequence[str], dest: str, **kwargs: Any) -> ImageSpec:
     """Build a copy() spec on a minimal base, with no registry lookup needed."""
     from containerspec import ImageSpec
 
@@ -296,10 +271,12 @@ class TestCopyUserHash:
     def test_copy_with_explicit_hash(self) -> None:
         """copy() with content_hash= doesn't require file to exist."""
         from containerspec import ImageSpec
+        from containerspec.layers import Copy
 
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
             "dist/artifact.tar", "/app/artifact.tar", content_hash="sha256:abc123"
         )
+        assert isinstance(spec.layers[0], Copy)
         assert spec.layers[0].content_hash == "sha256:abc123"
 
     def test_copy_explicit_hash_in_payload(self) -> None:
@@ -383,16 +360,6 @@ class TestValidationErrors:
 
         with pytest.raises(ValueError, match="outside the copied directory"):
             ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
-
-    def test_build_error_has_context(self) -> None:
-        """BuildError includes cmd and stderr for diagnostics."""
-        from containerspec.backends import BuildError
-
-        err = BuildError("test failed", cmd=["docker", "build"], stderr="some error")
-        assert err.cmd == ["docker", "build"]
-        assert err.stderr == "some error"
-        assert "docker build" in str(err)
-        assert "some error" in str(err)
 
 
 class TestHashPathIntegrity:
@@ -752,13 +719,22 @@ class TestCopyIgnoreHashing:
             pytest.param("a\\b.txt", "a\\b.txt", True, id="backslash-is-literal"),
             pytest.param("(a)+$^", "(a)+$^", True, id="metacharacters-match-literally"),
             pytest.param("(a)+$^", "aa", False, id="metacharacters-are-not-a-regex"),
+            pytest.param("[]]", "]", True, id="literal-closing-bracket-class-matches"),
+            pytest.param("[]]", "a", False, id="literal-closing-bracket-class-spares-other"),
+            pytest.param("[^]]", "a", True, id="negated-closing-bracket-class-matches"),
+            pytest.param("[^]]", "]", False, id="negated-closing-bracket-class-spares-bracket"),
+            pytest.param("[[a]", "[", True, id="nested-open-bracket-class-matches-bracket"),
+            pytest.param("[[a]", "a", True, id="nested-open-bracket-class-matches-letter"),
+            pytest.param("[[a]", "b", False, id="nested-open-bracket-class-spares-other"),
         ],
     )
     def test_ignore_pattern_matrix(
         self, tmp_path: Path, pattern: str, rel_path: str, ignored: bool
     ) -> None:
         """Every documented glob branch excludes exactly the entries it should."""
-        assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
 
     @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//"])
     def test_malformed_glob_pattern_raises_at_construction(

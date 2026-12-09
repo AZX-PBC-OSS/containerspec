@@ -7,7 +7,9 @@ data entry, not code changes across renderers.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from typing import Final
 
 
 @dataclass(frozen=True)
@@ -95,52 +97,43 @@ def validate_distro(distro: str | None) -> str | None:
 
 
 def get_profile(distro: str | None) -> DistroProfile:
-    """Get the distro profile, falling back to debian (the most common base)."""
-    if distro and distro in DISTRO_PROFILES:
-        return DISTRO_PROFILES[distro]
-    return DISTRO_PROFILES["debian"]
+    """Return the distro profile for ``distro``, defaulting ``None`` to ``"debian"``."""
+    if distro is None:
+        return DISTRO_PROFILES["debian"]
+    validate_distro(distro)
+    return DISTRO_PROFILES[distro]
 
 
-def distro_from_pm(pm: str | None) -> str | None:
-    """Infer distro from package manager used."""
-    pm_to_distro = {
-        "apt": "debian",
-        "apk": "alpine",
-        "dnf": "rhel",
-        "pacman": "arch",
-        "zypper": "opensuse",
-    }
-    return pm_to_distro.get(pm) if pm else None
+_TAG_TOKEN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+_ALPINE_TAG_RE: Final[re.Pattern[str]] = re.compile(r"alpine\d*")
+_DEBIAN_TAG_RE: Final[re.Pattern[str]] = re.compile(r"(?:ubuntu|debian)\d*")
+_FEDORA_TAG_RE: Final[re.Pattern[str]] = re.compile(r"fedora\d*")
+_RHEL_TAG_RE: Final[re.Pattern[str]] = re.compile(r"(?:ubi|rhel|centos|rocky|alma)\d*")
+_SUSE_TAG_RE: Final[re.Pattern[str]] = re.compile(r"(?:opensuse|leap|suse)\d*")
+_UBI_REPO_RE: Final[re.Pattern[str]] = re.compile(r"ubi(?:\d+)?(?:-.*)?")
 
-
-_DEBIAN_TAG_TOKENS = (
-    "bookworm",
-    "bullseye",
-    "trixie",
-    "buster",
-    "sid",
-    "noble",
-    "jammy",
-    "focal",
-    "ubuntu",
-    "debian",
+_DEBIAN_TAG_TOKENS: Final[frozenset[str]] = frozenset(
+    {"bookworm", "bullseye", "trixie", "buster", "sid", "noble", "jammy", "focal"}
 )
-_RHEL_TAG_TOKENS = ("ubi", "rhel", "centos", "rocky", "alma")
-_SUSE_TAG_TOKENS = ("opensuse", "leap", "tumbleweed", "suse")
-_DEBIAN_REPO_NAMES = frozenset(
+_SUSE_TAG_TOKENS: Final[frozenset[str]] = frozenset({"tumbleweed"})
+_DEBIAN_REPO_NAMES: Final[frozenset[str]] = frozenset(
     {"debian", "ubuntu", "python", "node", "ruby", "golang", "rust", "nginx"}
 )
-_RHEL_REPO_NAMES = frozenset({"centos", "rockylinux", "almalinux", "oraclelinux"})
-_ARCH_REPO_NAMES = frozenset({"archlinux", "arch"})
-_SUSE_REPO_NAMES = frozenset({"opensuse", "leap", "tumbleweed"})
+_RHEL_REPO_NAMES: Final[frozenset[str]] = frozenset(
+    {"centos", "rockylinux", "almalinux", "oraclelinux"}
+)
+_ARCH_REPO_NAMES: Final[frozenset[str]] = frozenset({"archlinux", "arch"})
+_SUSE_REPO_NAMES: Final[frozenset[str]] = frozenset({"opensuse", "leap", "tumbleweed"})
 
 
 def infer_distro_from_base(base: str) -> str | None:
     """Infer a known distro family from a container base image reference.
 
-    Inspects the tag before the repository basename so variants like
+    Inspects whole tag tokens before the repository basename so variants like
     ``python:3.12-alpine`` or ``nvidia/cuda:12.4-runtime-ubuntu24.04`` resolve
-    accurately. Returns ``None`` for unrecognized custom images.
+    accurately without misclassifying substring matches such as
+    ``rockylinux:9-inside`` or ``myorg/app:cubic``. Returns ``None`` for
+    unrecognized custom images.
     """
     ref = base.split("@", 1)[0].strip().lower()
     if not ref:
@@ -156,15 +149,16 @@ def infer_distro_from_base(base: str) -> str | None:
         tag = ""
 
     if tag:
-        if "alpine" in tag:
+        tokens = [token for token in _TAG_TOKEN_SPLIT_RE.split(tag) if token]
+        if any(_ALPINE_TAG_RE.fullmatch(token) for token in tokens):
             return "alpine"
-        if any(token in tag for token in _DEBIAN_TAG_TOKENS):
+        if any(token in _DEBIAN_TAG_TOKENS or _DEBIAN_TAG_RE.fullmatch(token) for token in tokens):
             return "debian"
-        if "fedora" in tag:
+        if any(_FEDORA_TAG_RE.fullmatch(token) for token in tokens):
             return "fedora"
-        if any(token in tag for token in _RHEL_TAG_TOKENS):
+        if any(_RHEL_TAG_RE.fullmatch(token) for token in tokens):
             return "rhel"
-        if any(token in tag for token in _SUSE_TAG_TOKENS):
+        if any(token in _SUSE_TAG_TOKENS or _SUSE_TAG_RE.fullmatch(token) for token in tokens):
             return "opensuse"
 
     repo_name = repo.rsplit("/", 1)[-1]
@@ -176,7 +170,7 @@ def infer_distro_from_base(base: str) -> str | None:
         return "debian"
     if repo_name == "fedora":
         return "fedora"
-    if repo_name in _RHEL_REPO_NAMES or repo_name.startswith("ubi"):
+    if repo_name in _RHEL_REPO_NAMES or _UBI_REPO_RE.fullmatch(repo_name):
         return "rhel"
     if repo_name in _ARCH_REPO_NAMES:
         return "arch"

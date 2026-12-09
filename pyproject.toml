@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -36,61 +36,111 @@ Changelog = "https://github.com/AZX-PBC-OSS/containerspec/blob/main/CHANGELOG.md
 
 [tool.uv]
 package = true
+required-version = ">=0.13.0"
+exclude-newer = "24 hours"
+exclude-newer-package = { tors = "0d" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/containerspec"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"src/containerspec/py.typed" = "containerspec/py.typed"
+"src/containerspec/uv_pins.json" = "containerspec/uv_pins.json"
+
+[tool.hatch.build.targets.sdist.force-include]
+"src/containerspec/py.typed" = "src/containerspec/py.typed"
+"src/containerspec/uv_pins.json" = "src/containerspec/uv_pins.json"
+
 [dependency-groups]
 dev = [
-    "docker>=7.2.0",
     "mkdocs>=1.6.1",
-    "mkdocs-material>=9.7.7",
-    "mkdocstrings[python]>=1.0.6",
+    "mkdocs-material>=9.8.2",
+    "mkdocstrings[python]>=1.0.8",
     "pip-audit>=2.10.1",
-    "pyright>=1.1.411",
-    "pytest>=9.1.1",
-    "pytest-asyncio",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.15.22",
+    "pytest-gremlins>=1.15.1",
+    "pytest-randomly>=5.1.0",
+    "pytest-timeout>=2.4.0",
+    "pytest-xdist>=3.8.0",
+    "pyyaml>=6.0.4",
+    "ruff>=0.17.6",
+    "types-pyyaml>=6.0.12",
 ]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "RUF", "S"]
+select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "RUF", "S", "ASYNC"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S108"]
+"tests/**" = ["S101", "S105", "S106", "S108"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
 
 [tool.pyright]
-include = ["src", "scripts"]
+include = ["src", "scripts", "tests"]
 strict = ["src", "scripts"]
 # Local dev runs on 3.14 (mise); the package supports 3.12+. Type-check
 # against the oldest supported interpreter so 3.14 stdlib/syntax drift
 # surfaces locally instead of in the 3.12 CI leg.
 pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+extraPaths = [".", "src"]
+reportPrivateUsage = false
+reportUnknownArgumentType = false
+reportUnknownLambdaType = false
+reportUnknownVariableType = false
+reportUnknownParameterType = false
+reportUnknownMemberType = false
 
 [tool.pytest.ini_options]
-addopts = ["--strict-markers", "--strict-config"]
-asyncio_mode = "auto"
-faulthandler_timeout = 60
+minversion = "8.0"
 testpaths = ["tests"]
-python_files = ["test_*.py"]
-python_classes = ["Test*"]
-python_functions = ["test_*"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+faulthandler_timeout = 60
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--timeout=90",
+    "-n",
+    "4",
+    "--max-worker-restart=0",
+]
+filterwarnings = ["error"]
 markers = [
     "e2e: real-Docker integration tests (gated behind CONTAINERSPEC_E2E=1)",
     "buildah_e2e: real-Buildah integration tests (gated behind CONTAINERSPEC_BUILDAH_E2E=1)",
 ]
 
+[tool.pytest-gremlins]
+paths = ["src/containerspec"]
+operators = ["comparison", "boundary", "boolean", "arithmetic", "return"]
+report = ["console"]
+cache = true
+
 [tool.coverage.run]
 source = ["containerspec"]
+branch = true
 omit = ["tests/*", "**/__pycache__/*"]
 
 [tool.coverage.report]
+precision = 2
 exclude_lines = [
     "pragma: no cover",
     "def __repr__",

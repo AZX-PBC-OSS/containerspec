@@ -1,14 +1,14 @@
 """Scenario tests that do not require Docker.
 
-Covers hash stability, pure Dockerfile generation, and the post-0.2.0 feature
-slices (custom ``uv`` pinning, host-path-independent ``copy()`` hashing,
-``load_dockerignore()``, and ``tors``-backed output redaction) composed through
-``ImageSpec``'s public entry points. Runs in default CI without
-CONTAINERSPEC_E2E=1 and without a Docker daemon.
+Covers pure Dockerfile generation and composed feature slices (custom ``uv``
+pinning, host-path-independent ``copy()`` hashing, ``load_dockerignore()``, and
+``tors``-backed output redaction) through ``ImageSpec``'s public entry points.
+Runs in default CI without CONTAINERSPEC_E2E=1 and without a Docker daemon.
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,23 +22,6 @@ from containerspec import (
     load_dockerignore,
 )
 from tests.conftest import make_proc, staged_relative_files
-
-
-class TestHashStability:
-    def test_reordered_packages_same_hash(self) -> None:
-        """apt_install order doesn't change the hash."""
-        a = ImageSpec.from_registry("base", pin_digest=False).apt_install("git", "curl", "jq")
-        b = ImageSpec.from_registry("base", pin_digest=False).apt_install("jq", "git", "curl")
-        assert a.content_hash(client=None) == b.content_hash(client=None)
-
-    def test_different_package_managers_different_hash(self) -> None:
-        """apt_install vs apk_install vs dnf_install produce different hashes."""
-        apt = ImageSpec.from_registry("base", pin_digest=False).apt_install("git")
-        apk = ImageSpec.from_registry("base", pin_digest=False).apk_install("git")
-        dnf = ImageSpec.from_registry("base", pin_digest=False).dnf_install("git")
-        assert apt.content_hash(client=None) != apk.content_hash(client=None)
-        assert apt.content_hash(client=None) != dnf.content_hash(client=None)
-        assert apk.content_hash(client=None) != dnf.content_hash(client=None)
 
 
 class TestPureDockerfileGeneration:
@@ -91,7 +74,7 @@ class TestComposedFeatureSlices:
     load_dockerignore(), and output redaction compose through one spec."""
 
     _UV_DIGEST = "sha256:" + "ab" * 32
-    _TOKEN = "hf-secret-token-value"  # noqa: S105
+    _TOKEN = "hf-secret-token-value"
 
     @staticmethod
     def _write_project(run: Path) -> Path:
@@ -189,4 +172,4 @@ class TestComposedFeatureSlices:
             assert self._TOKEN not in str(err)
         finally:
             if saved_path is not None:
-                Path(saved_path).unlink(missing_ok=True)
+                await asyncio.to_thread(Path(saved_path).unlink, missing_ok=True)

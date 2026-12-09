@@ -57,9 +57,7 @@ oci = asyncio.run(spec.build(OciTarget(path="./myapp.tar")))
 print(oci.path, oci.hash)
 
 # 3. Firecracker rootfs — ext4 image, no Docker daemon (mke2fs converter).
-rootfs = asyncio.run(
-    spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
 
@@ -127,9 +125,7 @@ construction so stale tags are never built with different bytes:
 from containerspec import ImageSpec
 
 # ./app.py exists on disk; its content is hashed into the spec.
-spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app.py", "/app/app.py"
-)
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy("./app.py", "/app/app.py")
 ```
 
 When copying a directory, pass `ignore=` with glob exclusion patterns to exclude
@@ -391,21 +387,20 @@ exception chained on `__cause__`:
 import asyncio
 from containerspec import ImageSpec, BuildError
 
-spec = (
-    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-    .apk_install("this-package-definitely-does-not-exist-xyz")
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).apk_install(
+    "this-package-definitely-does-not-exist-xyz"
 )
 
 try:
     asyncio.run(spec.build("myapp"))
 except BuildError as e:
-    print(e)                  # Build failed for myapp:sha-<hash>: buildx failed with
-                              # exit code 1. Failed Dockerfile saved to
-                              # /tmp/containerspec-failed-<hash>-<random>.Dockerfile
+    print(e)  # Build failed for myapp:sha-<hash>: buildx failed with
+    # exit code 1. Failed Dockerfile saved to
+    # /tmp/containerspec-failed-<hash>-<random>.Dockerfile
     print(e.dockerfile_path)  # saved failed Dockerfile path (or None if not written)
-    print(e.cmd)              # redacted command list, e.g. ["docker", "buildx", ...]
-    print(e.returncode)       # subprocess / errorDetail code (or None)
-    print(e.stderr)           # captured stderr or docker-py build_log (or None)
+    print(e.cmd)  # redacted command list, e.g. ["docker", "buildx", ...]
+    print(e.returncode)  # subprocess / errorDetail code (or None)
+    print(e.stderr)  # captured stderr or docker-py build_log (or None)
     # e.__cause__ retains the original backend or target exception
 ```
 

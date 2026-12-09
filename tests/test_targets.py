@@ -9,7 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from docker.errors import APIError, ImageNotFound
@@ -29,10 +29,14 @@ from containerspec.rootfs import write_sidecar
 from tests.conftest import (
     EXT4_IMAGE_BYTES,
     OCI_ARCHIVE_BYTES,
+    FakeBackend,
+    FakeDockerClient,
+    export_staging_dirs,
     integrity_reasons,
     log_records,
     write_artifact_sidecar,
     write_ext4_image,
+    write_fresh_bytes,
     write_oci_archive,
 )
 
@@ -46,8 +50,7 @@ OPERATIONAL_OSERROR_CODES = [
 async def _write_oci2rootfs_image(
     *, oci_tar_path: str, dest: str, size_mb: int, converter_image: str
 ) -> None:
-    assert not Path(dest).exists()
-    Path(dest).write_bytes(EXT4_IMAGE_BYTES)
+    write_fresh_bytes(dest, EXT4_IMAGE_BYTES)
 
 
 def _publish_staged_file(
@@ -114,7 +117,7 @@ def _assert_mid_hash_replacement_fails_closed(
 
     with (
         caplog.at_level(logging.DEBUG, logger="containerspec"),
-        patch("containerspec.targets.file_sha256", side_effect=gated_file_sha256),
+        patch("containerspec.targets.file_sha256", autospec=True, side_effect=gated_file_sha256),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         reader_future = pool.submit(target.lookup_cache, hash=hash_a, client=None)
@@ -172,7 +175,9 @@ def _assert_mid_publication_window_fails_closed(
     sidecar_path = Path(f"{artifact_path}.containerspec.json")
     with (
         caplog.at_level(logging.DEBUG, logger="containerspec"),
-        patch("containerspec.targets.write_sidecar", side_effect=gated_write_sidecar),
+        patch(
+            "containerspec.targets.write_sidecar", autospec=True, side_effect=gated_write_sidecar
+        ),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         publish_future = pool.submit(
@@ -237,14 +242,12 @@ class TestDockerTarget:
         assert DockerTarget(name="x").needs_client is True
 
     def test_exists_true_when_image_in_daemon(self) -> None:
-        client = MagicMock()
-        client.images.get.return_value = MagicMock()
+        client = FakeDockerClient(local_images={"warden/test:sha-abc123": "sha256:img"})
         target = DockerTarget(name="warden/test")
         assert target.exists(hash="abc123", client=client) is True
 
     def test_exists_false_when_not_found(self) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = ImageNotFound("not found")
+        client = FakeDockerClient()
         target = DockerTarget(name="warden/test")
         assert target.exists(hash="abc123", client=client) is False
 
@@ -256,17 +259,15 @@ class TestDockerTarget:
         ],
     )
     def test_exists_propagates_daemon_errors(self, exc: Exception) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = exc
+        client = FakeDockerClient(get_error=exc)
         target = DockerTarget(name="warden/test")
         with pytest.raises(type(exc)):
             target.exists(hash="abc123", client=client)
 
     def test_lookup_cache_returns_built_image_in_one_lookup(self) -> None:
-        image = MagicMock()
-        image.id = "sha256:local-image-id"
-        client = MagicMock()
-        client.images.get.return_value = image
+        client = FakeDockerClient(
+            local_images={"warden/test:sha-abc123def4567890": "sha256:local-image-id"}
+        )
         target = DockerTarget(name="warden/test")
 
         result = target.lookup_cache(hash="abc123def4567890", client=client)
@@ -275,11 +276,10 @@ class TestDockerTarget:
             tag="warden/test:sha-abc123def4567890",
             digest="sha256:local-image-id",
         )
-        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+        assert client.images.get_calls == ["warden/test:sha-abc123def4567890"]
 
     def test_lookup_cache_returns_none_on_miss_or_no_client(self) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = ImageNotFound("not found")
+        client = FakeDockerClient()
         target = DockerTarget(name="warden/test")
         assert target.lookup_cache(hash="abc123", client=client) is None
         assert target.lookup_cache(hash="abc123", client=None) is None
@@ -292,8 +292,7 @@ class TestDockerTarget:
         ],
     )
     def test_lookup_cache_propagates_daemon_errors(self, exc: Exception) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = exc
+        client = FakeDockerClient(get_error=exc)
         target = DockerTarget(name="warden/test")
         with pytest.raises(type(exc)):
             target.lookup_cache(hash="abc123", client=client)
@@ -306,8 +305,7 @@ class TestDockerTarget:
         assert result.digest is None
 
     def test_result_from_cache_propagates_image_not_found(self) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = ImageNotFound("pruned")
+        client = FakeDockerClient()
         target = DockerTarget(name="warden/test")
         with pytest.raises(ImageNotFound):
             target.result_from_cache(hash="abc123def4567890", client=client)
@@ -316,15 +314,16 @@ class TestDockerTarget:
     async def test_export_reports_local_daemon_digest_off_the_event_loop_thread(self) -> None:
         loop_thread = threading.get_ident()
         lookup_threads: list[int] = []
-        image = MagicMock()
-        image.id = "sha256:local-image-id"
+        client = FakeDockerClient(
+            local_images={"warden/test:sha-abc123def4567890": "sha256:local-image-id"}
+        )
+        real_get = client.images.get
 
-        def get_image(tag: str) -> Any:
+        def tracked_get(tag: str) -> Any:
             lookup_threads.append(threading.get_ident())
-            return image
+            return real_get(tag)
 
-        client = MagicMock()
-        client.images.get.side_effect = get_image
+        client.images.get = tracked_get  # type: ignore[method-assign]
         target = DockerTarget(name="warden/test")
 
         result = await target.export(
@@ -332,20 +331,19 @@ class TestDockerTarget:
             tag="warden/test:sha-abc123def4567890",
             canonical_json='{"base": {}}',
             client=client,
-            backend=AsyncMock(),
+            backend=FakeBackend(),
             pull=False,
         )
 
         assert result.digest == "sha256:local-image-id"
         assert len(lookup_threads) == 1
         assert lookup_threads[0] != loop_thread
-        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+        assert client.images.get_calls == ["warden/test:sha-abc123def4567890"]
 
     def test_result_from_cache_reports_local_daemon_digest(self) -> None:
-        image = MagicMock()
-        image.id = "sha256:local-image-id"
-        client = MagicMock()
-        client.images.get.return_value = image
+        client = FakeDockerClient(
+            local_images={"warden/test:sha-abc123def4567890": "sha256:local-image-id"}
+        )
 
         result = DockerTarget(name="warden/test").result_from_cache(
             hash="abc123def4567890", client=client
@@ -353,14 +351,13 @@ class TestDockerTarget:
 
         assert result.tag == "warden/test:sha-abc123def4567890"
         assert result.digest == "sha256:local-image-id"
-        client.images.get.assert_called_once_with("warden/test:sha-abc123def4567890")
+        assert client.images.get_calls == ["warden/test:sha-abc123def4567890"]
 
     @pytest.mark.asyncio
     async def test_export_digest_lookup_failure_warns_and_omits_digest(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        client = MagicMock()
-        client.images.get.side_effect = RuntimeError("image vanished")
+        client = FakeDockerClient(get_error=RuntimeError("image vanished"))
 
         with caplog.at_level(logging.WARNING, logger="containerspec"):
             result = await DockerTarget(name="warden/test").export(
@@ -368,7 +365,7 @@ class TestDockerTarget:
                 tag="warden/test:sha-abc123def4567890",
                 canonical_json='{"base": {}}',
                 client=client,
-                backend=AsyncMock(),
+                backend=FakeBackend(),
                 pull=False,
             )
 
@@ -510,17 +507,37 @@ class TestFirecrackerRootfsConverter:
         )
         assert t.converter_image == "myreg/oci2rootfs:v2"
 
+    @pytest.mark.parametrize(
+        "converter",
+        ["", "tar", "docker", "MKE2FS"],
+        ids=["empty", "tar", "docker", "uppercase"],
+    )
+    def test_rejects_unknown_converter(self, converter: str) -> None:
+        with pytest.raises(ValueError, match="converter"):
+            FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter=converter)
+
+    @pytest.mark.parametrize(
+        "size_mb",
+        [0, -1, -512, True, False],
+        ids=["zero", "negative-one", "negative", "bool-true", "bool-false"],
+    )
+    def test_rejects_non_positive_or_bool_size_mb(self, size_mb: object) -> None:
+        with pytest.raises(ValueError, match="size_mb"):
+            FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", size_mb=size_mb)  # type: ignore[arg-type]
+
 
 class TestFirecrackerRootfsExport:
     @pytest.mark.asyncio
     async def test_export_extracts_bare_hash_and_writes_sidecar(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
-        backend = AsyncMock()
+        backend = FakeBackend()
 
         with (
-            patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image) as create,
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch(
+                "containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image
+            ) as create,
         ):
             result = await target.export(
                 dockerfile="FROM base\n",
@@ -530,8 +547,8 @@ class TestFirecrackerRootfsExport:
                 backend=backend,
                 pull=False,
             )
-        backend.solve_and_export.assert_awaited_once()
-        kwargs = backend.solve_and_export.call_args.kwargs
+        assert len(backend.calls) == 1
+        kwargs = backend.calls[0]
         assert kwargs["output_type"] == "local"
         assert kwargs["pull"] is False
         assert kwargs["labels"] == {"containerspec.image_spec": '{"base": {}}'}
@@ -550,7 +567,7 @@ class TestFirecrackerRootfsExport:
         assert sidecar["artifact_sha256"] == hashlib.sha256(EXT4_IMAGE_BYTES).hexdigest()
         assert sidecar["target_params"] == {"size_mb": 64, "converter": "mke2fs"}
         assert target.exists(hash="abc123def4567890", client=None) is True
-        assert list(tmp_path.glob(".containerspec-export-*")) == []
+        assert export_staging_dirs(tmp_path) == []
         # Result carries the bare hash, consistent with result_from_cache.
         assert isinstance(result, FirecrackerRootfs)
         assert result.hash == "abc123def4567890"
@@ -563,10 +580,10 @@ class TestFirecrackerRootfsExport:
         context_dir = tmp_path / "staged-context"
         context_dir.mkdir()
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
-        backend = AsyncMock()
+        backend = FakeBackend()
         with (
-            patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
         ):
             await target.export(
                 dockerfile="FROM base\n",
@@ -577,7 +594,7 @@ class TestFirecrackerRootfsExport:
                 pull=False,
                 context_path=str(context_dir),
             )
-        kwargs = backend.solve_and_export.call_args.kwargs
+        kwargs = backend.calls[0]
         assert kwargs["context_path"] == str(context_dir)
         assert kwargs["labels"] == {"containerspec.image_spec": '{"base": {}}'}
 
@@ -592,11 +609,11 @@ class TestFirecrackerRootfsExport:
             converter="oci2rootfs",
             converter_image="myreg/oci2rootfs:v2",
         )
-        backend = AsyncMock()
-        backend.solve_and_export.side_effect = write_oci_archive
+        backend = FakeBackend(on_export=write_oci_archive)
 
         with patch(
             "containerspec.targets.convert_oci_to_rootfs",
+            autospec=True,
             side_effect=_write_oci2rootfs_image,
         ) as mock_conv:
             result = await target.export(
@@ -607,8 +624,8 @@ class TestFirecrackerRootfsExport:
                 backend=backend,
                 pull=True,
             )
-        backend.solve_and_export.assert_awaited_once()
-        solve_kwargs = backend.solve_and_export.call_args.kwargs
+        assert len(backend.calls) == 1
+        solve_kwargs = backend.calls[0]
         assert solve_kwargs["output_type"] == "oci"
         assert solve_kwargs["pull"] is True
         assert solve_kwargs["labels"] == {"containerspec.image_spec": '{"base": {}}'}
@@ -643,10 +660,10 @@ class TestFirecrackerRootfsExport:
             size_mb=128,
             converter="oci2rootfs",
         )
-        backend = AsyncMock()
-        backend.solve_and_export.side_effect = write_oci_archive
+        backend = FakeBackend(on_export=write_oci_archive)
         with patch(
             "containerspec.targets.convert_oci_to_rootfs",
+            autospec=True,
             side_effect=_write_oci2rootfs_image,
         ):
             await target.export(
@@ -658,7 +675,7 @@ class TestFirecrackerRootfsExport:
                 pull=False,
                 context_path=str(context_dir),
             )
-        solve_kwargs = backend.solve_and_export.call_args.kwargs
+        solve_kwargs = backend.calls[0]
         assert solve_kwargs["context_path"] == str(context_dir)
         assert solve_kwargs["labels"] == {"containerspec.image_spec": '{"base": {}}'}
 
@@ -666,7 +683,7 @@ class TestFirecrackerRootfsExport:
     async def test_export_writes_sidecar_off_the_event_loop_thread(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
-        backend = AsyncMock()
+        backend = FakeBackend()
         loop_thread = threading.get_ident()
         sidecar_threads: list[int] = []
 
@@ -675,9 +692,9 @@ class TestFirecrackerRootfsExport:
             write_sidecar(path, **kwargs)
 
         with (
-            patch("containerspec.targets.check_mke2fs"),
-            patch("containerspec.targets.create_ext4", side_effect=write_ext4_image),
-            patch("containerspec.targets.write_sidecar", side_effect=record_thread),
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
+            patch("containerspec.targets.write_sidecar", autospec=True, side_effect=record_thread),
         ):
             await target.export(
                 dockerfile="FROM base\n",
@@ -783,8 +800,7 @@ class TestOciExport:
     async def test_export_publishes_produced_bytes_and_writes_sidecar(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "tar.tar"
         target = OciTarget(path=str(oci_path))
-        backend = AsyncMock()
-        backend.solve_and_export.side_effect = write_oci_archive
+        backend = FakeBackend(on_export=write_oci_archive)
 
         result = await target.export(
             dockerfile="FROM base\n",
@@ -794,7 +810,7 @@ class TestOciExport:
             backend=backend,
             pull=True,
         )
-        kwargs = backend.solve_and_export.call_args.kwargs
+        kwargs = backend.calls[0]
         assert kwargs["output_type"] == "oci"
         # The producer writes into a private staging path that keeps the final name
         # and shares its parent directory, so publication is a single atomic rename.
@@ -810,7 +826,7 @@ class TestOciExport:
         assert sidecar["artifact_size"] == len(OCI_ARCHIVE_BYTES)
         assert sidecar["artifact_sha256"] == hashlib.sha256(OCI_ARCHIVE_BYTES).hexdigest()
         assert target.exists(hash="abc123def4567890", client=None) is True
-        assert list(tmp_path.glob(".containerspec-export-*")) == []
+        assert export_staging_dirs(tmp_path) == []
         assert isinstance(result, OciArtifact)
         assert result.hash == "abc123def4567890"
         assert result.path == str(oci_path)
@@ -818,8 +834,7 @@ class TestOciExport:
     @pytest.mark.asyncio
     async def test_export_creates_missing_parent_directories(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "nested" / "artifacts" / "image.tar"
-        backend = AsyncMock()
-        backend.solve_and_export.side_effect = write_oci_archive
+        backend = FakeBackend(on_export=write_oci_archive)
 
         await OciTarget(path=str(oci_path)).export(
             dockerfile="FROM base\n",
@@ -837,8 +852,7 @@ class TestOciExport:
     async def test_export_writes_sidecar_off_the_event_loop_thread(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "tar.tar"
         target = OciTarget(path=str(oci_path))
-        backend = AsyncMock()
-        backend.solve_and_export.side_effect = write_oci_archive
+        backend = FakeBackend(on_export=write_oci_archive)
         loop_thread = threading.get_ident()
         sidecar_threads: list[int] = []
 
@@ -846,7 +860,7 @@ class TestOciExport:
             sidecar_threads.append(threading.get_ident())
             write_sidecar(path, **kwargs)
 
-        with patch("containerspec.targets.write_sidecar", side_effect=record_thread):
+        with patch("containerspec.targets.write_sidecar", autospec=True, side_effect=record_thread):
             await target.export(
                 dockerfile="FROM base\n",
                 tag="containerspec-oci:sha-abc123def4567890",
@@ -1105,7 +1119,11 @@ class TestSidecarCacheIntegrity:
             hash_16="abc123def4567890",
         )
         with (
-            patch("containerspec.targets.file_sha256", side_effect=OSError("io error")),
+            patch(
+                "containerspec.targets.file_sha256",
+                autospec=True,
+                side_effect=OSError("io error"),
+            ),
             caplog.at_level(logging.WARNING, logger="containerspec"),
         ):
             assert (
@@ -1324,6 +1342,7 @@ class TestSidecarCacheIntegrity:
         with (
             patch(
                 "containerspec.targets.file_sha256",
+                autospec=True,
                 side_effect=OSError(err_no, message, str(oci_path)),
             ),
             caplog.at_level(logging.DEBUG, logger="containerspec"),
@@ -1430,6 +1449,7 @@ class TestSidecarCacheIntegrity:
         with (
             patch(
                 "containerspec.targets.file_sha256",
+                autospec=True,
                 side_effect=FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), str(oci_path)
                 ),

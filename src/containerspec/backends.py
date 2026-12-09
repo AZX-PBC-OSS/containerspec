@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
@@ -19,9 +17,8 @@ from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
     BoundedRedactingTail,
     RedactedText,
-    redact_cmd,
     redact_text,
-    run_bounded_cleanup,
+    run_cleanup_command,
     run_command,
 )
 from containerspec._process import BuildError as BuildError
@@ -69,7 +66,6 @@ def _format_docker_build_log(
     limit = max(0, max_chars)
     tail = BoundedRedactingTail(
         max_size=limit,
-        unit="chars",
         truncated_prefix=_DOCKER_BUILD_LOG_TRUNCATED_PREFIX,
     )
     returncode: int | None = None
@@ -119,8 +115,12 @@ def _format_docker_build_log(
     if limit == 0 or not tail.has_input:
         return None, returncode
 
-    text = RedactedText(tail.finish().rstrip("\n"))
-    return (text or None), returncode
+    finished = tail.finish()
+    stripped = finished.rstrip("\n")
+    if not stripped:
+        return None, returncode
+    text = RedactedText(stripped) if isinstance(finished, RedactedText) else stripped
+    return text, returncode
 
 
 @runtime_checkable
@@ -145,21 +145,28 @@ class BuildBackend(Protocol):
 
 def _write_dockerfile_temp(dockerfile: str) -> str:
     """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
-    fd, path = tempfile.mkstemp(suffix="Dockerfile", prefix="containerspec-")
+    path: str | None = None
     try:
-        try:
-            f = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
-        with f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="containerspec-",
+            suffix="Dockerfile",
+            delete=False,
+        ) as f:
+            path = f.name
             f.write(dockerfile)
     except BaseException:
-        Path(path).unlink(missing_ok=True)
+        if path is not None:
+            Path(path).unlink(missing_ok=True)
         raise
     logger.debug("containerspec.dockerfile.temp", extra={"path": path})
     return path
+
+
+def _remove_dockerfile_temp(path: str) -> None:
+    """Remove a temporary Dockerfile created by ``_write_dockerfile_temp``."""
+    Path(path).unlink(missing_ok=True)
 
 
 def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
@@ -169,53 +176,6 @@ def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
     if len(lines) != 1 or not lines[0].strip():
         raise BuildError(f"{label} returned unexpected output: {text!r}")
     return lines[0].strip()
-
-
-async def _run_command(
-    cmd: list[str],
-    *,
-    label: str,
-) -> tuple[int, bytes, bytes]:
-    """Run a command, log it, return (rc, stdout, stderr)."""
-    return await run_command(cmd, label=label)
-
-
-async def _run_cleanup_command(
-    cmd: list[str],
-    *,
-    label: str,
-    timeout: float | None = None,
-    ignore_stderr_markers: tuple[str, ...] = (),
-) -> tuple[Exception | None, bool]:
-    """Run a buildah teardown command within a bounded timeout, absorbing cancellation.
-
-    Never raises operational errors directly: failures and timeouts are logged at
-    ``WARNING`` and returned alongside whether the caller was cancelled while waiting.
-    """
-    effective_timeout = _BUILDAH_CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
-    timed_out, was_cancelled, raw_err = await run_bounded_cleanup(
-        _run_command(cmd, label=label),
-        timeout=effective_timeout,
-        label=label,
-    )
-    err: Exception | None = (
-        BuildError(f"{label} timed out after {effective_timeout:g}s", cmd=cmd)
-        if timed_out
-        else raw_err
-    )
-    if (
-        ignore_stderr_markers
-        and isinstance(err, BuildError)
-        and err.stderr is not None
-        and any(marker in err.stderr.lower() for marker in ignore_stderr_markers)
-    ):
-        return None, was_cancelled
-    if err is not None:
-        logger.warning(
-            "containerspec.buildah.cleanup_failed",
-            extra={"label": label, "cmd": redact_cmd(cmd), "error": str(err)},
-        )
-    return err, was_cancelled
 
 
 @dataclass(frozen=True)
@@ -279,7 +239,7 @@ class BuildKitBackend:
                 },
             )
             try:
-                await _run_command(cmd, label="buildx")
+                await run_command(cmd, label="buildx")
             except BuildError:
                 logger.debug(
                     "containerspec.buildx.dockerfile_failed",
@@ -291,7 +251,7 @@ class BuildKitBackend:
                 )
                 raise
         finally:
-            Path(dockerfile_path).unlink(missing_ok=True)
+            _remove_dockerfile_temp(dockerfile_path)
 
 
 @dataclass(frozen=True)
@@ -322,16 +282,18 @@ class BuildahBackend:
 
         check_buildah()
 
-        if output_type == "docker":
+        if output_type not in ("oci", "local"):
             raise BuildError(
-                "BuildahBackend does not support output_type='docker'. "
+                f"BuildahBackend does not support output_type={output_type!r}. "
                 "Use BuildKitBackend or DockerBackend for Docker targets."
             )
+        if not output_path:
+            raise BuildError(f"BuildahBackend requires output_path for output_type={output_type!r}")
 
         # The oci-archive: transport parses path[:reference] at the first
         # colon, so a colon in the path would be silently mis-split. Reject
         # up front, before spending time on the build.
-        if output_type == "oci" and output_path and ":" in str(output_path):
+        if output_type == "oci" and ":" in str(output_path):
             raise BuildError(
                 f"OCI output_path must not contain a colon "
                 f"(the oci-archive transport reserves ':'): {output_path!r}"
@@ -350,27 +312,28 @@ class BuildahBackend:
                 build_cmd.extend(["--label", f"{k}={v}"])
             build_cmd.append(context_path)
             bud_attempted = True
-            await _run_command(build_cmd, label="buildah.bud")
+            await run_command(build_cmd, label="buildah.bud")
             bud_completed = True
 
-            if output_type == "oci" and output_path:
+            if output_type == "oci":
                 # -f takes a manifest type (oci|v2s2|v2s1); the destination needs
                 # the oci-archive: transport prefix or buildah pushes to a registry.
                 push_cmd = ["buildah", "push", "-f", "oci", temp_tag, f"oci-archive:{output_path}"]
-                await _run_command(push_cmd, label="buildah.push.oci")
-            elif output_type == "local" and output_path:
+                await run_command(push_cmd, label="buildah.push.oci")
+            else:
                 await self._export_filesystem(tag=temp_tag, dest=output_path)
         except BaseException:
             primary_failed = True
             raise
         finally:
-            Path(dockerfile_path).unlink(missing_ok=True)
+            _remove_dockerfile_temp(dockerfile_path)
             rmi_err: Exception | None = None
             cancelled_during_cleanup = False
             if bud_attempted:
-                rmi_err, cancelled_during_cleanup = await _run_cleanup_command(
+                _, cancelled_during_cleanup, rmi_err = await run_cleanup_command(
                     ["buildah", "rmi", "-f", temp_tag],
                     label="buildah.rmi",
+                    timeout=_BUILDAH_CLEANUP_TIMEOUT_SECONDS,
                     ignore_stderr_markers=() if bud_completed else _BUILDAH_MISSING_IMAGE_MARKERS,
                 )
             if not primary_failed:
@@ -392,7 +355,7 @@ class BuildahBackend:
             # invalid stdout after buildah creates the container still cleans up.
             from_attempted = True
             from_cmd = ["buildah", "from", "--name", container_name, tag]
-            _, stdout, _ = await _run_command(from_cmd, label="buildah.from")
+            _, stdout, _ = await run_command(from_cmd, label="buildah.from")
             # Validate single-line output; container_name remains the teardown handle.
             _parse_single_line_output(stdout, label="buildah.from")
             from_completed = True
@@ -401,12 +364,12 @@ class BuildahBackend:
             # mounts in its store still unmounts during teardown.
             mount_attempted = True
             mount_cmd = ["buildah", "mount", container_name]
-            _, stdout, _ = await _run_command(mount_cmd, label="buildah.mount")
+            _, stdout, _ = await run_command(mount_cmd, label="buildah.mount")
             mount_completed = True
             mountpoint = _parse_single_line_output(stdout, label="buildah.mount")
 
             copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
-            await _run_command(copy_cmd, label="buildah.copy")
+            await run_command(copy_cmd, label="buildah.copy")
         except BaseException:
             primary_failed = True
             raise
@@ -415,16 +378,18 @@ class BuildahBackend:
             rm_err: Exception | None = None
             cancelled_during_cleanup = False
             if mount_attempted:
-                umount_err, umount_cancelled = await _run_cleanup_command(
+                _, umount_cancelled, umount_err = await run_cleanup_command(
                     ["buildah", "umount", container_name],
                     label="buildah.umount",
+                    timeout=_BUILDAH_CLEANUP_TIMEOUT_SECONDS,
                     ignore_stderr_markers=(() if mount_completed else _BUILDAH_NOT_MOUNTED_MARKERS),
                 )
                 cancelled_during_cleanup = cancelled_during_cleanup or umount_cancelled
             if from_attempted:
-                rm_err, rm_cancelled = await _run_cleanup_command(
+                _, rm_cancelled, rm_err = await run_cleanup_command(
                     ["buildah", "rm", container_name],
                     label="buildah.rm",
+                    timeout=_BUILDAH_CLEANUP_TIMEOUT_SECONDS,
                     ignore_stderr_markers=(
                         () if from_completed else _BUILDAH_MISSING_CONTAINER_MARKERS
                     ),
@@ -439,7 +404,7 @@ class BuildahBackend:
                     raise cleanup_err
 
 
-@dataclass
+@dataclass(frozen=True)
 class DockerBackend:
     """Build via docker-py. Docker target only (fallback when buildx unavailable)."""
 
@@ -467,54 +432,75 @@ class DockerBackend:
             )
         import io
 
-        if self.client is None:
+        local_client: Any = None
+        if self.client is not None:
+            active_client = self.client
+        else:
             import docker
 
-            self.client = await asyncio.to_thread(docker.from_env)
-        logger.info("containerspec.docker.build", extra={"tag": tag})
-        build_kwargs: dict[str, Any] = {
-            "tag": tag,
-            "pull": pull,
-            "rm": True,
-            "labels": labels,
-        }
-        if context_path and context_path != ".":
-            # The staged context is self-contained: _prepare_build_context wrote
-            # the rewritten Dockerfile into it. ``dockerfile`` must stay a
-            # context-relative name — the daemon resolves it inside the uploaded
-            # context, so an absolute host path would not be found.
-            build_kwargs["dockerfile"] = "Dockerfile"
-            build_kwargs["path"] = context_path
-        else:
-            build_kwargs["fileobj"] = io.BytesIO(dockerfile.encode())
-        docker_build_errors: tuple[type[Exception], ...]
+            local_client = await asyncio.to_thread(docker.from_env)
+            active_client = local_client
+
+        primary_failed = False
         try:
-            from docker.errors import BuildError as DockerBuildError
-        except ImportError:
-            docker_build_errors = ()
-        else:
-            docker_build_errors = (DockerBuildError,)
-
-        def _run_docker_build() -> None:
+            logger.info("containerspec.docker.build", extra={"tag": tag})
+            build_kwargs: dict[str, Any] = {
+                "tag": tag,
+                "pull": pull,
+                "rm": True,
+                "labels": labels,
+            }
+            if context_path and context_path != ".":
+                # The staged context is self-contained: _prepare_build_context wrote
+                # the rewritten Dockerfile into it. ``dockerfile`` must stay a
+                # context-relative name — the daemon resolves it inside the uploaded
+                # context, so an absolute host path would not be found.
+                build_kwargs["dockerfile"] = "Dockerfile"
+                build_kwargs["path"] = context_path
+            else:
+                build_kwargs["fileobj"] = io.BytesIO(dockerfile.encode())
+            docker_build_errors: tuple[type[Exception], ...]
             try:
-                self.client.images.build(**build_kwargs)
-            except docker_build_errors as exc:
-                raw_msg = getattr(exc, "msg", None)
-                if isinstance(raw_msg, str) and raw_msg.strip():
-                    reason = raw_msg.strip()
-                elif str(exc).strip():
-                    reason = str(exc).strip()
-                else:
-                    reason = "unknown error"
-                log_text, returncode = _format_docker_build_log(getattr(exc, "build_log", None))
-                raise BuildError(
-                    f"docker build failed: {reason}",
-                    stderr=log_text or reason,
-                    returncode=returncode,
-                ) from exc
+                from docker.errors import BuildError as DockerBuildError
+            except ImportError:
+                docker_build_errors = ()
+            else:
+                docker_build_errors = (DockerBuildError,)
 
-        await run_with_context_lease(context_path, _run_docker_build)
-        logger.info("containerspec.docker.complete", extra={"tag": tag})
+            def _run_docker_build() -> None:
+                try:
+                    active_client.images.build(**build_kwargs)
+                except docker_build_errors as exc:
+                    raw_msg = getattr(exc, "msg", None)
+                    if isinstance(raw_msg, str) and raw_msg.strip():
+                        reason = raw_msg.strip()
+                    elif str(exc).strip():
+                        reason = str(exc).strip()
+                    else:
+                        reason = "unknown error"
+                    log_text, returncode = _format_docker_build_log(getattr(exc, "build_log", None))
+                    raise BuildError(
+                        f"docker build failed: {reason}",
+                        stderr=log_text or reason,
+                        returncode=returncode,
+                    ) from exc
+
+            await run_with_context_lease(context_path, _run_docker_build)
+            logger.info("containerspec.docker.complete", extra={"tag": tag})
+        except BaseException:
+            primary_failed = True
+            raise
+        finally:
+            if local_client is not None:
+                try:
+                    await asyncio.to_thread(local_client.close)
+                except Exception as close_err:
+                    logger.warning(
+                        "containerspec.docker.client_close_failed",
+                        extra={"error": redact_text(str(close_err))},
+                    )
+                    if not primary_failed:
+                        raise
 
 
 def _probe_docker_buildx() -> tuple[bool, str | None]:

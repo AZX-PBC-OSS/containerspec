@@ -162,7 +162,7 @@ class TestImageSpecHash:
         assert payload["distro"] == "alpine"
 
     def test_distro_none_omitted_from_payload(self) -> None:
-        """Backward-compat contract: distro-less specs keep their pre-fix payload shape."""
+        """Distro-less specs omit the distro key from the canonical payload."""
         payload = ImageSpec.from_registry("base", pin_digest=False)._canonical_payload(client=None)
         assert "distro" not in payload
 
@@ -403,51 +403,6 @@ class TestImageSpecHash:
         monkeypatch.setitem(distros.DISTRO_PROFILES, "alpine", updated_alpine)
         assert alpine_via_apk.content_hash(client=None) != hash_before
 
-    def test_uvx_install_render_change_updates_content_hash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Any change to _render_uvx_install output must invalidate the cache key."""
-        from containerspec import renderers
-
-        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uvx_install("ruff")
-        hash_before = spec.content_hash(client=None)
-        real_render = renderers._render_uvx_install
-
-        def patched_render(layer: object, ctx: object) -> list[str]:
-            return [*real_render(layer, ctx), "# uvx-render-bump"]  # type: ignore[arg-type]
-
-        monkeypatch.setattr(renderers, "_render_uvx_install", patched_render)
-        assert spec.content_hash(client=None) != hash_before
-
-    def test_cache_mount_render_change_updates_content_hash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Any change to _cache_mount flags must invalidate the cache key."""
-        from containerspec import renderers
-
-        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).uv_pip_install(
-            "httpx"
-        )
-        hash_before = spec.content_hash(client=None)
-        real_cache_mount = renderers._cache_mount
-
-        def patched_cache_mount(
-            target: str,
-            ctx: object,
-            *,
-            sharing: str = "locked",
-            root_only: bool = False,
-        ) -> str:
-            return real_cache_mount(
-                target,
-                ctx,  # type: ignore[arg-type]
-                sharing="shared",
-                root_only=root_only,
-            )
-
-        monkeypatch.setattr(renderers, "_cache_mount", patched_cache_mount)
-        assert spec.content_hash(client=None) != hash_before
-
     @pytest.mark.parametrize(
         ("spec", "match"),
         [
@@ -464,9 +419,23 @@ class TestImageSpecHash:
             pytest.param(
                 ImageSpec.from_registry("alpine:3.20", pin_digest=False)
                 .switch_user("1000:1000")
-                .uv_pip_install("httpx"),
+                .add_python("3.12"),
                 "Cannot determine home directory",
                 id="numeric-user-without-home",
+            ),
+            pytest.param(
+                ImageSpec(
+                    base="app",
+                    pin_digest=False,
+                    stages=(
+                        ImageSpec.from_registry(
+                            "debian:bookworm-slim", pin_digest=False
+                        ).with_stage("app"),
+                    ),
+                    stage_name="app",
+                ),
+                "conflicts with an earlier stage",
+                id="duplicate-final-stage-name",
             ),
         ],
     )

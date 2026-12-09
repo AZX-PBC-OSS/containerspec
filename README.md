@@ -30,9 +30,9 @@ docker_image = (
 )
 
 # Local only, no Docker required:
-print(docker_image.to_dockerfile())                # BuildKit Dockerfile (default)
+print(docker_image.to_dockerfile())  # BuildKit Dockerfile (default)
 print(docker_image.to_dockerfile(buildkit=False))  # plain portable Dockerfile
-print(docker_image.tag("warden/vllm"))             # warden/vllm:sha-<16 hex chars>
+print(docker_image.tag("warden/vllm"))  # warden/vllm:sha-<16 hex chars>
 
 # Build it (requires `pip install containerspec[build]` + docker buildx):
 built = asyncio.run(docker_image.build("warden/vllm"))
@@ -48,9 +48,7 @@ rootfs_spec = (
     .entrypoint([])
 )
 
-rootfs = asyncio.run(
-    rootfs_spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(rootfs_spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
 ```
 
@@ -358,9 +356,7 @@ for you:
 from containerspec import ImageSpec
 
 # ./app.py exists on disk; its content is hashed into the spec.
-spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
-    "./app.py", "/app/app.py"
-)
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy("./app.py", "/app/app.py")
 # The layer digest covers framed kind, mode, size, and contents; the spec's
 # canonical payload separately includes the image-facing source name.
 print(spec.layers[0].content_hash)
@@ -615,9 +611,7 @@ spec = (
 )
 
 # mke2fs converter (default): needs e2fsprogs on the host, no Docker daemon.
-rootfs = asyncio.run(
-    spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256))
-)
+rootfs = asyncio.run(spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 
 # oci2rootfs converter: needs a Docker daemon + an oci2rootfs image, no host e2fsprogs.
 rootfs = asyncio.run(
@@ -696,9 +690,8 @@ post-`build.start` non-cancellation failure emits a terminal
 import asyncio
 from containerspec import ImageSpec, BuildError
 
-spec = (
-    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-    .apk_install("this-package-definitely-does-not-exist-xyz")
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).apk_install(
+    "this-package-definitely-does-not-exist-xyz"
 )
 
 try:
@@ -708,9 +701,9 @@ except BuildError as e:
     # Build failed for myapp:sha-<hash>: buildx failed with exit code 1.
     # Failed Dockerfile saved to /tmp/containerspec-failed-<hash>-<suffix>.Dockerfile
     print("dockerfile:", e.dockerfile_path)  # saved path, or None if not written
-    print("cmd:", e.cmd)                     # redacted argv list, or None
-    print("returncode:", e.returncode)       # exit / errorDetail code, or None
-    print("stderr:", e.stderr)               # captured stderr / build_log, or None
+    print("cmd:", e.cmd)  # redacted argv list, or None
+    print("returncode:", e.returncode)  # exit / errorDetail code, or None
+    print("stderr:", e.stderr)  # captured stderr / build_log, or None
     # e.__cause__ retains the original backend or target exception
 ```
 

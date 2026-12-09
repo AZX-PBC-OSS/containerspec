@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
-import os
 import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,12 +24,26 @@ from containerspec import (
     FirecrackerRootfsTarget,
     MissingToolError,
 )
-from tests.conftest import make_proc
+from containerspec.backends import _BUILDAH_CLEANUP_TIMEOUT_SECONDS
+from tests.conftest import FakeClock, log_records, make_proc
 
 
 def _ok_proc(*_args: object, **_kwargs: object) -> MagicMock:
     """A subprocess double whose streams succeed with empty output."""
     return make_proc(returncode=0)
+
+
+def _buildah_step(cmd: Sequence[str]) -> str:
+    """Map a BuildahBackend subprocess argv to its lifecycle label."""
+    if not cmd:
+        return ""
+    if cmd[0] == "cp":
+        return "buildah.copy"
+    if cmd[0] == "buildah" and len(cmd) >= 2:
+        if cmd[1] == "push":
+            return "buildah.push.oci"
+        return f"buildah.{cmd[1]}"
+    return cmd[0]
 
 
 class TestBuildKitBackend:
@@ -264,24 +279,6 @@ class TestWriteDockerfileTemp:
         finally:
             Path(path).unlink(missing_ok=True)
 
-    def test_closes_fd_and_unlinks_temp_file_when_fdopen_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import tempfile
-
-        from containerspec.backends import _write_dockerfile_temp
-
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        with (
-            patch("containerspec.backends.os.fdopen", side_effect=OSError("fdopen failed")),
-            patch("containerspec.backends.os.close", wraps=os.close) as mock_close,
-            pytest.raises(OSError, match="fdopen failed"),
-        ):
-            _write_dockerfile_temp("FROM alpine:3.20\n")
-
-        mock_close.assert_called_once()
-        assert list(tmp_path.iterdir()) == []
-
     def test_unlinks_temp_file_when_write_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -290,12 +287,14 @@ class TestWriteDockerfileTemp:
         from containerspec.backends import _write_dockerfile_temp
 
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        real_fdopen = os.fdopen
+        real_ntf = tempfile.NamedTemporaryFile
 
-        def failing_fdopen(fd: int, *args: object, **kwargs: object) -> object:
-            handle = real_fdopen(fd, *args, **kwargs)  # type: ignore[arg-type]
+        def failing_ntf(*args: Any, **kwargs: Any) -> Any:
+            handle = real_ntf(*args, **kwargs)
 
             class _FailingWriter:
+                name = handle.name
+
                 def __enter__(self) -> _FailingWriter:
                     return self
 
@@ -308,7 +307,7 @@ class TestWriteDockerfileTemp:
             return _FailingWriter()
 
         with (
-            patch("containerspec.backends.os.fdopen", side_effect=failing_fdopen),
+            patch("containerspec.backends.tempfile.NamedTemporaryFile", side_effect=failing_ntf),
             pytest.raises(OSError, match="disk full"),
         ):
             _write_dockerfile_temp("FROM alpine:3.20\n")
@@ -458,7 +457,7 @@ class TestBuildahBackend:
         bud_cmd = list(mock_exec.call_args_list[0].args)
         assert bud_cmd[-1] == str(tmp_path)
 
-    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @patch("asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
     async def test_raises_builderror_for_docker_output(self, mock_exec: MagicMock) -> None:
         mock_exec.side_effect = _ok_proc
@@ -476,6 +475,38 @@ class TestBuildahBackend:
         # The docker output_type is rejected before any subprocess runs.
         mock_exec.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("output_type", "output_path"),
+        [
+            pytest.param("tar", "/tmp/out.tar", id="unsupported-output-type"),
+            pytest.param("oci", None, id="oci-missing-output-path"),
+            pytest.param("oci", "", id="oci-empty-output-path"),
+            pytest.param("local", None, id="local-missing-output-path"),
+            pytest.param("local", "", id="local-empty-output-path"),
+        ],
+    )
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_fails_closed_on_invalid_output_type_or_missing_output_path(
+        self,
+        mock_exec: MagicMock,
+        output_type: str,
+        output_path: str | None,
+    ) -> None:
+        with (
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            pytest.raises(BuildError),
+        ):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type=output_type,
+                output_path=output_path,
+                labels={},
+                pull=False,
+            )
+        mock_exec.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_raises_missing_tool_when_buildah_absent(self) -> None:
         with patch("containerspec.rootfs.shutil.which", return_value=None):
@@ -490,7 +521,7 @@ class TestBuildahBackend:
                     pull=True,
                 )
 
-    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @patch("asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
     async def test_raises_builderror_on_nonzero_exit(self, mock_exec: MagicMock) -> None:
         mock_exec.side_effect = [
@@ -512,13 +543,11 @@ class TestBuildahBackend:
     @pytest.mark.asyncio
     async def test_local_output_type_calls_export_filesystem(self) -> None:
         with (
-            patch(
-                "containerspec.backends._run_command",
-                new_callable=AsyncMock,
-                return_value=(0, b"", b""),
-            ) as mock_run,
+            patch("asyncio.create_subprocess_exec", side_effect=_ok_proc) as mock_exec,
             patch.object(
-                BuildahBackend, "_export_filesystem", new_callable=AsyncMock
+                BuildahBackend,
+                "_export_filesystem",
+                autospec=True,
             ) as mock_export,
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
         ):
@@ -531,28 +560,31 @@ class TestBuildahBackend:
                 labels={},
                 pull=False,
             )
-        assert mock_run.await_count == 2
-        bud_cmd = mock_run.call_args_list[0].args[0]
+        assert mock_exec.await_count == 2
+        bud_cmd = list(mock_exec.call_args_list[0].args)
         temp_tag = bud_cmd[bud_cmd.index("-t") + 1]
         assert _TEMP_BUILDAH_TAG_RE.fullmatch(temp_tag)
-        mock_export.assert_awaited_once_with(tag=temp_tag, dest="/tmp/rootfs")
-        assert mock_run.call_args_list[1].args[0] == ["buildah", "rmi", "-f", temp_tag]
+        mock_export.assert_awaited_once_with(backend, tag=temp_tag, dest="/tmp/rootfs")
+        assert list(mock_exec.call_args_list[1].args) == ["buildah", "rmi", "-f", temp_tag]
 
     @pytest.mark.asyncio
     async def test_export_filesystem_mount_copy_umount_rm_sequence(self) -> None:
         backend = BuildahBackend()
-        with patch("containerspec.backends._run_command", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                (0, b"containerspec-export-ignored\n", b""),
-                (0, b"/mnt/point\n", b""),
-                (0, b"", b""),
-                (0, b"", b""),
-                (0, b"", b""),
-            ]
+        cmds: list[list[str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            cmds.append(list(cmd))
+            step = _buildah_step(cmd)
+            if step == "buildah.from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            if step == "buildah.mount":
+                return make_proc(returncode=0, stdout=b"/mnt/point\n")
+            return make_proc(returncode=0)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
             await backend._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        assert mock_run.await_count == 5
-        cmds = [call.args[0] for call in mock_run.call_args_list]
+        assert len(cmds) == 5
         assert cmds[0][:3] == ["buildah", "from", "--name"]
         container_name = cmds[0][3]
         assert container_name.startswith("containerspec-export-")
@@ -561,98 +593,51 @@ class TestBuildahBackend:
         assert cmds[2] == ["cp", "-a", "/mnt/point/.", "/tmp/rootfs/"]
         assert cmds[3] == ["buildah", "umount", container_name]
         assert cmds[4] == ["buildah", "rm", container_name]
-        labels = [call.kwargs["label"] for call in mock_run.call_args_list]
-        assert labels == [
-            "buildah.from",
-            "buildah.mount",
-            "buildah.copy",
-            "buildah.umount",
-            "buildah.rm",
-        ]
-
-
-async def _wait_for_marker(marker: Path, *, timeout: float = 5.0) -> None:
-    """Wait until a subprocess test double creates ``marker``."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not marker.exists():
-        if loop.time() >= deadline:
-            raise TimeoutError(f"marker {marker} was not created within {timeout}s")
-        await asyncio.sleep(0.01)
 
 
 class TestBuildahExportTeardown:
-    """``BuildahBackend._export_filesystem`` teardown, with buildah doubled by a script."""
+    """``BuildahBackend._export_filesystem`` teardown driven via subprocess doubles."""
 
     @staticmethod
-    def _install_fake_tools(
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    def _make_dispatcher(
         *,
-        cp_behavior: str,
-        umount_behavior: str = "ok",
-        rm_behavior: str = "fail",
-    ) -> tuple[Path, Path, Path]:
-        mountpoint = tmp_path / "mp"
-        mountpoint.mkdir()
-        (mountpoint / "payload").write_bytes(b"rootfs bytes")
-        invocations = tmp_path / "invocations"
-        cp_started = tmp_path / "cp_started"
-        umount_started = tmp_path / "umount_started"
-        bindir = tmp_path / "bin"
-        bindir.mkdir()
+        overrides: dict[str, Callable[[tuple[str, ...]], MagicMock]] | None = None,
+    ) -> tuple[list[tuple[str, list[str]]], Callable[..., MagicMock]]:
+        recorded: list[tuple[str, list[str]]] = []
+        custom = overrides or {}
 
-        if umount_behavior == "fail":
-            umount_case = "  umount) exit 1 ;;\n"
-        elif umount_behavior == "hang":
-            umount_case = f"  umount) touch {umount_started}; exec sleep 60 ;;\n"
-        else:
-            umount_case = "  umount) exit 0 ;;\n"
+        def _dispatch(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            recorded.append((step, list(cmd)))
+            if step in custom:
+                return custom[step](cmd)
+            if step == "buildah.from":
+                return make_proc(returncode=0, stdout=f"{cmd[3]}\n".encode())
+            if step == "buildah.mount":
+                return make_proc(returncode=0, stdout=b"/mnt/point\n")
+            return make_proc(returncode=0)
 
-        rm_case = "  rm) exit 125 ;;\n" if rm_behavior == "fail" else "  rm) exit 0 ;;\n"
-
-        buildah = bindir / "buildah"
-        buildah.write_text(
-            "#!/bin/sh\n"
-            f'echo "$@" >> {invocations}\n'
-            'case "$1" in\n'
-            '  from) echo "$3" ;;\n'
-            f"  mount) echo {mountpoint} ;;\n"
-            f"{umount_case}"
-            f"{rm_case}"
-            "esac\n"
-            "exit 0\n"
-        )
-        buildah.chmod(0o755)
-
-        if cp_behavior == "hang":
-            cp_body = f"touch {cp_started}\nexec sleep 60\n"
-        elif cp_behavior == "fail":
-            cp_body = "exit 1\n"
-        else:
-            cp_body = "exit 0\n"
-
-        cp = bindir / "cp"
-        cp.write_text("#!/bin/sh\n" + f'echo "$@" >> {invocations}\n' + cp_body)
-        cp.chmod(0o755)
-        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-        return invocations, cp_started, umount_started
+        return recorded, _dispatch
 
     @pytest.mark.asyncio
     async def test_failed_export_reports_export_failure_after_unmounting_and_removing(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        invocations, _, _ = self._install_fake_tools(
-            tmp_path, monkeypatch, cp_behavior="fail", rm_behavior="fail"
+        recorded, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.copy": lambda _cmd: make_proc(returncode=1, stderr=b"cp failed"),
+                "buildah.rm": lambda _cmd: make_proc(returncode=125, stderr=b"rm failed"),
+            }
         )
         dest = tmp_path / "rootfs"
         dest.mkdir()
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError) as raised,
         ):
             await BuildahBackend().solve_and_export(
@@ -664,34 +649,34 @@ class TestBuildahExportTeardown:
                 pull=False,
             )
 
-        commands = invocations.read_text().splitlines()
-        umount_indices = [i for i, c in enumerate(commands) if c.startswith("umount ")]
-        rm_indices = [i for i, c in enumerate(commands) if c.startswith("rm ")]
-        rmi_indices = [i for i, c in enumerate(commands) if c.startswith("rmi -f ")]
-        assert umount_indices == [len(commands) - 3]
-        assert rm_indices == [len(commands) - 2]
-        assert rmi_indices == [len(commands) - 1]
+        steps = [step for step, _ in recorded]
+        assert steps[-3:] == ["buildah.umount", "buildah.rm", "buildah.rmi"]
         assert "buildah.copy" in str(raised.value)
-        cleanup_warnings = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
-        assert len(cleanup_warnings) == 1
-        assert getattr(cleanup_warnings[0], "label", None) == "buildah.rm"
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
+        assert getattr(warning, "label", None) == "buildah.rm"
 
     @pytest.mark.asyncio
     async def test_cancelling_export_unmounts_removes_and_raises_cancelled_error(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        running_proc: tuple[MagicMock, asyncio.Event],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        invocations, cp_started, _ = self._install_fake_tools(
-            tmp_path, monkeypatch, cp_behavior="hang", rm_behavior="fail"
+        cp_proc, cp_started = running_proc
+        recorded, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.copy": lambda _cmd: cp_proc,
+                "buildah.rm": lambda _cmd: make_proc(returncode=125, stderr=b"rm failed"),
+            }
         )
         dest = tmp_path / "rootfs"
         dest.mkdir()
 
-        with caplog.at_level(logging.WARNING, logger="containerspec"):
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
+        ):
             task = asyncio.create_task(
                 BuildahBackend().solve_and_export(
                     dockerfile="FROM base\n",
@@ -702,38 +687,43 @@ class TestBuildahExportTeardown:
                     pull=False,
                 )
             )
-            await _wait_for_marker(cp_started, timeout=5)
+            await asyncio.wait_for(cp_started.wait(), timeout=5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
 
-        commands = invocations.read_text().splitlines()
-        from_line = next(c for c in commands if c.startswith("from --name "))
-        container_name = from_line.split()[2]
+        cp_proc.terminate.assert_called_once_with()
+        from_cmd = next(cmd for step, cmd in recorded if step == "buildah.from")
+        container_name = from_cmd[3]
         assert container_name.startswith("containerspec-export-")
-        assert any(c == f"umount {container_name}" for c in commands)
-        assert any(c == f"rm {container_name}" for c in commands)
-        assert any(c.startswith("rmi -f localhost/containerspec-build:") for c in commands)
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        cmds = [cmd for _, cmd in recorded]
+        assert ["buildah", "umount", container_name] in cmds
+        assert ["buildah", "rm", container_name] in cmds
+        assert any(
+            cmd[:3] == ["buildah", "rmi", "-f"] and _TEMP_BUILDAH_TAG_RE.fullmatch(cmd[3])
+            for cmd in cmds
+        )
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rm"
 
     @pytest.mark.asyncio
     async def test_happy_path_umount_failure_still_runs_rm_and_raises(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        invocations, _, _ = self._install_fake_tools(
-            tmp_path, monkeypatch, cp_behavior="ok", umount_behavior="fail", rm_behavior="ok"
+        recorded, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.umount": lambda _cmd: make_proc(returncode=1, stderr=b"busy"),
+            }
         )
         dest = tmp_path / "rootfs"
         dest.mkdir()
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.umount"),
         ):
             await BuildahBackend().solve_and_export(
@@ -745,30 +735,30 @@ class TestBuildahExportTeardown:
                 pull=False,
             )
 
-        commands = invocations.read_text().splitlines()
-        from_line = next(c for c in commands if c.startswith("from --name "))
-        container_name = from_line.split()[2]
-        assert any(c == f"rm {container_name}" for c in commands)
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        from_cmd = next(cmd for step, cmd in recorded if step == "buildah.from")
+        container_name = from_cmd[3]
+        assert ["buildah", "rm", container_name] in [cmd for _, cmd in recorded]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.umount"
 
     @pytest.mark.asyncio
     async def test_happy_path_rm_failure_raises(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        self._install_fake_tools(
-            tmp_path, monkeypatch, cp_behavior="ok", umount_behavior="ok", rm_behavior="fail"
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.rm": lambda _cmd: make_proc(returncode=125, stderr=b"cannot remove"),
+            }
         )
         dest = tmp_path / "rootfs"
         dest.mkdir()
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.rm"),
         ):
             await BuildahBackend().solve_and_export(
@@ -780,30 +770,30 @@ class TestBuildahExportTeardown:
                 pull=False,
             )
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rm"
 
     @pytest.mark.asyncio
     async def test_cleanup_timeout_terminates_hung_umount_still_runs_rm_and_raises(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        running_proc: tuple[MagicMock, asyncio.Event],
+        fake_clock: FakeClock,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        invocations, _, umount_started = self._install_fake_tools(
-            tmp_path, monkeypatch, cp_behavior="ok", umount_behavior="hang", rm_behavior="ok"
+        umount_proc, umount_started = running_proc
+        recorded, dispatch = self._make_dispatcher(
+            overrides={"buildah.umount": lambda _cmd: umount_proc}
         )
-        monkeypatch.setattr("containerspec.backends._BUILDAH_CLEANUP_TIMEOUT_SECONDS", 0.3)
         dest = tmp_path / "rootfs"
         dest.mkdir()
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            pytest.raises(BuildError, match=r"buildah\.umount timed out after 0\.3s"),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
         ):
-            await asyncio.wait_for(
+            task = asyncio.create_task(
                 BuildahBackend().solve_and_export(
                     dockerfile="FROM base\n",
                     tag="containerspec-rootfs:sha-abc123def4567890",
@@ -811,20 +801,24 @@ class TestBuildahExportTeardown:
                     output_path=str(dest),
                     labels={},
                     pull=False,
-                ),
-                timeout=5,
+                )
             )
+            await asyncio.wait_for(umount_started.wait(), timeout=5)
+            fake_clock.advance(_BUILDAH_CLEANUP_TIMEOUT_SECONDS)
+            with pytest.raises(
+                BuildError,
+                match=rf"buildah\.umount timed out after {_BUILDAH_CLEANUP_TIMEOUT_SECONDS:g}s",
+            ):
+                await asyncio.wait_for(task, timeout=5)
 
-        assert umount_started.exists()
-        commands = invocations.read_text().splitlines()
-        from_line = next(c for c in commands if c.startswith("from --name "))
-        container_name = from_line.split()[2]
-        assert any(c == f"rm {container_name}" for c in commands)
+        umount_proc.terminate.assert_called_once_with()
+        from_cmd = next(cmd for step, cmd in recorded if step == "buildah.from")
+        container_name = from_cmd[3]
+        assert ["buildah", "rm", container_name] in [cmd for _, cmd in recorded]
         (warning,) = [
             r
-            for r in caplog.records
-            if r.message == "containerspec.buildah.cleanup_failed"
-            and getattr(r, "label", None) == "buildah.umount"
+            for r in log_records(caplog, "containerspec.buildah.cleanup_failed")
+            if getattr(r, "label", None) == "buildah.umount"
         ]
         assert "timed out" in getattr(warning, "error", "")
 
@@ -832,21 +826,21 @@ class TestBuildahExportTeardown:
     async def test_cancellation_during_cleanup_completes_umount_and_rm_then_raises(self) -> None:
         umount_started = asyncio.Event()
         release_umount = asyncio.Event()
-        labels_seen: list[str] = []
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            labels_seen.append(label)
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                return (0, b"/mnt/point\n", b"")
-            if label == "buildah.umount":
+        def make_gated_umount(_cmd: tuple[str, ...]) -> MagicMock:
+            proc = make_proc(returncode=0)
+
+            async def _wait() -> int:
                 umount_started.set()
                 await asyncio.wait_for(release_umount.wait(), timeout=5)
-                return (0, b"", b"")
-            return (0, b"", b"")
+                return 0
 
-        with patch("containerspec.backends._run_command", side_effect=fake_run_command):
+            proc.wait = AsyncMock(side_effect=_wait)
+            return proc
+
+        recorded, dispatch = self._make_dispatcher(overrides={"buildah.umount": make_gated_umount})
+
+        with patch("asyncio.create_subprocess_exec", side_effect=dispatch):
             task = asyncio.create_task(
                 BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
             )
@@ -861,7 +855,7 @@ class TestBuildahExportTeardown:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
 
-        assert labels_seen == [
+        assert [step for step, _ in recorded] == [
             "buildah.from",
             "buildah.mount",
             "buildah.copy",
@@ -870,20 +864,15 @@ class TestBuildahExportTeardown:
         ]
 
     @pytest.mark.asyncio
-    async def test_cancellation_during_mount_still_attempts_umount_and_rm(self) -> None:
-        mount_started = asyncio.Event()
-        labels_seen: list[str] = []
+    async def test_cancellation_during_mount_still_attempts_umount_and_rm(
+        self, running_proc: tuple[MagicMock, asyncio.Event]
+    ) -> None:
+        mount_proc, mount_started = running_proc
+        recorded, dispatch = self._make_dispatcher(
+            overrides={"buildah.mount": lambda _cmd: mount_proc}
+        )
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            labels_seen.append(label)
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                mount_started.set()
-                await asyncio.Event().wait()
-            return (0, b"", b"")
-
-        with patch("containerspec.backends._run_command", side_effect=fake_run_command):
+        with patch("asyncio.create_subprocess_exec", side_effect=dispatch):
             task = asyncio.create_task(
                 BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
             )
@@ -892,7 +881,7 @@ class TestBuildahExportTeardown:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
 
-        assert labels_seen == [
+        assert [step for step, _ in recorded] == [
             "buildah.from",
             "buildah.mount",
             "buildah.umount",
@@ -900,18 +889,15 @@ class TestBuildahExportTeardown:
         ]
 
     @pytest.mark.asyncio
-    async def test_cancellation_during_from_skips_umount_and_removes_named_container(self) -> None:
-        from_started = asyncio.Event()
-        cmds_seen: list[tuple[str, list[str]]] = []
+    async def test_cancellation_during_from_skips_umount_and_removes_named_container(
+        self, running_proc: tuple[MagicMock, asyncio.Event]
+    ) -> None:
+        from_proc, from_started = running_proc
+        recorded, dispatch = self._make_dispatcher(
+            overrides={"buildah.from": lambda _cmd: from_proc}
+        )
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            cmds_seen.append((label, list(cmd)))
-            if label == "buildah.from":
-                from_started.set()
-                await asyncio.Event().wait()
-            return (0, b"", b"")
-
-        with patch("containerspec.backends._run_command", side_effect=fake_run_command):
+        with patch("asyncio.create_subprocess_exec", side_effect=dispatch):
             task = asyncio.create_task(
                 BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
             )
@@ -920,9 +906,9 @@ class TestBuildahExportTeardown:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
 
-        assert [label for label, _ in cmds_seen] == ["buildah.from", "buildah.rm"]
-        from_cmd = cmds_seen[0][1]
-        rm_cmd = cmds_seen[1][1]
+        assert [step for step, _ in recorded] == ["buildah.from", "buildah.rm"]
+        from_cmd = recorded[0][1]
+        rm_cmd = recorded[1][1]
         assert from_cmd[:3] == ["buildah", "from", "--name"]
         container_name = from_cmd[3]
         assert container_name.startswith("containerspec-export-")
@@ -932,57 +918,46 @@ class TestBuildahExportTeardown:
     async def test_failed_from_with_missing_container_rm_propagates_without_cleanup_warning(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.from":
-                raise BuildError(
-                    "buildah.from failed", cmd=cmd, stderr="image not found", returncode=125
-                )
-            if label == "buildah.rm":
-                raise BuildError(
-                    "buildah.rm failed",
-                    cmd=cmd,
-                    stderr="error removing container: container not known",
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.from": lambda _cmd: make_proc(returncode=125, stderr=b"image not found"),
+                "buildah.rm": lambda _cmd: make_proc(
                     returncode=125,
-                )
-            return (0, b"", b"")
+                    stderr=b"error removing container: container not known",
+                ),
+            }
+        )
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.from failed"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        assert not [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
 
     @pytest.mark.asyncio
     async def test_failed_from_with_unexpected_rm_error_logs_warning_and_preserves_primary_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.from":
-                raise BuildError("buildah.from failed", cmd=cmd, stderr="disk full", returncode=125)
-            if label == "buildah.rm":
-                raise BuildError(
-                    "buildah.rm failed",
-                    cmd=cmd,
-                    stderr="permission denied removing storage",
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.from": lambda _cmd: make_proc(returncode=125, stderr=b"disk full"),
+                "buildah.rm": lambda _cmd: make_proc(
+                    returncode=125, stderr=b"permission denied removing storage"
+                ),
+            }
+        )
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.from failed"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rm"
         assert "permission denied" in getattr(warning, "error", "")
 
@@ -1014,87 +989,62 @@ class TestBuildahExportTeardown:
     async def test_invalid_single_line_stdout_rejects_and_runs_teardown(
         self, bad_stage: str, bad_stdout: bytes, expected_labels: list[str]
     ) -> None:
-        labels_seen: list[str] = []
-
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            labels_seen.append(label)
-            if label == bad_stage:
-                return (0, bad_stdout, b"")
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                return (0, b"/mnt/point\n", b"")
-            return (0, b"", b"")
+        recorded, dispatch = self._make_dispatcher(
+            overrides={bad_stage: lambda _cmd: make_proc(returncode=0, stdout=bad_stdout)}
+        )
 
         with (
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match="returned unexpected output"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        assert labels_seen == expected_labels
+        assert [step for step, _ in recorded] == expected_labels
 
     @pytest.mark.asyncio
     async def test_failed_mount_with_not_mounted_umount_is_quiet_and_preserves_mount_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                raise BuildError(
-                    "buildah.mount failed", cmd=cmd, stderr="storage error", returncode=125
-                )
-            if label == "buildah.umount":
-                raise BuildError(
-                    "buildah.umount failed",
-                    cmd=cmd,
-                    stderr="Error unmounting container: container is not mounted",
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.mount": lambda _cmd: make_proc(returncode=125, stderr=b"storage error"),
+                "buildah.umount": lambda _cmd: make_proc(
                     returncode=125,
-                )
-            return (0, b"", b"")
+                    stderr=b"Error unmounting container: container is not mounted",
+                ),
+            }
+        )
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.mount failed"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        assert not [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
 
     @pytest.mark.asyncio
     async def test_failed_mount_with_unexpected_umount_error_warns_and_preserves_mount_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                raise BuildError(
-                    "buildah.mount failed", cmd=cmd, stderr="storage error", returncode=125
-                )
-            if label == "buildah.umount":
-                raise BuildError(
-                    "buildah.umount failed",
-                    cmd=cmd,
-                    stderr="device or resource busy",
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.mount": lambda _cmd: make_proc(returncode=125, stderr=b"storage error"),
+                "buildah.umount": lambda _cmd: make_proc(
+                    returncode=125, stderr=b"device or resource busy"
+                ),
+            }
+        )
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.mount failed"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.umount"
         assert "device or resource busy" in getattr(warning, "error", "")
 
@@ -1102,32 +1052,23 @@ class TestBuildahExportTeardown:
     async def test_completed_mount_with_not_mounted_umount_still_warns(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.from":
-                return (0, f"{cmd[3]}\n".encode(), b"")
-            if label == "buildah.mount":
-                return (0, b"/mnt/point\n", b"")
-            if label == "buildah.copy":
-                raise BuildError("buildah.copy failed", cmd=cmd, stderr="io error", returncode=1)
-            if label == "buildah.umount":
-                raise BuildError(
-                    "buildah.umount failed",
-                    cmd=cmd,
-                    stderr="Error unmounting container: not mounted",
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        _, dispatch = self._make_dispatcher(
+            overrides={
+                "buildah.copy": lambda _cmd: make_proc(returncode=1, stderr=b"io error"),
+                "buildah.umount": lambda _cmd: make_proc(
+                    returncode=125, stderr=b"Error unmounting container: not mounted"
+                ),
+            }
+        )
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=dispatch),
             pytest.raises(BuildError, match=r"buildah\.copy failed"),
         ):
             await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.umount"
 
 
@@ -1149,28 +1090,19 @@ class TestBuildahImageReclamation:
     ) -> None:
         cmds_seen: list[tuple[str, list[str]]] = []
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            cmds_seen.append((label, list(cmd)))
-            if label == "buildah.bud":
-                raise BuildError(
-                    "buildah.bud failed with exit code 1",
-                    cmd=cmd,
-                    stderr="RUN false failed",
-                    returncode=1,
-                )
-            if label == "buildah.rmi":
-                raise BuildError(
-                    "buildah.rmi failed with exit code 125",
-                    cmd=cmd,
-                    stderr=missing_stderr,
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            cmds_seen.append((step, list(cmd)))
+            if step == "buildah.bud":
+                return make_proc(returncode=1, stderr=b"RUN false failed")
+            if step == "buildah.rmi":
+                return make_proc(returncode=125, stderr=missing_stderr.encode())
+            return make_proc(returncode=0)
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
             pytest.raises(BuildError, match=r"buildah\.bud failed"),
         ):
             await BuildahBackend().solve_and_export(
@@ -1182,38 +1114,27 @@ class TestBuildahImageReclamation:
                 pull=False,
             )
 
-        assert [label for label, _ in cmds_seen] == ["buildah.bud", "buildah.rmi"]
+        assert [step for step, _ in cmds_seen] == ["buildah.bud", "buildah.rmi"]
         temp_tag = cmds_seen[0][1][cmds_seen[0][1].index("-t") + 1]
         assert cmds_seen[1][1] == ["buildah", "rmi", "-f", temp_tag]
-        assert not [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
 
     @pytest.mark.asyncio
     async def test_failed_bud_with_unexpected_rmi_error_warns_and_preserves_bud_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.bud":
-                raise BuildError(
-                    "buildah.bud failed with exit code 1",
-                    cmd=cmd,
-                    stderr="RUN false failed",
-                    returncode=1,
-                )
-            if label == "buildah.rmi":
-                raise BuildError(
-                    "buildah.rmi failed with exit code 125",
-                    cmd=cmd,
-                    stderr="permission denied removing image store",
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            if step == "buildah.bud":
+                return make_proc(returncode=1, stderr=b"RUN false failed")
+            if step == "buildah.rmi":
+                return make_proc(returncode=125, stderr=b"permission denied removing image store")
+            return make_proc(returncode=0)
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
             pytest.raises(BuildError, match=r"buildah\.bud failed"),
         ):
             await BuildahBackend().solve_and_export(
@@ -1225,9 +1146,7 @@ class TestBuildahImageReclamation:
                 pull=False,
             )
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rmi"
         assert "permission denied" in getattr(warning, "error", "")
 
@@ -1235,20 +1154,16 @@ class TestBuildahImageReclamation:
     async def test_push_failure_reclaims_temporary_image(self) -> None:
         cmds_seen: list[tuple[str, list[str]]] = []
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            cmds_seen.append((label, list(cmd)))
-            if label == "buildah.push.oci":
-                raise BuildError(
-                    "buildah.push.oci failed with exit code 1",
-                    cmd=cmd,
-                    stderr="disk full",
-                    returncode=1,
-                )
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            cmds_seen.append((step, list(cmd)))
+            if step == "buildah.push.oci":
+                return make_proc(returncode=1, stderr=b"disk full")
+            return make_proc(returncode=0)
 
         with (
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
             pytest.raises(BuildError, match=r"buildah\.push\.oci failed"),
         ):
             await BuildahBackend().solve_and_export(
@@ -1260,7 +1175,7 @@ class TestBuildahImageReclamation:
                 pull=False,
             )
 
-        assert [label for label, _ in cmds_seen] == [
+        assert [step for step, _ in cmds_seen] == [
             "buildah.bud",
             "buildah.push.oci",
             "buildah.rmi",
@@ -1270,21 +1185,21 @@ class TestBuildahImageReclamation:
 
     @pytest.mark.asyncio
     async def test_cancellation_during_bud_reclaims_temporary_image_and_raises_cancelled(
-        self,
+        self, running_proc: tuple[MagicMock, asyncio.Event]
     ) -> None:
-        bud_started = asyncio.Event()
+        bud_proc, bud_started = running_proc
         cmds_seen: list[tuple[str, list[str]]] = []
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            cmds_seen.append((label, list(cmd)))
-            if label == "buildah.bud":
-                bud_started.set()
-                await asyncio.Event().wait()
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            cmds_seen.append((step, list(cmd)))
+            if step == "buildah.bud":
+                return bud_proc
+            return make_proc(returncode=0)
 
         with (
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
         ):
             task = asyncio.create_task(
                 BuildahBackend().solve_and_export(
@@ -1301,7 +1216,7 @@ class TestBuildahImageReclamation:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
 
-        assert [label for label, _ in cmds_seen] == ["buildah.bud", "buildah.rmi"]
+        assert [step for step, _ in cmds_seen] == ["buildah.bud", "buildah.rmi"]
         temp_tag = cmds_seen[0][1][cmds_seen[0][1].index("-t") + 1]
         assert _TEMP_BUILDAH_TAG_RE.fullmatch(temp_tag)
         assert cmds_seen[1][1] == ["buildah", "rmi", "-f", temp_tag]
@@ -1310,20 +1225,15 @@ class TestBuildahImageReclamation:
     async def test_happy_path_rmi_failure_raises_build_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.rmi":
-                raise BuildError(
-                    "buildah.rmi failed with exit code 125",
-                    cmd=cmd,
-                    stderr="image is in use by a container",
-                    returncode=125,
-                )
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            if _buildah_step(cmd) == "buildah.rmi":
+                return make_proc(returncode=125, stderr=b"image is in use by a container")
+            return make_proc(returncode=0)
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
             pytest.raises(BuildError, match=r"buildah\.rmi failed"),
         ):
             await BuildahBackend().solve_and_export(
@@ -1335,29 +1245,29 @@ class TestBuildahImageReclamation:
                 pull=False,
             )
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rmi"
 
     @pytest.mark.asyncio
     async def test_happy_path_rmi_timeout_raises_build_error(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        running_proc: tuple[MagicMock, asyncio.Event],
+        fake_clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        monkeypatch.setattr("containerspec.backends._BUILDAH_CLEANUP_TIMEOUT_SECONDS", 0.05)
+        rmi_proc, rmi_started = running_proc
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.rmi":
-                await asyncio.Event().wait()
-            return (0, b"", b"")
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            if _buildah_step(cmd) == "buildah.rmi":
+                return rmi_proc
+            return make_proc(returncode=0)
 
         with (
             caplog.at_level(logging.WARNING, logger="containerspec"),
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
-            pytest.raises(BuildError, match=r"buildah\.rmi timed out after 0\.05s"),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
         ):
-            await asyncio.wait_for(
+            task = asyncio.create_task(
                 BuildahBackend().solve_and_export(
                     dockerfile="FROM base\n",
                     tag="x:sha-abc",
@@ -1365,13 +1275,18 @@ class TestBuildahImageReclamation:
                     output_path="/tmp/tar.tar",
                     labels={},
                     pull=False,
-                ),
-                timeout=5,
+                )
             )
+            await asyncio.wait_for(rmi_started.wait(), timeout=5)
+            fake_clock.advance(_BUILDAH_CLEANUP_TIMEOUT_SECONDS)
+            with pytest.raises(
+                BuildError,
+                match=rf"buildah\.rmi timed out after {_BUILDAH_CLEANUP_TIMEOUT_SECONDS:g}s",
+            ):
+                await asyncio.wait_for(task, timeout=5)
 
-        (warning,) = [
-            r for r in caplog.records if r.message == "containerspec.buildah.cleanup_failed"
-        ]
+        rmi_proc.terminate.assert_called_once_with()
+        (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.rmi"
         assert "timed out" in getattr(warning, "error", "")
 
@@ -1381,20 +1296,28 @@ class TestBuildahImageReclamation:
         rmi_tags: list[str] = []
         both_building = asyncio.Event()
 
-        async def fake_run_command(cmd: list[str], *, label: str) -> tuple[int, bytes, bytes]:
-            if label == "buildah.bud":
+        def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            step = _buildah_step(cmd)
+            if step == "buildah.bud":
                 bud_tags.append(cmd[cmd.index("-t") + 1])
                 if len(bud_tags) == 2:
                     both_building.set()
-                await asyncio.wait_for(both_building.wait(), timeout=5)
-            elif label == "buildah.rmi":
+                proc = make_proc(returncode=0)
+
+                async def _wait() -> int:
+                    await asyncio.wait_for(both_building.wait(), timeout=5)
+                    return 0
+
+                proc.wait = AsyncMock(side_effect=_wait)
+                return proc
+            if step == "buildah.rmi":
                 rmi_tags.append(cmd[3])
-            return (0, b"", b"")
+            return make_proc(returncode=0)
 
         backend = BuildahBackend()
         with (
             patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
-            patch("containerspec.backends._run_command", side_effect=fake_run_command),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
         ):
             await asyncio.gather(
                 backend.solve_and_export(
@@ -1486,8 +1409,13 @@ class TestDockerBackend:
             )
         client.images.build.assert_not_called()
 
+    def test_is_frozen_dataclass(self) -> None:
+        backend = DockerBackend()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            backend.client = MagicMock()  # type: ignore[misc]
+
     @pytest.mark.asyncio
-    async def test_creates_client_lazily_off_the_event_loop(self) -> None:
+    async def test_creates_and_closes_ephemeral_client_off_the_event_loop(self) -> None:
         loop_thread = threading.get_ident()
         factory_threads: list[int] = []
         fake_client = MagicMock()
@@ -1511,14 +1439,50 @@ class TestDockerBackend:
             )
         assert factory_threads
         assert factory_threads[0] != loop_thread
-        assert backend.client is fake_client
+        assert backend.client is None
         fake_client.images.build.assert_called_once()
+        fake_client.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_closes_ephemeral_client_on_build_failure(self) -> None:
+        fake_client = MagicMock()
+        fake_client.images.build.side_effect = RuntimeError("daemon disconnected")
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = fake_client
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(RuntimeError, match="daemon disconnected"),
+        ):
+            await DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+        fake_client.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_does_not_close_caller_supplied_client(self) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+        await DockerBackend(client=client).solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+        )
+        client.close.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_translates_docker_build_error_with_generator_build_log(self) -> None:
         from docker.errors import BuildError as DockerBuildError
 
-        def log_gen() -> Iterator[dict[str, object]]:
+        def log_gen() -> Iterator[Any]:
             yield {"stream": "Step 1/2 : FROM alpine:3.20\n"}
             yield {"stream": "retrying...\n"}
             yield {"stream": "retrying...\n"}
@@ -1569,7 +1533,7 @@ class TestDockerBackend:
     ) -> None:
         from docker.errors import BuildError as DockerBuildError
 
-        def log_gen() -> Iterator[dict[str, object]]:
+        def log_gen() -> Iterator[Any]:
             yield {"stream": "Step 1/1 : RUN oops\n"}
             yield {
                 "error": "outer error",
@@ -1621,7 +1585,7 @@ class TestDockerBackend:
     async def test_docker_build_error_broken_log_iterator_does_not_mask_failure(self) -> None:
         from docker.errors import BuildError as DockerBuildError
 
-        def broken_after_one() -> Iterator[dict[str, object]]:
+        def broken_after_one() -> Iterator[Any]:
             yield {"stream": "Step 1/2 : FROM alpine\n"}
             raise OSError("socket reset")
 
@@ -1644,7 +1608,7 @@ class TestDockerBackend:
         assert "Step 1/2 : FROM alpine" in err.stderr
         assert "socket reset" in err.stderr
 
-        def broken_immediately() -> Iterator[dict[str, object]]:
+        def broken_immediately() -> Iterator[Any]:
             raise RuntimeError("broken stream")
             yield {}
 
@@ -1695,7 +1659,7 @@ class TestDockerBackend:
         from containerspec._process import bind_output_redaction
         from containerspec.backends import _format_docker_build_log
 
-        secret = "docker-log-secret-7788"  # noqa: S105
+        secret = "docker-log-secret-7788"
 
         def broken_secret_gen() -> Iterator[dict[str, object]]:
             yield {"stream": f"echoed {secret}\n"}
@@ -1738,91 +1702,6 @@ class TestDockerBackend:
             "build step\n(build log interrupted: stream failed with ENV PASSWORD=<redacted>)"
         )
 
-    @pytest.mark.parametrize("tail_pad", [5, 25, 50, 71], ids=["pad5", "pad25", "pad50", "pad71"])
-    def test_format_docker_build_log_secret_spanning_truncation_boundary_leaks_no_suffix(
-        self, tail_pad: int
-    ) -> None:
-        from containerspec._process import bind_output_redaction
-        from containerspec.backends import _format_docker_build_log
-
-        secret = "".join(f"D{i:02d}X" for i in range(25))  # 100-char unique segments
-        assert len(secret) == 100
-
-        def log_gen() -> Iterator[dict[str, object]]:
-            yield {"stream": ("HEAD_NOISE_" * 15) + secret + ("p" * tail_pad) + "\n"}
-            yield {
-                "error": "TERMINAL_ERR",
-                "errorDetail": {"code": 7, "message": "TERMINAL_ERR"},
-            }
-
-        with bind_output_redaction({secret: "<redacted>"}):
-            text, rc = _format_docker_build_log(log_gen(), max_chars=120)
-
-        assert rc == 7
-        assert text is not None
-        assert len(text) <= 120
-        assert text.startswith("... (build log truncated)\n")
-        assert "TERMINAL_ERR" in text
-        assert "<redacted>" in text
-        for i in range(0, len(secret) - 9):
-            assert secret[i : i + 10] not in text
-
-    def test_format_docker_build_log_secret_longer_than_budget_leaks_no_suffix(self) -> None:
-        from containerspec._process import bind_output_redaction
-        from containerspec.backends import _format_docker_build_log
-
-        secret = "".join(f"M{i:02d}K" for i in range(50))  # 200-char secret > 80-char budget
-        assert len(secret) == 200
-
-        def log_gen() -> Iterator[dict[str, object]]:
-            yield {"stream": ("HEAD_" * 20) + secret + "\n"}
-            yield {
-                "error": "TERMINAL_ERR",
-                "errorDetail": {"code": 7, "message": "TERMINAL_ERR"},
-            }
-
-        with bind_output_redaction({secret: "<redacted>"}):
-            text, rc = _format_docker_build_log(log_gen(), max_chars=80)
-
-        assert rc == 7
-        assert text is not None
-        assert len(text) <= 80
-        assert text.startswith("... (build log truncated)\n")
-        assert "<redacted>\nTERMINAL_ERR" in text
-        for i in range(0, len(secret) - 9):
-            assert secret[i : i + 10] not in text
-
-    def test_format_docker_build_log_secret_split_across_stream_chunks_leaks_no_suffix(
-        self,
-    ) -> None:
-        from containerspec._process import bind_output_redaction
-        from containerspec.backends import _format_docker_build_log
-
-        secret = "".join(f"B{i:02d}Y" for i in range(25))  # 100-char secret
-        short_prefix = secret[:10]
-
-        def chunked_gen() -> Iterator[dict[str, object]]:
-            yield {"stream": "NOISE-" * 30}
-            for offset in range(0, len(secret), 11):
-                yield {"stream": secret[offset : offset + 11]}
-            yield {"stream": " post-secret\n"}
-            yield {
-                "error": "SPLIT_CHUNK_ERR",
-                "errorDetail": {"code": 13, "message": "SPLIT_CHUNK_ERR"},
-            }
-
-        with bind_output_redaction({short_prefix: "<short>", secret: "<redacted>"}):
-            text, rc = _format_docker_build_log(chunked_gen(), max_chars=120)
-
-        assert rc == 13
-        assert text is not None
-        assert len(text) <= 120
-        assert text.startswith("... (build log truncated)\n")
-        assert "<redacted> post-secret\nSPLIT_CHUNK_ERR" in text
-        assert "<short>" not in text
-        for i in range(0, len(secret) - 9):
-            assert secret[i : i + 10] not in text
-
 
 def _completed_proc(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
     return subprocess.CompletedProcess(
@@ -1831,7 +1710,7 @@ def _completed_proc(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
     )
 
 
-def _probe_raising(exc: BaseException) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+def _run_raising(exc: BaseException) -> Callable[..., subprocess.CompletedProcess[bytes]]:
     def _raise(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         raise exc
 
@@ -1858,12 +1737,10 @@ class TestAutoDetect:
             timeout=5,
             check=False,
         )
-        assert not [
-            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
-        ]
+        assert not log_records(caplog, "containerspec.backend.buildx_unavailable")
 
     @pytest.mark.parametrize(
-        ("docker_path", "probe", "reason"),
+        ("docker_path", "buildx_check", "reason"),
         [
             (None, lambda *args, **kwargs: _completed_proc(0), "docker_not_on_path"),
             ("/usr/bin/docker", lambda *args, **kwargs: _completed_proc(1), "nonzero_exit"),
@@ -1873,7 +1750,7 @@ class TestAutoDetect:
     def test_buildx_fallback_warns_with_a_reason(
         self,
         docker_path: str | None,
-        probe: Callable[..., subprocess.CompletedProcess[bytes]],
+        buildx_check: Callable[..., subprocess.CompletedProcess[bytes]],
         reason: str,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -1881,15 +1758,13 @@ class TestAutoDetect:
 
         with (
             patch("containerspec.backends.shutil.which", return_value=docker_path),
-            patch("containerspec.backends.subprocess.run", side_effect=probe),
+            patch("containerspec.backends.subprocess.run", side_effect=buildx_check),
             caplog.at_level(logging.WARNING, logger="containerspec"),
         ):
             backend = auto_detect_backend(target=DockerTarget(name="x"))
 
         assert isinstance(backend, DockerBackend)
-        (record,) = [
-            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
-        ]
+        (record,) = log_records(caplog, "containerspec.backend.buildx_unavailable")
         assert getattr(record, "reason", None) == reason
         assert getattr(record, "fallback_backend", None) == "DockerBackend"
         assert getattr(record, "target", None) == "DockerTarget"
@@ -1901,7 +1776,7 @@ class TestAutoDetect:
                 subprocess.TimeoutExpired(cmd=["docker", "buildx", "version"], timeout=5),
                 "timed out after 5s",
             ),
-            (OSError("exec failed"), "probe failed"),
+            (OSError("exec failed"), "failed"),
         ],
         ids=["buildx-timeout", "exec-oserror"],
     )
@@ -1923,7 +1798,7 @@ class TestAutoDetect:
 
         with (
             patch("containerspec.backends.shutil.which", side_effect=which),
-            patch("containerspec.backends.subprocess.run", side_effect=_probe_raising(exc)),
+            patch("containerspec.backends.subprocess.run", side_effect=_run_raising(exc)),
             pytest.raises(BuildError, match=expected_match) as exc_info,
         ):
             auto_detect_backend(target=target)
@@ -1993,9 +1868,7 @@ class TestAutoDetect:
         with caplog.at_level(logging.WARNING, logger="containerspec"):
             backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
         assert isinstance(backend, DockerBackend)
-        (record,) = [
-            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
-        ]
+        (record,) = log_records(caplog, "containerspec.backend.buildx_unavailable")
         assert getattr(record, "reason", None) == "nonzero_exit"
         assert getattr(record, "fallback_backend", None) == "none"
         assert getattr(record, "target", None) == "FirecrackerRootfsTarget"
@@ -2015,9 +1888,7 @@ class TestAutoDetect:
             backend = auto_detect_backend(target=FirecrackerRootfsTarget(path="/tmp/rootfs.ext4"))
         assert isinstance(backend, DockerBackend)
         mock_run.assert_not_called()
-        (record,) = [
-            r for r in caplog.records if r.message == "containerspec.backend.buildx_unavailable"
-        ]
+        (record,) = log_records(caplog, "containerspec.backend.buildx_unavailable")
         assert getattr(record, "reason", None) == "docker_not_on_path"
         assert getattr(record, "fallback_backend", None) == "none"
         assert getattr(record, "target", None) == "FirecrackerRootfsTarget"

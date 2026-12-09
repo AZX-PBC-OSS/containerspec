@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 
 from containerspec import _staging
-from containerspec._process import abandoned_tasks
 from containerspec._staging import file_sha256, remove_tree, validate_and_hash_artifact
+from tests.conftest import FakeClock, log_records
 
 
 class TestValidateAndHashArtifact:
@@ -82,9 +82,7 @@ class TestRemoveTreeAndContextLease:
             with caplog.at_level(logging.WARNING, logger="containerspec"):
                 remove_tree(str(root))
             assert not root.exists()
-            assert not [
-                r for r in caplog.records if r.message == "containerspec.context.cleanup_failed"
-            ]
+            assert not log_records(caplog, "containerspec.context.cleanup_failed")
         finally:
             if root.exists():
                 for d in (root, exec_only, no_access):
@@ -208,53 +206,51 @@ class TestRemoveTreeAndContextLease:
         assert not staged.exists()
 
     @pytest.mark.asyncio
-    async def test_remove_tree_async_timeout_logs_cleanup_slow_and_tracks_worker(
+    async def test_remove_tree_async_timeout_logs_cleanup_slow_and_finishes_in_background(
         self,
         tmp_path: Path,
+        fake_clock: FakeClock,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A stalled removal bounds caller wait, logs cleanup_slow, tracks the worker, and finishes."""
+        """A stalled removal bounds caller wait, logs cleanup_slow, and completes in background."""
         target = tmp_path / "slow-tree"
         target.mkdir()
         (target / "a.txt").write_text("a\n")
 
-        started = threading.Event()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
         allow_finish = threading.Event()
-        finished = threading.Event()
+        finished = asyncio.Event()
         real_remove = _staging.remove_tree
 
         def slow_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
-            started.set()
+            loop.call_soon_threadsafe(started.set)
             assert allow_finish.wait(timeout=5)
             try:
                 real_remove(path, event_prefix=event_prefix)
             finally:
-                finished.set()
+                loop.call_soon_threadsafe(finished.set)
 
         monkeypatch.setattr(_staging, "remove_tree", slow_remove)
-        before_workers = set(abandoned_tasks)
 
         try:
             with caplog.at_level(logging.WARNING, logger="containerspec"):
-                await _staging.remove_tree_async(str(target), timeout=0.05)
+                task = asyncio.create_task(_staging.remove_tree_async(str(target)))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                fake_clock.advance(_staging.TREE_CLEANUP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(task, timeout=5)
 
-            assert started.is_set()
-            (slow_log,) = [
-                r for r in caplog.records if r.message == "containerspec.context.cleanup_slow"
-            ]
+            (slow_log,) = log_records(caplog, "containerspec.context.cleanup_slow")
             assert getattr(slow_log, "path", None) == str(target)
-            assert isinstance(getattr(slow_log, "elapsed_seconds", None), float)
-
-            new_workers = abandoned_tasks - before_workers
-            assert len(new_workers) == 1
+            assert (
+                getattr(slow_log, "elapsed_seconds", None) == _staging.TREE_CLEANUP_TIMEOUT_SECONDS
+            )
+            assert target.exists()
         finally:
             allow_finish.set()
 
-        assert await asyncio.to_thread(finished.wait, 5)
-        await asyncio.gather(*new_workers, return_exceptions=True)
-        await asyncio.sleep(0)
-        assert not (new_workers & abandoned_tasks)
+        await asyncio.wait_for(finished.wait(), timeout=5)
         assert not target.exists()
 
     @pytest.mark.asyncio
@@ -272,22 +268,28 @@ class TestRemoveTreeAndContextLease:
         handoff = _staging.StagingHandoff()
         handoff.stage(lambda: (str(staged), "FROM scratch\n"))
 
-        worker_entered = threading.Event()
+        loop = asyncio.get_running_loop()
+        worker_entered = asyncio.Event()
         worker_release = threading.Event()
-        cleanup_done = threading.Event()
+        cleanup_done = asyncio.Event()
+        failure_logged = asyncio.Event()
         real_remove = _staging.remove_tree
 
         def tracked_remove(path: str, *, event_prefix: str = "containerspec.context") -> None:
             try:
                 real_remove(path, event_prefix=event_prefix)
             finally:
-                cleanup_done.set()
+                loop.call_soon_threadsafe(cleanup_done.set)
+
+        class _FailureObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    loop.call_soon_threadsafe(failure_logged.set)
 
         monkeypatch.setattr(_staging, "remove_tree", tracked_remove)
-        before_workers = set(abandoned_tasks)
 
         def failing_export() -> str:
-            worker_entered.set()
+            loop.call_soon_threadsafe(worker_entered.set)
             assert worker_release.wait(timeout=5)
             raise RuntimeError("daemon stream broke")
 
@@ -295,28 +297,29 @@ class TestRemoveTreeAndContextLease:
             with _staging.bind_staging_handoff(handoff):
                 return await _staging.run_with_context_lease(str(staged), failing_export)
 
-        with caplog.at_level(logging.WARNING, logger="containerspec"):
-            task = asyncio.create_task(run_export())
-            assert await asyncio.to_thread(worker_entered.wait, 5)
+        observer = _FailureObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                task = asyncio.create_task(run_export())
+                await asyncio.wait_for(worker_entered.wait(), timeout=5)
 
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
 
-            assert handoff.release() is None
-            new_workers = abandoned_tasks - before_workers
-            assert len(new_workers) == 1
+                assert handoff.release() is None
 
+                worker_release.set()
+                await asyncio.wait_for(cleanup_done.wait(), timeout=5)
+                await asyncio.wait_for(failure_logged.wait(), timeout=5)
+        finally:
             worker_release.set()
-            assert await asyncio.to_thread(cleanup_done.wait, 5)
-            await asyncio.gather(*new_workers, return_exceptions=True)
-            await asyncio.sleep(0)
+            cs_logger.removeHandler(observer)
 
-        assert not (new_workers & abandoned_tasks)
         assert not staged.exists()
-        (failure,) = [
-            r for r in caplog.records if r.message == "containerspec.build.abandoned_worker_failed"
-        ]
+        (failure,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
         assert getattr(failure, "context_path", None) == str(staged)
         assert "daemon stream broke" in getattr(failure, "error", "")
 
@@ -365,12 +368,16 @@ class TestRemoveTreeAndContextLease:
         real_to_thread = asyncio.to_thread
         queued = asyncio.Event()
         release_queue = asyncio.Event()
+        worker_finished = asyncio.Event()
         func_called = False
 
         async def gated_to_thread(fn: object, *args: object, **kwargs: object) -> object:
             queued.set()
             await asyncio.wait_for(release_queue.wait(), timeout=5)
-            return await real_to_thread(fn, *args, **kwargs)  # type: ignore[arg-type]
+            try:
+                return await real_to_thread(fn, *args, **kwargs)  # type: ignore[arg-type]
+            finally:
+                worker_finished.set()
 
         def should_not_run() -> str:
             nonlocal func_called
@@ -378,7 +385,6 @@ class TestRemoveTreeAndContextLease:
             return "ran"
 
         monkeypatch.setattr(_staging.asyncio, "to_thread", gated_to_thread)
-        before_workers = set(abandoned_tasks)
 
         async def run_export() -> str:
             with _staging.bind_staging_handoff(handoff):
@@ -392,13 +398,9 @@ class TestRemoveTreeAndContextLease:
 
         assert handoff.release() is None
         assert staged.exists()
-        (worker,) = abandoned_tasks - before_workers
 
         release_queue.set()
-        worker_result = await asyncio.wait_for(worker, timeout=5)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(worker_finished.wait(), timeout=5)
 
-        assert worker_result is _staging._ABORTED
         assert func_called is False
         assert not staged.exists()
-        assert worker not in abandoned_tasks

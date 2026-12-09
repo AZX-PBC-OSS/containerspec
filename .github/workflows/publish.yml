@@ -17,7 +17,7 @@ on:
         type: string
 
 concurrency:
-  group: publish-${{ inputs.tag_name || github.ref }}
+  group: publish-${{ inputs.tag_name || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      UV_PYTHON: "3.12"
+      UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,7 +40,7 @@ jobs:
           enable-cache: true
           version: "0.13.13"
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.14
       - name: Verify tag matches project version
         env:
           TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
@@ -58,20 +58,32 @@ jobs:
           fi
       - name: Build sdist and wheel
         run: uv build
-      - name: Smoke-test install from wheel
+      - name: Verify package contents and smoke-test wheel and sdist
         env:
           DIST_NAME: containerspec
         run: |
-          uv venv test-env
-          uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp
-          "$GITHUB_WORKSPACE/test-env/bin/python" - <<'PY'
-          import importlib.metadata, os
-          import containerspec
+          set -euo pipefail
+          sdist_listing="$(uv run --no-project python -m tarfile -l dist/*.tar.gz)"
+          printf "%s\n" "$sdist_listing"
+          grep -q "containerspec/py.typed" <<< "$sdist_listing"
+          grep -q "containerspec/uv_pins.json" <<< "$sdist_listing"
+          wheel_listing="$(uv run --no-project python -m zipfile -l dist/*.whl)"
+          printf "%s\n" "$wheel_listing"
+          grep -q "containerspec/py.typed" <<< "$wheel_listing"
+          grep -q "containerspec/uv_pins.json" <<< "$wheel_listing"
 
-          installed = importlib.metadata.version(os.environ["DIST_NAME"])
-          assert containerspec.__version__ == installed, (containerspec.__version__, installed)
-          PY
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          wheel_path="$(realpath dist/*.whl)"
+          sdist_path="$(realpath dist/*.tar.gz)"
+
+          uv venv "$tmpdir/wheel-env"
+          uv pip install --python "$tmpdir/wheel-env/bin/python" "$wheel_path"
+          (cd "$tmpdir" && "$tmpdir/wheel-env/bin/python" -c 'import importlib.metadata, os, containerspec; assert containerspec.__version__ == importlib.metadata.version(os.environ["DIST_NAME"])')
+
+          uv venv "$tmpdir/sdist-env"
+          uv pip install --python "$tmpdir/sdist-env/bin/python" "$sdist_path"
+          (cd "$tmpdir" && "$tmpdir/sdist-env/bin/python" -c 'import importlib.metadata, os, containerspec; assert containerspec.__version__ == importlib.metadata.version(os.environ["DIST_NAME"])')
       - name: Upload build artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

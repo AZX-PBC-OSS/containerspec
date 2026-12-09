@@ -91,6 +91,7 @@ class TestImageSpecFluentApi:
 
     def test_chown_explicit(self) -> None:
         spec = ImageSpec.from_registry("base").chown("/foo", uid=0, gid=0)
+        assert isinstance(spec.layers[0], Chown)
         assert spec.layers[0].uid == 0
         assert spec.layers[0].gid == 0
 
@@ -106,6 +107,7 @@ class TestImageSpecFluentApi:
 
     def test_entrypoint_none(self) -> None:
         spec = ImageSpec.from_registry("base").entrypoint(None)
+        assert isinstance(spec.layers[0], Entrypoint)
         assert spec.layers[0].commands is None
 
     def test_immutability(self) -> None:
@@ -148,6 +150,7 @@ class TestImageSpecFluentApi:
 
     def test_cmd_none(self) -> None:
         spec = ImageSpec.from_registry("base").cmd(None)
+        assert isinstance(spec.layers[0], Cmd)
         assert spec.layers[0].commands is None
 
     def test_volume_sorted(self) -> None:
@@ -170,6 +173,8 @@ class TestImageSpecFluentApi:
         spec1 = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/app/app.py")
         src.write_text("print('v2')")
         spec2 = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/app/app.py")
+        assert isinstance(spec1.layers[0], Copy)
+        assert isinstance(spec2.layers[0], Copy)
         assert spec1.layers[0].content_hash != spec2.layers[0].content_hash
         assert spec1.content_hash(client=None) != spec2.content_hash(client=None)
 
@@ -185,7 +190,7 @@ class TestImageSpecFluentApi:
             .copy_from_stage(stage, "/app/dist", "/usr/share/nginx/html")
             .expose(80)
         )
-        assert any(isinstance(layer, CopyFromStage) for layer in runtime.layers)
+        assert isinstance(runtime.layers[0], CopyFromStage)
         assert runtime.layers[0].stage_name == "builder"
 
     def test_brew_install_sorted(self) -> None:
@@ -273,7 +278,7 @@ class TestInputValidation:
         assert isinstance(spec.layers[0], Copy)
         assert spec.layers[0].dest == "/app/a.txt"
 
-    def test_new_fluent_layer_methods(self, tmp_path) -> None:
+    def test_fluent_arg_copy_and_switch_user_layers(self, tmp_path) -> None:
         f1 = tmp_path / "a.txt"
         f2 = tmp_path / "b.txt"
         f1.write_text("a")
@@ -300,72 +305,31 @@ class TestInputValidation:
         assert isinstance(spec.layers[4], SwitchUser)
         assert spec.layers[4].user == "cennan"
 
-    def test_resolve_hf_home_last_env_wins(self) -> None:
-        spec = (
-            ImageSpec.from_registry("base", pin_digest=False)
-            .env({"HF_HOME": "/first"})
-            .env({"HF_HOME": "/second"})
-        )
-        assert spec._resolve_hf_home() == "/second"
-
-    def test_resolve_hf_home_derives_from_non_root_user_and_stage_inheritance(self) -> None:
-        non_root = ImageSpec.from_registry("base", pin_digest=False).user(
-            uid=1000, gid=1000, name="app"
-        )
-        assert non_root._resolve_hf_home() == "/home/app/.cache/huggingface"
-
-        explicit_home = ImageSpec.from_registry("base", pin_digest=False).switch_user(
-            "1000:1000", home="/srv/app"
-        )
-        assert explicit_home._resolve_hf_home() == "/srv/app/.cache/huggingface"
-
-        unknown_numeric = ImageSpec.from_registry("base", pin_digest=False).switch_user("1000:1000")
-        assert unknown_numeric._resolve_hf_home() is None
-
-        unknown_named = ImageSpec.from_registry("base", pin_digest=False).switch_user("nobody")
-        assert unknown_named._resolve_hf_home() is None
-
-        explicit_root = ImageSpec.from_registry("base", pin_digest=False).switch_user("root")
-        assert explicit_root._resolve_hf_home() == "/root/.cache/huggingface"
-
-        numeric_after_created_user = (
-            ImageSpec.from_registry("base", pin_digest=False)
-            .user(uid=1000, gid=1000, name="app")
-            .switch_user("1000:1000")
-        )
-        assert numeric_after_created_user._resolve_hf_home() == "/home/app/.cache/huggingface"
-
-        parent_user_stage = non_root.with_stage("base_stage")
-        child = ImageSpec.from_stage(parent_user_stage)
-        assert child._resolve_hf_home() == "/home/app/.cache/huggingface"
-        assert child._resolve_uid() == 1000
-
-        parent_env_stage = (
-            ImageSpec.from_registry("base", pin_digest=False)
-            .env({"HF_HOME": "/stage/hf"})
-            .with_stage("env_stage")
-        )
-        assert ImageSpec.from_stage(parent_env_stage)._resolve_hf_home() == "/stage/hf"
-        assert (
-            ImageSpec.from_stage(parent_env_stage).env({"HF_HOME": "/child/hf"})._resolve_hf_home()
-            == "/child/hf"
-        )
-
-    def test_resolve_uid_handles_switch_user(self) -> None:
+    def test_expose_rejects_empty_and_out_of_range_ports(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
-        assert base.switch_user("1000")._resolve_uid() == 1000
-        assert base.switch_user("2000:2000")._resolve_uid() == 2000
-        assert base.user(uid=1000, gid=1000, name="app").switch_user("root")._resolve_uid() == 0
-        assert base.user(uid=1000, gid=1000, name="app").switch_user("0:0")._resolve_uid() == 0
-        assert (
-            base.user(uid=1000, gid=1000, name="app")
-            .switch_user("root")
-            .switch_user("app")
-            ._resolve_uid()
-            == 1000
-        )
-        assert base.user(uid=1000, gid=1000, name="app").switch_user("other")._resolve_uid() is None
-        assert base.switch_user("nobody")._resolve_uid() is None
+        with pytest.raises(ValueError, match="at least one port"):
+            base.expose()
+        with pytest.raises(ValueError, match="must be >= 1"):
+            base.expose(0)
+        with pytest.raises(ValueError, match="must be >= 1"):
+            base.expose(-1)
+        with pytest.raises(ValueError, match="must be <= 65535"):
+            base.expose(65536)
+
+    def test_volume_rejects_empty_paths(self) -> None:
+        with pytest.raises(ValueError, match="at least one path"):
+            ImageSpec.from_registry("base", pin_digest=False).volume()
+
+    def test_user_and_chown_reject_negative_uid_gid(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="user uid must be >= 0"):
+            base.user(uid=-1, gid=1000, name="app")
+        with pytest.raises(ValueError, match="user gid must be >= 0"):
+            base.user(uid=1000, gid=-1, name="app")
+        with pytest.raises(ValueError, match="chown uid must be >= 0"):
+            base.chown("/data", uid=-1, gid=0)
+        with pytest.raises(ValueError, match="chown gid must be >= 0"):
+            base.chown("/data", uid=0, gid=-1)
 
     def test_switch_user_home_validation(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -374,9 +338,9 @@ class TestInputValidation:
         assert isinstance(layer, SwitchUser)
         assert layer.home == "/home/app"
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
             base.switch_user("1000:1000", home="/home/app\nUSER root")
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
             base.switch_user("1000:1000", home="/home/*")
 
     def test_healthcheck_fluent_api(self) -> None:

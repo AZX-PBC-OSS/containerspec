@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
 import shutil
+import tempfile
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, create_autospec
@@ -19,6 +23,243 @@ if TYPE_CHECKING:
 
 EXT4_IMAGE_BYTES = b"ext4-image-bytes"
 OCI_ARCHIVE_BYTES = b"oci-tar-bytes"
+
+
+class _FakeTimerHandle:
+    """Cancellable timer handle returned by ``FakeClock.call_at``."""
+
+    def __init__(self, when: float, seq: int, callback: Callable[[], object]) -> None:
+        self.when = when
+        self.seq = seq
+        self.callback = callback
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
+class FakeClock:
+    """Deterministic virtual clock for testing timeouts and elapsed durations."""
+
+    def __init__(self, initial: float = 0.0) -> None:
+        self._now = initial
+        self._seq = 0
+        self._timers: list[tuple[float, int, _FakeTimerHandle]] = []
+
+    def now(self) -> float:
+        return self._now
+
+    def call_at(self, when: float, callback: Callable[[], object]) -> _FakeTimerHandle:
+        self._seq += 1
+        handle = _FakeTimerHandle(when, self._seq, callback)
+        if when <= self._now:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                heapq.heappush(self._timers, (when, handle.seq, handle))
+            else:
+
+                def _fire() -> None:
+                    if not handle._cancelled:
+                        callback()
+
+                loop.call_soon(_fire)
+            return handle
+        heapq.heappush(self._timers, (when, handle.seq, handle))
+        return handle
+
+    def advance(self, seconds: float) -> None:
+        if seconds < 0:
+            raise ValueError(f"cannot advance clock backwards: {seconds}")
+        target = self._now + seconds
+        while self._timers and self._timers[0][0] <= target:
+            when, _, handle = heapq.heappop(self._timers)
+            if handle._cancelled:
+                continue
+            if when > self._now:
+                self._now = when
+            handle.callback()
+        self._now = target
+
+
+@pytest.fixture
+def fake_clock() -> Iterator[FakeClock]:
+    """Bind a deterministic ``FakeClock`` for the duration of a test."""
+    from containerspec._process import bind_clock
+
+    clock = FakeClock()
+    with bind_clock(clock):
+        yield clock
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tempdir(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scope ``tempfile.tempdir`` to a per-test directory for unit tests.
+
+    Skipped for ``e2e`` and ``buildah_e2e`` tests so host bind mounts used by
+    Docker and Buildah keep using the host temp root.
+    """
+    if request.node.get_closest_marker("e2e") or request.node.get_closest_marker("buildah_e2e"):
+        return
+    isolated_tmp = tmp_path_factory.mktemp("tempdir")
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+
+
+class FakeBackend:
+    """Lightweight ``BuildBackend`` fake recording ``solve_and_export`` calls."""
+
+    def __init__(
+        self,
+        *,
+        supports_buildkit: bool = True,
+        on_export: Callable[..., Awaitable[None]] | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self._supports_buildkit = supports_buildkit
+        self._on_export = on_export
+        self._error = error
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def supports_buildkit(self) -> bool:
+        return self._supports_buildkit
+
+    async def solve_and_export(
+        self,
+        *,
+        dockerfile: str,
+        tag: str,
+        output_type: str,
+        output_path: str | None,
+        labels: dict[str, str],
+        pull: bool,
+        context_path: str = ".",
+    ) -> None:
+        call: dict[str, Any] = {
+            "dockerfile": dockerfile,
+            "tag": tag,
+            "output_type": output_type,
+            "output_path": output_path,
+            "labels": labels,
+            "pull": pull,
+            "context_path": context_path,
+        }
+        self.calls.append(call)
+        if self._error is not None:
+            raise self._error
+        if self._on_export is not None:
+            await self._on_export(**call)
+
+
+@pytest.fixture
+def fake_backend() -> FakeBackend:
+    """A fresh ``FakeBackend`` per test."""
+    return FakeBackend()
+
+
+@dataclass
+class FakeDockerImage:
+    """Minimal Docker image object returned by ``FakeDockerClient.images.get``."""
+
+    id: str | None = None
+
+
+@dataclass
+class FakeRegistryData:
+    """Minimal registry data object returned by ``FakeDockerClient.images.get_registry_data``."""
+
+    id: str | None = None
+
+
+class _FakeDockerImages:
+    def __init__(
+        self,
+        *,
+        local_images: dict[str, str | None] | None = None,
+        registry_digests: dict[str, str] | None = None,
+        on_build: Callable[..., Any] | None = None,
+        get_error: BaseException | None = None,
+        registry_error: BaseException | None = None,
+        build_error: BaseException | None = None,
+    ) -> None:
+        self.local_images: dict[str, str | None] = dict(local_images or {})
+        self.registry_digests: dict[str, str] = dict(registry_digests or {})
+        self._on_build = on_build
+        self._get_error = get_error
+        self._registry_error = registry_error
+        self._build_error = build_error
+        self.get_calls: list[str] = []
+        self.registry_calls: list[str] = []
+        self.build_calls: list[dict[str, Any]] = []
+
+    def get(self, tag: str) -> FakeDockerImage:
+        from docker.errors import ImageNotFound
+
+        self.get_calls.append(tag)
+        if self._get_error is not None:
+            raise self._get_error
+        if tag not in self.local_images:
+            raise ImageNotFound(f"No such image: {tag}")
+        return FakeDockerImage(id=self.local_images[tag])
+
+    def get_registry_data(self, ref: str) -> FakeRegistryData:
+        self.registry_calls.append(ref)
+        if self._registry_error is not None:
+            raise self._registry_error
+        if ref not in self.registry_digests:
+            raise KeyError(f"Unconfigured registry ref: {ref}")
+        return FakeRegistryData(id=self.registry_digests[ref])
+
+    def build(self, **kwargs: Any) -> tuple[FakeDockerImage, list[object]]:
+        self.build_calls.append(dict(kwargs))
+        if self._build_error is not None:
+            raise self._build_error
+        if self._on_build is not None:
+            return self._on_build(**kwargs)
+        tag = kwargs.get("tag")
+        if isinstance(tag, str) and tag not in self.local_images:
+            self.local_images[tag] = None
+        return FakeDockerImage(id=self.local_images.get(tag) if isinstance(tag, str) else None), []
+
+
+class FakeDockerClient:
+    """Lightweight Docker SDK fake supporting ``images.get``, ``get_registry_data``, ``build``, and ``close``."""
+
+    def __init__(
+        self,
+        *,
+        local_images: dict[str, str | None] | None = None,
+        registry_digests: dict[str, str] | None = None,
+        on_build: Callable[..., Any] | None = None,
+        get_error: BaseException | None = None,
+        registry_error: BaseException | None = None,
+        build_error: BaseException | None = None,
+    ) -> None:
+        self.images = _FakeDockerImages(
+            local_images=local_images,
+            registry_digests=registry_digests,
+            on_build=on_build,
+            get_error=get_error,
+            registry_error=registry_error,
+            build_error=build_error,
+        )
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def fake_docker_client() -> FakeDockerClient:
+    """A fresh ``FakeDockerClient`` per test."""
+    return FakeDockerClient()
 
 
 class _TerminalReporter(Protocol):
@@ -133,18 +374,28 @@ async def running_proc() -> tuple[MagicMock, asyncio.Event]:
     return proc, started
 
 
+def write_fresh_bytes(dest: str, payload: bytes) -> None:
+    """Write ``payload`` to ``dest``, asserting ``dest`` does not yet exist."""
+    path = Path(dest)
+    assert not path.exists()
+    path.write_bytes(payload)
+
+
+def export_staging_dirs(parent: Path) -> list[Path]:
+    """Return any remaining ``.containerspec-export-*`` staging directories under ``parent``."""
+    return sorted(parent.glob(".containerspec-export-*"))
+
+
 async def write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
     """Write a stub ext4 image to a fresh staging destination."""
-    assert not Path(dest).exists()
-    Path(dest).write_bytes(EXT4_IMAGE_BYTES)
+    write_fresh_bytes(dest, EXT4_IMAGE_BYTES)
 
 
 async def write_oci_archive(**kwargs: object) -> None:
     """Write a stub OCI archive to a fresh staging destination."""
     output_path = kwargs["output_path"]
     assert isinstance(output_path, str)
-    assert not Path(output_path).exists()
-    Path(output_path).write_bytes(OCI_ARCHIVE_BYTES)
+    write_fresh_bytes(output_path, OCI_ARCHIVE_BYTES)
 
 
 def write_artifact_sidecar(
@@ -172,9 +423,27 @@ def log_records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.Lo
     return [rec for rec in caplog.records if rec.message == event]
 
 
+def assert_no_secret_in_logs(
+    caplog: pytest.LogCaptureFixture,
+    secrets: Iterable[str],
+) -> None:
+    """Assert none of ``secrets`` appear in captured log messages or structured fields."""
+    secret_list = tuple(secrets)
+    for rec in caplog.records:
+        message = rec.getMessage()
+        for secret in secret_list:
+            assert secret not in message, f"secret {secret!r} leaked in log message {message!r}"
+            for field in ("cmd", "error", "stderr", "dockerfile"):
+                val = getattr(rec, field, None)
+                if val is not None:
+                    assert secret not in str(val), (
+                        f"secret {secret!r} leaked in log field {field!r}: {val!r}"
+                    )
+
+
 def staged_relative_files(spec: ImageSpec) -> set[str]:
     """Files staged under the build context's ``ctx_*`` tree, relative to it."""
-    context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
+    context_dir, _ = spec._prepare_build_context()
     try:
         ctx_root = next(Path(context_dir).glob("ctx_*"))
         return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}

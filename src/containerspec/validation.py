@@ -15,13 +15,12 @@ from __future__ import annotations
 import re
 from typing import Final
 
-# Defense-in-depth: rejects shell metacharacters (;, |, &, $, backtick, parens,
-# braces, spaces, quotes, glob chars) that would be dangerous if ever rendered
-# into shell-form RUN. PEP 508 / npm semver characters (>=, <, >, !, ~, ,, ^, #)
-# and a leading @ (npm scoped packages) are allowed because install renderers
-# emit exec-form RUN, which bypasses the shell entirely — arguments are passed
-# as literal JSON-array strings with no shell interpretation.
-_PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@~/\[\]<>!~,^#-]*")
+# Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
+# metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
+# semver characters ([], >=, <, >, !, ~, ,, ^, #) and a leading @ (npm scoped
+# packages) stay allowed because install renderers emit exec-form RUN, which
+# bypasses the shell and passes each argument as a literal JSON-array string.
+_PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 
 # The remaining fields render into shell-form RUN lines and COPY/WORKDIR/FROM/ENV
 # directives, so they must never carry shell metacharacters, whitespace, or
@@ -55,12 +54,14 @@ _UV_VERSION_PATTERN = re.compile(
     r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
-_LONE_SURROGATE_TRANSLATION: Final[dict[int, str]] = dict.fromkeys(range(0xD800, 0xE000), "\ufffd")
+_LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
 
 
 def neutralize_lone_surrogates(text: str) -> str:
     """Replace each lone surrogate with U+FFFD for consistent UTF-8 boundaries."""
-    return text.translate(_LONE_SURROGATE_TRANSLATION)
+    if text.isascii():
+        return text
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
 def validate_package(name: str) -> str:
@@ -154,13 +155,8 @@ def validate_image_ref(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
 
 
-def validate_chown(value: str, *, field: str) -> str:
-    """Validate a COPY --chown user[:group] / uid[:gid] specification."""
-    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
-
-
 def validate_user_spec(value: str, *, field: str) -> str:
-    """Validate a USER directive user[:group] / uid[:gid] specification."""
+    """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
     return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
 
 
@@ -238,15 +234,23 @@ def validate_directive_value(value: object, *, field: str) -> str:
     """Validate a directive value and normalize it for strict UTF-8 rendering."""
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
-        raise ValueError(f"Invalid {field}: control characters are not allowed")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+        raise ValueError(
+            f"Invalid {field}: control characters and Unicode line separators are not allowed"
+        )
     if value.rstrip(" ").endswith("\\"):
         raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
     return neutralize_lone_surrogates(value)
 
 
-def validate_int(value: object, *, field: str) -> int:
-    """Require an actual ``int`` (bool excluded) for uid/gid/port fields.
+def validate_int(
+    value: object,
+    *,
+    field: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Require an actual ``int`` (bool excluded) within optional inclusive bounds.
 
     These render into shell-form ``RUN`` lines and ``USER``/``EXPOSE``
     directives protected only by type annotations — a string smuggled in by an
@@ -254,4 +258,8 @@ def validate_int(value: object, *, field: str) -> int:
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field} must be an int, got {type(value).__name__}: {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{field} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{field} must be <= {max_value}, got {value}")
     return value

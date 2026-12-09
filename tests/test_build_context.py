@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import re
@@ -20,29 +22,21 @@ from containerspec import BuildError, ImageSpec, MissingToolError
 
 _CONTEXT_PREFIX = "containerspec-context-"
 
-_STAGE_SCRIPT = """
-import shutil, sys
+_DETERMINISM_SCRIPT = """
+import json, shutil, sys
+from pathlib import PurePosixPath
 from containerspec import ImageSpec
+from containerspec._staging import staged_name
 
 src = sys.argv[1]
+tricky = sys.argv[2:]
 spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(src, "/app/app.py")
-context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+context_dir, dockerfile = spec._prepare_build_context()
 try:
-    sys.stdout.write(dockerfile)
+    names = [staged_name(item, basename=PurePosixPath(item).name) for item in tricky]
 finally:
     shutil.rmtree(context_dir, ignore_errors=True)
-"""
-
-
-# Exercises the naming helper directly, so it can cover source strings that the
-# COPY path allowlist rejects before they ever reach a Dockerfile.
-_NAME_SCRIPT = """
-import sys
-from containerspec._staging import staged_name
-from pathlib import PurePosixPath
-
-for src in sys.argv[1:]:
-    sys.stdout.write(staged_name(src, basename=PurePosixPath(src).name) + "\\n")
+sys.stdout.write(json.dumps({"dockerfile": dockerfile, "names": names}))
 """
 
 _TRICKY_SOURCES = (
@@ -57,19 +51,15 @@ _TRICKY_SOURCES = (
 )
 
 
-def _run_with_seed(script: str, args: list[str], seed: str) -> str:
+def _run_with_seed(src: str, seed: str) -> str:
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", script, *args],
+        [sys.executable, "-c", _DETERMINISM_SCRIPT, src, *_TRICKY_SOURCES],
         capture_output=True,
         text=True,
         check=True,
         env={"PYTHONHASHSEED": seed, "PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8"},
     )
     return result.stdout
-
-
-def _stage_with_seed(src: str, seed: str) -> str:
-    return _run_with_seed(_STAGE_SCRIPT, [src], seed)
 
 
 @pytest.fixture(autouse=True)
@@ -110,38 +100,28 @@ def _staged_entries(context_dir: str) -> list[str]:
 
 
 class TestStagedContextDeterminism:
-    def test_staged_names_stable_across_python_hash_seeds(self, tmp_path: Path) -> None:
-        """Staged filenames must not depend on PYTHONHASHSEED.
+    def test_staged_names_and_dockerfile_stable_across_python_hash_seeds(
+        self, tmp_path: Path
+    ) -> None:
+        """Staged filenames and Dockerfiles must not depend on PYTHONHASHSEED.
 
-        Built-in ``hash()`` is salted per process for str, so deriving staged
-        names from it makes the emitted Dockerfile — and therefore the image the
-        backend produces — differ between otherwise identical runs.
+        Covers both end-to-end staging and awkward source strings (non-ASCII,
+        whitespace, empty, trailing-separator) across two distinct hash seeds.
         """
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
 
-        outputs = {_stage_with_seed(str(src), seed) for seed in ("1", "2", "12345")}
+        first_raw = _run_with_seed(str(src), "1")
+        second_raw = _run_with_seed(str(src), "12345")
 
-        assert len(outputs) == 1, f"staged Dockerfile varies across hash seeds: {outputs}"
-        assert "COPY ctx_" in outputs.pop()
-
-    def test_staged_name_stable_for_awkward_sources(self) -> None:
-        """Non-ASCII, whitespace, empty and trailing-separator sources hash stably.
-
-        ``validate_path`` rejects most of these before they reach a Dockerfile,
-        so they are exercised against the naming helper directly — the helper
-        must not acquire a hidden dependence on locale or hash seed.
-        """
-        args = list(_TRICKY_SOURCES)
-
-        outputs = {_run_with_seed(_NAME_SCRIPT, args, seed) for seed in ("1", "2", "12345")}
-
-        assert len(outputs) == 1, f"staged names vary across hash seeds: {outputs}"
-        names = outputs.pop().splitlines()
-        assert len(names) == len(args)
+        assert first_raw == second_raw
+        result = json.loads(first_raw)
+        assert "COPY ctx_" in result["dockerfile"]
+        names = result["names"]
+        assert len(names) == len(_TRICKY_SOURCES)
         # Distinct source strings must not collide, including "src" vs "./src"
         # and a path with and without its trailing separator.
-        assert len(set(names)) == len(args)
+        assert len(set(names)) == len(_TRICKY_SOURCES)
 
     def test_staged_name_preserves_basename_and_handles_dot_names(self) -> None:
         """Basename is preserved for Docker COPY into dirs; dot/empty names stay contained."""
@@ -197,7 +177,7 @@ class TestStagedContextCleanup:
             saved_path = exc_info.value.dockerfile_path
         finally:
             if saved_path is not None:
-                Path(saved_path).unlink(missing_ok=True)
+                await asyncio.to_thread(Path(saved_path).unlink, missing_ok=True)
 
         assert _leaked_context_dirs() == before
 
@@ -241,7 +221,7 @@ class TestStagedContextDuplicateSources:
             .copy(str(src), "/b")
         )
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged = _staged_entries(context_dir)
             assert len(staged) == 1
@@ -273,7 +253,7 @@ class TestStagedContextDuplicateSources:
             .copy(str(second), "/b")
         )
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             targets = _copy_targets(dockerfile)
             assert targets["/a"] != targets["/b"]
@@ -291,7 +271,7 @@ class TestStagedContextDuplicateSources:
         with_sep = f"{src}/"
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(with_sep, "/a")
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged = _staged_entries(context_dir)
             assert staged == [_copy_targets(dockerfile)["/a"]]
@@ -325,7 +305,7 @@ class TestStagedContextDuplicateSources:
             .copy_from_image("ghcr.io/astral-sh/uv:latest", ["/uv", "/uvx"], "/bin/")
         )
 
-        context_dir, dockerfile = runtime._prepare_build_context(runtime.to_dockerfile())
+        context_dir, dockerfile = runtime._prepare_build_context()
         try:
             staged = _staged_entries(context_dir)
             assert len(staged) == 3
@@ -349,7 +329,7 @@ class TestStagedContextLiteralGlobSource:
         src.write_bytes(b"wheel-bytes")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(src), "/app/")
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged = _staged_entries(context_dir)
             assert len(staged) == 1
@@ -368,7 +348,7 @@ class TestStagedContextLiteralGlobSource:
             [str(source) for source in sources], "/app/"
         )
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             referenced = _copy_targets(dockerfile)["/app/"].split(" ")
             assert [Path(token).name for token in referenced] == [
@@ -402,7 +382,7 @@ class TestStagedContextSymlinksAndIntegrity:
         (root / "pong").symlink_to("ping")
 
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(root), "/app")
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert os.readlink(staged_root / "link.txt") == "target.txt"
@@ -429,7 +409,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="is a symlink"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -455,7 +435,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="cannot be staged inside the copied tree") as exc_info:
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert str(tmp_path / "tree") in str(exc_info.value)
         assert _leaked_context_dirs() == before
@@ -477,7 +457,7 @@ class TestStagedContextSymlinksAndIntegrity:
         with monkeypatch.context() as mp:
             mp.setattr(shutil, "copytree", _interrupt)
             with pytest.raises(KeyboardInterrupt):
-                spec._prepare_build_context(spec.to_dockerfile())
+                spec._prepare_build_context()
 
         leaked = _leaked_context_dirs() - before
         for path in leaked:
@@ -498,7 +478,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         msg = str(exc_info.value)
         assert f"expected {expected_prefix}" in msg
@@ -516,7 +496,7 @@ class TestStagedContextSymlinksAndIntegrity:
         src.unlink()
 
         with pytest.raises(FileNotFoundError, match="does not exist at build time"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
     def test_missing_explicit_hash_source_still_renders_then_fails_at_staging(
         self, tmp_path: Path
@@ -530,7 +510,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(FileNotFoundError, match="does not exist at build time"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -545,7 +525,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(FileNotFoundError, match=re.escape(str(missing))):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -558,7 +538,7 @@ class TestStagedContextSymlinksAndIntegrity:
         )
 
         with pytest.raises(FileNotFoundError, match="does not exist at build time"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
     def test_escaping_symlink_added_after_construction_is_reported_by_source_path(
         self, tmp_path: Path
@@ -573,7 +553,7 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="cannot be staged inside the copied tree") as exc_info:
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert str(tree / "leak.txt") in str(exc_info.value)
         assert _leaked_context_dirs() == before
@@ -585,7 +565,7 @@ class TestStagedContextSymlinksAndIntegrity:
             str(src), "/app/data.txt", content_hash=""
         )
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             assert context_dir != "."
             targets = _copy_targets(dockerfile)
@@ -593,20 +573,6 @@ class TestStagedContextSymlinksAndIntegrity:
             assert (Path(context_dir) / targets["/app/data.txt"]).read_text() == "hello\n"
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
-
-    def test_copy_rewrite_count_mismatch_fails_closed(self, tmp_path: Path) -> None:
-        src = tmp_path / "app.py"
-        src.write_text("print(1)\n")
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            str(src), "/app/app.py"
-        )
-        altered_dockerfile = "FROM python:3.12\n"
-        before = _leaked_context_dirs()
-
-        with pytest.raises(RuntimeError, match="Failed to rewrite all COPY instructions"):
-            spec._prepare_build_context(altered_dockerfile)
-
-        assert _leaked_context_dirs() == before
 
 
 class TestMultiSourceStagedReverification:
@@ -633,7 +599,7 @@ class TestMultiSourceStagedReverification:
         """Two identically-named trees plus a file re-verify although they share an identity."""
         spec, first_tree, second_tree, lock = self._spec(tmp_path)
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             _, *staged_sources, dest = next(
                 line for line in dockerfile.splitlines() if line.startswith("COPY ")
@@ -654,7 +620,7 @@ class TestMultiSourceStagedReverification:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="changed after spec construction"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -669,7 +635,7 @@ class TestMultiSourceStagedReverification:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="changed after spec construction"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -690,7 +656,7 @@ class TestStagedContextIgnore:
             "./tree", "/app", ignore=["*.pyc"]
         )
 
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert (staged_root / "app.py").read_text() == "print(1)\n"
@@ -710,7 +676,7 @@ class TestStagedContextIgnore:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(root), "/app", ignore=["leak.txt"]
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert (staged_root / "app.py").read_text() == "print(1)\n"
@@ -735,7 +701,7 @@ class TestStagedContextIgnore:
             "/app",
             ignore=["__pycache__", "*.pyc", "node_modules/", "build/out.bin"],
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             targets = _copy_targets(dockerfile)
             staged_root = Path(context_dir) / targets["/app"]
@@ -763,7 +729,7 @@ class TestStagedContextIgnore:
             .copy(str(src), "/no_pyc", ignore=["*.pyc"])
             .copy(str(src), "/no_md", ignore=["*.md"])
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             targets = _copy_targets(dockerfile)
             assert targets["/no_pyc"] != targets["/no_md"]
@@ -792,7 +758,7 @@ class TestStagedContextIgnore:
             .copy(str(src), "/a", ignore=["*.pyc"])
             .copy(str(src), "/b", ignore=["*.pyc"])
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged = _staged_entries(context_dir)
             assert len(staged) == 1
@@ -803,11 +769,9 @@ class TestStagedContextIgnore:
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
 
-    def test_same_source_copied_to_multiple_destinations_hashes_staged_tree_once(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_same_source_copied_to_multiple_destinations_stages_once_and_rewrites_all(
+        self, tmp_path: Path
     ) -> None:
-        import containerspec.spec as spec_module
-
         src = tmp_path / "pkg"
         src.mkdir()
         (src / "keep.py").write_text("keep = 1\n")
@@ -820,32 +784,19 @@ class TestStagedContextIgnore:
             .copy(str(src), "/c", ignore=["*.pyc"])
         )
 
-        real_hash_staged_copy_sources = spec_module.hash_staged_copy_sources
-        call_count = 0
-
-        def _spy_hash_staged_copy_sources(
-            pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
-        ) -> str:
-            nonlocal call_count
-            call_count += 1
-            return real_hash_staged_copy_sources(pairs, ignore=ignore)
-
-        monkeypatch.setattr(spec_module, "hash_staged_copy_sources", _spy_hash_staged_copy_sources)
-
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
-            assert call_count == 1
+            staged = _staged_entries(context_dir)
+            assert len(staged) == 1
             targets = _copy_targets(dockerfile)
-            assert targets["/a"] == targets["/b"] == targets["/c"]
+            assert targets["/a"] == targets["/b"] == targets["/c"] == staged[0]
+            assert (Path(context_dir) / staged[0] / "keep.py").read_text() == "keep = 1\n"
+            assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
 
-    def test_cached_staged_hash_still_rejects_mismatched_second_layer(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_cached_staged_hash_still_rejects_mismatched_second_layer(self, tmp_path: Path) -> None:
         """A cached staged hash must still be checked against every layer's expected hash."""
-        import containerspec.spec as spec_module
-
         src = tmp_path / "pkg"
         src.mkdir()
         mod = src / "mod.py"
@@ -861,23 +812,11 @@ class TestStagedContextIgnore:
         # forcing layer 2 to validate its expected hash against the cached digest.
         mod.write_text("v = 1\n")
 
-        real_hash_staged_copy_sources = spec_module.hash_staged_copy_sources
-        call_count = 0
-
-        def _spy_hash_staged_copy_sources(
-            pairs: list[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
-        ) -> str:
-            nonlocal call_count
-            call_count += 1
-            return real_hash_staged_copy_sources(pairs, ignore=ignore)
-
-        monkeypatch.setattr(spec_module, "hash_staged_copy_sources", _spy_hash_staged_copy_sources)
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="changed after spec construction"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
-        assert call_count == 1
         assert _leaked_context_dirs() == before
 
     def test_explicit_hash_single_file_with_ignore_fails_at_staging(self, tmp_path: Path) -> None:
@@ -889,7 +828,7 @@ class TestStagedContextIgnore:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="apply only to directory sources"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
 
@@ -905,7 +844,7 @@ class TestStagedContextIgnore:
         )
 
         with pytest.raises(ValueError, match="apply only to directory sources"):
-            spec._prepare_build_context(spec.to_dockerfile())
+            spec._prepare_build_context()
 
     def test_mixed_directory_and_file_with_ignore_stages_dir_filtered_and_file_verbatim(
         self, tmp_path: Path
@@ -920,7 +859,7 @@ class TestStagedContextIgnore:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             [str(src_dir), str(readme)], "/app/", ignore=["*.pyc"]
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             copy_line = next(line for line in dockerfile.splitlines() if line.startswith("COPY "))
             _, staged_dir_rel, staged_readme_rel, dest = copy_line.split(" ")
@@ -954,7 +893,7 @@ class TestStagedContextIgnore:
         monkeypatch.setattr(spec_mod.time, "monotonic", lambda: next(ticks))
 
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
-            context_dir, _ = spec._prepare_build_context(spec.to_dockerfile())
+            context_dir, _ = spec._prepare_build_context()
         try:
             start_records = [
                 rec for rec in caplog.records if rec.message == "containerspec.staging.start"
@@ -1000,7 +939,7 @@ class TestStagedContextIgnore:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app", ignore=["build/"]
         )
-        context_dir, dockerfile = spec._prepare_build_context(spec.to_dockerfile())
+        context_dir, dockerfile = spec._prepare_build_context()
         try:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert not (staged_root / "build").exists()
@@ -1018,7 +957,7 @@ class TestStagedContextIgnore:
         spec_single = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app", ignore=["sub/*.py"]
         )
-        ctx1, df1 = spec_single._prepare_build_context(spec_single.to_dockerfile())
+        ctx1, df1 = spec_single._prepare_build_context()
         try:
             staged_root = Path(ctx1) / _copy_targets(df1)["/app"]
             assert not (staged_root / "sub" / "a.py").exists()
@@ -1029,7 +968,7 @@ class TestStagedContextIgnore:
         spec_double = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app", ignore=["sub/**/*.py"]
         )
-        ctx2, df2 = spec_double._prepare_build_context(spec_double.to_dockerfile())
+        ctx2, df2 = spec_double._prepare_build_context()
         try:
             staged_root = Path(ctx2) / _copy_targets(df2)["/app"]
             assert not (staged_root / "sub" / "a.py").exists()
@@ -1051,7 +990,7 @@ class TestStagedContextIgnore:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app", ignore=["/dist/", "./out.txt"]
         )
-        ctx, df = spec._prepare_build_context(spec.to_dockerfile())
+        ctx, df = spec._prepare_build_context()
         try:
             staged_root = Path(ctx) / _copy_targets(df)["/app"]
             assert not (staged_root / "dist").exists()
@@ -1071,7 +1010,7 @@ class TestStagedContextIgnore:
             .env({"GREETING": "café 日本語"})
             .copy(str(src), "/app/app.py")
         )
-        ctx, df = spec._prepare_build_context(spec.to_dockerfile())
+        ctx, df = spec._prepare_build_context()
         try:
             assert (Path(ctx) / "Dockerfile").read_bytes() == df.encode("utf-8")
             assert "café 日本語" in df

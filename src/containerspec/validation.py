@@ -13,7 +13,8 @@ A ``COPY`` source that names a real file is escaped by
 from __future__ import annotations
 
 import re
-from typing import Final
+from collections.abc import Mapping
+from typing import Final, cast
 
 # Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
 # metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
@@ -40,6 +41,9 @@ _PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 # Env var names: allow a leading underscore (``_JAVA_OPTIONS``).
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# OCI / Docker LABEL keys: ASCII alphanumeric start/end with ``.``, ``_``, ``/``,
+# or ``-`` separators (covers reverse-DNS OCI keys and Kubernetes slashed keys).
+_LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", re.ASCII)
 # Image references (FROM): registry/repo:tag[@oci-digest].
 # Allows standard image reference characters plus an optional OCI digest suffix.
 _OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -154,6 +158,35 @@ def validate_fs_path(value: str, *, field: str) -> str:
 def validate_env_key(value: str, *, field: str) -> str:
     """Validate an environment variable name (leading underscore allowed)."""
     return _validate(value, field=field, pattern=_ENV_KEY_PATTERN)
+
+
+def validate_label_key(value: object, *, field: str = "label key") -> str:
+    """Validate an OCI / Docker LABEL key and reject the reserved ``containerspec`` namespace."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+    validated = _validate(value, field=field, pattern=_LABEL_KEY_PATTERN)
+    lower = validated.lower()
+    if lower == "containerspec" or lower.startswith("containerspec."):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. The 'containerspec' label namespace is reserved"
+        )
+    return validated
+
+
+def validate_label_mapping(value: object) -> dict[str, str]:
+    """Validate and deterministically sort a ``label()`` mapping at the runtime boundary."""
+    if not isinstance(value, Mapping):
+        raise TypeError(f"label() expects a mapping of str to str, got {type(value).__name__}")
+    raw_mapping = cast(Mapping[object, object], value)
+    if not raw_mapping:
+        raise ValueError("label requires at least one key-value pair")
+    validated_items: list[tuple[str, str]] = []
+    for k, v in raw_mapping.items():
+        key = validate_label_key(k, field="label key")
+        val = validate_directive_value(v, field=f"label value for {key!r}")
+        validated_items.append((key, val))
+    validated_items.sort(key=lambda item: item[0])
+    return dict(validated_items)
 
 
 def validate_image_ref(value: str, *, field: str) -> str:

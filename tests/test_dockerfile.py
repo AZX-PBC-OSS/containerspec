@@ -1459,3 +1459,38 @@ class TestHealthcheckRendering:
     def test_direct_healthcheck_none_with_options_rejected_eagerly(self) -> None:
         with pytest.raises(ValueError, match="does not accept timing/retry options"):
             Healthcheck(cmd=None, interval="10s")
+
+
+class TestLabelRendering:
+    def test_label_renders_sorted_always_quoted_directives(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {
+                "org.opencontainers.image.version": "1.2.3",
+                "app.kubernetes.io/name": "assay",
+                "a": "",
+                "com.example.note": 'say "hi" $USER \\x café 日本語 don\'t',
+            }
+        )
+        df = spec.to_dockerfile()
+        lines = df.splitlines()
+        label_lines = [line for line in lines if line.startswith("LABEL ")]
+        assert label_lines == [
+            'LABEL a=""',
+            'LABEL app.kubernetes.io/name="assay"',
+            'LABEL com.example.note="say \\"hi\\" \\$USER \\\\x café 日本語 don\'t"',
+            'LABEL org.opencontainers.image.version="1.2.3"',
+        ]
+        assert '# label({"a": "", "app.kubernetes.io/name": "assay",' in df
+
+    def test_multiple_label_calls_render_in_layer_order(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .label({"org.opencontainers.image.title": "first"})
+            .workdir("/app")
+            .label({"org.opencontainers.image.version": "2.0.0"})
+        )
+        df = spec.to_dockerfile()
+        first_idx = df.index('LABEL org.opencontainers.image.title="first"')
+        workdir_idx = df.index("WORKDIR /app")
+        second_idx = df.index('LABEL org.opencontainers.image.version="2.0.0"')
+        assert first_idx < workdir_idx < second_idx

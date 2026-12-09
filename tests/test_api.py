@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from containerspec import (
@@ -19,6 +21,7 @@ from containerspec import (
     Expose,
     Healthcheck,
     ImageSpec,
+    Label,
     NpmInstall,
     NvmInstall,
     PipInstall,
@@ -72,6 +75,31 @@ class TestImageSpecFluentApi:
         spec = ImageSpec.from_registry("base").env({"B": "2", "A": "1"})
         assert isinstance(spec.layers[0], Env)
         assert dict(spec.layers[0].vars) == {"A": "1", "B": "2"}
+
+    def test_label_sorted_and_immutable(self) -> None:
+        spec = ImageSpec.from_registry("base").label(
+            {
+                "org.opencontainers.image.version": "1.2.3",
+                "app.kubernetes.io/name": "assay",
+                "a": "single-char",
+                "containerspec-example.version": "ok",
+            }
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, Label)
+        assert isinstance(layer.labels, MappingProxyType)
+        assert list(layer.labels.keys()) == [
+            "a",
+            "app.kubernetes.io/name",
+            "containerspec-example.version",
+            "org.opencontainers.image.version",
+        ]
+        assert dict(layer.labels) == {
+            "a": "single-char",
+            "app.kubernetes.io/name": "assay",
+            "containerspec-example.version": "ok",
+            "org.opencontainers.image.version": "1.2.3",
+        }
 
     def test_run_commands_preserves_order(self) -> None:
         spec = ImageSpec.from_registry("base").run_commands("echo a", "echo b")
@@ -453,3 +481,84 @@ class TestInputValidation:
 
         with pytest.raises(ValueError, match="'customos'"):
             ImageSpec.from_registry("base", pin_digest=False, distro="unknownos")
+
+    def test_label_rejects_empty_and_non_mapping_inputs(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="at least one key-value pair"):
+            base.label({})
+        with pytest.raises(ValueError, match="at least one key-value pair"):
+            Label(labels={})
+        for bad in ("not-a-mapping", ["a", "b"], 42, None):
+            with pytest.raises(TypeError, match="mapping"):
+                base.label(bad)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="mapping"):
+                Label(labels=bad)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "bad_key",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("foo.", id="trailing-dot"),
+            pytest.param("foo-", id="trailing-dash"),
+            pytest.param("foo_", id="trailing-underscore"),
+            pytest.param("foo/", id="trailing-slash"),
+            pytest.param(".foo", id="leading-dot"),
+            pytest.param("-foo", id="leading-dash"),
+            pytest.param("_foo", id="leading-underscore"),
+            pytest.param("/foo", id="leading-slash"),
+            pytest.param("bad key", id="space"),
+            pytest.param("a=b", id="equals"),
+            pytest.param('a"b', id="double-quote"),
+            pytest.param("a'b", id="single-quote"),
+            pytest.param("a$b", id="dollar"),
+            pytest.param("a\nUSER root", id="newline"),
+            pytest.param("café", id="non-ascii"),
+        ],
+    )
+    def test_label_rejects_invalid_keys(self, bad_key: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="label key"):
+            base.label({bad_key: "val"})
+
+    @pytest.mark.parametrize(
+        "reserved_key",
+        [
+            "containerspec",
+            "ContainerSpec",
+            "CONTAINERSPEC",
+            "containerspec.image_spec",
+            "ContainerSpec.version",
+            "CONTAINERSPEC.META",
+        ],
+    )
+    def test_label_rejects_reserved_containerspec_namespace(self, reserved_key: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="reserved"):
+            base.label({reserved_key: "val"})
+
+    def test_label_rejects_non_string_keys_and_values(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="label key must be a str"):
+            base.label({123: "val"})  # type: ignore[dict-item]
+        with pytest.raises(ValueError, match="must be a str"):
+            base.label({"org.example.port": 8080})  # type: ignore[dict-item]
+
+    @pytest.mark.parametrize(
+        ("bad_value", "match"),
+        [
+            pytest.param("val\nUSER root", "control characters", id="newline"),
+            pytest.param("val\rUSER root", "control characters", id="cr"),
+            pytest.param("val\tother", "control characters", id="tab"),
+            pytest.param("val\x00null", "control characters", id="nul"),
+            pytest.param("val\x85nel", "control characters", id="c1-nel"),
+            pytest.param("val\x9bcsi", "control characters", id="c1-csi"),
+            pytest.param("val\u2028sep", "control characters", id="unicode-line-sep"),
+            pytest.param("val\u2029sep", "control characters", id="unicode-para-sep"),
+            pytest.param("trailing\\", "trailing backslash", id="trailing-backslash"),
+            pytest.param("trailing\\   ", "trailing backslash", id="trailing-backslash-spaces"),
+        ],
+    )
+    def test_label_rejects_invalid_values(self, bad_value: str, match: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match=match):
+            base.label({"org.example.note": bad_value})

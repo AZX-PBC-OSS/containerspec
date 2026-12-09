@@ -183,10 +183,12 @@ literal `"."` (Docker `COPY <dir> <dest>` copies contents only) and a file
 source keeps its basename. Identical inputs staged from different scratch
 directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
 content hash and tag, so a build whose tag already exists returns that image
-after canonical rendering but without staging a build context or exporting an
-image. When the tag is missing and a build does run, the rendered `COPY` names
-a host-derived staged path (`ctx_<source-hash>/…`), so that run's build context
-is specific to where the source lived on the host. For an auto-hashed source in
+after canonical rendering without staging a build context or exporting an
+image. When a build does run, the staged build context also uses
+host-path-independent paths (`ctx_<sha256>` for directories and
+`ctx_<sha256>/<basename>` for files), so relocated identical sources emit
+byte-identical `COPY` instructions for BuildKit layer cache reuse across runs.
+For an auto-hashed source in
 an otherwise unchanged copy layer, changing its content, kind, mode bits, or
 image-facing basename does recalculate it. A source passed with an explicit
 `content_hash=` is never statted, so it canonicalises as a file: a directory
@@ -251,6 +253,18 @@ survive Docker build-time substitution intact. Pass `expand=True` to opt in to
 build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)`
 or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
+Attach OCI metadata with `label(labels)` — keys are validated against an
+OCI-compatible allowlist (rejecting the reserved `containerspec` /
+`containerspec.*` namespace), sorted deterministically, and rendered with
+double-quoted values. Because labels participate in `content_hash()`, compute
+the hash on the unlabeled spec first when stamping a version label:
+
+```python
+base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_install("httpx")
+stamped = base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"})
+print(stamped.to_dockerfile())
+```
+
 ### Digest-pinned Dockerfiles for external builders
 
 To render a digest-pinned Dockerfile and matching content hash/tag for an
@@ -275,7 +289,6 @@ pinned_tag = spec.tag("myapp", resolved_digests=digests)
 Every entry in `resolved_digests` is validated as a safe image reference and
 OCI digest, and every eligible unpinned reference in the spec must be present
 (extra valid entries are allowed so related specs can share one resolved map).
-
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
@@ -469,19 +482,22 @@ cache hit. If the process is hard-killed (`SIGKILL` or host crash), leftover
 to the target artifact) directories can be removed safely after process exit or
 worker completion.
 
-!!! warning "Do not put secrets in `.env()` or build layers"
+!!! warning "Do not put secrets in `.env()`, `.label()`, or build layers"
     Docker image layers and saved debug Dockerfiles store values in plain text.
     (`containerspec.image_spec` label payloads are redacted in INFO logs and
     `BuildError` text, but remain baked into the built image.) Never pass
-    secrets or credentials through `.env()` or other build layers.
+    secrets or credentials through `.env()`, `.label()`, or other build layers.
 
     Captured backend output is still scrubbed: rendered `ENV`/`ARG`
     assignments are always redacted, and a bare echoed value is redacted when
     its variable name contains a credential marker (`secret`, `token`, `key`,
     `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, `cookie`, matched
-    ASCII case-insensitively) and has length >= 4, or when any value is 16+
-    characters. Because matching is by substring, a name such as
-    `TOKENIZER_PARALLELISM` is treated as a credential too.
+    ASCII case-insensitively) and has length >= 4, or when any `ENV`/`ARG` value
+    is 16+ characters. For `.label()`, only keys matching a credential marker
+    (excluding `org.opencontainers.image.authors`) are redacted so OCI metadata
+    such as version tags, git SHAs, URLs, and author strings remain readable.
+    Because matching is by substring, a name such as `TOKENIZER_PARALLELISM` is
+    treated as a credential too.
 
 ## `build()` is async
 

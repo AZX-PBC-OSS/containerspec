@@ -618,10 +618,11 @@ def _hash_source(path: str, *, ignore: tuple[str, ...]) -> tuple[bytes, bool]:
 
 @dataclass(frozen=True)
 class CopySourceHash:
-    """A copy() source set's content digest plus each source's directory kind."""
+    """A copy() source set's content digest plus each source's directory kind and digest."""
 
     digest: str
     src_is_dir: tuple[bool, ...]
+    src_hashes: tuple[str, ...] = ()
 
 
 def _combine_source_digests(
@@ -648,11 +649,12 @@ def _combine_source_digests(
 
 
 def hash_copy_sources(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> CopySourceHash:
-    """Hash one or more copy() sources, capturing each source's directory kind."""
+    """Hash one or more copy() sources, capturing each source's directory kind and digest."""
     sources = [(path, *_hash_source(path, ignore=ignore)) for path in paths]
     return CopySourceHash(
         digest=_combine_source_digests(sources),
         src_is_dir=tuple(is_dir for _, _, is_dir in sources),
+        src_hashes=tuple(digest.hex() for _, digest, _ in sources),
     )
 
 
@@ -676,26 +678,56 @@ def hash_staged_copy_sources(
     return _combine_source_digests(sources)
 
 
-def staged_name(src: str, *, basename: str, ignore: tuple[str, ...] = ()) -> str:
-    """Name a source under the staged build context, deterministically.
+def staged_name(
+    src: str,
+    *,
+    basename: str,
+    is_dir: bool = False,
+    src_hash: str | None = None,
+    content_hash: str = "",
+    ignore: tuple[str, ...] = (),
+    spec_idx: int = 0,
+    layer_idx: int = 0,
+    source_idx: int = 0,
+) -> str:
+    """Name a source under the staged build context, independent of host parents.
 
-    Stages each source inside a dedicated ``ctx_<digest>/`` subdirectory rather
-    than prefixing the filename: Docker's ``COPY <src> <dest/>`` derives the
-    destination filename from the source basename, so altering the filename
-    would rename files copied into directory destinations (including every
-    multi-source ``copy([a, b], "/dest/")``).
+    Directories stage directly at ``ctx_<sha256>`` because Docker's
+    ``COPY <dir> <dest>`` copies a directory's contents rather than its own
+    basename, so relocating a scratch tree emits the exact same ``COPY`` line
+    for BuildKit layer cache reuse. Files stage at ``ctx_<sha256>/<basename>``
+    so ``COPY <file> /dest/`` and literal-glob escaping preserve the filename.
 
-    The discriminator is a sha256 prefix of the source bytes exactly as it
-    appears in the spec — the same string the COPY rewrite keys on. Built-in
-    ``hash()`` cannot be used here: it is PYTHONHASHSEED-salted for ``str``, so
-    it would emit a different Dockerfile, and therefore a different image, on
-    every run of an otherwise identical build. When ``ignore`` is non-empty,
-    the patterns are folded into the discriminator so two copies of the same
-    directory with different ignore filters stage separately.
+    Auto-hashed sources (``src_hash`` provided) are addressed purely by their
+    per-source content digest, canonical identity, kind, and ignore patterns so
+    identical inputs across scratch paths share a staged name without
+    cross-stage bleed. Explicit-hash sources (``src_hash=None``) fold in
+    ``content_hash`` and ``(spec_idx, layer_idx, source_idx)`` so distinct
+    local files sharing an explicit hash never clobber each other while
+    relocated runs stay host-path-independent and disk-free.
     """
-    key = src if not ignore else f"{src}\0" + "\0".join(ignore)
-    digest = hashlib.sha256(os.fsencode(key)).hexdigest()[:8]
-    if not basename or basename in (".", ".."):
+    canonical = canonical_copy_src(src, is_dir=is_dir, is_glob=False)
+    h = hashlib.sha256(b"containerspec.staged_name.v2\0")
+    kind = b"D" if is_dir else b"F"
+    if src_hash is not None:
+        h.update(b"A")
+        h.update(kind)
+        h.update(frame(os.fsencode(src_hash)))
+        h.update(frame(os.fsencode(canonical)))
+        h.update(struct.pack(">I", len(ignore)))
+        for pat in ignore:
+            h.update(frame(os.fsencode(pat)))
+    else:
+        h.update(b"E")
+        h.update(kind)
+        h.update(frame(os.fsencode(content_hash)))
+        h.update(frame(os.fsencode(canonical)))
+        h.update(struct.pack(">I", len(ignore)))
+        for pat in ignore:
+            h.update(frame(os.fsencode(pat)))
+        h.update(struct.pack(">QQQ", spec_idx, layer_idx, source_idx))
+    digest = h.hexdigest()
+    if is_dir or not basename or basename in (".", ".."):
         return f"ctx_{digest}"
     return f"ctx_{digest}/{basename}"
 

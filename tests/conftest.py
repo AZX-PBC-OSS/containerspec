@@ -442,7 +442,7 @@ def assert_no_secret_in_logs(
 
 
 def staged_relative_files(spec: ImageSpec) -> set[str]:
-    """Files staged under the build context's ``ctx_*`` tree, relative to it."""
+    """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
     context_dir, _ = spec._prepare_build_context()
     try:
         ctx_root = next(Path(context_dir).glob("ctx_*"))

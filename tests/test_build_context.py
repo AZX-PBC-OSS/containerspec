@@ -86,6 +86,12 @@ def _copy_targets(dockerfile: str) -> dict[str, str]:
 
 
 def _staged_entries(context_dir: str) -> list[str]:
+    """Top-level staged ``ctx_*`` roots inside ``context_dir``."""
+    return sorted(top.name for top in Path(context_dir).iterdir() if top.name != "Dockerfile")
+
+
+def _staged_file_entries(context_dir: str) -> list[str]:
+    """Staged ``ctx_*/<filename>`` file paths inside ``context_dir``."""
     entries: list[str] = []
     for top in sorted(Path(context_dir).iterdir(), key=lambda p: p.name):
         if top.name == "Dockerfile":
@@ -106,7 +112,9 @@ class TestStagedContextDeterminism:
         """Staged filenames and Dockerfiles must not depend on PYTHONHASHSEED.
 
         Covers both end-to-end staging and awkward source strings (non-ASCII,
-        whitespace, empty, trailing-separator) across two distinct hash seeds.
+        whitespace, empty, trailing-separator) across two distinct hash seeds,
+        and verifies that relocated host-parent spellings collapse while
+        distinct basenames remain distinct.
         """
         src = tmp_path / "app.py"
         src.write_text("print('hi')\n")
@@ -119,24 +127,58 @@ class TestStagedContextDeterminism:
         assert "COPY ctx_" in result["dockerfile"]
         names = result["names"]
         assert len(names) == len(_TRICKY_SOURCES)
-        # Distinct source strings must not collide, including "src" vs "./src"
-        # and a path with and without its trailing separator.
-        assert len(set(names)) == len(_TRICKY_SOURCES)
+        by_src = dict(zip(_TRICKY_SOURCES, names, strict=True))
+        # Host-parent-only spelling differences collapse to one staged name.
+        assert by_src["./src"] == by_src["src"]
+        assert by_src["/abs/path/pkg"] == by_src["/abs/path/pkg/"]
+        # Distinct basenames stay distinct.
+        assert len(set(names)) == 6
 
     def test_staged_name_preserves_basename_and_handles_dot_names(self) -> None:
-        """Basename is preserved for Docker COPY into dirs; dot/empty names stay contained."""
+        """Files preserve basename; directories and dot/empty names stay flat under ``ctx_<sha256>``."""
         from containerspec._staging import staged_name
 
-        staged = staged_name("/tmp/project/pyproject.toml", basename="pyproject.toml")
+        staged = staged_name(
+            "/tmp/project-a/pyproject.toml",
+            basename="pyproject.toml",
+            src_hash="a" * 64,
+        )
+        relocated = staged_name(
+            "/tmp/project-b/pyproject.toml",
+            basename="pyproject.toml",
+            src_hash="a" * 64,
+        )
+        assert staged == relocated
         assert Path(staged).name == "pyproject.toml"
         assert staged.startswith("ctx_")
-        assert staged == staged_name("/tmp/project/pyproject.toml", basename="pyproject.toml")
+        assert len(Path(staged).parent.name) == 4 + 64
 
-        special_names = [staged_name(special, basename=special) for special in ("", ".", "..")]
+        dir_a = staged_name(
+            "/tmp/worker-1/src",
+            basename="src",
+            is_dir=True,
+            src_hash="b" * 64,
+        )
+        dir_b = staged_name(
+            "/tmp/worker-2/other",
+            basename="other",
+            is_dir=True,
+            src_hash="b" * 64,
+        )
+        assert dir_a == dir_b
+        assert dir_a.startswith("ctx_")
+        assert len(dir_a) == 4 + 64
+        assert "/" not in dir_a
+
+        special_names = [
+            staged_name(special, basename=special, source_idx=idx)
+            for idx, special in enumerate(("", ".", ".."))
+        ]
         assert len(set(special_names)) == 3
-        for special, name in zip(("", ".", ".."), special_names, strict=True):
-            assert name == staged_name(special, basename=special)
+        for idx, (special, name) in enumerate(zip(("", ".", ".."), special_names, strict=True)):
+            assert name == staged_name(special, basename=special, source_idx=idx)
             assert name.startswith("ctx_")
+            assert len(name) == 4 + 64
             assert "/" not in name
             assert Path(name).parts == (name,)
 
@@ -264,21 +306,26 @@ class TestStagedContextDuplicateSources:
             shutil.rmtree(context_dir, ignore_errors=True)
 
     def test_trailing_separator_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
-        """``copy("pkg/", ...)`` must stage under a real basename, not an empty one."""
+        """``copy("pkg/", ...)`` stages directly at ``ctx_<sha256>`` just like ``copy("pkg", ...)``."""
         src = tmp_path / "pkg"
         src.mkdir()
         (src / "mod.py").write_text("x = 1\n")
         with_sep = f"{src}/"
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(with_sep, "/a")
+        spec_plain = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(src), "/a")
+        spec_sep = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(with_sep, "/a")
 
-        context_dir, dockerfile = spec._prepare_build_context()
+        ctx_plain, df_plain = spec_plain._prepare_build_context()
+        ctx_sep, df_sep = spec_sep._prepare_build_context()
         try:
-            staged = _staged_entries(context_dir)
-            assert staged == [_copy_targets(dockerfile)["/a"]]
-            assert staged[0].endswith("/pkg")
-            assert (Path(context_dir) / staged[0] / "mod.py").read_text() == "x = 1\n"
+            staged = _staged_entries(ctx_sep)
+            target = _copy_targets(df_sep)["/a"]
+            assert staged == [target]
+            assert "/" not in target
+            assert target == _copy_targets(df_plain)["/a"]
+            assert (Path(ctx_sep) / target / "mod.py").read_text() == "x = 1\n"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            shutil.rmtree(ctx_plain, ignore_errors=True)
+            shutil.rmtree(ctx_sep, ignore_errors=True)
 
     def test_multi_source_and_chown_and_transitive_stage_rewriting(self, tmp_path: Path) -> None:
         """Multi-source COPY, --chown, and transitive stage Copy layers are all staged cleanly."""
@@ -331,7 +378,7 @@ class TestStagedContextLiteralGlobSource:
 
         context_dir, dockerfile = spec._prepare_build_context()
         try:
-            staged = _staged_entries(context_dir)
+            staged = _staged_file_entries(context_dir)
             assert len(staged) == 1
             assert staged[0].endswith("/artifact[1].whl")
             assert _copy_targets(dockerfile)["/app/"] == staged[0].replace("[", "[[]")
@@ -360,7 +407,7 @@ class TestStagedContextLiteralGlobSource:
             ]
             assert sorted(
                 Path(token).parent / name for token, name in zip(referenced, filenames, strict=True)
-            ) == [Path(entry) for entry in _staged_entries(context_dir)]
+            ) == [Path(entry) for entry in _staged_file_entries(context_dir)]
             for token, filename in zip(referenced, filenames, strict=True):
                 staged = Path(context_dir) / Path(token).parent / filename
                 assert staged.read_bytes() == b"source-bytes"
@@ -925,6 +972,17 @@ class TestStagedContextIgnore:
         assert filtered != other
         assert filtered.endswith("/src")
 
+        dir_plain = staged_name("./src", basename="src", is_dir=True, src_hash="a" * 64)
+        dir_filtered = staged_name(
+            "./src", basename="src", is_dir=True, src_hash="a" * 64, ignore=("*.pyc",)
+        )
+        dir_other = staged_name(
+            "./src", basename="src", is_dir=True, src_hash="a" * 64, ignore=("*.log",)
+        )
+        assert dir_plain != dir_filtered
+        assert dir_filtered != dir_other
+        assert "/" not in dir_filtered
+
     def test_staged_context_trailing_slash_ignore_excludes_dirs_only(self, tmp_path: Path) -> None:
         """``ignore=("build/",)`` omits directory ``build/`` while staging regular file ``scripts/build``."""
         src = tmp_path / "app"
@@ -1014,5 +1072,246 @@ class TestStagedContextIgnore:
         try:
             assert (Path(ctx) / "Dockerfile").read_bytes() == df.encode("utf-8")
             assert "café 日本語" in df
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+
+class TestHostPathIndependentStaging:
+    """Staged COPY paths must depend on source identity/content, never host scratch paths."""
+
+    @staticmethod
+    def _copy_lines(dockerfile: str) -> list[str]:
+        return [line for line in dockerfile.splitlines() if line.startswith("COPY ")]
+
+    def test_relocated_identical_file_emits_byte_identical_staged_copy_line(
+        self, tmp_path: Path
+    ) -> None:
+        run_1 = tmp_path / "run-1"
+        run_2 = tmp_path / "run-2"
+        for run in (run_1, run_2):
+            run.mkdir()
+            (run / "app.py").write_text("print('same')\n")
+
+        spec_1 = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(run_1 / "app.py"), "/app/app.py"
+        )
+        spec_2 = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(run_2 / "app.py"), "/app/app.py"
+        )
+
+        ctx_1, df_1 = spec_1._prepare_build_context()
+        ctx_2, df_2 = spec_2._prepare_build_context()
+        try:
+            copy_1 = self._copy_lines(df_1)
+            copy_2 = self._copy_lines(df_2)
+            assert len(copy_1) == 1
+            assert copy_1 == copy_2
+            staged_src = _copy_targets(df_1)["/app/app.py"]
+            assert staged_src.startswith("ctx_")
+            assert staged_src.endswith("/app.py")
+            assert len(Path(staged_src).parent.name) == 4 + 64
+            assert (Path(ctx_1) / staged_src).read_text() == "print('same')\n"
+        finally:
+            shutil.rmtree(ctx_1, ignore_errors=True)
+            shutil.rmtree(ctx_2, ignore_errors=True)
+
+    def test_relocated_identical_directory_with_different_basename_emits_identical_copy_line(
+        self, tmp_path: Path
+    ) -> None:
+        worker_1 = tmp_path / "scratch-a" / "worker-r1"
+        worker_2 = tmp_path / "scratch-b" / "worker-r2"
+        for tree in (worker_1, worker_2):
+            (tree / "sub").mkdir(parents=True)
+            (tree / "main.py").write_text("print('worker')\n")
+            (tree / "sub" / "mod.py").write_text("x = 42\n")
+
+        spec_1 = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(worker_1), "/app"
+        )
+        spec_2 = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(worker_2), "/app"
+        )
+
+        ctx_1, df_1 = spec_1._prepare_build_context()
+        ctx_2, df_2 = spec_2._prepare_build_context()
+        try:
+            copy_1 = self._copy_lines(df_1)
+            copy_2 = self._copy_lines(df_2)
+            assert len(copy_1) == 1
+            assert copy_1 == copy_2
+            staged_src = _copy_targets(df_1)["/app"]
+            assert staged_src.startswith("ctx_")
+            assert "/" not in staged_src
+            assert len(staged_src) == 4 + 64
+            assert "worker-r1" not in staged_src
+            assert "worker-r2" not in staged_src
+            assert (Path(ctx_1) / staged_src / "main.py").read_text() == "print('worker')\n"
+            assert (Path(ctx_2) / staged_src / "sub" / "mod.py").read_text() == "x = 42\n"
+        finally:
+            shutil.rmtree(ctx_1, ignore_errors=True)
+            shutil.rmtree(ctx_2, ignore_errors=True)
+
+    def test_multi_source_colliding_basenames_with_different_contents_get_distinct_dirs(
+        self, tmp_path: Path
+    ) -> None:
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        file_a = dir_a / "f.txt"
+        file_b = dir_b / "f.txt"
+        file_a.write_text("from-a\n")
+        file_b.write_text("from-b\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            [str(file_a), str(file_b)], "/dest/"
+        )
+
+        ctx, df = spec._prepare_build_context()
+        try:
+            tokens = _copy_targets(df)["/dest/"].split(" ")
+            assert len(tokens) == 2
+            assert tokens[0] != tokens[1]
+            assert tokens[0].endswith("/f.txt")
+            assert tokens[1].endswith("/f.txt")
+            assert (Path(ctx) / tokens[0]).read_text() == "from-a\n"
+            assert (Path(ctx) / tokens[1]).read_text() == "from-b\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+    def test_explicit_hash_distinct_files_do_not_clobber_and_relocated_source_matches(
+        self, tmp_path: Path
+    ) -> None:
+        file_a = tmp_path / "dir-a" / "data.txt"
+        file_b = tmp_path / "dir-b" / "data.txt"
+        file_a.parent.mkdir()
+        file_b.parent.mkdir()
+        file_a.write_text("alpha\n")
+        file_b.write_text("beta\n")
+
+        two_layer_spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(file_a), "/a/data.txt", content_hash="v1")
+            .copy(str(file_b), "/b/data.txt", content_hash="v1")
+        )
+        ctx, df = two_layer_spec._prepare_build_context()
+        try:
+            targets = _copy_targets(df)
+            assert targets["/a/data.txt"] != targets["/b/data.txt"]
+            assert (Path(ctx) / targets["/a/data.txt"]).read_text() == "alpha\n"
+            assert (Path(ctx) / targets["/b/data.txt"]).read_text() == "beta\n"
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+        # Relocating an explicit-hash file or directory emits the exact same staged path.
+        tree_1 = tmp_path / "r1" / "worker-1"
+        tree_2 = tmp_path / "r2" / "worker-2"
+        tree_1.mkdir(parents=True)
+        tree_2.mkdir(parents=True)
+        (tree_1 / "cfg.txt").write_text("cfg\n")
+        (tree_2 / "cfg.txt").write_text("cfg\n")
+
+        reloc_1 = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(file_a), "/app/data.txt", content_hash="v1")
+            .copy(str(tree_1), "/srv", content_hash="v1-tree")
+        )
+        reloc_2 = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(file_b), "/app/data.txt", content_hash="v1")
+            .copy(str(tree_2), "/srv", content_hash="v1-tree")
+        )
+        ctx_1, df_1 = reloc_1._prepare_build_context()
+        ctx_2, df_2 = reloc_2._prepare_build_context()
+        try:
+            assert self._copy_lines(df_1) == self._copy_lines(df_2)
+            assert "/" not in _copy_targets(df_1)["/srv"]
+        finally:
+            shutil.rmtree(ctx_1, ignore_errors=True)
+            shutil.rmtree(ctx_2, ignore_errors=True)
+
+    def test_explicit_hash_same_source_copied_twice_deduplicates_staging(
+        self, tmp_path: Path
+    ) -> None:
+        src = tmp_path / "pkg"
+        src.mkdir()
+        (src / "mod.py").write_text("x = 1\n")
+
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(src), "/a", content_hash="v1")
+            .copy(str(src), "/b", content_hash="v1")
+        )
+        ctx, df = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(df)
+            assert targets["/a"] == targets["/b"]
+            assert _staged_entries(ctx) == [targets["/a"]]
+        finally:
+            shutil.rmtree(ctx, ignore_errors=True)
+
+    def test_cross_stage_cache_isolation_when_sibling_source_changes(self, tmp_path: Path) -> None:
+        src_dir = tmp_path / "pkg"
+        src_dir.mkdir()
+        (src_dir / "mod.py").write_text("x = 1\n")
+        readme = tmp_path / "README.md"
+        readme.write_text("v1\n")
+
+        def build_spec() -> ImageSpec:
+            stage_a = (
+                ImageSpec.from_registry("python:3.12", pin_digest=False)
+                .copy([str(src_dir), str(readme)], "/app/")
+                .with_stage("stage_a")
+            )
+            return (
+                ImageSpec.from_registry("python:3.12", pin_digest=False)
+                .copy_from_stage(stage_a, "/app/", "/from_a/")
+                .copy(str(src_dir), "/backup")
+            )
+
+        spec_before = build_spec()
+        ctx_before, df_before = spec_before._prepare_build_context()
+        try:
+            targets_before = _copy_targets(df_before)
+        finally:
+            shutil.rmtree(ctx_before, ignore_errors=True)
+
+        readme.write_text("v2\n")
+        spec_after = build_spec()
+        ctx_after, df_after = spec_after._prepare_build_context()
+        try:
+            targets_after = _copy_targets(df_after)
+            # Stage B's COPY path for src_dir must not change when Stage A's readme changes.
+            assert targets_before["/backup"] == targets_after["/backup"]
+            # Stage A's src_dir token also stays identical while its readme token changes.
+            a_dir_before, a_readme_before = targets_before["/app/"].split(" ")
+            a_dir_after, a_readme_after = targets_after["/app/"].split(" ")
+            assert a_dir_before == a_dir_after == targets_before["/backup"]
+            assert a_readme_before != a_readme_after
+        finally:
+            shutil.rmtree(ctx_after, ignore_errors=True)
+
+    def test_manually_constructed_auto_hashed_copy_without_src_hashes_falls_back_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec._staging import hash_path
+        from containerspec.layers import Copy
+
+        src = tmp_path / "app.py"
+        src.write_text("print('manual')\n")
+        layer = Copy(
+            src=str(src),
+            dest="/app/app.py",
+            content_hash=hash_path(str(src)),
+            auto_hashed=True,
+            src_is_dir=(False,),
+        )
+        spec = ImageSpec(base="python:3.12", pin_digest=False, layers=(layer,))
+
+        ctx, df = spec._prepare_build_context()
+        try:
+            staged_src = _copy_targets(df)["/app/app.py"]
+            assert staged_src.endswith("/app.py")
+            assert (Path(ctx) / staged_src).read_text() == "print('manual')\n"
         finally:
             shutil.rmtree(ctx, ignore_errors=True)

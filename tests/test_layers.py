@@ -88,14 +88,43 @@ class TestLayerPayload:
         )
 
     def test_copy_payload(self, tmp_path) -> None:
+        from containerspec.layers import Copy
+
         src = tmp_path / "file.py"
         src.write_text("print('hello')")
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(str(src), "/dest.py")
-        payload = layer_payload(spec.layers[0])
+        layer = spec.layers[0]
+        assert isinstance(layer, Copy)
+        assert len(layer.src_hashes) == 1
+        assert len(layer.src_hashes[0]) == 64
+        payload = layer_payload(layer)
         assert payload["type"] == "copy"
         assert payload["src"] == "file.py"
         assert payload["dest"] == "/dest.py"
         assert payload["content_hash"] != ""
+        assert "src_hashes" not in payload
+
+        explicit_spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(src), "/dest.py", content_hash="sha256:explicit"
+        )
+        explicit_layer = explicit_spec.layers[0]
+        assert isinstance(explicit_layer, Copy)
+        assert explicit_layer.src_hashes == ()
+
+    def test_label_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {
+                "org.opencontainers.image.version": "1.0.0",
+                "app.kubernetes.io/name": "assay",
+            }
+        )
+        assert _layer_payload(spec, "label") == {
+            "type": "label",
+            "labels": {
+                "app.kubernetes.io/name": "assay",
+                "org.opencontainers.image.version": "1.0.0",
+            },
+        }
 
     def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
         """Directory sources copy their contents (``.``); files keep their basename."""

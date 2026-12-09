@@ -49,6 +49,7 @@ class TestPublicApi:
             "Cmd",
             "Volume",
             "Healthcheck",
+            "Label",
             "Copy",
             "CopyFromImage",
             "CopyFromStage",

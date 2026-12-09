@@ -9,6 +9,7 @@ Runs in default CI without CONTAINERSPEC_E2E=1 and without a Docker daemon.
 from __future__ import annotations
 
 import asyncio
+import shutil
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -109,13 +110,24 @@ class TestComposedFeatureSlices:
         assert len(spec.content_hash(client=None)) == 64
 
     def test_relocated_project_shares_hash_tag_and_staged_context(self, tmp_path: Path) -> None:
-        """Identical trees in different scratch dirs are one cache key, staged alike."""
+        """Identical trees in different scratch dirs are one cache key, staged identically."""
         spec_1 = self._spec(self._write_project(tmp_path / "run-1"))
         spec_2 = self._spec(self._write_project(tmp_path / "run-2"))
 
         assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
         assert spec_1.tag("app", client=None) == spec_2.tag("app", client=None)
         assert staged_relative_files(spec_1) == staged_relative_files(spec_2)
+
+        ctx_1, df_1 = spec_1._prepare_build_context()
+        ctx_2, df_2 = spec_2._prepare_build_context()
+        try:
+            copy_1 = [line for line in df_1.splitlines() if line.startswith("COPY ctx_")]
+            copy_2 = [line for line in df_2.splitlines() if line.startswith("COPY ctx_")]
+            assert len(copy_1) == 1
+            assert copy_1 == copy_2
+        finally:
+            shutil.rmtree(ctx_1, ignore_errors=True)
+            shutil.rmtree(ctx_2, ignore_errors=True)
 
     def test_staged_context_applies_dockerignore_and_reverifies_sources(
         self, tmp_path: Path
@@ -131,10 +143,10 @@ class TestComposedFeatureSlices:
 
         staged = staged_relative_files(spec)
         assert staged == {
-            "app/.dockerignore",
-            "app/main.py",
-            "app/sub/NOTES.md",
-            "app/sub/mod.py",
+            ".dockerignore",
+            "main.py",
+            "sub/NOTES.md",
+            "sub/mod.py",
         }
 
         app.joinpath("main.py").write_text("print('mutated')\n")

@@ -1543,6 +1543,103 @@ class TestBuildSecretRedaction:
             assert secret not in str(err)
         assert_no_secret_in_logs(caplog, short_secrets.values())
 
+    @pytest.mark.asyncio
+    async def test_non_sensitive_long_oci_labels_and_authors_are_not_redacted(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Standard OCI labels (long SHAs, URLs, authors) must survive build failure logs."""
+        version_val = "sha-0123456789abcdef"
+        revision_val = "0123456789abcdef0123456789abcdef01234567"
+        source_url = "https://github.com/example/containerspec"
+        authors_val = "Ada Lovelace <ada@example.com>"
+        upper_authors_val = "Grace Hopper <grace@example.com>"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
+            {
+                "org.opencontainers.image.version": version_val,
+                "org.opencontainers.image.revision": revision_val,
+                "org.opencontainers.image.source": source_url,
+                "org.opencontainers.image.authors": authors_val,
+                "ORG.OPENCONTAINERS.IMAGE.AUTHORS": upper_authors_val,
+            }
+        )
+        client = FakeDockerClient()
+        stderr_payload = (
+            f'LABEL org.opencontainers.image.version="{version_val}"\n'
+            f'LABEL org.opencontainers.image.authors="{authors_val}"\n'
+            f"failed building {version_val} rev {revision_val} from {source_url} "
+            f"by {authors_val} and {upper_authors_val}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr == stderr_payload.decode()
+        (failed_log,) = log_records(caplog, "containerspec.build.failed")
+        assert getattr(failed_log, "stderr", None) == stderr_payload.decode()
+
+    @pytest.mark.asyncio
+    async def test_sensitive_label_keys_redact_directive_and_bare_values_above_length_floor(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Sensitive label keys redact directives; bare values redact only when len >= 4."""
+        token_val = "super-secret-value"
+        escaped_token = "tok$1234"
+        short_token = "abc"
+        stage_secret = "stage-label-secret-99"
+
+        builder_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .label({"com.example.stage_secret": stage_secret})
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder_stage, "/out", "/out")
+            .label(
+                {
+                    "com.example.api_token": token_val,
+                    "com.example.escaped_token": escaped_token,
+                    "com.example.short_key": short_token,
+                    "com.example.empty_token": "",
+                }
+            )
+        )
+        client = FakeDockerClient()
+        stderr_payload = (
+            f'LABEL com.example.api_token="{token_val}"\n'
+            f'LABEL com.example.escaped_token="tok\\$1234"\n'
+            f'LABEL com.example.short_key="{short_token}"\n'
+            f"echoed {token_val} {escaped_token} tok\\$1234 {stage_secret} keep-{short_token}-here\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert err.stderr == (
+            "LABEL com.example.api_token=<redacted>\n"
+            "LABEL com.example.escaped_token=<redacted>\n"
+            "LABEL com.example.short_key=<redacted>\n"
+            "echoed <redacted> <redacted> <redacted> <redacted> keep-abc-here\n"
+        )
+        forbidden = (token_val, escaped_token, "tok\\$1234", stage_secret)
+        for secret in forbidden:
+            assert secret not in err.stderr
+            assert secret not in str(err)
+        assert_no_secret_in_logs(caplog, forbidden)
+
 
 class TestBuildDaemonlessPinDigestDefault:
     @pytest.mark.asyncio

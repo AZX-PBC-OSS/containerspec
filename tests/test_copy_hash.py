@@ -1017,9 +1017,9 @@ class TestLoadDockerignore:
 
         spec_before = copy_project()
         staged = staged_relative_files(spec_before)
-        assert "project/README.md" not in staged
-        assert "project/sub/NOTES.md" in staged
-        assert "project/main.py" in staged
+        assert "README.md" not in staged
+        assert "sub/NOTES.md" in staged
+        assert "main.py" in staged
 
         # Root markdown is out of the hash; nested markdown is still in it.
         (project / "README.md").write_text("root readme v2\n")
@@ -1038,9 +1038,9 @@ class TestLoadDockerignore:
         )
 
         staged = staged_relative_files(spec)
-        assert "project/README.md" not in staged
-        assert "project/sub/NOTES.md" not in staged
-        assert "project/main.py" in staged
+        assert "README.md" not in staged
+        assert "sub/NOTES.md" not in staged
+        assert "main.py" in staged
 
         (project / "sub" / "NOTES.md").write_text("nested notes v2\n")
         spec_after = ImageSpec.from_registry("base", pin_digest=False).copy(
@@ -1078,13 +1078,13 @@ class TestLoadDockerignore:
 
         spec_before = copy_project()
         staged = staged_relative_files(spec_before)
-        assert "project/keep.txt" in staged
-        assert "project/skip.txt" not in staged
-        assert "project/sub/skip.txt" not in staged
-        assert "project/sub/deep.txt" not in staged
-        assert "project/a/b.txt" not in staged
-        assert "project/a/x/b.txt" not in staged
-        assert "project/a/x/y/b.txt" not in staged
+        assert "keep.txt" in staged
+        assert "skip.txt" not in staged
+        assert "sub/skip.txt" not in staged
+        assert "sub/deep.txt" not in staged
+        assert "a/b.txt" not in staged
+        assert "a/x/b.txt" not in staged
+        assert "a/x/y/b.txt" not in staged
 
         (project / "a" / "x" / "b.txt").write_text("excluded change\n")
         assert copy_project().content_hash(client=None) == spec_before.content_hash(client=None)
@@ -1106,8 +1106,8 @@ class TestLoadDockerignore:
         )
 
         staged = staged_relative_files(spec)
-        assert "project/build/out.js" not in staged
-        assert "project/src/build/keep.js" in staged
+        assert "build/out.js" not in staged
+        assert "src/build/keep.js" in staged
 
     def test_bom_comments_and_blank_lines_flow_through_copy(self, tmp_path: Path) -> None:
         from containerspec import ImageSpec
@@ -1125,8 +1125,8 @@ class TestLoadDockerignore:
         )
 
         staged = staged_relative_files(spec)
-        assert "project/main.py" in staged
-        assert "project/debug.log" not in staged
+        assert "main.py" in staged
+        assert "debug.log" not in staged
 
     def test_character_class_rules_work_through_copy(self, tmp_path: Path) -> None:
         from containerspec import ImageSpec
@@ -1146,4 +1146,4 @@ class TestLoadDockerignore:
         )
 
         staged = staged_relative_files(spec)
-        assert staged == {"project/main.py", "project/sub/mod.pyc", "project/sub/Mod.txt"}
+        assert staged == {"main.py", "sub/mod.pyc", "sub/Mod.txt"}

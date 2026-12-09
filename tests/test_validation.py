@@ -14,6 +14,8 @@ from containerspec.validation import (
     validate_oci_digest,
     validate_package,
     validate_path,
+    validate_str,
+    validate_tuple,
     validate_version,
 )
 from tests.conftest import _sha256_digest
@@ -227,3 +229,24 @@ def test_validate_bool_returns_the_flag(value: bool, expected: bool) -> None:
 def test_validate_bool_rejects_non_bool_values(value: object) -> None:
     with pytest.raises(ValueError, match="flag must be a bool"):
         validate_bool(value, field="flag")
+
+
+@pytest.mark.parametrize("value", ["", "sha256:no", "a b"], ids=["empty", "digest-like", "spaces"])
+def test_validate_str_accepts_any_str_unchanged(value: str) -> None:
+    assert validate_str(value, field="field") == value
+
+
+@pytest.mark.parametrize("bad", [None, 123, b"app", ["app"]], ids=["none", "int", "bytes", "list"])
+def test_validate_str_rejects_non_str(bad: object) -> None:
+    with pytest.raises(ValueError, match="field must be a str"):
+        validate_str(bad, field="field")
+
+
+def test_validate_tuple_accepts_a_tuple_unchanged() -> None:
+    assert validate_tuple((1, "a"), field="field") is None
+
+
+@pytest.mark.parametrize("bad", [[1], "a", b"a"], ids=["list", "str", "bytes"])
+def test_validate_tuple_rejects_non_tuple_containers(bad: object) -> None:
+    with pytest.raises(TypeError, match="field must be a tuple"):
+        validate_tuple(bad, field="field")

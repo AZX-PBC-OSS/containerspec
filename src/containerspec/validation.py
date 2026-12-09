@@ -6,6 +6,10 @@ directives, so a spec built from untrusted input could otherwise inject commands
 or directives at build time. Each field kind has a narrow allowlist; unsafe
 input is rejected with a clear ``ValueError`` rather than silently quoted.
 
+Layers and specs call these validators from ``__post_init__``, so invalid state
+is rejected at construction instead of at render time. Wrong container shapes
+(as opposed to wrong field values) raise ``TypeError``.
+
 A ``COPY`` source that names a real file is escaped by
 :func:`escape_copy_literal` so Docker's glob parser reads it as a literal name.
 """
@@ -96,6 +100,19 @@ def validate_package(name: object) -> str:
     return name
 
 
+def validate_str(value: object, *, field: str) -> str:
+    """Require a ``str`` value without constraining its content."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    return value
+
+
+def validate_tuple(value: object, *, field: str) -> None:
+    """Reject a non-``tuple`` container shape at the construction boundary."""
+    if not isinstance(value, tuple):
+        raise TypeError(f"{field} must be a tuple, got {type(value).__name__}")
+
+
 def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}")
@@ -119,12 +136,12 @@ def validate_version(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_VERSION_PATTERN)
 
 
-def validate_path(value: str, *, field: str) -> str:
+def validate_path(value: object, *, field: str) -> str:
     """Validate a COPY path (globbing allowed) against shell/directive injection."""
     return _validate(value, field=field, pattern=_PATH_PATTERN)
 
 
-def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
+def validate_copy_dest(value: object, *, field: str, source_count: int) -> str:
     """Validate a COPY destination, requiring a directory form for multiple sources.
 
     ``COPY a b /dest`` treats ``/dest`` as a single file name, so classic
@@ -136,8 +153,8 @@ def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
     validated = validate_path(value, field=field)
     if source_count > 1 and not validated.endswith("/"):
         raise ValueError(
-            f"Invalid {field}: {value!r}. A COPY with {source_count} sources requires "
-            f"a directory destination ending in '/' — write {value + '/'!r}"
+            f"Invalid {field}: {validated!r}. A COPY with {source_count} sources requires "
+            f"a directory destination ending in '/' — write {validated + '/'!r}"
         )
     return validated
 

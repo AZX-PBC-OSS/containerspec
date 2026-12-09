@@ -210,25 +210,21 @@ class TestResolveDigests:
         d2 = await mutable_spec.resolve_digests(client=client_with_digest)
         assert d2 == {"python:3.12-slim": _sha256_digest("ab")}
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("pin_digest", [True, False], ids=["pinned", "unpinned"])
     @pytest.mark.parametrize("location", ["base", "copy"], ids=["base-image", "copy-image"])
-    async def test_rejects_malformed_already_pinned_image_refs_without_resolving(
+    def test_rejects_malformed_already_pinned_image_refs_at_construction(
         self, pin_digest: bool, location: str
     ) -> None:
+        """An already-pinned reference is validated before any registry work begins."""
         pinned_ref = "ghcr.io/acme/tools:1.0@sha256:no"
-        if location == "base":
-            spec = ImageSpec.from_registry(pinned_ref, pin_digest=pin_digest)
-        else:
-            spec = ImageSpec.from_registry(
-                "python:3.12-slim", pin_digest=pin_digest
-            ).copy_from_image(pinned_ref, "/bin/tool", "/usr/local/bin/tool")
-        client = FakeDockerClient(registry_digests={"python:3.12-slim": _sha256_digest("ab")})
 
         with pytest.raises(ValueError, match="sha256"):
-            await spec.resolve_digests(client=client)
-
-        assert client.images.registry_calls == []
+            if location == "base":
+                ImageSpec.from_registry(pinned_ref, pin_digest=pin_digest)
+            else:
+                ImageSpec.from_registry("python:3.12-slim", pin_digest=pin_digest).copy_from_image(
+                    pinned_ref, "/bin/tool", "/usr/local/bin/tool"
+                )
 
     @pytest.mark.asyncio
     async def test_requires_exactly_one_of_client_or_resolver(self) -> None:

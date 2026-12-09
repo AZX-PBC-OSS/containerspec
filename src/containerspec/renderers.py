@@ -56,12 +56,8 @@ from containerspec.layers import (
 from containerspec.validation import (
     escape_copy_literal,
     require_buildkit_for_uv_version,
-    validate_copy_dest,
     validate_image_ref,
     validate_int,
-    validate_name,
-    validate_path,
-    validate_user_spec,
 )
 
 if TYPE_CHECKING:
@@ -874,23 +870,18 @@ def _format_copy_parts(
     src: str | tuple[str, ...],
     dest: str,
     chown: str | None,
-    *,
-    prefix: str,
-) -> tuple[str, str, str, str]:
-    """Validate and format COPY sources, destination, optional chown flag, and comment args."""
+) -> tuple[str, str, str]:
+    """Format already-validated COPY sources, chown flag, and comment args."""
     raw_srcs = (src,) if isinstance(src, str) else src
-    validated_srcs = [validate_path(s, field=f"{prefix} src") for s in raw_srcs]
-    validated_dest = validate_copy_dest(dest, field=f"{prefix} dest", source_count=len(raw_srcs))
-    srcs_str = " ".join(validated_srcs)
-    src_repr = f'"{validated_srcs[0]}"' if isinstance(src, str) else json.dumps(validated_srcs)
+    srcs_str = " ".join(raw_srcs)
+    src_repr = f'"{raw_srcs[0]}"' if isinstance(src, str) else json.dumps(list(raw_srcs))
     if chown is not None:
-        validated_chown = validate_user_spec(chown, field=f"{prefix} chown")
-        chown_flag = f"--chown={validated_chown} "
-        chown_repr = f', chown="{validated_chown}"'
+        chown_flag = f"--chown={chown} "
+        chown_repr = f', chown="{chown}"'
     else:
         chown_flag = ""
         chown_repr = ""
-    return srcs_str, validated_dest, chown_flag, f'{src_repr}, "{validated_dest}"{chown_repr}'
+    return srcs_str, chown_flag, f'{src_repr}, "{dest}"{chown_repr}'
 
 
 def _copy_src_tokens(layer: Copy, *, canonical: bool = False) -> tuple[str, ...]:
@@ -915,18 +906,9 @@ def _render_copy(
     canonical_copy_sources: bool = False,
     staged_sources: Sequence[str] | None = None,
 ) -> list[str]:
-    """Render a ``COPY`` layer, optionally by canonical or staged source identity.
-
-    The raw sources are validated before any substitution: a host parent that
-    canonicalisation or staging replaces must still pass the allowlist, or the
-    discarded directory could smuggle a directive or shell metacharacter past it.
-    """
-    for raw_src in layer.src_paths:
-        validate_path(raw_src, field="copy src")
+    """Render a ``COPY`` layer, optionally by canonical or staged source identity."""
     source = layer.canonical_src if canonical_copy_sources else layer.src
-    _, dest, chown_flag, comment_args = _format_copy_parts(
-        source, layer.dest, layer.chown, prefix="copy"
-    )
+    _, chown_flag, comment_args = _format_copy_parts(source, layer.dest, layer.chown)
     if staged_sources is not None:
         if len(staged_sources) != len(layer.src_paths):
             raise ValueError(
@@ -939,18 +921,15 @@ def _render_copy(
         sources = " ".join(_copy_src_tokens(layer, canonical=canonical_copy_sources))
     return [
         f"# copy({comment_args})",
-        f"COPY {chown_flag}{sources} {dest}",
+        f"COPY {chown_flag}{sources} {layer.dest}",
     ]
 
 
 def _render_copy_from_stage(layer: CopyFromStage) -> list[str]:
-    stage_name = validate_name(layer.stage_name, field="copy_from_stage stage name")
-    srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, prefix="copy_from_stage"
-    )
+    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
     return [
-        f'# copy_from_stage("{stage_name}", {comment_args})',
-        f"COPY --from={stage_name} {chown_flag}{srcs_str} {dest}",
+        f'# copy_from_stage("{layer.stage_name}", {comment_args})',
+        f"COPY --from={layer.stage_name} {chown_flag}{srcs_str} {layer.dest}",
     ]
 
 
@@ -960,7 +939,7 @@ def _render_copy_from_image(
     *,
     resolved_digests: Mapping[str, str] | None = None,
 ) -> list[str]:
-    image = validate_image_ref(layer.image, field="copy_from_image image")
+    image = layer.image
     from_ref = image
     if (
         spec.pin_digest
@@ -972,12 +951,10 @@ def _render_copy_from_image(
             f"{image}@{resolved_digests[image]}",
             field="copy_from_image image",
         )
-    srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, prefix="copy_from_image"
-    )
+    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
     return [
         f'# copy_from_image("{image}", {comment_args})',
-        f"COPY --from={from_ref} {chown_flag}{srcs_str} {dest}",
+        f"COPY --from={from_ref} {chown_flag}{srcs_str} {layer.dest}",
     ]
 
 

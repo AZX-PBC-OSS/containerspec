@@ -259,13 +259,10 @@ class TestCopyRawPathValidation:
             pytest.param("/tmp/a b/app.py", id="whitespace"),
         ],
     )
-    def test_invalid_parent_fails_closed_in_content_hash_and_tag(self, raw_src: str) -> None:
-        spec = _copy(raw_src, "/app/app.py", content_hash="sha256:abc")
-
+    def test_invalid_parent_fails_closed_at_construction(self, raw_src: str) -> None:
+        """The whole host-relative source is validated before canonicalisation drops its parent."""
         with pytest.raises(ValueError, match="copy src"):
-            spec.content_hash(client=None)
-        with pytest.raises(ValueError, match="copy src"):
-            spec.tag("app", client=None)
+            _copy(raw_src, "/app/app.py", content_hash="sha256:abc")
 
 
 class TestCopyUserHash:

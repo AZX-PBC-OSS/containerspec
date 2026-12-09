@@ -87,13 +87,15 @@ from containerspec.renderers import (
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
     require_buildkit_for_uv_version,
-    validate_copy_dest,
+    validate_bool,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
     validate_name,
     validate_oci_digest,
     validate_package,
+    validate_str,
+    validate_tuple,
     validate_volume_path,
 )
 
@@ -144,12 +146,26 @@ _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainer
 type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 
 
+def _require_image_spec(spec: object) -> None:
+    """Reject a non-``ImageSpec`` stage body at the construction boundary."""
+    if not isinstance(spec, ImageSpec):
+        raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
+
+
 @dataclass(frozen=True)
 class StageSpec:
-    """A named build stage for multi-stage Dockerfiles."""
+    """A named build stage for multi-stage Dockerfiles.
+
+    ``name`` must be a valid stage name and ``spec`` an :class:`ImageSpec`; both
+    are validated when the stage is constructed.
+    """
 
     name: str
     spec: ImageSpec
+
+    def __post_init__(self) -> None:
+        validate_name(self.name, field="stage name")
+        _require_image_spec(self.spec)
 
 
 def _serialize_canonical_payload(payload: dict[str, Any]) -> str:
@@ -162,21 +178,22 @@ def _hash_canonical_json(canonical_json: str) -> str:
     return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
-def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
+def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
     """Normalize a COPY source argument to a single str or multi-element tuple."""
     if isinstance(src, str):
         return src
-    paths = tuple(src)
+    if not isinstance(src, Sequence):
+        raise TypeError(f"copy() src must be a str or sequence of str, got {type(src).__name__}")
+    # Elements are validated by the copy layer the caller constructs; this only
+    # narrows the container shape so the collapse below is well typed.
+    paths = tuple(cast(Sequence[object], src))
     if not paths:
         raise ValueError("copy source sequence cannot be empty")
-    if len(paths) == 1:
+    if len(paths) == 1 and isinstance(paths[0], str):
         return paths[0]
-    return paths
-
-
-def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
-    """Expand a normalized COPY source into its individual source paths."""
-    return (src,) if isinstance(src, str) else src
+    # Keep an invalid sole element in its tuple so the layer reports a scalar
+    # ValueError rather than misclassifying it as a wrong top-level container.
+    return cast(tuple[str, ...], paths)
 
 
 def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple[str, ...] | None:
@@ -252,6 +269,10 @@ class ImageSpec:
 
     For multi-stage builds, use ``copy_from_stage()`` to compose a build stage
     into a runtime image.
+
+    Every field is validated when the spec is constructed: an invalid base image
+    reference, distro, stage name, or non-tuple layer/stage container fails
+    eagerly with ``ValueError``/``TypeError`` instead of at render time.
     """
 
     base: str
@@ -260,6 +281,15 @@ class ImageSpec:
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
     stage_name: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_image_ref(self.base, field="base image")
+        validate_bool(self.pin_digest, field="pin_digest")
+        validate_distro(self.distro)
+        if self.stage_name is not None:
+            validate_name(self.stage_name, field="stage name")
+        validate_tuple(self.layers, field="layers")
+        validate_tuple(self.stages, field="stages")
 
     @classmethod
     def from_registry(
@@ -284,16 +314,21 @@ class ImageSpec:
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
             stage_name: Optional ``AS <name>`` alias for the final stage.
+
+        Raises:
+            ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
+                valid image reference (including a malformed ``@<digest>`` payload);
+                or if ``distro`` is not a known distro family name.
         """
-        if not base or not base.strip():
+        validated_base = validate_str(base, field="base image")
+        if not validated_base.strip():
             raise ValueError("from_registry requires a non-empty base image reference")
-        validated_distro = validate_distro(distro)
         return cls(
-            base=base,
+            base=validated_base,
             pin_digest=pin_digest,
             layers=(),
             stages=(),
-            distro=validated_distro,
+            distro=distro,
             stage_name=stage_name,
         )
 
@@ -306,8 +341,7 @@ class ImageSpec:
         distro: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage."""
-        validated_distro = validate_distro(distro)
-        effective_distro = validated_distro if validated_distro is not None else stage.spec.distro
+        effective_distro = distro if distro is not None else stage.spec.distro
         spec = cls(
             base=stage.name,
             pin_digest=False,
@@ -657,6 +691,12 @@ class ImageSpec:
         itself. Pass the resolved target path (or its parent directory) instead of
         a symlink source.
 
+        Invalid arguments fail before any disk access: a non-``str``
+        ``content_hash``, an invalid ``src``/``dest``/``chown``, or a malformed
+        ``ignore`` pattern raises ``ValueError`` (a wrong container shape raises
+        ``TypeError``) even for sources that do not exist yet. ``content_hash``
+        itself stays opaque — it is never parsed as an OCI digest.
+
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
         """
@@ -665,29 +705,30 @@ class ImageSpec:
             if isinstance(ignore, str):
                 raise ValueError("copy() ignore must be a sequence of patterns, not a bare str")
             cleaned: list[str] = []
-            for pat in ignore:
-                compile_glob_pattern(pat)
-                cleaned.append(pat)
+            for pattern in ignore:
+                compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
+                cleaned.append(pattern)
             ignore_patterns = tuple(sorted(set(cleaned)))
 
         normalized_src = _normalize_copy_src(src)
-        src_paths = _copy_source_paths(normalized_src)
-        validate_copy_dest(dest, field="copy dest", source_count=len(src_paths))
-        if content_hash is not None:
-            return self._with(
-                Copy(
-                    src=normalized_src,
-                    dest=dest,
-                    content_hash=content_hash,
-                    chown=chown,
-                    ignore=ignore_patterns,
-                    auto_hashed=False,
-                )
-            )
+        auto_hashed = content_hash is None
+        # Construct and validate the layer before any stat/hash so an invalid
+        # source, destination, chown, ignore pattern, or content_hash fails fast
+        # without touching the filesystem.
+        layer = Copy(
+            src=normalized_src,
+            dest=dest,
+            content_hash="" if content_hash is None else content_hash,
+            chown=chown,
+            ignore=ignore_patterns,
+            auto_hashed=auto_hashed,
+        )
+        if not auto_hashed:
+            return self._with(layer)
         if ignore_patterns:
-            ensure_ignore_has_directory(src_paths)
+            ensure_ignore_has_directory(layer.src_paths)
         try:
-            source_hash = hash_copy_sources(src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(layer.src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -696,13 +737,9 @@ class ImageSpec:
                 f"explicitly: copy({src!r}, {dest!r}, content_hash='sha256:...')"
             ) from None
         return self._with(
-            Copy(
-                src=normalized_src,
-                dest=dest,
+            replace(
+                layer,
                 content_hash=source_hash.digest,
-                chown=chown,
-                ignore=ignore_patterns,
-                auto_hashed=True,
                 src_is_dir=source_hash.src_is_dir,
                 src_hashes=source_hash.src_hashes,
             )
@@ -720,6 +757,8 @@ class ImageSpec:
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
+        The stage name and copy fields are validated when the layer is
+        constructed, before the stage graph is collected.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -727,22 +766,16 @@ class ImageSpec:
         ``ValueError``.
         """
         normalized_src = _normalize_copy_src(src)
-        validate_copy_dest(
-            dest,
-            field="copy_from_stage dest",
-            source_count=len(_copy_source_paths(normalized_src)),
+        layer = CopyFromStage(
+            stage_name=stage.name,
+            src=normalized_src,
+            dest=dest,
+            chown=chown,
         )
         collected = self._with_stage(stage)._collect_stages()
         self._validate_final_stage_name({s.name for s in collected})
 
-        with_layer = self._with(
-            CopyFromStage(
-                stage_name=stage.name,
-                src=normalized_src,
-                dest=dest,
-                chown=chown,
-            )
-        )
+        with_layer = self._with(layer)
         if any(s.name == stage.name for s in with_layer.stages):
             return with_layer
         return with_layer._with_stage(stage)
@@ -767,13 +800,10 @@ class ImageSpec:
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
+        The image reference and copy fields are validated when the layer is
+        constructed, so an invalid reference or destination fails immediately.
         """
         normalized_src = _normalize_copy_src(src)
-        validate_copy_dest(
-            dest,
-            field="copy_from_image dest",
-            source_count=len(_copy_source_paths(normalized_src)),
-        )
         return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
 
     def with_stage(self, name: str) -> StageSpec:
@@ -812,10 +842,9 @@ class ImageSpec:
     def _validate_final_stage_name(self, stage_names: set[str]) -> None:
         if self.stage_name is None:
             return
-        validated_as = validate_name(self.stage_name, field="stage name")
-        if validated_as in stage_names:
+        if self.stage_name in stage_names:
             raise ValueError(
-                f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
+                f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
             )
 
     def _pinned_from_ref(
@@ -991,8 +1020,7 @@ class ImageSpec:
         """Collect deduplicated unpinned image refs eligible for digest pinning.
 
         Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
-        layers across all collected stages and ``self`` before returning. Every encountered
-        image reference is validated, including already-pinned references that need no lookup.
+        layers across all collected stages and ``self`` before returning.
         """
         stages = self._collect_stages()
         stage_names = {s.name for s in stages}
@@ -1009,15 +1037,14 @@ class ImageSpec:
         seen: set[str] = set()
         ordered: list[str] = []
 
-        def _add(ref: str, *, field: str, eligible: bool) -> None:
-            validate_image_ref(ref, field=field)
+        def _add(ref: str, *, eligible: bool) -> None:
             if eligible and "@" not in ref and ref not in seen:
                 seen.add(ref)
                 ordered.append(ref)
 
         def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
             if spec.base not in visible_stages:
-                _add(spec.base, field="base image", eligible=spec.pin_digest)
+                _add(spec.base, eligible=spec.pin_digest)
             for layer in spec.layers:
                 ref = (
                     layer.image
@@ -1025,7 +1052,7 @@ class ImageSpec:
                     else _unpinned_image_ref(layer, buildkit=buildkit)
                 )
                 if ref is not None:
-                    _add(ref, field="image reference", eligible=spec.pin_digest)
+                    _add(ref, eligible=spec.pin_digest)
 
         prior_stage_names: set[str] = set()
         for stage in stages:
@@ -1110,8 +1137,9 @@ class ImageSpec:
                 or if ``buildkit=False`` is incompatible with custom ``uv_version``.
             TypeError: If ``resolver`` is not callable.
             RuntimeError: If the client or resolver returns ``None``, an empty string,
-                a non-string, or a malformed OCI digest. Provider exceptions propagate
-                unchanged.
+                a non-string, or a malformed OCI digest (``sha256``, ``sha512``, and
+                ``blake3`` must carry their exact lowercase hex payload). Provider
+                exceptions propagate unchanged.
         """
         if (client is None) == (resolver is None):
             raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
@@ -1321,8 +1349,9 @@ class ImageSpec:
         :meth:`resolve_digests`) via ``resolved_digests=`` to emit digest-pinned
         ``FROM`` and ``COPY --from`` references across all stages and layers where
         ``pin_digest=True``. Every entry is validated as a valid image reference
-        and OCI digest, and every eligible unpinned reference in the spec must be
-        present (extra valid entries are allowed); malformed or incomplete
+        and OCI digest (``sha256``, ``sha512``, and ``blake3`` require their exact
+        lowercase hex payload), and every eligible unpinned reference in the spec
+        must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
@@ -1354,8 +1383,7 @@ class ImageSpec:
 
         validated_from = validate_image_ref(from_ref, field="base image")
         if stage_as is not None:
-            validated_as = validate_name(stage_as, field="stage name")
-            lines.append(f"FROM {validated_from} AS {validated_as}")
+            lines.append(f"FROM {validated_from} AS {stage_as}")
         else:
             lines.append(f"FROM {validated_from}")
 

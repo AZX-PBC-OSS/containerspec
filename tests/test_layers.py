@@ -19,6 +19,9 @@ from containerspec.layers import (
     CargoInstall,
     Chown,
     Cmd,
+    Copy,
+    CopyFromImage,
+    CopyFromStage,
     DnfInstall,
     Entrypoint,
     Env,
@@ -663,7 +666,7 @@ class TestPackageInstallLayerValidation:
     ) -> None:
         layer = layer_cls(("git", "curl"))
 
-        assert layer.packages == ("git", "curl")  # type: ignore[attr-defined]
+        assert layer.packages == ("git", "curl")  # type: ignore[attr-defined]  # Layer-typed factory result
 
     @pytest.mark.parametrize(
         ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
@@ -797,7 +800,7 @@ class TestPathAndUserLayerValidation:
 
     def test_user_rejects_a_non_bool_alpine_flag(self) -> None:
         with pytest.raises(ValueError, match="user alpine must be a bool"):
-            User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]
+            User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]  # runtime type boundary
 
     def test_switch_user_rejects_an_invalid_user_spec(self) -> None:
         with pytest.raises(ValueError, match="Invalid switch_user user"):
@@ -821,8 +824,8 @@ class TestCommandLayerValidation:
 
     @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
     def test_allows_none_and_an_empty_tuple(self, layer_cls: Callable[..., Layer]) -> None:
-        assert layer_cls(None).commands is None  # type: ignore[attr-defined]
-        assert layer_cls(()).commands == ()  # type: ignore[attr-defined]
+        assert layer_cls(None).commands is None  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer_cls(()).commands == ()  # type: ignore[attr-defined]  # Layer-typed factory result
 
 
 class TestExposeLayerValidation:
@@ -924,6 +927,188 @@ class TestToolVersionLayerValidation:
     ) -> None:
         with pytest.raises(ValueError, match=match):
             layer_cls(argument)
+
+
+type _CopyLayer = Copy | CopyFromStage | CopyFromImage
+
+_COPY_LAYER_BUILDERS = [
+    pytest.param(lambda src, dest, **kwargs: Copy(src=src, dest=dest, **kwargs), id="copy"),
+    pytest.param(
+        lambda src, dest, **kwargs: CopyFromStage(
+            stage_name="builder", src=src, dest=dest, **kwargs
+        ),
+        id="copy_from_stage",
+    ),
+    pytest.param(
+        lambda src, dest, **kwargs: CopyFromImage(
+            image="ghcr.io/acme/tools:1.0", src=src, dest=dest, **kwargs
+        ),
+        id="copy_from_image",
+    ),
+]
+
+
+class TestCopyLayerValidation:
+    """Construction-time validation shared by ``Copy``, ``CopyFromStage``, and ``CopyFromImage``."""
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    @pytest.mark.parametrize("src", ["app.py", ("app.py", "lib/")], ids=["single", "multi"])
+    def test_accepts_single_and_multi_source_shapes(
+        self, build: Callable[..., _CopyLayer], src: str | tuple[str, ...]
+    ) -> None:
+        layer = build(src, "/app/")
+
+        assert layer.src_paths == ((src,) if isinstance(src, str) else src)
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_a_non_str_non_tuple_source(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(TypeError, match="src must be a str or tuple of str"):
+            build(["app.py"], "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_preserves_a_one_source_tuple_shape(self, build: Callable[..., _CopyLayer]) -> None:
+        layer = build(("app.py",), "/app/")
+
+        assert layer.src == ("app.py",)
+        assert layer.src_paths == ("app.py",)
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_requires_at_least_one_source(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="src requires at least one source"):
+            build((), "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_a_non_str_source_element(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="src must be a str"):
+            build(("app.py", 1), "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_an_invalid_destination(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="dest"):
+            build("app.py", "/app\nUSER root")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_requires_a_directory_destination_for_multiple_sources(
+        self, build: Callable[..., _CopyLayer]
+    ) -> None:
+        with pytest.raises(ValueError, match="requires a directory destination"):
+            build(("app.py", "lib/"), "/app")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_an_invalid_chown(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="chown"):
+            build("app.py", "/app/", chown="root; evil")
+
+
+class TestCopyLayerFieldValidation:
+    def test_keeps_content_hash_and_src_hashes_opaque(self) -> None:
+        """A caller-supplied hash is a cache key, not an OCI digest."""
+        layer = Copy(
+            src="app.py",
+            dest="/app/app.py",
+            content_hash="sha256:no",
+            src_hashes=("not-a-digest", "length-is-not-checked"),
+        )
+
+        assert layer.content_hash == "sha256:no"
+        assert layer.src_hashes == ("not-a-digest", "length-is-not-checked")
+
+    def test_preserves_direct_ignore_order(self) -> None:
+        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc"))
+
+        assert layer.ignore == ("z*.pyc", "a*.pyc")
+
+    def test_allows_an_empty_content_hash(self) -> None:
+        assert Copy(src="app.py", dest="/app/app.py").content_hash == ""
+
+    @pytest.mark.parametrize("value", [0, False, None], ids=["zero", "false", "none"])
+    def test_rejects_a_non_str_content_hash(self, value: object) -> None:
+        with pytest.raises(ValueError, match="copy content_hash must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                content_hash=value,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_tuple_ignore(self) -> None:
+        with pytest.raises(TypeError, match="copy ignore must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                ignore=["*.pyc"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_str_ignore_pattern(self) -> None:
+        with pytest.raises(ValueError, match=r"copy ignore\[0\] must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                ignore=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_malformed_ignore_pattern(self) -> None:
+        with pytest.raises(ValueError, match="Invalid ignore pattern"):
+            Copy(src="app.py", dest="/app/app.py", ignore=("[z-a]",))
+
+    def test_rejects_a_non_bool_auto_hashed(self) -> None:
+        with pytest.raises(ValueError, match="copy auto_hashed must be a bool"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                auto_hashed=1,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_tuple_src_is_dir(self) -> None:
+        with pytest.raises(TypeError, match="copy src_is_dir must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_is_dir=[False],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_bool_src_is_dir_entry(self) -> None:
+        with pytest.raises(ValueError, match=r"copy src_is_dir\[0\] must be a bool"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_is_dir=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_requires_src_is_dir_to_match_the_source_count(self) -> None:
+        with pytest.raises(ValueError, match="one entry per source"):
+            Copy(src=("a.py", "b.py"), dest="/app/", src_is_dir=(False,))
+
+    def test_rejects_a_non_tuple_src_hashes(self) -> None:
+        with pytest.raises(TypeError, match="copy src_hashes must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_hashes=["abc"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_str_src_hash(self) -> None:
+        with pytest.raises(ValueError, match=r"copy src_hashes\[0\] must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_hashes=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+
+class TestCopyFromStageLayerValidation:
+    def test_rejects_an_invalid_stage_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage stage name"):
+            CopyFromStage(stage_name="builder\nUSER root", src="/dist", dest="/srv")
+
+
+class TestCopyFromImageLayerValidation:
+    def test_rejects_an_invalid_image_reference(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image image"):
+            CopyFromImage(image="img\nUSER root", src="/dist", dest="/srv")
+
+    def test_rejects_a_malformed_digest_payload(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image image digest"):
+            CopyFromImage(image="img:1@sha256:no", src="/dist", dest="/srv")
 
 
 def test_directive_value_layers_store_neutralized_lone_surrogates() -> None:

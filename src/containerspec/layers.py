@@ -7,18 +7,23 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, ClassVar, assert_never, cast
 
-from containerspec._staging import canonical_copy_src
+from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
     validate_bool,
+    validate_copy_dest,
     validate_directive_value,
     validate_duration,
     validate_env_key,
     validate_env_mapping,
     validate_fs_path,
+    validate_image_ref,
     validate_int,
     validate_label_mapping,
     validate_name,
     validate_package,
+    validate_path,
+    validate_str,
+    validate_tuple,
     validate_user_spec,
     validate_uv_pin,
     validate_version,
@@ -48,25 +53,41 @@ class _PackageInstall(Layer):
     _LABEL: ClassVar[str] = "package install"
 
     def __post_init__(self) -> None:
-        _require_tuple(self.packages, field=f"{self._LABEL} packages")
+        validate_tuple(self.packages, field=f"{self._LABEL} packages")
         if not self.packages:
             raise ValueError(f"{self._LABEL} requires at least one package")
         for package in cast(tuple[object, ...], self.packages):
             validate_package(package)
 
 
-def _require_tuple(value: object, *, field: str) -> None:
-    """Reject a non-tuple container shape at the construction boundary."""
-    if not isinstance(value, tuple):
-        raise TypeError(f"{field} must be a tuple, got {type(value).__name__}")
-
-
 def _validate_command_sequence(commands: object, *, field: str) -> None:
     """Require a tuple of strings; a bare ``str`` is not a command sequence."""
-    _require_tuple(commands, field=field)
+    validate_tuple(commands, field=field)
     for index, command in enumerate(cast(tuple[object, ...], commands)):
         if not isinstance(command, str):
             raise ValueError(f"{field}[{index}] must be a str, got {type(command).__name__}")
+
+
+def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
+    """Validate a copy layer's ``src`` container shape and return its source paths."""
+    raw_paths: tuple[object, ...]
+    if isinstance(src, str):
+        raw_paths = (src,)
+    elif isinstance(src, tuple):
+        if not src:
+            raise ValueError(f"{prefix} src requires at least one source")
+        raw_paths = cast(tuple[object, ...], src)
+    else:
+        raise TypeError(f"{prefix} src must be a str or tuple of str, got {type(src).__name__}")
+    return tuple(validate_path(path, field=f"{prefix} src") for path in raw_paths)
+
+
+def _validate_copy_fields(layer: Copy | CopyFromStage | CopyFromImage, *, prefix: str) -> None:
+    """Validate the source, destination, and chown fields shared by every copy layer."""
+    source_count = len(_copy_src_paths(layer.src, prefix=prefix))
+    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=source_count)
+    if layer.chown is not None:
+        validate_user_spec(layer.chown, field=f"{prefix} chown")
 
 
 @dataclass(frozen=True)
@@ -163,7 +184,7 @@ class RunCommands(Layer):
     commands: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        _require_tuple(self.commands, field="run_commands commands")
+        validate_tuple(self.commands, field="run_commands commands")
         if not self.commands:
             raise ValueError("run_commands requires at least one command")
         validated: list[str] = []
@@ -240,7 +261,7 @@ class Expose(Layer):
     ports: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        _require_tuple(self.ports, field="expose ports")
+        validate_tuple(self.ports, field="expose ports")
         if not self.ports:
             raise ValueError("expose requires at least one port")
         for port in cast(tuple[object, ...], self.ports):
@@ -261,7 +282,7 @@ class Volume(Layer):
     paths: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        _require_tuple(self.paths, field="volume paths")
+        validate_tuple(self.paths, field="volume paths")
         if not self.paths:
             raise ValueError("volume requires at least one path")
         for path in cast(tuple[object, ...], self.paths):
@@ -315,6 +336,14 @@ class Healthcheck(Layer):
 
 @dataclass(frozen=True)
 class Copy(Layer):
+    """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
+
+    Every field is validated at construction, so an invalid source, destination,
+    chown, ignore pattern, or boolean flag raises before any filesystem access.
+    ``content_hash`` stays opaque to this layer: any ``str`` (including ``""``)
+    is accepted because a caller-supplied digest need not be an OCI digest.
+    """
+
     src: str | tuple[str, ...]
     dest: str
     content_hash: str = ""
@@ -331,6 +360,25 @@ class Copy(Layer):
     # staging addresses each source by content without extra I/O. Empty for
     # explicit-hash layers.
     src_hashes: tuple[str, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        _validate_copy_fields(self, prefix="copy")
+        validate_str(self.content_hash, field="copy content_hash")
+        validate_tuple(self.ignore, field="copy ignore")
+        for index, pattern in enumerate(self.ignore):
+            compile_glob_pattern(validate_str(pattern, field=f"copy ignore[{index}]"))
+        validate_bool(self.auto_hashed, field="copy auto_hashed")
+        validate_tuple(self.src_is_dir, field="copy src_is_dir")
+        for index, is_dir in enumerate(self.src_is_dir):
+            validate_bool(is_dir, field=f"copy src_is_dir[{index}]")
+        if self.src_is_dir and len(self.src_is_dir) != len(self.src_paths):
+            raise ValueError(
+                f"copy src_is_dir must be empty or carry one entry per source "
+                f"({len(self.src_paths)}), got {len(self.src_is_dir)}"
+            )
+        validate_tuple(self.src_hashes, field="copy src_hashes")
+        for index, src_hash in enumerate(self.src_hashes):
+            validate_str(src_hash, field=f"copy src_hashes[{index}]")
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -407,10 +455,19 @@ class GoInstall(_PackageInstall):
 
 @dataclass(frozen=True)
 class CopyFromStage(Layer):
+    """Copy from a named build stage (``COPY --from=<stage>``).
+
+    The stage name and the shared copy fields are validated at construction.
+    """
+
     stage_name: str
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_name(self.stage_name, field="copy_from_stage stage name")
+        _validate_copy_fields(self, prefix="copy_from_stage")
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -419,10 +476,19 @@ class CopyFromStage(Layer):
 
 @dataclass(frozen=True)
 class CopyFromImage(Layer):
+    """Copy from an external image (``COPY --from=<image>``).
+
+    The image reference and the shared copy fields are validated at construction.
+    """
+
     image: str
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_image_ref(self.image, field="copy_from_image image")
+        _validate_copy_fields(self, prefix="copy_from_image")
 
     @property
     def src_paths(self) -> tuple[str, ...]:

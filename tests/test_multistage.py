@@ -17,6 +17,18 @@ class TestMultiStageBuild:
         assert stage.name == "builder"
         assert stage.spec.base == "node:22"
 
+    def test_with_stage_rejects_an_invalid_stage_name(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False)
+        with pytest.raises(ValueError, match="Invalid stage name"):
+            builder.with_stage("builder\nUSER root")
+
+    def test_stage_spec_rejects_a_non_image_spec_body(self) -> None:
+        with pytest.raises(TypeError, match="stage spec must be an ImageSpec"):
+            StageSpec(
+                name="builder",
+                spec="node:22",  # type: ignore[arg-type]  # runtime type boundary
+            )
+
     def test_copy_from_stage_layer(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False)
         stage = builder.with_stage("builder")
@@ -212,6 +224,20 @@ class TestMultiStageBuild:
         spec = ImageSpec.from_stage(stage_one)
         with pytest.raises(ValueError, match="Conflicting duplicate stage name 'shared'"):
             spec.copy_from_stage(stage_two, "/out", "/out")
+
+    def test_direct_spec_construction_defers_transitive_stage_conflicts(self) -> None:
+        shared_a = ImageSpec(base="base", pin_digest=False).with_stage("shared")
+        shared_b = ImageSpec(base="base", pin_digest=False).workdir("/other").with_stage("shared")
+        parent = StageSpec(
+            name="parent",
+            spec=ImageSpec(base="base", pin_digest=False, stages=(shared_a, shared_b)),
+        )
+
+        spec = ImageSpec(base="base", pin_digest=False, stages=(parent,))
+
+        assert spec.stages == (parent,)
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'shared'"):
+            spec.to_dockerfile()
 
     def test_final_stage_name_colliding_with_earlier_stage_raises(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("app")

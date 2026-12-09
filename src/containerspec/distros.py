@@ -86,14 +86,15 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
 }
 
 
-def validate_distro(distro: str | None) -> str | None:
+def validate_distro(distro: object) -> None:
     """Validate an optional distro name against ``DISTRO_PROFILES``."""
     if distro is None:
-        return None
+        return
+    if not isinstance(distro, str):
+        raise ValueError(f"distro must be a str, got {type(distro).__name__}: {distro!r}")
     if distro not in DISTRO_PROFILES:
         valid = ", ".join(repr(name) for name in DISTRO_PROFILES)
         raise ValueError(f"distro must be one of {valid} — got {distro!r}")
-    return distro
 
 
 def get_profile(distro: str | None) -> DistroProfile:

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.2.0...v0.3.0) (2026-12-09)
+
+
+### Features
+
+* add configurable uv pins, tors redaction, host-independent copy hashing, and load_dockerignore ([#44](https://github.com/AZX-PBC-OSS/containerspec/issues/44)) ([7b3eb3a](https://github.com/AZX-PBC-OSS/containerspec/commit/7b3eb3a58383336f1ae95aaf326aa7dab1459a53)), closes [#37](https://github.com/AZX-PBC-OSS/containerspec/issues/37)
+* add ImageSpec.label() and host-path-independent COPY staging ([#49](https://github.com/AZX-PBC-OSS/containerspec/issues/49)) ([a87a314](https://github.com/AZX-PBC-OSS/containerspec/commit/a87a3147f82bde6d9bb13d07e437d8b96a31e8b4))
+* add ImageSpec.resolve_digests and resolved_digests support ([#48](https://github.com/AZX-PBC-OSS/containerspec/issues/48)) ([cc91717](https://github.com/AZX-PBC-OSS/containerspec/commit/cc9171726a5735893532840465e462801c0258fc)), closes [#43](https://github.com/AZX-PBC-OSS/containerspec/issues/43)
+
+
+### Bug Fixes
+
+* single-pass redaction, unified build-error path, and pin/workflow hardening ([#40](https://github.com/AZX-PBC-OSS/containerspec/issues/40)) ([d5cdb2d](https://github.com/AZX-PBC-OSS/containerspec/commit/d5cdb2d01a4a255056b924cf0a713ae7ac2555ff))
+
+
+### Documentation
+
+* fix non-executable quick-start examples and align API reference tables ([#47](https://github.com/AZX-PBC-OSS/containerspec/issues/47)) ([36921d7](https://github.com/AZX-PBC-OSS/containerspec/commit/36921d7319086c67445cfb41f9197ef388e43aaf)), closes [#42](https://github.com/AZX-PBC-OSS/containerspec/issues/42)
+
 ## [0.2.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.1.7...v0.2.0) (2026-12-08)
 
 

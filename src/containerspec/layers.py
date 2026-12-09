@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any, assert_never
 
 from containerspec._staging import canonical_copy_src
-from containerspec.validation import validate_int, validate_uv_pin
+from containerspec.validation import validate_int, validate_label_mapping, validate_uv_pin
 
 # Registry image that provides the uv/uvx binaries; a custom ``uv_version``
 # renders ``<repository>:<version>`` so the reference format lives in one place.
@@ -88,6 +88,15 @@ class Arg(Layer):
     name: str
     default: str | None = None
     expand: bool = False
+
+
+@dataclass(frozen=True)
+class Label(Layer):
+    labels: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        sorted_labels = validate_label_mapping(self.labels)
+        object.__setattr__(self, "labels", frozen_mapping(sorted_labels))
 
 
 @dataclass(frozen=True)
@@ -204,12 +213,17 @@ class Copy(Layer):
     content_hash: str = ""
     chown: str | None = None
     ignore: tuple[str, ...] = ()
-    # Both metadata fields affect canonical_src, so they must participate in
-    # equality: stage deduplication uses spec equality to detect name conflicts.
+    # ``auto_hashed`` and ``src_is_dir`` affect ``canonical_src``, so they must
+    # participate in equality (stage deduplication uses spec equality to detect
+    # name conflicts). ``src_hashes`` is staging-only per-source digest metadata.
     auto_hashed: bool = field(default=False, repr=False)
     # Directory kind per source, recorded by construction-time hashing. Empty for
     # sources given an explicit ``content_hash=``, which are never statted.
     src_is_dir: tuple[bool, ...] = field(default=(), repr=False)
+    # Per-source sha256 hex digests, recorded by construction-time hashing so
+    # staging addresses each source by content without extra I/O. Empty for
+    # explicit-hash layers.
+    src_hashes: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -317,6 +331,7 @@ type AnyLayer = (
     | PipInstall
     | Env
     | Arg
+    | Label
     | RunCommands
     | Workdir
     | Chown
@@ -406,6 +421,8 @@ def layer_payload(
                 elif "$" in layer.default:
                     arg_payload["expand"] = False
             return arg_payload
+        case Label():
+            return {"type": "label", "labels": dict(layer.labels)}
         case RunCommands():
             return {"type": "run_commands", "commands": list(layer.commands)}
         case Workdir():

@@ -60,6 +60,7 @@ from containerspec.layers import (
     GemInstall,
     GoInstall,
     Healthcheck,
+    Label,
     NpmInstall,
     NvmInstall,
     PacmanInstall,
@@ -86,6 +87,7 @@ from containerspec.renderers import (
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
+    neutralize_lone_surrogates,
     require_buildkit_for_uv_version,
     validate_copy_dest,
     validate_fs_path,
@@ -110,8 +112,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("containerspec")
 
 # Credential markers matched as ASCII case-insensitive substrings of an
-# ``ENV``/``ARG`` name, so compound spellings such as ``PGPASSWORD``,
-# ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare values redacted.
+# ``ENV``, ``ARG``, or ``LABEL`` name, so compound spellings such as
+# ``PGPASSWORD``, ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare
+# values redacted.
 _SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
     [
         "secret",
@@ -130,6 +133,10 @@ _SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher
     case_insensitive=True,
 )
 _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
+# Standard OCI metadata keys whose names happen to contain a credential marker
+# (``org.opencontainers.image.authors`` contains ``auth``) and must never be
+# scrubbed from build diagnostics.
+_NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
 
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
@@ -454,6 +461,28 @@ class ImageSpec:
         """
         return self._with(Arg(name=name, default=default, expand=expand))
 
+    def label(self, labels: Mapping[str, str]) -> ImageSpec:
+        """Attach OCI image metadata labels (``LABEL``).
+
+        Keys are validated against an OCI-compatible allowlist (alphanumeric
+        segments separated by ``.``, ``_``, ``-``, or ``/``), rejected when in
+        the reserved ``containerspec`` / ``containerspec.*`` namespace, and
+        sorted deterministically for hash stability. Values are validated like
+        other Dockerfile directives and rendered double-quoted with ``\\``,
+        ``"``, and ``$`` escaped.
+
+        Labels participate in ``content_hash()``. To embed a spec's hash as a
+        version label without recursion, compute the hash on the unlabeled spec
+        first::
+
+            base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_install("httpx")
+            df = base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"}).to_dockerfile()
+
+        Do not use ``.label()`` as secret storage: label values are stored in
+        plain text in image metadata and saved debug Dockerfiles.
+        """
+        return self._with(Label(labels=labels))
+
     def run_commands(self, *commands: str) -> ImageSpec:
         if not commands:
             raise ValueError("run_commands requires at least one command")
@@ -669,6 +698,7 @@ class ImageSpec:
                 ignore=ignore_patterns,
                 auto_hashed=True,
                 src_is_dir=source_hash.src_is_dir,
+                src_hashes=source_hash.src_hashes,
             )
         )
 
@@ -1402,7 +1432,7 @@ class ImageSpec:
         return "\n".join(lines) + "\n"
 
     def _collect_output_redactions(self) -> dict[str, str]:
-        """Collect build-scoped output redaction rules from ``ENV`` and ``ARG`` directives."""
+        """Collect build-scoped output redaction rules from ``ENV``, ``ARG``, and sensitive ``LABEL`` directives."""
         replacements: dict[str, str] = {}
 
         def _should_redact_bare(key: str, raw: str) -> bool:
@@ -1410,14 +1440,24 @@ class ImageSpec:
                 return True
             return len(raw) >= 4 and _SENSITIVE_KEY_MATCHER.is_sensitive(key)
 
+        def _add_bare_value(raw: str, *, formatted: str) -> None:
+            replacements[raw] = "<redacted>"
+            if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
+                unquoted_escaped = formatted[1:-1]
+                if unquoted_escaped != raw:
+                    replacements[unquoted_escaped] = "<redacted>"
+
         def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
             replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"
             if _should_redact_bare(key, raw):
-                replacements[raw] = "<redacted>"
-                if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
-                    unquoted_escaped = formatted[1:-1]
-                    if unquoted_escaped != raw:
-                        replacements[unquoted_escaped] = "<redacted>"
+                _add_bare_value(raw, formatted=formatted)
+
+        def _add_json_pair(key: str, raw: str) -> None:
+            key_json = json.dumps(key)
+            normalized = neutralize_lone_surrogates(raw)
+            replacements[f"{key_json}: {json.dumps(normalized)}"] = f'{key_json}: "<redacted>"'
+            if normalized != raw:
+                replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
 
         for spec in (*(s.spec for s in self._collect_stages()), self):
             for layer in spec.layers:
@@ -1426,11 +1466,39 @@ class ImageSpec:
                         if v:
                             formatted = format_directive_value(v, expand=layer.expand)
                             _add_value("ENV", k, v, formatted=formatted)
+                            if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
+                                _add_json_pair(k, v)
                 elif isinstance(layer, Arg) and layer.default:
+                    normalized = neutralize_lone_surrogates(layer.default)
                     formatted = format_directive_value(
-                        layer.default, expand=layer.expand, quote_empty=True
+                        normalized, expand=layer.expand, quote_empty=True
                     )
-                    _add_value("ARG", layer.name, layer.default, formatted=formatted)
+                    _add_value("ARG", layer.name, normalized, formatted=formatted)
+                    if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
+                        layer.name, normalized
+                    ):
+                        candidates = (
+                            (normalized,)
+                            if normalized == layer.default
+                            else (normalized, layer.default)
+                        )
+                        for candidate in candidates:
+                            replacements[f'# arg("{layer.name}", {json.dumps(candidate)})'] = (
+                                f'# arg("{layer.name}", "<redacted>")'
+                            )
+                        _add_json_pair("default", layer.default)
+                elif isinstance(layer, Label):
+                    for k, v in layer.labels.items():
+                        if (
+                            v
+                            and k.lower() not in _NON_SENSITIVE_LABEL_KEYS
+                            and _SENSITIVE_KEY_MATCHER.is_sensitive(k)
+                        ):
+                            formatted = format_directive_value(v, expand=False, always_quote=True)
+                            replacements[f"LABEL {k}={formatted}"] = f"LABEL {k}=<redacted>"
+                            _add_json_pair(k, v)
+                            if len(v) >= 4:
+                                _add_bare_value(v, formatted=formatted)
         return replacements
 
     def _prepare_build_context(
@@ -1480,7 +1548,8 @@ class ImageSpec:
         )
 
         context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-        staged: set[str] = set()
+        staged: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
+        staged_names: dict[tuple[str, bool, tuple[str, ...]], str] = {}
         staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
         staged_hashes: dict[_StagedHashKey, str] = {}
 
@@ -1506,17 +1575,41 @@ class ImageSpec:
                 if layer.ignore:
                     require_ignore_directory([st for _, _, st in src_stats])
 
-                layer_map: dict[str, str] = {}
-                for src, src_path, st in src_stats:
-                    dest_name = staged_name(src, basename=src_path.name, ignore=layer.ignore)
-                    layer_map[src] = dest_name
-                    # The same (source, ignore) pair may be copied to several destinations;
-                    # stage it once.
-                    if dest_name not in staged:
-                        staged.add(dest_name)
+                layer_staged: list[str] = []
+                for source_idx, (src, src_path, st) in enumerate(src_stats):
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    source_key = (src, is_dir, layer.ignore)
+                    dest_name = staged_names.get(source_key)
+                    if dest_name is None:
+                        src_hash = (
+                            layer.src_hashes[source_idx]
+                            if layer.auto_hashed and source_idx < len(layer.src_hashes)
+                            else None
+                        )
+                        for duplicate_index in range(len(staged) + 1):
+                            candidate = staged_name(
+                                src,
+                                basename=src_path.name,
+                                is_dir=is_dir,
+                                src_hash=src_hash,
+                                content_hash=layer.content_hash,
+                                ignore=layer.ignore,
+                                duplicate_index=duplicate_index,
+                            )
+                            if candidate not in staged:
+                                dest_name = candidate
+                                break
+                        if dest_name is None:  # pragma: no cover - pigeonhole bound guarantees slot
+                            raise RuntimeError(f"Failed to allocate staged path for {src!r}")
+                        # The same source copied to several destinations (even across
+                        # auto-hashed and explicit-hash layers) stages once; distinct
+                        # host sources with equal keys get distinct slots so each keeps
+                        # its own metadata and mutation re-hash.
+                        staged[dest_name] = source_key
+                        staged_names[source_key] = dest_name
                         ctx_dest = Path(context_dir) / dest_name
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
-                        if stat.S_ISDIR(st.st_mode):
+                        if is_dir:
                             ignore_fn = (
                                 make_copytree_ignore(src_path, layer.ignore)
                                 if layer.ignore
@@ -1530,16 +1623,18 @@ class ImageSpec:
                             shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
                         else:
                             shutil.copy2(src_path, ctx_dest)
+                    layer_staged.append(dest_name)
 
                 if layer.auto_hashed:
                     hash_key = (
-                        tuple((src, layer_map[src]) for src in layer.src_paths),
+                        tuple(zip(layer.src_paths, layer_staged, strict=True)),
                         layer.ignore,
                     )
                     staged_hash = staged_hashes.get(hash_key)
                     if staged_hash is None:
                         staged_pairs = [
-                            (src, Path(context_dir) / layer_map[src]) for src in layer.src_paths
+                            (src, Path(context_dir) / dest_name)
+                            for src, dest_name in zip(layer.src_paths, layer_staged, strict=True)
                         ]
                         staged_hash = hash_staged_copy_sources(staged_pairs, ignore=layer.ignore)
                         staged_hashes[hash_key] = staged_hash
@@ -1550,9 +1645,7 @@ class ImageSpec:
                             "Reconstruct the ImageSpec to include the updated files."
                         )
 
-                staged_by_spec[spec_idx][layer_idx] = tuple(
-                    layer_map[src] for src in layer.src_paths
-                )
+                staged_by_spec[spec_idx][layer_idx] = tuple(layer_staged)
 
             dockerfile = self._render_dockerfile(
                 buildkit=buildkit,

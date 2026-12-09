@@ -767,6 +767,75 @@ class TestCacheConsistency:
         )
         assert built_a.tag == built_b.tag
 
+    @pytest.mark.asyncio
+    async def test_relocated_identical_directory_builds_end_to_end(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """Relocated directories share tags and hit BuildKit's COPY layer cache on a tag miss."""
+        from containerspec import ImageSpec
+
+        run_nonce = uuid.uuid4().hex
+        worker_1 = tmp_path / "run-1" / "worker-r1"
+        worker_2 = tmp_path / "run-2" / "worker-r2"
+        fixed_ts = (1_700_000_000, 1_700_000_000)
+        for tree in (worker_1, worker_2):
+            (tree / "sub").mkdir(parents=True)
+            (tree / "main.py").write_text(f"print('relocated-ok-{run_nonce}')\n")
+            (tree / "sub" / "mod.py").write_text("VALUE = 7\n")
+            # Normalize mtimes bottom-up so both scratch directories have identical
+            # file metadata across builder versions.
+            for entry in (tree / "main.py", tree / "sub" / "mod.py", tree / "sub", tree):
+                os.utime(entry, fixed_ts)
+
+        base_1 = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(str(worker_1), "/app")
+            .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
+        )
+        base_2 = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(str(worker_2), "/app")
+            .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
+        )
+
+        name_1 = docker_tag_factory("containerspec-test-reloc-a")
+        name_2 = docker_tag_factory("containerspec-test-reloc-b")
+        assert base_1.tag(name_1, client=None) == base_2.tag(name_1, client=None)
+
+        spec_1 = base_1.env({"BUILD_VARIANT": "1"}).entrypoint([])
+        spec_2 = base_2.env({"BUILD_VARIANT": "2"}).entrypoint([])
+        assert spec_1.tag(name_1, client=None) != spec_2.tag(name_1, client=None)
+
+        built_1 = await spec_1.build(name_1, backend=_default_buildkit_backend())
+        cached_1 = await (
+            base_2.env({"BUILD_VARIANT": "1"})
+            .entrypoint([])
+            .build(name_1, backend=_FailOnRebuildBackend(supports_buildkit=True))
+        )
+        assert cached_1.tag == built_1.tag
+
+        # Trailing ENV forces a tag miss so BuildKit must execute from worker_2.
+        # Because staged COPY paths are host-path-independent, BuildKit hits cache
+        # on COPY + RUN and preserves the exact random /etc/layer-id from built_1.
+        built_2 = await spec_2.build(name_2, backend=_default_buildkit_backend())
+        check_1 = _docker_run(built_1.tag, "cat", "/etc/layer-id", timeout=30)
+        check_2 = _docker_run(
+            built_2.tag,
+            "sh",
+            "-c",
+            "cat /etc/layer-id && echo '---' && cat /app/main.py "
+            "&& cat /app/sub/mod.py && test ! -e /app/worker-r2",
+            timeout=30,
+        )
+        assert check_1.returncode == 0, check_1.stderr.decode()
+        assert check_2.returncode == 0, check_2.stderr.decode()
+        layer_id_1 = check_1.stdout.decode().strip()
+        layer_id_2, rest = check_2.stdout.decode().split("---\n", 1)
+        assert layer_id_1
+        assert layer_id_2.strip() == layer_id_1
+        assert f"relocated-ok-{run_nonce}" in rest
+        assert "VALUE = 7" in rest
+
 
 class TestMultiStageBuild:
     @pytest.mark.asyncio
@@ -1136,6 +1205,39 @@ class TestPortableAndExpressiveBuilds:
         assert env_map.get("FROM_ARG_BAL") == "a'b'c"
         assert env_map.get("FROM_ARG_LIT") == "it's$BASE"
         assert env_map.get("FROM_ARG_EXP") == "it'sok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_label_persists_in_image_metadata(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .label(
+                {
+                    "org.opencontainers.image.version": "1.2.3",
+                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
+                    "com.example.note": 'say "hi" $LITERAL don\'t \\x',
+                    "app.kubernetes.io/name": "containerspec-test",
+                }
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory(f"containerspec-test-label-{backend_name}"),
+            backend=_make_backend(backend_name),
+        )
+        inspect_data = _docker_inspect(built.tag, timeout=30)
+        config = inspect_data[0]["Config"]
+        assert isinstance(config, dict)
+        labels = config["Labels"]
+        assert isinstance(labels, dict)
+        assert labels["org.opencontainers.image.version"] == "1.2.3"
+        assert labels["org.opencontainers.image.authors"] == "Ada Lovelace <ada@example.com>"
+        assert labels["com.example.note"] == 'say "hi" $LITERAL don\'t \\x'
+        assert labels["app.kubernetes.io/name"] == "containerspec-test"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

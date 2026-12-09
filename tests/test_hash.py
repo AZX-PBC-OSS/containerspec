@@ -294,6 +294,38 @@ class TestImageSpecHash:
         )
         assert "expand" not in arg_layer
 
+    def test_label_affects_hash_and_sorts_keys_deterministically(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        labeled_a = base.label(
+            {
+                "org.opencontainers.image.version": "1.0.0",
+                "org.opencontainers.image.title": "demo",
+            }
+        )
+        labeled_b = base.label(
+            {
+                "org.opencontainers.image.title": "demo",
+                "org.opencontainers.image.version": "1.0.0",
+            }
+        )
+        labeled_changed = base.label(
+            {
+                "org.opencontainers.image.title": "demo",
+                "org.opencontainers.image.version": "1.0.1",
+            }
+        )
+        assert labeled_a.content_hash(client=None) != base.content_hash(client=None)
+        assert labeled_a.content_hash(client=None) == labeled_b.content_hash(client=None)
+        assert labeled_a.content_hash(client=None) != labeled_changed.content_hash(client=None)
+
+        # Unlabeled-spec hash pattern for embedding a version label without recursion.
+        version_label = f"sha-{base.content_hash(client=None)[:16]}"
+        stamped = base.label({"org.opencontainers.image.version": version_label})
+        assert (
+            f'LABEL org.opencontainers.image.version="{version_label}"' in stamped.to_dockerfile()
+        )
+        assert stamped.content_hash(client=None) != base.content_hash(client=None)
+
     def test_user_render_profile_change_updates_dockerfile_and_content_hash(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

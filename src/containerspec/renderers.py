@@ -35,6 +35,7 @@ from containerspec.layers import (
     GemInstall,
     GoInstall,
     Healthcheck,
+    Label,
     NpmInstall,
     NvmInstall,
     PacmanInstall,
@@ -62,6 +63,7 @@ from containerspec.validation import (
     validate_fs_path,
     validate_image_ref,
     validate_int,
+    validate_label_key,
     validate_name,
     validate_package,
     validate_path,
@@ -467,6 +469,8 @@ def render_layer(
             return _render_env(layer)
         case Arg():
             return _render_arg(layer)
+        case Label():
+            return _render_label(layer)
         case RunCommands():
             return _render_run_commands(layer)
         case Workdir():
@@ -687,16 +691,24 @@ def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
-def format_directive_value(value: str, *, expand: bool, quote_empty: bool = False) -> str:
-    """Format an ``ENV`` or ``ARG`` value, double-quoting when Dockerfile parsing needs it.
+def format_directive_value(
+    value: str,
+    *,
+    expand: bool,
+    quote_empty: bool = False,
+    always_quote: bool = False,
+) -> str:
+    """Format an ``ENV``, ``ARG``, or ``LABEL`` value, double-quoting when needed.
 
     Route values containing whitespace, double or single quotes, backslashes, or
-    literal dollar signs (when ``expand=False``) through the double-quoted branch.
-    Docker's Dockerfile parser treats unquoted ``'`` as a quoting delimiter, so
-    double-quoting preserves apostrophes literally without escaping them.
+    literal dollar signs (when ``expand=False``) through the double-quoted branch
+    (or always quote when ``always_quote=True``). Docker's Dockerfile parser
+    treats unquoted ``'`` as a quoting delimiter, so double-quoting preserves
+    apostrophes literally without escaping them.
     """
     needs_quote = (
-        (quote_empty and value == "")
+        always_quote
+        or (quote_empty and value == "")
         or " " in value
         or '"' in value
         or "'" in value
@@ -733,6 +745,16 @@ def _render_arg(layer: Arg) -> list[str]:
     comment = f'# arg("{name}", {json.dumps(default)})'
     formatted = format_directive_value(default, expand=layer.expand, quote_empty=True)
     return [comment, f"ARG {name}={formatted}"]
+
+
+def _render_label(layer: Label) -> list[str]:
+    lines = [f"# label({json.dumps(dict(layer.labels))})"]
+    for k, v in layer.labels.items():
+        key = validate_label_key(k, field="label key")
+        validated = validate_directive_value(v, field=f"label value for {key!r}")
+        formatted = format_directive_value(validated, expand=False, always_quote=True)
+        lines.append(f"LABEL {key}={formatted}")
+    return lines
 
 
 def _render_run_commands(layer: RunCommands) -> list[str]:

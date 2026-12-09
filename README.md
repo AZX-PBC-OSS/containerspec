@@ -150,6 +150,7 @@ take packages raise `ValueError` if called with no arguments.
 |--------|---------|-------|
 | `arg(name, default=None, *, expand=False)` | `ImageSpec` | `ARG` build argument (`ARG <name>` or `ARG <name>=<default>`). `$` in `default` is escaped as `\$` by default so literal values survive Docker build-time expansion; pass `expand=True` to opt in to build-time variable expansion such as `arg("SUB", "$BASE/app", expand=True)`. |
 | `env(vars, *, expand=False)` | `ImageSpec` | `ENV`. Keys sorted for hash stability. `$` is escaped as `\$` by default so literal values survive Docker build-time expansion; pass `expand=True` to allow intentional build-time expansion such as `PATH=/app/.venv/bin:$PATH`. Do not put secrets in `.env()` — Docker layers and saved debug Dockerfiles store values in plain text. |
+| `label(labels)` | `ImageSpec` | `LABEL` metadata (`LABEL key="value"`, one sorted line per key). Keys follow an OCI-compatible allowlist (alphanumeric segments separated by `.`, `_`, `-`, or `/`) and reject the reserved `containerspec` / `containerspec.*` namespace; values are always double-quoted with `\`, `"`, and `$` escaped. Labels participate in `content_hash()` — compute the hash on the unlabeled spec first when stamping a version label (`base = ...; base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"})`). Do not store secrets in `.label()`. |
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
 | `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage (raises `ValueError` if no user has been selected, or if the active user's numeric uid/gid is not statically known). Renders a `USER root` sandwich when a non-root user is active. |
@@ -450,12 +451,12 @@ from identical inputs staged from different scratch directories —
 `/tmp/run-123/app.whl` and `/tmp/run-456/app.whl`, or `./build-a/out.whl` and
 `./build-b/out.whl` — share one content hash and tag, so for an otherwise
 unchanged copy layer, moving a source between host directories (including
-relative subdirectories) does not recalculate the content hash. A build whose
-tag already exists therefore returns that image after canonical rendering but
-without staging a build context or exporting an image. When the tag is missing
-and a build does run, the rendered `COPY` names a host-derived staged path
-(`ctx_<source-hash>/…`), so that run's build context is specific to where the
-source lived on the host.
+relative subdirectories) does not recalculate the content hash. A build whose tag already exists therefore returns that image after canonical
+rendering without staging a build context or exporting an image. When a build
+does run, the staged build context also uses host-path-independent paths
+(`ctx_<sha256>` for directories and `ctx_<sha256>/<basename>` for files), so
+relocated identical sources emit byte-identical `COPY` instructions for BuildKit
+layer cache reuse across runs.
 For an auto-hashed source, changing its content, kind, mode bits, or image-facing
 basename does recalculate it.
 
@@ -751,18 +752,22 @@ When local `copy()` sources were staged, the temporary build context directory
 is cleaned up on exit, so the saved Dockerfile is for inspecting the generated
 instructions rather than running directly without recreating the build context.
 
-> **Security note:** Do not put secrets or credentials in `.env()`, `.arg()`, or
-> other build layers — values remain stored verbatim in image layers, image
-> metadata labels, and saved debug Dockerfiles. For captured backend output
-> (`BuildError` and build logs), `containerspec.image_spec` label payloads and
-> rendered `ENV`/`ARG` directive assignments are always redacted; bare values
-> echoed outside directive lines are scrubbed when the variable name contains,
-> ASCII case-insensitively, one of `secret`, `token`, `key`, `pass`, `pwd`,
-> `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie` with length >= 4 — so
-> `PGPASSWORD`, `SSL_CERTIFICATE`, and `HF_TOKEN` are scrubbed, as is any name
-> that merely contains a marker (`TOKENIZER_PARALLELISM`) — or for any value of
-> length >= 16 (so normal values like `TERM=linux` or `PORT=8000` do not corrupt
-> unrelated failure diagnostics).
+> **Security note:** Do not put secrets or credentials in `.env()`, `.arg()`,
+> `.label()`, or other build layers — values remain stored verbatim in image
+> layers, image metadata labels, and saved debug Dockerfiles. For captured
+> backend output (`BuildError` and build logs), `containerspec.image_spec` label
+> payloads and rendered `ENV`/`ARG` directive assignments are always redacted;
+> bare `ENV`/`ARG` values echoed outside directive lines are scrubbed when the
+> variable name contains, ASCII case-insensitively, one of `secret`, `token`,
+> `key`, `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie`
+> with length >= 4 — so `PGPASSWORD`, `SSL_CERTIFICATE`, and `HF_TOKEN` are
+> scrubbed, as is any name that merely contains a marker
+> (`TOKENIZER_PARALLELISM`) — or for any value of length >= 16 (so normal values
+> like `TERM=linux` or `PORT=8000` do not corrupt unrelated failure
+> diagnostics). For `.label()`, only keys matching a credential marker
+> (excluding `org.opencontainers.image.authors`) are redacted, so standard OCI
+> metadata such as version tags, 40-character git SHAs, repository URLs, and
+> author strings stay intact in build logs.
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a

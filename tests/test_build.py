@@ -1470,17 +1470,31 @@ class TestBuildSecretRedaction:
     async def test_surrogateescaped_directive_values_are_redacted_in_build_errors(
         self, directive: str
     ) -> None:
-        """POSIX surrogateescape values remain buildable and redact after output decoding."""
+        """POSIX surrogateescape values remain buildable and redact across rendered lines and JSON."""
+        from containerspec.validation import neutralize_lone_surrogates
+
         secret = "päss\udcff-token"
+        neutralized = neutralize_lone_surrogates(secret)
         base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
         spec = (
             base.env({"PASSWORD": secret}) if directive == "ENV" else base.arg("PASSWORD", secret)
         )
-        client = FakeDockerClient()
-        proc_fail = make_proc(
-            returncode=1,
-            stderr=f"{directive} PASSWORD={secret}".encode("utf-8", errors="surrogateescape"),
+        dockerfile_lines = spec.to_dockerfile().splitlines()
+        comment_prefix = "# env(" if directive == "ENV" else "# arg("
+        rendered_comment = next(
+            line for line in dockerfile_lines if line.startswith(comment_prefix)
         )
+        rendered_directive = next(
+            line for line in dockerfile_lines if line.startswith(f"{directive} PASSWORD=")
+        )
+        canonical = spec._canonical_json(client=None)
+
+        client = FakeDockerClient()
+        raw_stderr = (
+            f"{directive} PASSWORD={secret}\n".encode("utf-8", errors="surrogateescape")
+            + f"{rendered_directive}\n{rendered_comment}\n{canonical}\n".encode()
+        )
+        proc_fail = make_proc(returncode=1, stderr=raw_stderr)
 
         with (
             patch("asyncio.create_subprocess_exec", return_value=proc_fail),
@@ -1489,8 +1503,25 @@ class TestBuildSecretRedaction:
             await spec.build("myapp", client=client, backend=BuildKitBackend())
 
         err = exc_info.value
-        assert err.stderr == f"{directive} PASSWORD=<redacted>"
-        assert secret not in str(err)
+        assert err.stderr is not None
+        lines = err.stderr.splitlines()
+        assert lines[0] == f"{directive} PASSWORD=<redacted>"
+        assert lines[1] == f"{directive} PASSWORD=<redacted>"
+        if directive == "ARG":
+            assert lines[2] == '# arg("PASSWORD", "<redacted>")'
+            assert '"default": "<redacted>"' in lines[3]
+        else:
+            assert '"PASSWORD": "<redacted>"' in lines[2]
+            assert '"PASSWORD": "<redacted>"' in lines[3]
+
+        for forbidden in (
+            secret,
+            neutralized,
+            json.dumps(secret)[1:-1],
+            json.dumps(neutralized)[1:-1],
+        ):
+            assert forbidden not in err.stderr
+            assert forbidden not in str(err)
 
     @pytest.mark.asyncio
     async def test_short_bare_values_are_redacted_for_compound_credential_keys(
@@ -1542,6 +1573,262 @@ class TestBuildSecretRedaction:
             assert secret not in err.reason
             assert secret not in str(err)
         assert_no_secret_in_logs(caplog, short_secrets.values())
+
+    @pytest.mark.asyncio
+    async def test_non_sensitive_long_oci_labels_and_authors_are_not_redacted(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Standard OCI labels (long SHAs, URLs, authors) must survive build failure logs."""
+        version_val = "sha-0123456789abcdef"
+        revision_val = "0123456789abcdef0123456789abcdef01234567"
+        source_url = "https://github.com/example/containerspec"
+        authors_val = "Ada Lovelace <ada@example.com>"
+        upper_authors_val = "Grace Hopper <grace@example.com>"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
+            {
+                "org.opencontainers.image.version": version_val,
+                "org.opencontainers.image.revision": revision_val,
+                "org.opencontainers.image.source": source_url,
+                "org.opencontainers.image.authors": authors_val,
+                "ORG.OPENCONTAINERS.IMAGE.AUTHORS": upper_authors_val,
+            }
+        )
+        client = FakeDockerClient()
+        stderr_payload = (
+            f'LABEL org.opencontainers.image.version="{version_val}"\n'
+            f'LABEL org.opencontainers.image.authors="{authors_val}"\n'
+            f"failed building {version_val} rev {revision_val} from {source_url} "
+            f"by {authors_val} and {upper_authors_val}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr == stderr_payload.decode()
+        (failed_log,) = log_records(caplog, "containerspec.build.failed")
+        assert getattr(failed_log, "stderr", None) == stderr_payload.decode()
+
+    @pytest.mark.asyncio
+    async def test_sensitive_label_keys_redact_directive_and_bare_values_above_length_floor(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Sensitive label keys redact directives; bare values redact only when len >= 4."""
+        token_val = "super-secret-value"
+        escaped_token = "tok$1234"
+        short_token = "abc"
+        stage_secret = "stage-label-secret-99"
+
+        builder_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .label({"com.example.stage_secret": stage_secret})
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder_stage, "/out", "/out")
+            .label(
+                {
+                    "com.example.api_token": token_val,
+                    "com.example.escaped_token": escaped_token,
+                    "com.example.short_key": short_token,
+                    "com.example.empty_token": "",
+                }
+            )
+        )
+        client = FakeDockerClient()
+        stderr_payload = (
+            f'LABEL com.example.api_token="{token_val}"\n'
+            f'LABEL com.example.escaped_token="tok\\$1234"\n'
+            f'LABEL com.example.short_key="{short_token}"\n'
+            f"echoed {token_val} {escaped_token} tok\\$1234 {stage_secret} keep-{short_token}-here\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert err.stderr == (
+            "LABEL com.example.api_token=<redacted>\n"
+            "LABEL com.example.escaped_token=<redacted>\n"
+            "LABEL com.example.short_key=<redacted>\n"
+            "echoed <redacted> <redacted> <redacted> <redacted> keep-abc-here\n"
+        )
+        forbidden = (token_val, escaped_token, "tok\\$1234", stage_secret)
+        for secret in forbidden:
+            assert secret not in err.stderr
+            assert secret not in str(err)
+        assert_no_secret_in_logs(caplog, forbidden)
+
+    @pytest.mark.asyncio
+    async def test_json_comment_lines_redact_unicode_and_short_sensitive_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Rendered ``# label(...)`` and ``# env(...)`` JSON comments scrub unicode and short secrets."""
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .label(
+                {
+                    "com.example.api_token": "café-label-secret",
+                    "com.example.short_key": "ab",
+                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
+                    "org.opencontainers.image.version": "1.2.3",
+                }
+            )
+            .env(
+                {
+                    "API_TOKEN": "café-env-secret",
+                    "DB_KEY": "xy",
+                    "CUSTOM_BLOB": "café-long-opaque-blob-16",
+                    "PORT": "8000",
+                }
+            )
+            .arg("BUILD_TOKEN", "café-arg-secret")
+        )
+        rendered_comments = [
+            line
+            for line in spec.to_dockerfile().splitlines()
+            if line.startswith(("# label(", "# env(", "# arg("))
+        ]
+        assert len(rendered_comments) == 3
+
+        client = FakeDockerClient()
+        stderr_payload = ("\n".join(rendered_comments) + "\n").encode("utf-8")
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert '"com.example.api_token": "<redacted>"' in err.stderr
+        assert '"com.example.short_key": "<redacted>"' in err.stderr
+        assert '"org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>"' in err.stderr
+        assert '"org.opencontainers.image.version": "1.2.3"' in err.stderr
+        assert '"API_TOKEN": "<redacted>"' in err.stderr
+        assert '"DB_KEY": "<redacted>"' in err.stderr
+        assert '"CUSTOM_BLOB": "<redacted>"' in err.stderr
+        assert '"PORT": "8000"' in err.stderr
+        assert '# arg("BUILD_TOKEN", "<redacted>")' in err.stderr
+
+        forbidden = (
+            "café-label-secret",
+            r"caf\u00e9-label-secret",
+            "café-env-secret",
+            r"caf\u00e9-env-secret",
+            "café-long-opaque-blob-16",
+            r"caf\u00e9-long-opaque-blob-16",
+            "café-arg-secret",
+            r"caf\u00e9-arg-secret",
+            '"com.example.short_key": "ab"',
+            '"DB_KEY": "xy"',
+        )
+        for secret in forbidden:
+            assert secret not in err.stderr
+            assert secret not in str(err)
+        assert_no_secret_in_logs(caplog, forbidden)
+
+    @pytest.mark.asyncio
+    async def test_rendered_directives_and_comments_match_output_redaction(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Rendered ``ENV``, ``ARG``, and ``LABEL`` directives and comments stay aligned with redaction."""
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env(
+                {
+                    "API_TOKEN": 'env$tok "quoted" space',
+                    "DB_KEY": "xy",
+                    "PORT": "8000",
+                }
+            )
+            .env({"EXPANDED_SECRET": "prefix $HOME suffix"}, expand=True)
+            .arg("BUILD_TOKEN", "arg$tok 'quoted'")
+            .arg("SHORT_PWD", "ab")
+            .arg("EXPANDED_TOKEN", "$BASE/secret", expand=True)
+            .label(
+                {
+                    "com.example.api_token": 'lbl$tok "quoted"',
+                    "com.example.short_key": "z1",
+                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
+                    "org.opencontainers.image.version": "1.2.3",
+                }
+            )
+        )
+        rendered_lines = [
+            line
+            for line in spec.to_dockerfile().splitlines()
+            if line.startswith(("ENV ", "ARG ", "LABEL ", "# env(", "# arg(", "# label("))
+        ]
+        assert len(rendered_lines) == 17
+
+        client = FakeDockerClient()
+        stderr_payload = ("\n".join(rendered_lines) + "\n").encode("utf-8")
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=client, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        out_lines = err.stderr.splitlines()
+        assert "ENV API_TOKEN=<redacted>" in out_lines
+        assert "ENV DB_KEY=<redacted>" in out_lines
+        assert "ENV PORT=<redacted>" in out_lines
+        assert "ENV EXPANDED_SECRET=<redacted>" in out_lines
+        assert "ARG BUILD_TOKEN=<redacted>" in out_lines
+        assert "ARG SHORT_PWD=<redacted>" in out_lines
+        assert "ARG EXPANDED_TOKEN=<redacted>" in out_lines
+        assert "LABEL com.example.api_token=<redacted>" in out_lines
+        assert "LABEL com.example.short_key=<redacted>" in out_lines
+        assert (
+            'LABEL org.opencontainers.image.authors="Ada Lovelace <ada@example.com>"' in out_lines
+        )
+        assert 'LABEL org.opencontainers.image.version="1.2.3"' in out_lines
+        assert '# arg("BUILD_TOKEN", "<redacted>")' in out_lines
+        assert '# arg("SHORT_PWD", "<redacted>")' in out_lines
+        assert '# arg("EXPANDED_TOKEN", "<redacted>")' in out_lines
+        assert '"API_TOKEN": "<redacted>"' in err.stderr
+        assert '"DB_KEY": "<redacted>"' in err.stderr
+        assert '"EXPANDED_SECRET": "<redacted>"' in err.stderr
+        assert '"com.example.api_token": "<redacted>"' in err.stderr
+        assert '"com.example.short_key": "<redacted>"' in err.stderr
+        assert '"org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>"' in err.stderr
+        assert '"org.opencontainers.image.version": "1.2.3"' in err.stderr
+
+        forbidden = (
+            'env$tok "quoted" space',
+            r"env\$tok",
+            "prefix $HOME suffix",
+            "arg$tok 'quoted'",
+            r"arg\$tok",
+            "$BASE/secret",
+            'lbl$tok "quoted"',
+            r"lbl\$tok",
+        )
+        for secret in forbidden:
+            assert secret not in err.stderr
+            assert secret not in str(err)
+        assert_no_secret_in_logs(caplog, forbidden)
 
 
 class TestBuildDaemonlessPinDigestDefault:

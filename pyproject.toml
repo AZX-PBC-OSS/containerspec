@@ -117,11 +117,11 @@ addopts = [
     "-ra",
     "--strict-markers",
     "--strict-config",
-    "--timeout=90",
     "-n",
     "4",
     "--max-worker-restart=0",
 ]
+timeout = 90
 filterwarnings = ["error"]
 markers = [
     "e2e: real-Docker integration tests (gated behind CONTAINERSPEC_E2E=1)",

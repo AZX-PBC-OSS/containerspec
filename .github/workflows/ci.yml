@@ -181,11 +181,11 @@ jobs:
       - name: Run Docker integration tests
         env:
           CONTAINERSPEC_E2E: "1"
-        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" -n 0 -o timeout=300 --fail-on-skip -v -rs
+        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
       - name: Run Buildah integration tests
         env:
           CONTAINERSPEC_BUILDAH_E2E: "1"
           STORAGE_DRIVER: "vfs"
           BUILDAH_ISOLATION: "chroot"
-        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e -n 0 -o timeout=300 --fail-on-skip -v -rs
+        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs

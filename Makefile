@@ -26,10 +26,10 @@ test:
 	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" -rs
 
 e2e:
-	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" -n 0 -o timeout=300 --fail-on-skip -v -rs
+	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
 e2e-buildah:
-	CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=$${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=$${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/test_integration.py -m buildah_e2e -n 0 -o timeout=300 --fail-on-skip -v -rs
+	CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=$${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=$${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/test_integration.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
 mutate:
 	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" -n 0 --gremlins --gremlin-executor=subprocess

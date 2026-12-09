@@ -29,8 +29,9 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources.
-- **All package managers** — apt, apk, dnf, brew, pip, uv pip, plus language
-  toolchains: nvm/npm/pnpm (Node), rustup/cargo (Rust), uvx (Python tools).
+- **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
+  pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
+  rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
 - **Context-aware rendering** — cache mounts follow the active `USER`; `chown`
   gets a `USER root` sandwich under non-root users.
 - **Content-hash caching** — same spec, same hash, no rebuild. Each target

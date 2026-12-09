@@ -36,7 +36,6 @@ derives `buildkit` from the selected backend (`DockerBackend` sets
 import asyncio
 from containerspec import (
     ImageSpec,
-    DockerTarget,
     FirecrackerRootfsTarget,
     OciTarget,
 )
@@ -237,7 +236,7 @@ spec = (
     .add_python("3.12")
     .uv_pip_install("vllm", "flashinfer==0.2.0")
     .env({"HF_HOME": "/home/warden/.cache/huggingface"})
-    .user(uid=1000, gid=1000, name="warden")
+    .user(uid=1001, gid=1001, name="warden")
     .chown("/home/warden/.cache/huggingface")
     .entrypoint([])
 )
@@ -466,8 +465,13 @@ from containerspec import ImageSpec
 spec_a = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_install("httpx")
 spec_b = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_install("requests")
 
-a, b = asyncio.run(asyncio.gather(spec_a.build("myapp"), spec_b.build("myapp")))
-assert a.tag != b.tag
+
+async def main() -> None:
+    a, b = await asyncio.gather(spec_a.build("myapp"), spec_b.build("myapp"))
+    assert a.tag != b.tag
+
+
+asyncio.run(main())
 ```
 
 ## Developing containerspec

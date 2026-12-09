@@ -24,7 +24,7 @@ docker_image = (
     .add_python("3.12")
     .uv_pip_install("vllm", "flashinfer==0.2.0")
     .env({"HF_HOME": "/home/warden/.cache/huggingface"})
-    .user(uid=1000, gid=1000, name="warden")
+    .user(uid=1001, gid=1001, name="warden")
     .chown("/home/warden/.cache/huggingface")
     .entrypoint([])
 )
@@ -92,6 +92,10 @@ for the full runtime requirements matrix (buildx, buildah, e2fsprogs, oci2rootfs
 
 ## API reference
 
+See the generated
+[API Reference](https://AZX-PBC-OSS.github.io/containerspec/api-reference/containerspec/)
+for complete docstring-level signatures and types.
+
 ### `ImageSpec` methods
 
 Every method returns a new frozen `ImageSpec` (the original is never mutated).
@@ -112,8 +116,15 @@ take packages raise `ValueError` if called with no arguments.
 | Method | Returns | Notes |
 |--------|---------|-------|
 | `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted. Uses an apt cache mount (`--mount=type=cache,target=/var/cache/apt`). |
+| `apt_update()` | `ImageSpec` | Debian/Ubuntu. Runs `apt-get update && apt-get dist-upgrade -y --no-install-recommends` and cleans apt lists. |
 | `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted. Uses a dnf cache mount. |
+| `dnf_update()` | `ImageSpec` | RPM distros. Runs `dnf upgrade -y && dnf clean all`. |
+| `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted. Runs `pacman -S --noconfirm --needed` and clears cache (`pacman -Scc --noconfirm`). |
+| `pacman_update()` | `ImageSpec` | Arch Linux. Runs `pacman -Syu --noconfirm`. |
+| `aur_install(*packages)` | `ImageSpec` | Arch User Repository (AUR). Packages sorted. Runs `yay -S --noconfirm` (requires `yay` in the image). |
+| `zypper_install(*packages)` | `ImageSpec` | openSUSE. Packages sorted. Runs `zypper install -y` and `zypper clean -a`. |
+| `zypper_update()` | `ImageSpec` | openSUSE. Runs `zypper update -y`. |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy` and a uv cache mount. Packages sorted. |
@@ -126,8 +137,11 @@ take packages raise `ValueError` if called with no arguments.
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
 | `pnpm_install(*packages)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. |
+| `yarn_install(*packages)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
+| `gem_install(*packages)` | `ImageSpec` | RubyGems (`gem install`). Packages sorted. Requires Ruby on PATH. |
+| `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
 | `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. uv cache is cache-mounted. |
 
 #### Filesystem / metadata
@@ -139,7 +153,7 @@ take packages raise `ValueError` if called with no arguments.
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
 | `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage (raises `ValueError` if no user has been selected, or if the active user's numeric uid/gid is not statically known). Renders a `USER root` sandwich when a non-root user is active. |
-| `user(*, uid, gid, name)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. |
+| `user(*, uid, gid, name, alpine=False)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. |
 | `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers require either a preceding `.user()` or explicit `home=`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
 | `expose(*ports)` | `ImageSpec` | `EXPOSE`. Ports sorted. |
@@ -809,8 +823,9 @@ changes that may affect existing `0.1.x` specs or build caches:
 ## Development
 
 Local development is standardized on [mise](https://mise.jdx.dev/) with Python
-3.14 and uv 0.13.13 (`mise.toml`); every `mise` task runs its `make` target.
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow — in short:
+3.14 and the `uv` version pinned in `mise.toml`; every `mise` task runs its
+`make` target. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow — in
+short:
 
 ```bash
 mise trust && mise run install   # run install before check: UV_NO_SYNC = "1"

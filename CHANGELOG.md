@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.3.0...v0.3.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** bump nvm to 0.41.0, update GitHub Actions, and audit all extras ([09e8d89](https://github.com/AZX-PBC-OSS/containerspec/commit/09e8d892d087128200cfa8c56483cb527483c92c))
+
 ## [0.3.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.2.0...v0.3.0) (2026-12-09)
 
 

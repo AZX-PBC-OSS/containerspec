@@ -234,7 +234,7 @@ from containerspec import ImageSpec
 spec = (
     ImageSpec.from_registry("nvidia/cuda:13.3.0-devel-ubuntu24.04", pin_digest=False)
     .add_python("3.12")
-    .uv_pip_install("vllm", "flashinfer==0.2.0")
+    .uv_pip_install("vllm")
     .env({"HF_HOME": "/home/warden/.cache/huggingface"})
     .user(uid=1001, gid=1001, name="warden")
     .chown("/home/warden/.cache/huggingface")

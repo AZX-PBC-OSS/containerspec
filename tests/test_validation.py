@@ -9,6 +9,7 @@ import pytest
 
 from containerspec.validation import (
     validate_bool,
+    validate_directive_value,
     validate_image_ref,
     validate_name,
     validate_oci_digest,
@@ -244,6 +245,32 @@ def test_validate_str_rejects_non_str(bad: object) -> None:
 
 def test_validate_tuple_accepts_a_tuple_unchanged() -> None:
     assert validate_tuple((1, "a"), field="field") is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["\x00", "\x1f", "\x7f", "\x9f", "\u2028", "\u2029"],
+    ids=["nul", "unit-separator", "delete", "c1-last", "line-separator", "paragraph-separator"],
+)
+def test_directive_value_rejects_control_characters(value: str) -> None:
+    with pytest.raises(ValueError, match="control characters"):
+        validate_directive_value(f"a{value}b", field="field")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [" ", "\x7e", "\xa0", "päss"],
+    ids=["space-at-lower-bound", "tilde-at-upper-bound", "non-breaking-space", "non-ascii"],
+)
+def test_directive_value_accepts_printable_characters_at_the_boundaries(value: str) -> None:
+    text = f"a{value}b"
+
+    assert validate_directive_value(text, field="field") == text
+
+
+def test_directive_value_rejects_a_trailing_backslash() -> None:
+    with pytest.raises(ValueError, match="trailing backslash"):
+        validate_directive_value("echo done \\", field="field")
 
 
 @pytest.mark.parametrize("bad", [[1], "a", b"a"], ids=["list", "str", "bytes"])

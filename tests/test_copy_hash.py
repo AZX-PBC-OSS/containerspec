@@ -757,7 +757,6 @@ class TestCopyIgnoreHashing:
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(tmp_path / "not-on-disk"),
                 "/app",
-                content_hash="sha256:abc",
                 ignore=[pattern],
             )
 

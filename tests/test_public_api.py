@@ -1,6 +1,65 @@
 from __future__ import annotations
 
+import containerspec
 from containerspec import ImageSpec
+
+_PUBLIC_EXPORTS = frozenset(
+    {
+        "ImageSpec",
+        "Layer",
+        "AddPython",
+        "AptInstall",
+        "ApkInstall",
+        "Arg",
+        "UvPipInstall",
+        "PipInstall",
+        "Env",
+        "RunCommands",
+        "Workdir",
+        "Chown",
+        "User",
+        "SwitchUser",
+        "Entrypoint",
+        "Expose",
+        "Cmd",
+        "Volume",
+        "Healthcheck",
+        "Label",
+        "Copy",
+        "CopyFromImage",
+        "CopyFromStage",
+        "BuiltImage",
+        "FirecrackerRootfs",
+        "OciArtifact",
+        "BuildTarget",
+        "AtomicCacheTarget",
+        "DockerTarget",
+        "FirecrackerRootfsTarget",
+        "OciTarget",
+        "BuildBackend",
+        "BuildKitBackend",
+        "BuildahBackend",
+        "DockerBackend",
+        "BuildError",
+        "MissingToolError",
+        "load_dockerignore",
+        "AurInstall",
+        "BrewInstall",
+        "CargoInstall",
+        "DnfInstall",
+        "GemInstall",
+        "GoInstall",
+        "NpmInstall",
+        "NvmInstall",
+        "PacmanInstall",
+        "PnpmInstall",
+        "RustInstall",
+        "StageSpec",
+        "UvxInstall",
+        "YarnInstall",
+        "ZypperInstall",
+    }
+)
 
 
 class TestPublicApi:
@@ -26,48 +85,11 @@ class TestPublicApi:
         spec = ImageSpec.from_registry("base").add_python("3.12").uv_pip_install("vllm")
         assert repr(spec) == "ImageSpec(base='base', layers=2)"
 
-    def test_all_exports_available(self) -> None:
-        import containerspec
-
-        for name in [
-            "ImageSpec",
-            "Layer",
-            "AddPython",
-            "AptInstall",
-            "ApkInstall",
-            "Arg",
-            "UvPipInstall",
-            "PipInstall",
-            "Env",
-            "RunCommands",
-            "Workdir",
-            "Chown",
-            "User",
-            "SwitchUser",
-            "Entrypoint",
-            "Expose",
-            "Cmd",
-            "Volume",
-            "Healthcheck",
-            "Label",
-            "Copy",
-            "CopyFromImage",
-            "CopyFromStage",
-            "BuiltImage",
-            "FirecrackerRootfs",
-            "OciArtifact",
-            "BuildTarget",
-            "AtomicCacheTarget",
-            "DockerTarget",
-            "FirecrackerRootfsTarget",
-            "OciTarget",
-            "BuildBackend",
-            "BuildKitBackend",
-            "BuildahBackend",
-            "DockerBackend",
-            "BuildError",
-            "MissingToolError",
-            "load_dockerignore",
-        ]:
-            assert name in containerspec.__all__, f"Missing from __all__: {name}"
+    def test_exports_are_exactly_the_documented_public_surface(self) -> None:
+        assert len(containerspec.__all__) == len(_PUBLIC_EXPORTS)
+        assert set(containerspec.__all__) == _PUBLIC_EXPORTS
+        for name in sorted(_PUBLIC_EXPORTS):
             assert hasattr(containerspec, name), f"Missing export: {name}"
+
+    def test_no_validator_helpers_leak_into_the_public_api(self) -> None:
+        assert [name for name in containerspec.__all__ if name.startswith("validate_")] == []

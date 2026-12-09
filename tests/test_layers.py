@@ -54,7 +54,46 @@ def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
     return next(layer for layer in payload["layers"] if layer["type"] == layer_type)
 
 
+_PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
+    (AptInstall, "apt_install"),
+    (ApkInstall, "apk_install"),
+    (DnfInstall, "dnf_install"),
+    (PacmanInstall, "pacman_install"),
+    (ZypperInstall, "zypper_install"),
+    (AurInstall, "aur_install"),
+    (UvPipInstall, "uv_pip_install"),
+    (PipInstall, "pip_install"),
+    (NpmInstall, "npm_install"),
+    (PnpmInstall, "pnpm_install"),
+    (BrewInstall, "brew_install"),
+    (CargoInstall, "cargo_install"),
+    (UvxInstall, "uvx_install"),
+    (YarnInstall, "yarn_install"),
+    (GemInstall, "gem_install"),
+    (GoInstall, "go_install"),
+]
+_PACKAGE_INSTALL_IDS = [label for _, label in _PACKAGE_INSTALL_LAYERS]
+
+
 class TestLayerPayload:
+    @pytest.mark.parametrize(
+        ("layer_cls", "layer_type"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_package_install_payload_names_its_layer_type(
+        self, layer_cls: Callable[..., AnyLayer], layer_type: str
+    ) -> None:
+        spec = ImageSpec(base="base", pin_digest=False, layers=(layer_cls(("git", "curl")),))
+
+        assert _layer_payload(spec, layer_type) == {
+            "type": layer_type,
+            "packages": ["git", "curl"],
+        }
+
+    def test_rust_install_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).rust_install()
+
+        assert _layer_payload(spec, "rust_install") == {"type": "rust_install"}
+
     def test_run_commands_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).run_commands("echo hi")
         assert _layer_payload(spec, "run_commands") == {
@@ -634,27 +673,6 @@ class TestAddPythonUvPinning:
         )
 
 
-_PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
-    (AptInstall, "apt_install"),
-    (ApkInstall, "apk_install"),
-    (DnfInstall, "dnf_install"),
-    (PacmanInstall, "pacman_install"),
-    (ZypperInstall, "zypper_install"),
-    (AurInstall, "aur_install"),
-    (UvPipInstall, "uv_pip_install"),
-    (PipInstall, "pip_install"),
-    (NpmInstall, "npm_install"),
-    (PnpmInstall, "pnpm_install"),
-    (BrewInstall, "brew_install"),
-    (CargoInstall, "cargo_install"),
-    (UvxInstall, "uvx_install"),
-    (YarnInstall, "yarn_install"),
-    (GemInstall, "gem_install"),
-    (GoInstall, "go_install"),
-]
-_PACKAGE_INSTALL_IDS = [label for _, label in _PACKAGE_INSTALL_LAYERS]
-
-
 class TestPackageInstallLayerValidation:
     """Construction-time validation shared by all 16 package-install layers."""
 
@@ -726,6 +744,11 @@ class TestEnvLayerValidation:
 
         assert list(layer.vars) == ["B", "A"]
 
+    def test_defaults_to_literal_dollar_expansion(self) -> None:
+        payload = layer_payload(Env({"PATH": "$HOME/bin"}))
+
+        assert payload == {"type": "env", "vars": {"PATH": "$HOME/bin"}, "expand": False}
+
     @pytest.mark.parametrize(
         "key", ["", "A B", "A=B", "A\nB"], ids=["empty", "space", "equals", "newline"]
     )
@@ -756,6 +779,16 @@ class TestArgLayerValidation:
         layer = Arg("TOKEN", "päss\udcff")
 
         assert layer.default == "päss\ufffd"
+
+    def test_defaults_to_literal_dollar_expansion(self) -> None:
+        payload = layer_payload(Arg("PATH", "$HOME/bin"))
+
+        assert payload == {
+            "type": "arg",
+            "name": "PATH",
+            "default": "$HOME/bin",
+            "expand": False,
+        }
 
 
 class TestRunCommandsLayerValidation:
@@ -802,6 +835,11 @@ class TestPathAndUserLayerValidation:
         with pytest.raises(ValueError, match="user alpine must be a bool"):
             User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]  # runtime type boundary
 
+    def test_user_defaults_to_the_base_image_distro(self) -> None:
+        payload = layer_payload(User(uid=1000, gid=1000, name="app"))
+
+        assert payload["alpine"] is False
+
     def test_switch_user_rejects_an_invalid_user_spec(self) -> None:
         with pytest.raises(ValueError, match="Invalid switch_user user"):
             SwitchUser("root; id")
@@ -839,6 +877,9 @@ class TestExposeLayerValidation:
     def test_requires_at_least_one_port(self) -> None:
         with pytest.raises(ValueError, match="expose requires at least one port"):
             Expose(())
+
+    def test_accepts_the_inclusive_port_bounds(self) -> None:
+        assert Expose((1, 65535)).ports == (1, 65535)
 
     @pytest.mark.parametrize(
         ("port", "match"),
@@ -1020,6 +1061,12 @@ class TestCopyLayerFieldValidation:
 
     def test_allows_an_empty_content_hash(self) -> None:
         assert Copy(src="app.py", dest="/app/app.py").content_hash == ""
+
+    def test_defaults_to_unstatted_glob_sources_for_explicit_hashes(self) -> None:
+        layer = Copy(src="dist/*.whl", dest="/app/", content_hash="sha256:abc")
+
+        assert layer.canonical_src == "dist/*.whl"
+        assert layer_payload(layer)["src"] == "dist/*.whl"
 
     @pytest.mark.parametrize("value", [0, False, None], ids=["zero", "false", "none"])
     def test_rejects_a_non_str_content_hash(self, value: object) -> None:

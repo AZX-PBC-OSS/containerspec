@@ -141,7 +141,7 @@ def validate_path(value: object, *, field: str) -> str:
     return _validate(value, field=field, pattern=_PATH_PATTERN)
 
 
-def validate_copy_dest(value: object, *, field: str, source_count: int) -> str:
+def validate_copy_dest(value: object, *, field: str, source_count: int) -> None:
     """Validate a COPY destination, requiring a directory form for multiple sources.
 
     ``COPY a b /dest`` treats ``/dest`` as a single file name, so classic
@@ -156,7 +156,6 @@ def validate_copy_dest(value: object, *, field: str, source_count: int) -> str:
             f"Invalid {field}: {validated!r}. A COPY with {source_count} sources requires "
             f"a directory destination ending in '/' — write {validated + '/'!r}"
         )
-    return validated
 
 
 # Docker evaluates COPY sources as Go glob patterns, and BuildKit resolves a

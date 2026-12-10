@@ -229,6 +229,9 @@ re-includes paths excluded by an earlier rule: rules apply in file order and
 the last match wins, so a deny-by-default `*` followed by `!app/` and
 `!web/public/brand/*.png` ships exactly those paths. Whitespace after `!` is
 dropped (`! app/` negates `app`) and a negated rule must still name a path.
+Re-excluding an ancestor after a deeper re-inclusion (for example `a`, `!a/b`,
+`a`) strictly excludes `a/b` under last-match-wins semantics, intentionally
+stricter than Docker/Moby's daemon (which still includes `a/b`).
 Unsupported or ambiguous syntax (empty negation `!`, backslash escapes, `..`
 path segments, `**` embedded in a path segment, degenerate rules, `[!...]`
 negation, unclosed or malformed character classes) fails closed with a
@@ -386,10 +389,13 @@ Key portable rendering and user-switching behaviors:
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and the installers
   that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
   `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`.
-  `npm_install()`, `yarn_install()`, `go_install()`, and `cargo_install()` (when
-  `CARGO_HOME` is unset) take no home path and so still render,
-  but they write their cache and global install prefix under the container's
-  `$HOME`, so place them before `.user()`. When provisioning a writable home
+  `npm_install()`, `yarn_install()`, and `go_install()` omit their optional home
+  cache mounts and still render, while still writing caches or global installs
+  under the container's `$HOME`; `cargo_install()` mounts `/opt/cargo/registry`
+  and `/opt/cargo/git` when no earlier `rust_install()` set `CARGO_HOME`, while
+  Cargo's default install prefix still follows `$HOME/.cargo` when `CARGO_HOME`
+  is unset. Because a `create_home=False` account does not own `$HOME`, place
+  these installers before `.user()`. When provisioning a writable home
   directory outside `.user()`, opt back in with matching runtime `$HOME` via
   either `.user(..., create_home=False, home="/var/lib/app").chown("/var/lib/app").switch_user("app", home="/var/lib/app")`
   or `.user(..., create_home=False, home="/nonexistent").env({"HOME": "/var/lib/app"}).chown("/var/lib/app").switch_user("app", home="/var/lib/app")`.

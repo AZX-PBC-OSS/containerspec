@@ -418,7 +418,10 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
       such as ``!app/`` and ``!web/public/brand/*.png`` ships exactly those
       paths. Whitespace after ``!`` is dropped (``! app/`` negates ``app``),
       ``!!foo`` negates the literal path ``!foo``, and a negated rule names a
-      path like any other rule.
+      path like any other rule. Re-excluding an ancestor after a deeper
+      re-inclusion (for example ``a``, ``!a/b``, ``a``) strictly excludes
+      ``a/b`` under last-match-wins semantics, intentionally stricter than
+      Docker/Moby's daemon (which still includes ``a/b``).
     - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
       rule to directories. ``./foo`` normalizes to ``foo`` and redundant
       slashes collapse.

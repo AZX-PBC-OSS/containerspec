@@ -462,6 +462,21 @@ class TestInputValidation:
                 id="shell-colon",
             ),
             pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/"),
+                "cannot be used with create_home=True",
+                id="home-root-with-create-home",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="//"),
+                "cannot be used with create_home=True",
+                id="home-double-slash-with-create-home",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/."),
+                "cannot be used with create_home=True",
+                id="home-root-dot-with-create-home",
+            ),
+            pytest.param(
                 lambda base: base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
                     uid=1000, gid=1000, name="app", shell="/bin/sh\nUSER root"
                 ),
@@ -477,6 +492,16 @@ class TestInputValidation:
 
         with pytest.raises(ValueError, match=match):
             build(base)
+
+    def test_user_accepts_root_home_when_create_home_is_false(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home="/"
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.create_home is False
+        assert layer.home == "/"
+        assert layer.effective_home == "/"
 
     def test_switch_user_home_validation(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

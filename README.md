@@ -511,7 +511,10 @@ leading `!` re-includes paths excluded by an earlier rule: rules apply in file
 order and the last match wins, so a deny-by-default `*` followed by `!app/` and
 `!web/public/brand/*.png` ships exactly those paths. Whitespace after `!` is
 dropped (`! app/` negates `app`), `!!foo` negates the literal path `!foo`, and a
-negated rule must still name a path. A slash-free pattern passed straight to
+negated rule must still name a path. Re-excluding an ancestor after a deeper
+re-inclusion (for example `a`, `!a/b`, `a`) strictly excludes `a/b` under
+last-match-wins semantics, intentionally stricter than Docker/Moby's daemon
+(which still includes `a/b`). A slash-free pattern passed straight to
 `copy(ignore=...)` instead matches entry basenames at any depth (see the `copy()`
 row above), so moving a rule between the two APIs can change what is excluded
 and hashed.
@@ -543,9 +546,12 @@ persist for all subsequent layers. ContainerSpec tracks this accumulated state
 user switches. You do not have to think about it; the rendered Dockerfile is
 correct for the state at each layer.
 
-**Cache mounts follow the active USER.** Tool cache targets are computed from
-the current `HOME` — a custom `user(home=...)`, `/home/<name>` for a conventional
-non-root user, and `/root` otherwise:
+**Cache mounts follow the active USER and `ENV HOME`.** Tool cache targets (and
+`BuiltImage.hf_home` when `HF_HOME` is unset) follow an active literal
+`ENV HOME`, overriding `/etc/passwd` — except for `create_home=False` accounts
+before opting back in via `switch_user(..., home=...)`. Without `ENV HOME`,
+they use the account's `/etc/passwd` home: a custom `user(home=...)`,
+`/home/<name>` for a conventional non-root user, and `/root` otherwise:
 
 ```python
 from containerspec import ImageSpec
@@ -596,11 +602,13 @@ renders `--no-cache`, `BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
 is set, and the installers that render the home path into the Dockerfile —
 `add_python()`, `nvm_install()`, `pnpm_install()`, `uvx_install()`,
 `rust_install()`, `brew_install()` — raise `ValueError` rather than falling back
-to `/home/<name>`. `npm_install()`, `yarn_install()`, `go_install()`, and
-`cargo_install()` (when `CARGO_HOME` is unset) take no home path and so still
-render, but they write their cache and global install prefix under the
-container's `$HOME` at build time, which such an account does not own — place
-them before `.user()`. When provisioning a writable home directory outside
+to `/home/<name>`. `npm_install()`, `yarn_install()`, and `go_install()` omit
+their optional home cache mounts and still render, while still writing caches or
+global installs under the container's `$HOME` at build time; `cargo_install()`
+mounts `/opt/cargo/registry` and `/opt/cargo/git` when no earlier
+`rust_install()` set `CARGO_HOME`, while Cargo's default install prefix still
+follows `$HOME/.cargo` when `CARGO_HOME` is unset. Because a `create_home=False`
+account does not own `$HOME`, place these installers before `.user()`. When provisioning a writable home directory outside
 `.user()`, opt back in to cache mounts and home-dependent installers while
 keeping runtime `$HOME` aligned using either workflow:
 

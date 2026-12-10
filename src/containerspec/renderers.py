@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import posixpath
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
@@ -56,6 +57,7 @@ from containerspec.layers import (
 from containerspec.validation import (
     escape_copy_literal,
     require_buildkit_for_uv_version,
+    validate_abs_fs_path,
     validate_image_ref,
     validate_int,
 )
@@ -228,7 +230,7 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
     home = ctx.known_home
     if home is None:
         return ""
-    return _cache_mount(f"{home}/{rel_path}", ctx, sharing=sharing)
+    return _cache_mount(f"{home.rstrip('/')}/{rel_path}", ctx, sharing=sharing)
 
 
 def _is_root_part(part: str) -> bool:
@@ -265,21 +267,51 @@ class RenderContext:
     distro: str | None = None
     inferred_distro: str | None = None
     buildkit: bool = True
-    # Runtime $HOME override from ENV HOME=...: None when unset (runtime $HOME
-    # comes from /etc/passwd), literal path when expand=False, or "" when
-    # expand=True (runtime value cannot be statically verified).
+    # Runtime $HOME override from ENV HOME=...: env_home_set tracks whether an
+    # ENV HOME directive is active; env_home is the literal value when statically
+    # known, or None when expand=True and the value references a variable ($).
+    env_home_set: bool = False
     env_home: str | None = None
     known_users: dict[str, _KnownUser] = field(default_factory=_empty_known_users)
     known_uids: dict[int, _KnownUser] = field(default_factory=_empty_known_uids)
 
     @property
+    def _safe_env_home(self) -> str | None:
+        """Return ``env_home`` when it is a literal absolute path safe for rendering."""
+        if not self.env_home_set or self.env_home is None:
+            return None
+        try:
+            return validate_abs_fs_path(self.env_home, field="ENV HOME")
+        except ValueError:
+            return None
+
+    @property
+    def _has_disabled_home(self) -> bool:
+        """True when the active user was created with ``create_home=False`` without opt-in."""
+        if self.is_root or self.switched_home is not None:
+            return False
+        if self.switched_user is not None:
+            identity = self._switched_identity()
+            return identity is not None and identity.home is None
+        if self.current_user is not None:
+            return not self.current_user.create_home
+        return False
+
+    @property
     def known_home(self) -> str | None:
         """Return the active user's home directory when it is statically known.
 
-        ``None`` when the active account was created with ``create_home=False``, and
-        when the active ``switch_user()`` target has no recorded home — an unknown
-        named or numeric user switched to without ``home=``.
+        An active literal ``ENV HOME`` overrides ``/etc/passwd`` once safe for
+        rendering, except while a ``create_home=False`` account has not opted
+        back in via ``switch_user(..., home=...)``. Returns ``None`` when the
+        active account has ``create_home=False`` without opt-in, when an active
+        ``ENV HOME`` cannot be resolved safely, or when ``switch_user()``
+        targets an unknown user without ``home=``.
         """
+        if self._has_disabled_home:
+            return None
+        if self.env_home_set:
+            return self._safe_env_home
         if self.is_root:
             return "/root"
         if self.switched_home is not None:
@@ -288,7 +320,7 @@ class RenderContext:
             identity = self._switched_identity()
             return identity.home if identity is not None else None
         if self.current_user is not None:
-            return self.current_user.effective_home if self.current_user.create_home else None
+            return self.current_user.effective_home
         return None
 
     def _lookup_identity(self, user: str) -> _KnownUser | None:
@@ -308,22 +340,38 @@ class RenderContext:
     def home(self) -> str:
         """The active user's home directory.
 
+        Honors an active literal ``ENV HOME`` when it is a safe absolute path.
         Raises rather than inventing ``/home/<name>`` when the active account was
-        created with ``create_home=False``, including after a named or numeric
-        ``switch_user()``. Unknown named users switched to without ``.user()`` keep
-        the conventional ``/home/<name>`` assumption, and ``switch_user(...,
-        home=...)`` restores home-based operations when ``home`` agrees with the
-        account's runtime ``$HOME``.
+        created with ``create_home=False`` (including after a named or numeric
+        ``switch_user()``) or when an active ``ENV HOME`` uses variable expansion
+        or is not a safe absolute path. Unknown named users switched to without
+        ``.user()`` and without an active ``ENV HOME`` keep the conventional
+        ``/home/<name>`` assumption, and ``switch_user(..., home=...)`` restores
+        home-based operations when ``home`` agrees with the account's runtime
+        ``$HOME``.
         """
         resolved = self.known_home
         if resolved is not None:
             return resolved
-        if self.current_user is not None or self._switched_identity() is not None:
+        if self._has_disabled_home:
             raise ValueError(
                 "Cannot determine home directory for the active user: it was created with "
                 "create_home=False. Place home-dependent installers before .user(), set "
                 "create_home=True, or provision the account's matching home= (or set "
                 '.env({"HOME": ...})) before calling switch_user(..., home=...)'
+            )
+        if self.env_home_set:
+            if self.env_home is None:
+                raise ValueError(
+                    "Cannot determine home directory: active ENV HOME uses variable expansion "
+                    "(expand=True) and cannot be statically resolved. Set a literal absolute "
+                    'ENV HOME (for example .env({"HOME": "/var/lib/app"})) before home-dependent '
+                    "layers."
+                )
+            raise ValueError(
+                f"Cannot determine home directory: active ENV HOME={self.env_home!r} is not a "
+                "safe absolute filesystem path. Set a literal absolute path such as "
+                '.env({"HOME": "/var/lib/app"}) before home-dependent layers.'
             )
         user_part = (self.switched_user or "").partition(":")[0]
         if user_part and not user_part.isdigit():
@@ -389,21 +437,23 @@ class RenderContext:
 
     def _validate_switch_user_home(self, user: str, home: str) -> None:
         """Ensure an explicit ``switch_user(..., home=...)`` agrees with runtime ``$HOME``."""
-        if self.env_home is not None:
-            if home != self.env_home:
-                if self.env_home:
-                    raise ValueError(
-                        f"switch_user({user!r}, home={home!r}) conflicts with active "
-                        f"ENV HOME={self.env_home!r}: a bare USER directive does not "
-                        f"override ENV HOME, so runtime $HOME would still be {self.env_home!r}. "
-                        f'Set .env({{"HOME": {home!r}}}) before switch_user() or pass '
-                        f"home={self.env_home!r}."
-                    )
+        if self.env_home_set:
+            if self.env_home is None:
                 raise ValueError(
                     f"switch_user({user!r}, home={home!r}) cannot be verified against "
-                    "runtime $HOME because an active ENV HOME is empty or uses expand=True: "
-                    "a bare USER directive does not override ENV HOME. Set a literal "
-                    f'.env({{"HOME": {home!r}}}) before switch_user().'
+                    "runtime $HOME because an active ENV HOME uses variable expansion "
+                    "(expand=True): a bare USER directive does not override ENV HOME. Set a "
+                    f'literal .env({{"HOME": {home!r}}}) before switch_user().'
+                )
+            if home != self.env_home:
+                hint = (
+                    f" or pass home={self.env_home!r}." if self._safe_env_home is not None else "."
+                )
+                raise ValueError(
+                    f"switch_user({user!r}, home={home!r}) conflicts with active "
+                    f"ENV HOME={self.env_home!r}: a bare USER directive does not "
+                    f"override ENV HOME, so runtime $HOME would still be {self.env_home!r}. "
+                    f'Set .env({{"HOME": {home!r}}}) before switch_user(){hint}'
                 )
             return
 
@@ -435,7 +485,9 @@ class RenderContext:
             self.has_selected_user = True
         elif isinstance(layer, Env):
             if "HOME" in layer.vars:
-                self.env_home = layer.vars["HOME"] if not layer.expand else ""
+                raw_home = layer.vars["HOME"]
+                self.env_home_set = True
+                self.env_home = None if (layer.expand and "$" in raw_home) else raw_home
         elif isinstance(layer, SwitchUser):
             self.has_selected_user = True
             user_part, _, group_part = layer.user.partition(":")
@@ -908,6 +960,8 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
                 "user_add_no_create_home on its DistroProfile"
             )
         home = layer.effective_home
+        raw_parent = posixpath.dirname(posixpath.normpath(home))
+        home_parent = "/" if raw_parent.lstrip("/") == "" else raw_parent
         shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
         user_cmd = template.format(
             user_exists=build_user_exists_check(
@@ -922,6 +976,7 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             gid=gid,
             name=name,
             home=home,
+            home_parent=home_parent,
             shell_arg=shell_arg,
         )
     return [

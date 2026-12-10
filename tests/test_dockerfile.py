@@ -790,8 +790,10 @@ _HARDENED_USER_CASES = [
         _passwd_check(
             '&& [ "$h" = "/home/app" ] && [ "$s" = "/usr/sbin/nologin" ] && [ -d "/home/app" ]'
         ),
-        "useradd -u 1000 -g 1000 -m -d /home/app -s /usr/sbin/nologin app",
-        "adduser -u 1000 -G app -D -h /home/app -s /usr/sbin/nologin app",
+        "mkdir -p /home && useradd -u 1000 -g 1000 -m -d /home/app -s /usr/sbin/nologin app "
+        "&& [ -d /home/app ] && chown 1000:1000 /home/app",
+        "mkdir -p /home && adduser -u 1000 -G app -D -h /home/app -s /usr/sbin/nologin app "
+        "&& [ -d /home/app ] && chown 1000:1000 /home/app",
         '# user(uid=1000, gid=1000, name="app", shell="/usr/sbin/nologin")',
         id="create-home-default-shell",
     ),
@@ -800,10 +802,24 @@ _HARDENED_USER_CASES = [
         "/var/lib/app",
         None,
         _passwd_check('&& [ "$h" = "/var/lib/app" ] && [ -d "/var/lib/app" ]'),
-        "useradd -u 1000 -g 1000 -m -d /var/lib/app app",
-        "adduser -u 1000 -G app -D -h /var/lib/app app",
+        "mkdir -p /var/lib && useradd -u 1000 -g 1000 -m -d /var/lib/app app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        "mkdir -p /var/lib && adduser -u 1000 -G app -D -h /var/lib/app app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
         '# user(uid=1000, gid=1000, name="app", home="/var/lib/app")',
         id="custom-home",
+    ),
+    pytest.param(
+        True,
+        "/srv/app/data",
+        None,
+        _passwd_check('&& [ "$h" = "/srv/app/data" ] && [ -d "/srv/app/data" ]'),
+        "mkdir -p /srv/app && useradd -u 1000 -g 1000 -m -d /srv/app/data app "
+        "&& [ -d /srv/app/data ] && chown 1000:1000 /srv/app/data",
+        "mkdir -p /srv/app && adduser -u 1000 -G app -D -h /srv/app/data app "
+        "&& [ -d /srv/app/data ] && chown 1000:1000 /srv/app/data",
+        '# user(uid=1000, gid=1000, name="app", home="/srv/app/data")',
+        id="nested-custom-home",
     ),
     pytest.param(
         True,
@@ -813,8 +829,10 @@ _HARDENED_USER_CASES = [
             '&& [ "$h" = "/var/lib/app" ] && [ "$s" = "/usr/sbin/nologin" ] '
             '&& [ -d "/var/lib/app" ]'
         ),
-        "useradd -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app",
-        "adduser -u 1000 -G app -D -h /var/lib/app -s /usr/sbin/nologin app",
+        "mkdir -p /var/lib && useradd -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        "mkdir -p /var/lib && adduser -u 1000 -G app -D -h /var/lib/app -s /usr/sbin/nologin app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
         '# user(uid=1000, gid=1000, name="app", home="/var/lib/app", shell="/usr/sbin/nologin")',
         id="custom-home-nologin",
     ),

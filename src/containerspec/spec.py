@@ -1748,7 +1748,8 @@ class ImageSpec:
                             (src, Path(context_dir) / dest_name)
                             for src, dest_name in zip(layer.src_paths, layer_staged, strict=True)
                         ]
-                        staged_hash = hash_staged_copy_sources(staged_pairs, ignore=layer.ignore)
+                        # Hash every staged byte without re-filtering so any over-staged excluded file fails verification.
+                        staged_hash = hash_staged_copy_sources(staged_pairs)
                         staged_hashes[hash_key] = staged_hash
                     if staged_hash != layer.content_hash:
                         raise ValueError(
@@ -2095,7 +2096,7 @@ class ImageSpec:
         home = build_render_context(self).known_home
         if home is None:
             return None
-        return f"{home}/.cache/huggingface"
+        return f"{home.rstrip('/')}/.cache/huggingface"
 
     def _resolve_uid(self) -> int | None:
         """Resolve uid from user/switch_user layers and inherited stages."""

@@ -1048,7 +1048,7 @@ class TestCopyIgnoreNegation:
         assert staged_relative_files(spec) == {"root.txt", "app/nested/keep.txt"}
 
     def test_later_exclusion_beats_an_earlier_reinclusion(self, tmp_path: Path) -> None:
-        """Docker's order must not leak ``a/b`` for ``a``, ``!a/b``, ``a`` (Moby bug)."""
+        """Ancestor re-exclusion (``a``, ``!a/b``, ``a``) strictly excludes ``a/b`` under last-match-wins semantics, intentionally stricter than Docker/Moby's daemon behaviour."""
         from containerspec import ImageSpec
 
         patterns = self._write_dockerignore(tmp_path, "a\n!a/b\na\n")

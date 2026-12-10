@@ -228,11 +228,12 @@ class TestHardenedImageWorkflow:
         (root / ".dockerignore").write_text("*\n!app/\n**/*.png\n!web/public/brand/*.png\n")
         return root
 
-    # (base, distro, group_add, user_add) — Shadow vs BusyBox user-creation families.
+    # (base, distro, nologin_shell, group_add, user_add) — Shadow vs BusyBox user-creation families.
     _PROFILES: ClassVar[list[object]] = [
         pytest.param(
             "python:3.12-slim",
             "debian",
+            "/usr/sbin/nologin",
             "groupadd -g 10001 app",
             "useradd -u 10001 -g 10001 -M -d /nonexistent -s /usr/sbin/nologin app",
             id="debian-shadow",
@@ -240,13 +241,16 @@ class TestHardenedImageWorkflow:
         pytest.param(
             "python:3.12-alpine",
             "alpine",
+            "/sbin/nologin",
             "addgroup -g 10001 app",
-            "adduser -u 10001 -G app -D -H -h /nonexistent -s /usr/sbin/nologin app",
+            "adduser -u 10001 -G app -D -H -h /nonexistent -s /sbin/nologin app",
             id="alpine-busybox",
         ),
     ]
 
-    def _spec(self, root: Path, *, base: str, distro: str) -> ImageSpec:
+    def _spec(
+        self, root: Path, *, base: str, distro: str, nologin_shell: str = "/usr/sbin/nologin"
+    ) -> ImageSpec:
         spec = (
             ImageSpec.from_registry(base, pin_digest=False, distro=distro)
             .add_python("3.12")
@@ -254,13 +258,13 @@ class TestHardenedImageWorkflow:
             .copy(str(root), "/srv/app", ignore=load_dockerignore(root / ".dockerignore"))
         )
         return (
-            spec.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+            spec.user(
                 uid=10001,
                 gid=10001,
                 name="app",
                 create_home=False,
                 home="/nonexistent",
-                shell="/usr/sbin/nologin",
+                shell=nologin_shell,
             )
             .chown("/srv/app/data")
             # add_python() created the venv as root; the app user installs into it next.
@@ -270,15 +274,28 @@ class TestHardenedImageWorkflow:
             .entrypoint(["python"])
         )
 
-    @pytest.mark.parametrize(("base", "distro", "group_add", "user_add"), _PROFILES)
+    @pytest.mark.parametrize(
+        ("base", "distro", "nologin_shell", "group_add", "user_add"), _PROFILES
+    )
     def test_hardened_account_renders_profile_commands_without_home_mounts(
-        self, tmp_path: Path, base: str, distro: str, group_add: str, user_add: str
+        self,
+        tmp_path: Path,
+        base: str,
+        distro: str,
+        nologin_shell: str,
+        group_add: str,
+        user_add: str,
     ) -> None:
         """The no-home nologin account renders per-distro creation commands, chown()
         keeps resolving to it through the USER root sandwich, and home-based cache
         mounts are omitted for the homeless account while root's stay intact; uv
         installs cache-free instead of defaulting into /nonexistent/.cache/uv."""
-        spec = self._spec(self._write_project(tmp_path / "run"), base=base, distro=distro)
+        spec = self._spec(
+            self._write_project(tmp_path / "run"),
+            base=base,
+            distro=distro,
+            nologin_shell=nologin_shell,
+        )
 
         df = spec.to_dockerfile(syntax=None)
 
@@ -319,20 +336,22 @@ class TestHardenedImageWorkflow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("base", "distro"),
+        ("base", "distro", "nologin_shell"),
         [
-            pytest.param("python:3.12-slim", "debian", id="debian-shadow"),
-            pytest.param("python:3.12-alpine", "alpine", id="alpine-busybox"),
+            pytest.param("python:3.12-slim", "debian", "/usr/sbin/nologin", id="debian-shadow"),
+            pytest.param("python:3.12-alpine", "alpine", "/sbin/nologin", id="alpine-busybox"),
         ],
     )
     async def test_built_image_reports_hardened_uid_and_no_home_cache(
-        self, tmp_path: Path, base: str, distro: str
+        self, tmp_path: Path, base: str, distro: str, nologin_shell: str
     ) -> None:
         """build() resolves the hardened account's uid, omits hf_home unless ENV
         overrides it, and tags the image with the offline content hash."""
         root = self._write_project(tmp_path / "run")
-        spec = self._spec(root, base=base, distro=distro)
-        with_env = self._spec(root, base=base, distro=distro).env({"HF_HOME": "/mnt/hf"})
+        spec = self._spec(root, base=base, distro=distro, nologin_shell=nologin_shell)
+        with_env = self._spec(root, base=base, distro=distro, nologin_shell=nologin_shell).env(
+            {"HF_HOME": "/mnt/hf"}
+        )
         client = FakeDockerClient()
 
         built = await spec.build("hardened/app", client=client, backend=FakeBackend())

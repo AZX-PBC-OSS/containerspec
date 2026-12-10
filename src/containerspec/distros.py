@@ -38,6 +38,7 @@ _GROUP_EXISTS_CHECK = (
     '[ "$n" = "{name}" ] && [ "$g" = "{gid}" ] && exit 0; '
     "done < /etc/group; exit 1)"
 )
+# Retained byte-for-byte for all-default .user(); custom options use build_user_exists_check.
 _USER_EXISTS_CHECK = (
     '{{ [ "$(id -u {name} 2>/dev/null)" = "{uid}" ] '
     '&& [ "$(id -g {name} 2>/dev/null)" = "{gid}" ] '
@@ -48,13 +49,19 @@ _SHADOW_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then useradd -u {{uid}} -g {{gid
 _BUSYBOX_GROUP_ADD = f"if ! {_GROUP_EXISTS_CHECK}; then addgroup -g {{gid}} {{name}}; fi"
 _BUSYBOX_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then adduser -u {{uid}} -G {{name}} -D -h /home/{{name}} {{name}}; fi"
 _SHADOW_USER_ADD_CREATE_HOME = (
-    "if ! {user_exists}; then useradd -u {uid} -g {gid} -m -d {home}{shell_arg} {name}; fi"
+    "if ! {user_exists}; then "
+    "mkdir -p {home_parent} "
+    "&& useradd -u {uid} -g {gid} -m -d {home}{shell_arg} {name} "
+    "&& [ -d {home} ] && chown {uid}:{gid} {home}; fi"
 )
 _SHADOW_USER_ADD_NO_CREATE_HOME = (
     "if ! {user_exists}; then useradd -u {uid} -g {gid} -M -d {home}{shell_arg} {name}; fi"
 )
 _BUSYBOX_USER_ADD_CREATE_HOME = (
-    "if ! {user_exists}; then adduser -u {uid} -G {name} -D -h {home}{shell_arg} {name}; fi"
+    "if ! {user_exists}; then "
+    "mkdir -p {home_parent} "
+    "&& adduser -u {uid} -G {name} -D -h {home}{shell_arg} {name} "
+    "&& [ -d {home} ] && chown {uid}:{gid} {home}; fi"
 )
 _BUSYBOX_USER_ADD_NO_CREATE_HOME = (
     "if ! {user_exists}; then adduser -u {uid} -G {name} -D -H -h {home}{shell_arg} {name}; fi"

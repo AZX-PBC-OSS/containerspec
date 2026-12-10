@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -249,6 +250,11 @@ class User(Layer):
         validate_bool(self.create_home, field="user create_home")
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
+            if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
+                raise ValueError(
+                    f"Invalid user home: {self.home!r} cannot be used with create_home=True. "
+                    "Pass create_home=False or a subdirectory path such as '/var/lib/app'."
+                )
         if self.shell is not None:
             validate_abs_fs_path(self.shell, field="user shell")
 

@@ -1,8 +1,11 @@
 """Scenario tests that do not require Docker.
 
-Covers pure Dockerfile generation and composed feature slices (custom ``uv``
+Covers pure Dockerfile generation, composed feature slices (custom ``uv``
 pinning, host-path-independent ``copy()`` hashing, ``load_dockerignore()``, and
-``tors``-backed output redaction) through ``ImageSpec``'s public entry points.
+``tors``-backed output redaction), the assembled hardened-image workflow
+(non-root account, deny-by-default ``.dockerignore`` negation, optional syntax
+directive), and the digest-resolving multi-stage pipeline through
+``ImageSpec``'s public entry points.
 Runs in default CI without CONTAINERSPEC_E2E=1 and without a Docker daemon.
 """
 
@@ -20,6 +23,7 @@ from docker.errors import ImageNotFound
 from containerspec import (
     BuildError,
     BuildKitBackend,
+    BuiltImage,
     Copy,
     ImageSpec,
     load_dockerignore,
@@ -31,6 +35,7 @@ from tests.conftest import (
     cleanup_build_context,
     make_proc,
     staged_relative_files,
+    staged_relative_tree,
 )
 
 
@@ -194,6 +199,206 @@ class TestComposedFeatureSlices:
         finally:
             if saved_path is not None:
                 await asyncio.to_thread(Path(saved_path).unlink, missing_ok=True)
+
+
+class TestHardenedImageWorkflow:
+    """A hardened non-root account, a deny-by-default .dockerignore with ``!``
+    re-inclusion, and an omitted ``# syntax=`` directive compose into one image
+    spec driven through the public API (render, hash, tag, build).
+
+    The Debian/Shadow and Alpine/BusyBox profiles are exercised so the assembled
+    workflow is proven against both user-creation command families.
+    """
+
+    @staticmethod
+    def _write_project(root: Path) -> Path:
+        """A project tree where deny-by-default + negation ships exactly app/ and brand PNGs."""
+        app = root / "app"
+        app.mkdir(parents=True)
+        (app / "main.py").write_text("print('hi')\n")
+        brand = root / "web" / "public" / "brand"
+        brand.mkdir(parents=True)
+        (brand / "logo.png").write_text("brand png\n")
+        (root / "web" / "public" / "hero.png").write_text("excluded png\n")
+        (root / "README.md").write_text("excluded readme\n")
+        (root / "assets").mkdir()
+        (root / "assets" / "banner.png").write_text("excluded png\n")
+        (root / "docs").mkdir()
+        (root / "docs" / "notes.md").write_text("excluded notes\n")
+        (root / ".dockerignore").write_text("*\n!app/\n**/*.png\n!web/public/brand/*.png\n")
+        return root
+
+    # (base, distro, group_add, user_add) — Shadow vs BusyBox user-creation families.
+    _PROFILES: ClassVar[list[object]] = [
+        pytest.param(
+            "python:3.12-slim",
+            "debian",
+            "groupadd -g 10001 app",
+            "useradd -u 10001 -g 10001 -M -d /nonexistent -s /usr/sbin/nologin app",
+            id="debian-shadow",
+        ),
+        pytest.param(
+            "python:3.12-alpine",
+            "alpine",
+            "addgroup -g 10001 app",
+            "adduser -u 10001 -G app -D -H -h /nonexistent -s /usr/sbin/nologin app",
+            id="alpine-busybox",
+        ),
+    ]
+
+    def _spec(self, root: Path, *, base: str, distro: str) -> ImageSpec:
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .add_python("3.12")
+            .uv_pip_install("requests")
+            .copy(str(root), "/srv/app", ignore=load_dockerignore(root / ".dockerignore"))
+        )
+        return (
+            spec.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                uid=10001,
+                gid=10001,
+                name="app",
+                create_home=False,
+                home="/nonexistent",
+                shell="/usr/sbin/nologin",
+            )
+            .chown("/srv/app/data")
+            # add_python() created the venv as root; the app user installs into it next.
+            .chown("/opt/venv")
+            .uv_pip_install("httpx")
+            .workdir("/srv/app")
+            .entrypoint(["python"])
+        )
+
+    @pytest.mark.parametrize(("base", "distro", "group_add", "user_add"), _PROFILES)
+    def test_hardened_account_renders_profile_commands_without_home_mounts(
+        self, tmp_path: Path, base: str, distro: str, group_add: str, user_add: str
+    ) -> None:
+        """The no-home nologin account renders per-distro creation commands, chown()
+        keeps resolving to it through the USER root sandwich, and home-based cache
+        mounts are omitted for the homeless account while root's stay intact; uv
+        installs cache-free instead of defaulting into /nonexistent/.cache/uv."""
+        spec = self._spec(self._write_project(tmp_path / "run"), base=base, distro=distro)
+
+        df = spec.to_dockerfile(syntax=None)
+
+        # Both profile creation commands compose into the single idempotent RUN line.
+        assert group_add in df
+        assert user_add in df
+        assert "USER 10001:10001" in df
+        assert "RUN mkdir -p /srv/app/data && chown -R 10001:10001 /srv/app/data" in df
+        # uv_pip_install after the hardened user has no home to cache under, so it
+        # must not leave uv to default into /nonexistent/.cache/uv.
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in df
+        assert "--mount=type=cache,target=/nonexistent" not in df
+        # The earlier uv install ran as root, so its home cache mount survives.
+        assert "--mount=type=cache,target=/root/.cache/uv" in df
+
+    @pytest.mark.asyncio
+    async def test_air_gapped_dockerfile_omits_syntax_but_build_keeps_default(
+        self, tmp_path: Path
+    ) -> None:
+        """to_dockerfile(syntax=None) drops the directive yet keeps BuildKit mounts
+        and the uv COPY --from; build() still renders its default syntax header."""
+        spec = self._spec(
+            self._write_project(tmp_path / "run"), base="python:3.12-slim", distro="debian"
+        )
+
+        df = spec.to_dockerfile(syntax=None)
+
+        assert "# syntax=" not in df
+        assert "COPY --from=ghcr.io/astral-sh/uv:" in df
+        assert "--mount=type=cache" in df
+        assert len(spec.content_hash(client=None)) == 64
+
+        backend = FakeBackend()
+        await spec.build("hardened/app", client=FakeDockerClient(), backend=backend)
+
+        assert len(backend.calls) == 1
+        assert backend.calls[0]["dockerfile"].startswith("# syntax=docker/dockerfile:1.7")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro"),
+        [
+            pytest.param("python:3.12-slim", "debian", id="debian-shadow"),
+            pytest.param("python:3.12-alpine", "alpine", id="alpine-busybox"),
+        ],
+    )
+    async def test_built_image_reports_hardened_uid_and_no_home_cache(
+        self, tmp_path: Path, base: str, distro: str
+    ) -> None:
+        """build() resolves the hardened account's uid, omits hf_home unless ENV
+        overrides it, and tags the image with the offline content hash."""
+        root = self._write_project(tmp_path / "run")
+        spec = self._spec(root, base=base, distro=distro)
+        with_env = self._spec(root, base=base, distro=distro).env({"HF_HOME": "/mnt/hf"})
+        client = FakeDockerClient()
+
+        built = await spec.build("hardened/app", client=client, backend=FakeBackend())
+        built_env = await with_env.build("hardened/app", client=client, backend=FakeBackend())
+
+        assert isinstance(built, BuiltImage)
+        assert built.uid == 10001
+        assert built.hf_home is None
+        assert built.tag == spec.tag("hardened/app", client=None)
+        assert isinstance(built_env, BuiltImage)
+        assert built_env.hf_home == "/mnt/hf"
+
+    def test_deny_by_default_context_ships_only_reincluded_files_with_lazy_ancestors(
+        self, tmp_path: Path
+    ) -> None:
+        """``*`` denies everything; ``!app/`` and ``!web/public/brand/*.png`` ship
+        exactly those files, emitting excluded ``web/`` ancestors only because a
+        re-included descendant exists while wholly-excluded directories vanish."""
+        spec = self._spec(
+            self._write_project(tmp_path / "run"), base="python:3.12-slim", distro="debian"
+        )
+
+        files, dirs = staged_relative_tree(spec)
+
+        assert files == {"app/main.py", "web/public/brand/logo.png"}
+        assert {"app", "web", "web/public", "web/public/brand"} <= dirs
+        assert not ({"assets", "docs"} & dirs)
+
+    def test_relocated_projects_share_hash_tag_and_staged_context(self, tmp_path: Path) -> None:
+        """Identical trees in different scratch dirs hash, tag, and stage identically."""
+        spec_1 = self._spec(
+            self._write_project(tmp_path / "run-1"), base="python:3.12-slim", distro="debian"
+        )
+        spec_2 = self._spec(
+            self._write_project(tmp_path / "run-2"), base="python:3.12-slim", distro="debian"
+        )
+
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert spec_1.tag("hardened/app", client=None) == spec_2.tag("hardened/app", client=None)
+        assert staged_relative_tree(spec_1) == staged_relative_tree(spec_2)
+
+    @pytest.mark.asyncio
+    async def test_build_ignores_excluded_mutations_but_reverifies_reincluded_files(
+        self, tmp_path: Path
+    ) -> None:
+        """Mutating excluded files changes neither the tag nor the build, while a
+        mutated re-included file fails build-time re-verification loudly."""
+        root = self._write_project(tmp_path / "run")
+        spec = self._spec(root, base="python:3.12-slim", distro="debian")
+        tag = spec.tag("hardened/app", client=None)
+
+        (root / "README.md").write_text("mutated readme\n")
+        (root / "assets" / "banner.png").write_text("mutated png\n")
+        (root / "web" / "public" / "hero.png").write_text("mutated png\n")
+        reconstructed = self._spec(root, base="python:3.12-slim", distro="debian")
+        assert reconstructed.tag("hardened/app", client=None) == tag
+
+        built = await spec.build("hardened/app", client=FakeDockerClient(), backend=FakeBackend())
+        assert isinstance(built, BuiltImage)
+        assert built.tag == tag
+
+        (root / "app" / "main.py").write_text("mutated source\n")
+        mutated = self._spec(root, base="python:3.12-slim", distro="debian")
+        assert mutated.tag("hardened/app", client=None) != tag
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            await spec.build("hardened/app", client=FakeDockerClient(), backend=FakeBackend())
 
 
 class TestAssembledPipeline:

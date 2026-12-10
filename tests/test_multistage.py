@@ -183,6 +183,7 @@ class TestMultiStageBuild:
 
         after_child = child.uv_pip_install("httpx").to_dockerfile().split("FROM base\n", 1)[1]
         assert "--mount=type=cache" not in after_child
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in after_child
 
         with pytest.raises(ValueError, match="create_home=False"):
             child.add_python("3.12").to_dockerfile()

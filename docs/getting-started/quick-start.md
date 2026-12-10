@@ -376,7 +376,8 @@ Key portable rendering and user-switching behaviors:
   directory such as `/var/lib/app`, and an absolute `shell=` such as
   `/usr/sbin/nologin`. Custom options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
-  `switch_user()`. With `create_home=False`, optional cache mounts are omitted,
+  `switch_user()`. With `create_home=False`, optional cache mounts are omitted
+  and `uv_pip_install()` renders `--no-cache`,
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and home-dependent
   installers raise `ValueError` unless `switch_user(..., home=...)` supplies a
   directory.

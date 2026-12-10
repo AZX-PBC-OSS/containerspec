@@ -671,13 +671,18 @@ def _render_dnf_install(layer: DnfInstall, ctx: RenderContext) -> list[str]:
 
 def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    # uv caches under $HOME by default, and a home that is not statically known
+    # cannot be assumed writable (a create_home=False account owns no /nonexistent),
+    # so skip the cache rather than fail the build — the same trade-off pip_install()
+    # makes with --no-cache-dir.
+    cache_args = ["--no-cache"] if ctx.known_home is None else []
     # UV_LINK_MODE persists via ENV for subsequent layers (standard pattern).
     return [
         f"# uv_pip_install({pkgs_repr})",
         "ENV UV_LINK_MODE=copy",
         _exec_run(
             [_home_cache_mount(".cache/uv", ctx)],
-            ["uv", "pip", "install", *layer.packages],
+            ["uv", "pip", "install", *cache_args, *layer.packages],
         ),
     ]
 

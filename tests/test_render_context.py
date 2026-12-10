@@ -316,7 +316,7 @@ class TestSwitchUserRenderContext:
 
         assert "ENV NVM_DIR=/home/nobody/.nvm" in df
 
-    def test_switch_user_named_non_root_updates_home_and_omits_numeric_cache_owner(self) -> None:
+    def test_unknown_named_user_disables_uv_cache_and_allows_explicit_chown(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("cennan")
@@ -325,7 +325,7 @@ class TestSwitchUserRenderContext:
         )
         df = spec.to_dockerfile()
         uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
-        assert uv_line == 'RUN ["uv", "pip", "install", "httpx"]'
+        assert uv_line == 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]'
         assert "--mount=type=cache" not in uv_line
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER cennan" in df
 
@@ -372,7 +372,7 @@ class TestSwitchUserRenderContext:
         self,
     ) -> None:
         # Package installs with optional home cache mounts degrade cleanly under
-        # buildkit=True by omitting the cache mount instead of crashing.
+        # buildkit=True: the cache mount is omitted and uv skips its $HOME cache.
         install_spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("1000:1000")
@@ -384,7 +384,7 @@ class TestSwitchUserRenderContext:
         )
         install_df = install_spec.to_dockerfile(buildkit=True)
         assert "--mount=type=cache" not in install_df
-        assert 'RUN ["uv", "pip", "install", "httpx"]' in install_df
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in install_df
         assert 'RUN ["pip", "install", "--no-cache-dir", "rich"]' in install_df
 
         # Layers that actually install into $HOME still fail closed without home=.
@@ -548,7 +548,12 @@ class TestCustomHomePropagation:
 
 class TestCreateHomeDisabledUser:
     @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
-    def test_optional_home_cache_mounts_are_omitted(self, home: str | None) -> None:
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_optional_home_cache_mounts_are_omitted_and_installs_avoid_the_home(
+        self, home: str | None, buildkit: bool
+    ) -> None:
+        """A home-less account drops the optional cache mount, and uv renders
+        ``--no-cache`` so its default ``$HOME/.cache/uv`` is never touched."""
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .user(uid=1000, gid=1000, name="app", create_home=False, home=home)
@@ -556,11 +561,11 @@ class TestCreateHomeDisabledUser:
             .pip_install("rich")
         )
 
-        df = spec.to_dockerfile()
+        df = spec.to_dockerfile(buildkit=buildkit)
 
         assert "--mount=type=cache" not in df
         uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
-        assert uv_line == 'RUN ["uv", "pip", "install", "httpx"]'
+        assert uv_line == 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]'
         pip_line = next(line for line in df.splitlines() if line.startswith('RUN ["pip"'))
         assert pip_line == 'RUN ["pip", "install", "--no-cache-dir", "rich"]'
 

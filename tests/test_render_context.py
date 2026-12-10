@@ -63,6 +63,36 @@ class TestRenderContextCacheMounts:
         assert "/root/.cache/uv" in df
 
 
+class TestSystemUpdateDistroInference:
+    @pytest.mark.parametrize(
+        ("manager", "ensure_curl"),
+        [
+            pytest.param(
+                "apt",
+                "apt-get install -y --no-install-recommends curl ca-certificates",
+                id="apt-debian",
+            ),
+            pytest.param("dnf", "dnf install -y curl ca-certificates", id="dnf-rhel"),
+            pytest.param(
+                "pacman",
+                "pacman -S --noconfirm --needed curl ca-certificates",
+                id="pacman-arch",
+            ),
+            pytest.param("zypper", "zypper install -y curl ca-certificates", id="zypper-opensuse"),
+        ],
+    )
+    def test_update_manager_selects_its_distro_for_portable_add_python(
+        self, manager: str, ensure_curl: str
+    ) -> None:
+        """An unrecognizable base still gets the update manager's distro family."""
+        spec = getattr(
+            ImageSpec.from_registry("custom-base:latest", pin_digest=False), f"{manager}_update"
+        )()
+        df = spec.add_python("3.12").to_dockerfile(buildkit=False)
+
+        assert ensure_curl in df
+
+
 class TestRenderContextChownSandwich:
     def test_chown_after_user_has_root_sandwich(self) -> None:
         spec = (

@@ -19,6 +19,7 @@ _PUBLIC_EXPORTS = frozenset(
         "Chown",
         "User",
         "SwitchUser",
+        "SystemUpdate",
         "Entrypoint",
         "Expose",
         "Cmd",

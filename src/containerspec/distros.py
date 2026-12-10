@@ -109,7 +109,7 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
         ensure_curl=(
-            "DEBIAN_FRONTEND=noninteractive apt-get update && "
+            "apt-get update && DEBIAN_FRONTEND=noninteractive "
             "apt-get install -y --no-install-recommends curl ca-certificates && "
             "rm -rf /var/lib/apt/lists/*"
         ),

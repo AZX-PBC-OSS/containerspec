@@ -23,8 +23,8 @@ from typing import Final, cast
 # Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
 # metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
 # semver characters ([], >=, <, >, !, ~, ,, ^, #) and a leading @ (npm scoped
-# packages) stay allowed because install renderers emit exec-form RUN, which
-# bypasses the shell and passes each argument as a literal JSON-array string.
+# packages) stay allowed because install renderers pass each package as a
+# literal exec-form argument, including as positional argv to an explicit shell.
 _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 
 # The remaining fields render into shell-form RUN lines and COPY/WORKDIR/FROM/ENV

@@ -38,6 +38,7 @@ from containerspec.layers import (
     PnpmInstall,
     RunCommands,
     SwitchUser,
+    SystemUpdate,
     User,
     UvPipInstall,
     UvxInstall,
@@ -99,6 +100,15 @@ class TestLayerPayload:
         assert _layer_payload(spec, "run_commands") == {
             "type": "run_commands",
             "commands": ["echo hi"],
+        }
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_helpers_payload_names_their_manager(self, manager: str) -> None:
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), f"{manager}_update")()
+
+        assert _layer_payload(spec, "system_update") == {
+            "type": "system_update",
+            "manager": manager,
         }
 
     def test_expose_payload(self) -> None:
@@ -845,6 +855,12 @@ class TestRunCommandsLayerValidation:
         layer = RunCommands(("echo päss\udcff",))
 
         assert layer.commands == ("echo päss\ufffd",)
+
+
+class TestSystemUpdateLayerValidation:
+    def test_rejects_an_unknown_manager(self) -> None:
+        with pytest.raises(ValueError, match="system_update manager must be one of"):
+            SystemUpdate(manager="yum")  # type: ignore[arg-type]  # runtime type boundary
 
 
 class TestPathAndUserLayerValidation:

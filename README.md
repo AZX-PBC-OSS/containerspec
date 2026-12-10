@@ -115,20 +115,20 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted. Uses an apt cache mount (`--mount=type=cache,target=/var/cache/apt`). |
-| `apt_update()` | `ImageSpec` | Debian/Ubuntu. Runs `apt-get update && apt-get dist-upgrade -y --no-install-recommends` and cleans apt lists. |
+| `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted and passed as positional argv. One atomic `RUN` running `apt-get update && apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive` scoped to that layer, `/var/cache/apt` + `/var/lib/apt` cache mounts, and same-layer `apt-get clean` when unmounted. |
+| `apt_update()` | `ImageSpec` | Debian/Ubuntu. One atomic `RUN` running `apt-get update && apt-get dist-upgrade -y --no-install-recommends` with layer-scoped `DEBIAN_FRONTEND=noninteractive` and the same apt cache mounts (same-layer clean when unmounted). |
 | `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
-| `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted. Uses a dnf cache mount. |
-| `dnf_update()` | `ImageSpec` | RPM distros. Runs `dnf upgrade -y && dnf clean all`. |
-| `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted. Runs `pacman -S --noconfirm --needed` and clears cache (`pacman -Scc --noconfirm`). |
-| `pacman_update()` | `ImageSpec` | Arch Linux. Runs `pacman -Syu --noconfirm`. |
+| `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted and passed as positional argv. One atomic `RUN` running `dnf install -y` with a `/var/cache/dnf` cache mount (same-layer `dnf clean all` when unmounted). |
+| `dnf_update()` | `ImageSpec` | RPM distros. One atomic `RUN` running `dnf upgrade -y` with a dnf cache mount (same-layer `dnf clean all` when unmounted). |
+| `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted and passed as positional argv. One atomic `RUN` running `pacman -Sy --noconfirm` with a `/var/cache/pacman/pkg` cache mount that drops `package-cleanup.hook` (same-layer `pacman -Scc --noconfirm` when unmounted). |
+| `pacman_update()` | `ImageSpec` | Arch Linux. One atomic `RUN` running `pacman -Syu --noconfirm` with the same mounted cache handling (same-layer `pacman -Scc --noconfirm` when unmounted). |
 | `aur_install(*packages)` | `ImageSpec` | Arch User Repository (AUR). Packages sorted. Runs `yay -S --noconfirm` (requires `yay` in the image). |
-| `zypper_install(*packages)` | `ImageSpec` | openSUSE. Packages sorted. Runs `zypper install -y` and `zypper clean -a`. |
-| `zypper_update()` | `ImageSpec` | openSUSE. Runs `zypper update -y`. |
+| `zypper_install(*packages)` | `ImageSpec` | openSUSE. Packages sorted and passed as positional argv. One atomic `RUN` running `zypper --non-interactive install --no-recommends` with a `/var/cache/zypp` cache mount (same-layer `zypper clean -a` when unmounted). |
+| `zypper_update()` | `ImageSpec` | openSUSE. One atomic `RUN` running `zypper --non-interactive update` with the same mounted cache handling (same-layer `zypper clean -a` when unmounted). |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
-| `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy` and a uv cache mount when the active home is known (`--no-cache` otherwise, since a home-less account has nowhere to cache). Packages sorted. |
-| `pip_install(*packages)` | `ImageSpec` | Standard `pip install`. Packages sorted. |
+| `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
+| `pip_install(*packages)` | `ImageSpec` | Standard `pip install`. Packages sorted. Uses a pip cache mount when BuildKit is enabled and the active home is known; passes `--no-cache-dir` whenever no mount is emitted. |
 
 #### Language toolchains
 
@@ -142,7 +142,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
 | `gem_install(*packages)` | `ImageSpec` | RubyGems (`gem install`). Packages sorted. Requires Ruby on PATH. |
 | `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
-| `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. uv cache is cache-mounted. |
+| `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
 
 #### Filesystem / metadata
 

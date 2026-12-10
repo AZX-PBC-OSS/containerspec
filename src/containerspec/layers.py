@@ -6,7 +6,7 @@ import posixpath
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, ClassVar, assert_never, cast
+from typing import Any, ClassVar, Final, Literal, assert_never, cast
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
@@ -45,6 +45,11 @@ def uv_image_ref(version: str) -> str:
 @dataclass(frozen=True)
 class Layer:
     """Base type for all image layers."""
+
+
+# Native package managers that can both install packages into and update a base image.
+type PackageManager = Literal["apt", "dnf", "pacman", "zypper"]
+PACKAGE_MANAGERS: Final[tuple[PackageManager, ...]] = ("apt", "dnf", "pacman", "zypper")
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,23 @@ class ZypperInstall(_PackageInstall):
 @dataclass(frozen=True)
 class AurInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "aur_install"
+
+
+@dataclass(frozen=True)
+class SystemUpdate(Layer):
+    """Update installed packages with the base image's native package manager.
+
+    A typed layer rather than raw ``run_commands`` so rendering owns the
+    per-manager update command and cache mounts, and ``RenderContext`` can infer
+    the base image's distro family from the manager.
+    """
+
+    manager: PackageManager
+
+    def __post_init__(self) -> None:
+        if self.manager not in PACKAGE_MANAGERS:
+            valid = ", ".join(repr(name) for name in PACKAGE_MANAGERS)
+            raise ValueError(f"system_update manager must be one of {valid} — got {self.manager!r}")
 
 
 @dataclass(frozen=True)
@@ -530,6 +552,7 @@ type AnyLayer = (
     | DnfInstall
     | PacmanInstall
     | ZypperInstall
+    | SystemUpdate
     | AurInstall
     | UvPipInstall
     | PipInstall
@@ -603,6 +626,8 @@ def layer_payload(
             return {"type": "pacman_install", "packages": list(layer.packages)}
         case ZypperInstall():
             return {"type": "zypper_install", "packages": list(layer.packages)}
+        case SystemUpdate():
+            return {"type": "system_update", "manager": layer.manager}
         case AurInstall():
             return {"type": "aur_install", "packages": list(layer.packages)}
         case UvPipInstall():

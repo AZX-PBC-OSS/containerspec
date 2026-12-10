@@ -68,6 +68,7 @@ from containerspec.layers import (
     RunCommands,
     RustInstall,
     SwitchUser,
+    SystemUpdate,
     User,
     UvPipInstall,
     UvxInstall,
@@ -418,16 +419,8 @@ class ImageSpec:
         return self._with_packages(AptInstall, packages)
 
     def apt_update(self) -> ImageSpec:
-        """Run apt-get update && apt-get dist-upgrade -y to bring base image to latest."""
-        return self._with(
-            RunCommands(
-                commands=(
-                    "DEBIAN_FRONTEND=noninteractive apt-get update && "
-                    "apt-get dist-upgrade -y --no-install-recommends && "
-                    "apt-get clean && rm -rf /var/lib/apt/lists/*",
-                )
-            )
-        )
+        """Bring the base image's packages up to date with apt-get dist-upgrade."""
+        return self._with(SystemUpdate(manager="apt"))
 
     def apk_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(ApkInstall, packages)
@@ -436,16 +429,16 @@ class ImageSpec:
         return self._with_packages(DnfInstall, packages)
 
     def dnf_update(self) -> ImageSpec:
-        """Run dnf upgrade to bring base image to latest."""
-        return self._with(RunCommands(commands=("dnf upgrade -y && dnf clean all",)))
+        """Bring the base image's packages up to date with dnf upgrade."""
+        return self._with(SystemUpdate(manager="dnf"))
 
     def pacman_install(self, *packages: str) -> ImageSpec:
         """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
         return self._with_packages(PacmanInstall, packages)
 
     def pacman_update(self) -> ImageSpec:
-        """Run pacman -Syu to bring Arch base to latest."""
-        return self._with(RunCommands(commands=("pacman -Syu --noconfirm",)))
+        """Bring the Arch base's packages up to date with pacman -Syu."""
+        return self._with(SystemUpdate(manager="pacman"))
 
     def aur_install(self, *packages: str) -> ImageSpec:
         """Install packages from the AUR (Arch User Repository).
@@ -460,8 +453,8 @@ class ImageSpec:
         return self._with_packages(ZypperInstall, packages)
 
     def zypper_update(self) -> ImageSpec:
-        """Run zypper update to bring openSUSE base to latest."""
-        return self._with(RunCommands(commands=("zypper update -y",)))
+        """Bring the openSUSE base's packages up to date with zypper update."""
+        return self._with(SystemUpdate(manager="zypper"))
 
     def yarn_install(self, *packages: str) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node."""

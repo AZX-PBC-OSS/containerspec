@@ -37,14 +37,17 @@ from containerspec.layers import (
     GoInstall,
     Healthcheck,
     Label,
+    Layer,
     NpmInstall,
     NvmInstall,
+    PackageManager,
     PacmanInstall,
     PipInstall,
     PnpmInstall,
     RunCommands,
     RustInstall,
     SwitchUser,
+    SystemUpdate,
     User,
     UvPipInstall,
     UvxInstall,
@@ -176,9 +179,11 @@ def _uv_portable_install_cmd(dest_dir: str, *, ensure_downloader: str | None) ->
 def _exec_run(mounts: list[str], args: list[str]) -> str:
     """Render an exec-form RUN line with optional BuildKit cache ``mounts``.
 
-    Exec form (``RUN ["cmd", "arg"]``) bypasses the shell completely — the JSON
-    array elements are passed to ``exec`` as literal strings, so no shell
+    Exec form (``RUN ["cmd", "arg"]``) makes Docker pass the JSON array
+    elements to ``exec`` as literal strings without adding a shell, so no shell
     quoting is needed and version specifiers like ``httpx>=0.27.0`` are safe.
+    An explicit ``/bin/sh -c`` argv still runs a shell, with any following
+    arguments delivered literally as its positional parameters.
     ``mounts`` are ``--mount=type=cache,...`` flags that BuildKit parses before
     the exec array; empty mount strings are skipped so non-BuildKit rendering
     emits plain exec-form RUN instructions.
@@ -510,16 +515,16 @@ class RenderContext:
                 self.switched_home = layer.home
         elif isinstance(layer, RustInstall):
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
-        elif isinstance(layer, AptInstall):
-            self.inferred_distro = "debian"
+        elif isinstance(layer, SystemUpdate):
+            self.inferred_distro = _PACKAGE_MANAGER_RENDERS[layer.manager].distro
+        elif isinstance(layer, AptInstall | DnfInstall | PacmanInstall | ZypperInstall):
+            self.inferred_distro = _PACKAGE_MANAGER_RENDERS[
+                _NATIVE_INSTALL_MANAGERS[type(layer)]
+            ].distro
         elif isinstance(layer, ApkInstall):
             self.inferred_distro = "alpine"
-        elif isinstance(layer, DnfInstall):
-            self.inferred_distro = "rhel"
-        elif isinstance(layer, PacmanInstall | AurInstall):
+        elif isinstance(layer, AurInstall):
             self.inferred_distro = "arch"
-        elif isinstance(layer, ZypperInstall):
-            self.inferred_distro = "opensuse"
 
 
 def _root_base_image(spec: ImageSpec) -> str:
@@ -572,18 +577,14 @@ def render_layer(
     match layer:
         case AddPython():
             return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)
-        case AptInstall():
-            return _render_apt_install(layer, ctx)
+        case AptInstall() | DnfInstall() | PacmanInstall() | ZypperInstall():
+            return _render_native_install(layer, ctx)
+        case SystemUpdate():
+            return _render_system_update(layer, ctx)
         case ApkInstall():
             return _render_apk_install(layer, ctx)
-        case DnfInstall():
-            return _render_dnf_install(layer, ctx)
-        case PacmanInstall():
-            return _render_pacman_install(layer)
         case AurInstall():
             return _render_aur_install(layer)
-        case ZypperInstall():
-            return _render_zypper_install(layer)
         case UvPipInstall():
             return _render_uv_pip_install(layer, ctx)
         case PipInstall():
@@ -743,23 +744,134 @@ def _render_add_python(
     return lines
 
 
-def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    mounts = [
-        _cache_mount("/var/cache/apt", ctx, root_only=True),
-        _cache_mount("/var/lib/apt", ctx, root_only=True),
-    ]
-    # Split update/install into separate exec-form RUN lines so no shell is
-    # invoked. DEBIAN_FRONTEND persists via ENV for all subsequent layers.
-    # Both mounts appear on each line: /var/lib/apt is a shared BuildKit cache,
-    # so update writes the apt lists into it and install reads from the same
-    # cache (mounting it only on install would shadow the fresh lists).
-    return [
-        f"# apt_install({pkgs_repr})",
-        "ENV DEBIAN_FRONTEND=noninteractive",
-        _exec_run(mounts, ["apt-get", "update"]),
-        _exec_run(mounts, ["apt-get", "install", "-y", "--no-install-recommends", *layer.packages]),
-    ]
+@dataclass(frozen=True)
+class _PackageManagerRender:
+    """Per-manager install and update commands shared by install layers and ``SystemUpdate``.
+
+    ``install`` and ``update`` are POSIX shell scripts; package names reach
+    ``install`` only through ``"$@"`` (positional argv), never as shell text.
+    ``prelude`` runs only while BuildKit cache mounts are active and configures
+    the distro's own cache handling so it cannot wipe or bypass the mounted cache.
+    ``install_with_cache`` and ``update_with_cache`` override the base commands
+    for managers that otherwise delete downloaded packages after installation.
+    ``cleanup`` runs only when unmounted: reclaiming a cache's space requires
+    deleting it in the same ``RUN`` layer that wrote it, so it is chained onto
+    that command instead of a later layer.
+    """
+
+    distro: str
+    cache_mounts: tuple[str, ...]
+    install: str
+    update: str
+    cleanup: str
+    prelude: str = ""
+    install_with_cache: str | None = None
+    update_with_cache: str | None = None
+
+
+_PACKAGE_MANAGER_RENDERS: Mapping[PackageManager, _PackageManagerRender] = {
+    "apt": _PackageManagerRender(
+        distro="debian",
+        cache_mounts=("/var/cache/apt", "/var/lib/apt"),
+        # Remove APT's own cache-cleanup hook, which would empty the mounted
+        # cache after every install.
+        prelude="rm -f /etc/apt/apt.conf.d/docker-clean",
+        # DEBIAN_FRONTEND is scoped to this layer (never an image-wide ENV) so
+        # debconf cannot prompt.
+        install=(
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+            'apt-get install -y --no-install-recommends "$@"'
+        ),
+        update=(
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+            "apt-get dist-upgrade -y --no-install-recommends"
+        ),
+        cleanup="apt-get clean && rm -rf /var/lib/apt/lists/*",
+    ),
+    "dnf": _PackageManagerRender(
+        distro="rhel",
+        cache_mounts=("/var/cache/dnf",),
+        install='dnf install -y "$@"',
+        update="dnf upgrade -y",
+        cleanup="dnf clean all",
+        # DNF defaults to keepcache=False and deletes downloaded RPMs even when
+        # their cache directory is a BuildKit mount.
+        install_with_cache='dnf install -y --setopt=keepcache=True "$@"',
+        update_with_cache="dnf upgrade -y --setopt=keepcache=True",
+    ),
+    "pacman": _PackageManagerRender(
+        distro="arch",
+        cache_mounts=("/var/cache/pacman/pkg",),
+        # Arch's post-transaction hook clears the package cache, which would wipe
+        # the mounted cache on every build.
+        prelude="rm -f /usr/share/libalpm/hooks/package-cleanup.hook",
+        install='pacman -Sy --noconfirm "$@"',
+        update="pacman -Syu --noconfirm",
+        cleanup="pacman -Scc --noconfirm",
+    ),
+    "zypper": _PackageManagerRender(
+        distro="opensuse",
+        cache_mounts=("/var/cache/zypp",),
+        # Zypper deletes downloaded RPMs unless each repository opts into package
+        # caching; setting it here also preserves the behaviour for later layers.
+        prelude="zypper --non-interactive modifyrepo --all --keep-packages",
+        install='zypper --non-interactive install --no-recommends "$@"',
+        update="zypper --non-interactive update",
+        cleanup="zypper clean -a",
+    ),
+}
+
+_NATIVE_INSTALL_MANAGERS: Mapping[type[Layer], PackageManager] = {
+    AptInstall: "apt",
+    DnfInstall: "dnf",
+    PacmanInstall: "pacman",
+    ZypperInstall: "zypper",
+}
+
+
+def _render_package_manager(
+    manager: PackageManager,
+    ctx: RenderContext,
+    *,
+    packages: tuple[str, ...] | None,
+) -> list[str]:
+    """Render an install (with ``packages``) or a system update (``None``) as one atomic ``RUN``."""
+    render = _PACKAGE_MANAGER_RENDERS[manager]
+    if packages is None:
+        comment = f'# system_update("{manager}")'
+    else:
+        pkgs_repr = ", ".join(f'"{package}"' for package in packages)
+        comment = f"# {manager}_install({pkgs_repr})"
+    mounts = [_cache_mount(target, ctx, root_only=True) for target in render.cache_mounts]
+    # Every native-manager cache is a root-only system path, so the mounts are
+    # either all active (BuildKit) or all omitted (portable rendering).
+    cache_mounted = bool(mounts) and all(mounts)
+    commands: list[str] = []
+    if cache_mounted and render.prelude:
+        commands.append(render.prelude)
+    command = render.update if packages is None else render.install
+    if cache_mounted:
+        cached_command = render.update_with_cache if packages is None else render.install_with_cache
+        command = cached_command or command
+    commands.append(command)
+    if not cache_mounted:
+        commands.append(render.cleanup)
+    argv = ["/bin/sh", "-c", " && ".join(commands)]
+    if packages is not None:
+        argv.extend(("--", *packages))
+    return [comment, _exec_run(mounts, argv)]
+
+
+def _render_native_install(
+    layer: AptInstall | DnfInstall | PacmanInstall | ZypperInstall, ctx: RenderContext
+) -> list[str]:
+    return _render_package_manager(
+        _NATIVE_INSTALL_MANAGERS[type(layer)], ctx, packages=layer.packages
+    )
+
+
+def _render_system_update(layer: SystemUpdate, ctx: RenderContext) -> list[str]:
+    return _render_package_manager(layer.manager, ctx, packages=None)
 
 
 def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
@@ -773,31 +885,20 @@ def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
-def _render_dnf_install(layer: DnfInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    return [
-        f"# dnf_install({pkgs_repr})",
-        _exec_run(
-            [_cache_mount("/var/cache/dnf", ctx, root_only=True)],
-            ["dnf", "install", "-y", *layer.packages],
-        ),
-        _exec_run([], ["dnf", "clean", "all"]),
-    ]
-
-
 def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    # uv caches under $HOME by default, and a home that is not statically known
-    # cannot be assumed writable (a create_home=False account owns no /nonexistent),
-    # so skip the cache rather than fail the build — the same trade-off pip_install()
-    # makes with --no-cache-dir.
-    cache_args = ["--no-cache"] if ctx.known_home is None else []
+    # A live BuildKit cache mount already persists uv's cache; ``--no-cache`` is
+    # only correct when there is nowhere to cache (BuildKit disabled, or the
+    # active user has no statically known home — a create_home=False account owns
+    # no writable home, and an unknown numeric UID cannot own a mount).
+    cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_args = [] if cache_mount else ["--no-cache"]
     # UV_LINK_MODE persists via ENV for subsequent layers (standard pattern).
     return [
         f"# uv_pip_install({pkgs_repr})",
         "ENV UV_LINK_MODE=copy",
         _exec_run(
-            [_home_cache_mount(".cache/uv", ctx)],
+            [cache_mount],
             ["uv", "pip", "install", *cache_args, *layer.packages],
         ),
     ]
@@ -805,11 +906,15 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    # ``--no-cache-dir`` would defeat an active BuildKit cache mount, so it is
+    # only emitted when no mount persists pip's cache.
+    cache_mount = _home_cache_mount(".cache/pip", ctx)
+    cache_args = [] if cache_mount else ["--no-cache-dir"]
     return [
         f"# pip_install({pkgs_repr})",
         _exec_run(
-            [_home_cache_mount(".cache/pip", ctx)],
-            ["pip", "install", "--no-cache-dir", *layer.packages],
+            [cache_mount],
+            ["pip", "install", *cache_args, *layer.packages],
         ),
     ]
 
@@ -1295,18 +1400,10 @@ def _render_uvx_install(layer: UvxInstall, ctx: RenderContext) -> list[str]:
             f"ENV PATH={ctx.home}/.local/bin:$PATH",
         ]
     cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_args = [] if cache_mount else ["--no-cache"]
     for pkg in layer.packages:
-        lines.append(_exec_run([cache_mount], ["uv", "tool", "install", pkg]))
+        lines.append(_exec_run([cache_mount], ["uv", "tool", "install", *cache_args, pkg]))
     return lines
-
-
-def _render_pacman_install(layer: PacmanInstall) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    return [
-        f"# pacman_install({pkgs_repr})",
-        _exec_run([], ["pacman", "-S", "--noconfirm", "--needed", *layer.packages]),
-        _exec_run([], ["pacman", "-Scc", "--noconfirm"]),
-    ]
 
 
 def _render_aur_install(layer: AurInstall) -> list[str]:
@@ -1314,15 +1411,6 @@ def _render_aur_install(layer: AurInstall) -> list[str]:
     return [
         f"# aur_install({pkgs_repr})",
         _exec_run([], ["yay", "-S", "--noconfirm", *layer.packages]),
-    ]
-
-
-def _render_zypper_install(layer: ZypperInstall) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    return [
-        f"# zypper_install({pkgs_repr})",
-        _exec_run([], ["zypper", "install", "-y", *layer.packages]),
-        _exec_run([], ["zypper", "clean", "-a"]),
     ]
 
 

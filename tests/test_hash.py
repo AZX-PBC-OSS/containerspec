@@ -705,10 +705,10 @@ class TestGoldenHash:
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
         '], "pin_digest": false, '
-        '"render_sha256": "ecf3e7aa97d60c323fea3949799d373123e0c058f52e5840e5576761fad5174e"}'
+        '"render_sha256": "94dec37489e8c2dfd6c30dc5b8fd96a66d81397520542f8d439ba21998d820ca"}'
     )
 
-    _GOLDEN_HASH = "6c7cce45f83ae55c"
+    _GOLDEN_HASH = "4ac34ef90d4af489"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

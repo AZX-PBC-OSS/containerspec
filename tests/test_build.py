@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -40,6 +39,7 @@ from tests.conftest import (
     FakeDockerImage,
     _sha256_digest,
     assert_no_secret_in_logs,
+    cleanup_build_context,
     log_records,
     make_proc,
     write_artifact_sidecar,
@@ -285,7 +285,7 @@ class TestBuildContextCleanup:
             assert "denied" in getattr(failure, "error", "")
             assert not log_records(caplog, "containerspec.context.cleaned")
         finally:
-            shutil.rmtree(staged, ignore_errors=True)
+            cleanup_build_context(str(staged))
 
 
 class TestBuildStagingCancellation:

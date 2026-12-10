@@ -446,6 +446,23 @@ def assert_no_secret_in_logs(
                     )
 
 
+_BUILD_CONTEXT_PREFIX = "containerspec-context-"
+
+
+def cleanup_build_context(context_dir: str) -> None:
+    """Remove a temporary ``containerspec-context-*`` build context directory.
+
+    Refuses ``"."``, ``""``, or any path whose basename does not start with
+    ``containerspec-context-`` so a fallback ``"."`` context can never wipe
+    the working tree.
+    """
+    if not context_dir:
+        return
+    path = Path(context_dir)
+    if path.name.startswith(_BUILD_CONTEXT_PREFIX) and not path.is_symlink() and path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def staged_relative_files(spec: ImageSpec) -> set[str]:
     """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
     context_dir, _ = spec._prepare_build_context()
@@ -453,7 +470,7 @@ def staged_relative_files(spec: ImageSpec) -> set[str]:
         ctx_root = next(Path(context_dir).glob("ctx_*"))
         return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}
     finally:
-        shutil.rmtree(context_dir, ignore_errors=True)
+        cleanup_build_context(context_dir)
 
 
 def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:

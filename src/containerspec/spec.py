@@ -1046,11 +1046,7 @@ class ImageSpec:
             if spec.base not in visible_stages:
                 _add(spec.base, eligible=spec.pin_digest)
             for layer in spec.layers:
-                ref = (
-                    layer.image
-                    if isinstance(layer, CopyFromImage)
-                    else _unpinned_image_ref(layer, buildkit=buildkit)
-                )
+                ref = _unpinned_image_ref(layer, buildkit=buildkit)
                 if ref is not None:
                     _add(ref, eligible=spec.pin_digest)
 

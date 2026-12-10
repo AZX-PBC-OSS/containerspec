@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import shutil
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
@@ -29,6 +28,7 @@ from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
     _sha256_digest,
+    cleanup_build_context,
     make_proc,
     staged_relative_files,
 )
@@ -135,8 +135,8 @@ class TestComposedFeatureSlices:
             assert len(copy_1) == 1
             assert copy_1 == copy_2
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     def test_staged_context_applies_dockerignore_and_reverifies_sources(
         self, tmp_path: Path

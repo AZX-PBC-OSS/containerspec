@@ -1171,45 +1171,49 @@ def test_directive_value_layers_store_neutralized_lone_surrogates() -> None:
 
 
 @pytest.mark.parametrize(
-    "layer",
+    "make_layer",
     [
-        pytest.param(Label({"com.example.note": "päss\udcff"}), id="label"),
-        pytest.param(Env({"PASSWORD": "päss\udcff"}), id="env"),
-        pytest.param(Arg("PASSWORD", "päss\udcff"), id="arg"),
-        pytest.param(RunCommands(("echo päss\udcff",)), id="run-commands"),
-        pytest.param(Healthcheck("true päss\udcff"), id="healthcheck"),
+        pytest.param(lambda value: Label({"com.example.note": value}), id="label"),
+        pytest.param(lambda value: Env({"PASSWORD": value}), id="env"),
+        pytest.param(lambda value: Arg("PASSWORD", value), id="arg"),
+        pytest.param(lambda value: RunCommands((f"echo {value}",)), id="run-commands"),
+        pytest.param(lambda value: Healthcheck(f"true {value}"), id="healthcheck"),
     ],
 )
-def test_directive_surrogates_stay_consistent_across_render_and_canonical_json(
-    layer: AnyLayer,
+def test_directive_surrogates_stay_consistent_across_render_and_hash(
+    make_layer: Callable[[str], AnyLayer],
 ) -> None:
-    spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+    spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\udcff"),))
+    neutralized_spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\ufffd"),))
 
     dockerfile = spec.to_dockerfile()
-    canonical = spec._canonical_json(client=None)
 
     assert "\udcff" not in dockerfile
-    assert "\udcff" not in canonical
     assert "päss\ufffd" in dockerfile
-    assert "\\ufffd" in canonical
+    assert dockerfile == neutralized_spec.to_dockerfile()
+    assert spec.content_hash(client=None) == neutralized_spec.content_hash(client=None)
 
 
 @pytest.mark.parametrize(
-    "layer",
+    "make_layer",
     [
-        pytest.param(Entrypoint(("päss\udcff",)), id="entrypoint"),
-        pytest.param(Cmd(("päss\udcff",)), id="cmd"),
-        pytest.param(Volume(("päss\udcff",)), id="volume"),
-        pytest.param(Healthcheck(("päss\udcff",)), id="healthcheck"),
+        pytest.param(lambda value: Entrypoint((value,)), id="entrypoint"),
+        pytest.param(lambda value: Cmd((value,)), id="cmd"),
+        pytest.param(lambda value: Volume((value,)), id="volume"),
+        pytest.param(lambda value: Healthcheck((value,)), id="healthcheck"),
     ],
 )
-def test_exec_form_layers_preserve_lone_surrogates(layer: AnyLayer) -> None:
-    spec = ImageSpec(base="base", pin_digest=False, layers=(layer,))
+def test_exec_form_layers_preserve_lone_surrogates(
+    make_layer: Callable[[str], AnyLayer],
+) -> None:
+    spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\udcff"),))
+    neutralized_spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\ufffd"),))
 
     dockerfile = spec.to_dockerfile()
-    canonical = spec._canonical_json(client=None)
+    digest = spec.content_hash(client=None)
 
     assert "\\udcff" in dockerfile
     assert "\\ufffd" not in dockerfile
-    assert "\\udcff" in canonical
-    assert "\\ufffd" not in canonical
+    assert len(digest) == 64
+    assert all(ch in "0123456789abcdef" for ch in digest)
+    assert digest != neutralized_spec.content_hash(client=None)

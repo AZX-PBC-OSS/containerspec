@@ -254,9 +254,14 @@ async def _export_and_publish(
         hash_task = asyncio.create_task(_run_hashing())
         try:
             artifact_size, artifact_sha256 = await asyncio.shield(hash_task)
-        except BaseException:
+        except BaseException as exc:
             if not hash_task.done():
                 hashing_abandoned = True
+            if not hash_task.cancelled() and (
+                not hash_task.done() or isinstance(exc, asyncio.CancelledError)
+            ):
+                # Unfinished workers also transfer cleanup to their own finally;
+                # settled ones leave it with the outer finally.
                 track_abandoned_task(
                     hash_task,
                     event="containerspec.export.hashing_failed",

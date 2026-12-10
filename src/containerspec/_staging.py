@@ -1104,8 +1104,8 @@ async def run_with_lease[T](
 
     Caller cancellation propagates immediately while the worker keeps the lease,
     so the resource's owner can defer cleanup to that worker instead of tearing
-    the resource down while the worker is still using it. ``lease=None`` runs the
-    function on a plain unleased worker.
+    the resource down while the worker is still using it. ``lease=None`` runs
+    without a resource lease, with the same abandonment observation.
     """
     return await _run_with_leases(
         () if lease is None else (lease,),
@@ -1132,9 +1132,6 @@ async def _run_with_leases[T](
         for lease in reversed(active):
             lease.release()
         raise
-    if not active:
-        return await asyncio.to_thread(func)
-
     abort_before_start = threading.Event()
 
     def _run() -> T | _Aborted:
@@ -1155,9 +1152,14 @@ async def _run_with_leases[T](
 
     try:
         await asyncio.shield(worker)
-    except BaseException:
+    except BaseException as exc:
         abort_before_start.set()
-        if not worker.done():
+        # A worker that finished in the cancellation turn still needs an
+        # observer; retrieving its exception here would discard the only
+        # diagnostic left after the caller sees CancelledError.
+        if not worker.cancelled() and (
+            not worker.done() or isinstance(exc, asyncio.CancelledError)
+        ):
             track_abandoned_task(
                 worker,
                 event=abandoned_event,

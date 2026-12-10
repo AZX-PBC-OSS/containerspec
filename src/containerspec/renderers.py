@@ -808,7 +808,8 @@ _PACKAGE_MANAGER_RENDERS: Mapping[PackageManager, _PackageManagerRender] = {
         distro="opensuse",
         cache_mounts=("/var/cache/zypp",),
         # Zypper deletes downloaded RPMs unless each repository opts into package
-        # caching; setting it here also preserves the behaviour for later layers.
+        # caching. This rewrites /etc/zypp/repos.d, so the setting outlives the
+        # layer: later zypper runs, and the built image, keep their downloads too.
         prelude="zypper --non-interactive modifyrepo --all --keep-packages",
         install='zypper --non-interactive install --no-recommends "$@"',
         update="zypper --non-interactive update",

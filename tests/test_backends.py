@@ -1711,6 +1711,56 @@ class TestDockerBackend:
         assert client_state_during_build == [False]
 
     @pytest.mark.asyncio
+    async def test_cancellation_reports_a_build_failure_from_the_same_turn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        build_started = threading.Event()
+        release_build = threading.Event()
+        fake_client = MagicMock()
+        loop = asyncio.get_running_loop()
+        reported = asyncio.Event()
+
+        class _WarningObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    reported.set()
+
+        def build(**_kwargs: object) -> None:
+            build_started.set()
+            assert release_build.wait(timeout=5)
+            # Deliver cancellation and the worker failure in one event-loop turn.
+            loop.call_soon_threadsafe(task.cancel)
+            raise RuntimeError("build worker failed")
+
+        fake_client.images.build.side_effect = build
+        task = asyncio.create_task(
+            DockerBackend(client=fake_client).solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+        )
+        observer = _WarningObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                assert await asyncio.to_thread(build_started.wait, 5)
+                release_build.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                await asyncio.wait_for(reported.wait(), timeout=5)
+        finally:
+            cs_logger.removeHandler(observer)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "error", None) == "build worker failed"
+        fake_client.close.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_closes_ephemeral_client_on_build_failure(self) -> None:
         fake_client = MagicMock()
         fake_client.images.build.side_effect = RuntimeError("daemon disconnected")
@@ -1864,6 +1914,109 @@ class TestDockerBackend:
 
         late_client.close.assert_called_once_with()
         late_client.images.build.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_a_late_client_acquisition_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        reported = asyncio.Event()
+        secret = "docker-config-secret"
+        fake_docker = MagicMock()
+
+        def from_env() -> None:
+            started.set()
+            assert release.wait(timeout=5)
+            raise RuntimeError(f"could not read Docker config: {secret}")
+
+        class _WarningObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    reported.set()
+
+        fake_docker.from_env.side_effect = from_env
+        observer = _WarningObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with (
+                patch.dict(sys.modules, {"docker": fake_docker}),
+                bind_output_redaction({secret: "<redacted>"}),
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+            ):
+                task = asyncio.create_task(
+                    DockerBackend().solve_and_export(
+                        dockerfile="FROM base\n",
+                        tag="x:sha-abc",
+                        output_type="docker",
+                        output_path=None,
+                        labels={},
+                        pull=False,
+                    )
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                release.set()
+                await asyncio.wait_for(reported.wait(), timeout=5)
+        finally:
+            cs_logger.removeHandler(observer)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "operation", None) == "docker.from_env"
+        assert getattr(record, "error", None) == "could not read Docker config: <redacted>"
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_an_acquisition_failure_from_the_same_turn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        fake_docker = MagicMock()
+        workers: list[asyncio.Task[Any]] = []
+        real_create_task = asyncio.create_task
+
+        def capture_worker(coro: Any) -> asyncio.Task[Any]:
+            worker = real_create_task(coro)
+            workers.append(worker)
+            return worker
+
+        def from_env() -> None:
+            started.set()
+            assert release.wait(timeout=5)
+            raise RuntimeError("docker config failed")
+
+        fake_docker.from_env.side_effect = from_env
+        task = asyncio.create_task(
+            DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+        )
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            patch("containerspec.backends.asyncio.create_task", side_effect=capture_worker),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+        ):
+            assert await asyncio.to_thread(started.wait, 5)
+            (worker,) = workers
+            # Complete acquisition and cancellation together, with the worker
+            # already done when the caller observes CancelledError.
+            worker.add_done_callback(lambda _: task.cancel())
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            await asyncio.sleep(0)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "operation", None) == "docker.from_env"
+        assert getattr(record, "error", None) == "docker config failed"
 
     @pytest.mark.asyncio
     async def test_translates_docker_build_error_with_generator_build_log(self) -> None:

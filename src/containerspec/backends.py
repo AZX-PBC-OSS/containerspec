@@ -28,6 +28,7 @@ from containerspec._process import (
     run_bounded_cleanup,
     run_cleanup_command,
     run_command,
+    track_abandoned_task,
 )
 from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
@@ -270,11 +271,18 @@ async def open_docker_client() -> Any:
     worker = asyncio.create_task(asyncio.to_thread(handoff.acquire))
     try:
         return await asyncio.shield(worker)
-    except BaseException:
-        worker.cancel()
-        if worker.done() and not worker.cancelled():
-            # Retrieve a worker failure that lost the race with cancellation so it
-            # is not reported as an unhandled task exception.
+    except BaseException as exc:
+        # Observe acquisition failures whether the worker is still running or
+        # finished in the same turn in which cancellation won delivery.
+        if not worker.cancelled() and (
+            not worker.done() or isinstance(exc, asyncio.CancelledError)
+        ):
+            track_abandoned_task(
+                worker,
+                event="containerspec.build.abandoned_worker_failed",
+                extra={"operation": "docker.from_env"},
+            )
+        elif not worker.cancelled():
             worker.exception()
         late_client = handoff.abandon()
         if late_client is not None:

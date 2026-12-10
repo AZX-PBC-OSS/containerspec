@@ -32,7 +32,9 @@ content-hashed so the same configuration never rebuilds from scratch.
   that disallow external-image `COPY --from`).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
-  hashing. Builds still require local sources.
+  hashing. Builds still require local sources. Ordered `.dockerignore` rules with
+  `!` re-inclusion are supported through `load_dockerignore()`, and hashing and
+  build-context staging select exactly the same entries.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).

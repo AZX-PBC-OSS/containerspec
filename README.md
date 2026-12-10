@@ -161,7 +161,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; `!` negation and malformed/empty patterns like `"/"` raise `ValueError`). Invalid `src`, `dest`, `chown`, `ignore`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`). Invalid `src`, `dest`, `chown`, `ignore`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -399,7 +399,17 @@ files or directories from both content hashing and build-context staging:
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
   `content_hash=` skips hashing).
-- Negation patterns starting with `!` are not supported and raise `ValueError`.
+- A leading `!` negates a pattern and rules apply in the order given with the
+  last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
+  excludes everything except the `app` tree and brand PNGs. An ignore list
+  containing any `!` rule keeps the caller's exact order and duplicates; a
+  purely positive list stays order-independent. An empty negation (`"!"`) raises
+  `ValueError`.
+- A directory excluded by an earlier rule but containing a re-included
+  descendant is staged with only those descendants and keeps its original mode
+  bits. An excluded directory with no included descendant is never staged. When
+  no later negation can match below it, the excluded subtree is not read, so
+  unreadable or symlink-laden pruned subtrees cannot break a copy.
 - Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
   raise `ValueError` at construction time.
 
@@ -497,14 +507,19 @@ match relative to the copied directory's root, with slash-free rules (`*.md`,
 rather than restricting the rule to directories); `*` and `?` stay within one
 path segment, `**` crosses segments only when it is a whole path segment
 (`**/foo`, `foo/**`, `a/**/b`), and `[^...]` character classes are supported. A
-slash-free pattern passed straight to `copy(ignore=...)` instead
-matches entry basenames at any depth (see the `copy()` row above), so moving a
-rule between the two APIs can change what is excluded and hashed.
+leading `!` re-includes paths excluded by an earlier rule: rules apply in file
+order and the last match wins, so a deny-by-default `*` followed by `!app/` and
+`!web/public/brand/*.png` ships exactly those paths. Whitespace after `!` is
+dropped (`! app/` negates `app`), `!!foo` negates the literal path `!foo`, and a
+negated rule must still name a path. A slash-free pattern passed straight to
+`copy(ignore=...)` instead matches entry basenames at any depth (see the `copy()`
+row above), so moving a rule between the two APIs can change what is excluded
+and hashed.
 
 Unsupported or ambiguous syntax fails closed with a `ValueError` citing
-`{path}:{lineno}`: leading `!` negation, backslash escapes, `..` path
+`{path}:{lineno}`: empty negation (`!`, `! `), backslash escapes, `..` path
 segments, `**` embedded in a path segment (`a**b.txt`), degenerate rules (`.`,
-`/`, or empty after normalization), `[!...]` character-class negation, and
+`/`, `!./`, or empty after normalization), `[!...]` character-class negation, and
 unclosed or malformed character classes. File read and decode errors
 (`FileNotFoundError`, `UnicodeDecodeError`) propagate unchanged.
 
@@ -517,8 +532,8 @@ relative target that stays inside the copied tree (`link -> target.txt`,
 Absolute targets, targets that escape the tree such as `../outside.txt`, and
 symlinked copy sources raise `ValueError`: the staged context would otherwise
 link outside itself. Pass the resolved target path (or its parent directory)
-instead of a symlink source. `ignore=` runs first, so an ignored link is never
-validated or staged.
+instead of a symlink source. `ignore=` is applied first, so a link inside a
+pruned excluded subtree is never validated or staged.
 
 ## Context-aware rendering
 

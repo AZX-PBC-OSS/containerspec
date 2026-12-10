@@ -495,6 +495,18 @@ class TestLayerPayload:
         assert ignore_payload["ignore"] == ["*.pyc", "node_modules"]
         assert plain.content_hash(client=None) != with_ignore.content_hash(client=None)
 
+    def test_copy_negation_ignore_payload_preserves_order_and_duplicates(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with_negation = base.copy(
+            "app",
+            "/app",
+            content_hash="sha256:1",
+            ignore=["*", "!app/", "*.pyc", "!app/"],
+        )
+
+        payload = _layer_payload(with_negation, "copy")
+        assert payload["ignore"] == ["*", "!app/", "*.pyc", "!app/"]
+
 
 class TestLayerAffectsHash:
     def test_run_commands_affects_hash(self) -> None:
@@ -1125,9 +1137,14 @@ class TestCopyLayerFieldValidation:
         assert layer.src_hashes == ("not-a-digest", "length-is-not-checked")
 
     def test_preserves_direct_ignore_order(self) -> None:
-        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc"))
+        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc", "!z*.pyc"))
 
-        assert layer.ignore == ("z*.pyc", "a*.pyc")
+        assert layer.ignore == ("z*.pyc", "a*.pyc", "!z*.pyc")
+
+    @pytest.mark.parametrize("pattern", ["!", "!   "])
+    def test_rejects_an_empty_negation_ignore_pattern(self, pattern: str) -> None:
+        with pytest.raises(ValueError, match="negation cannot be empty"):
+            Copy(src="app.py", dest="/app/app.py", ignore=(pattern,))
 
     def test_allows_an_empty_content_hash(self) -> None:
         assert Copy(src="app.py", dest="/app/app.py").content_hash == ""

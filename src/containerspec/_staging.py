@@ -136,19 +136,22 @@ def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result)
     raise ValueError(f"Unsupported file type for copy() hashing: {full_path}")
 
 
-def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool]:
-    """Normalize an ignore pattern into ``(clean_pattern, dir_only, root_anchored)``.
+def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool, bool]:
+    """Normalize an ignore pattern into ``(clean_pattern, dir_only, root_anchored, negated)``.
 
-    Rejects empty, whitespace-only, negation, and degenerate (empty after
-    stripping leading ``./`` or ``/`` and trailing ``/``) patterns. A leading
-    ``/``, leading ``./``, or internal ``/`` anchors matching to the relative
-    path from the copied root instead of matching basenames at any depth.
+    A leading ``!`` negates the rule and is stripped exactly once, so ``"!!foo"``
+    negates the literal path ``"!foo"``. A negation must still name a path:
+    ``"!"``, ``"!   "``, and patterns that normalize to nothing (``"!/"``,
+    ``"!./"``) are rejected, while ``"!."`` stays the same no-op as ``"."``.
+    A leading ``/`` or ``./``, or an internal ``/``, anchors matching to the
+    relative path from the copied root instead of matching basenames at any depth.
     """
     if not pattern or not pattern.strip():
         raise ValueError("copy() ignore patterns cannot be empty or whitespace-only")
-    if pattern.startswith("!"):
-        raise ValueError("copy() ignore does not support negation patterns starting with '!'")
-    pat = pattern
+    negated = pattern.startswith("!")
+    pat = pattern[1:] if negated else pattern
+    if negated and not pat.strip():
+        raise ValueError(f"Invalid ignore pattern {pattern!r}: negation cannot be empty")
     had_anchor = False
     while pat.startswith(("./", "/")):
         had_anchor = True
@@ -158,10 +161,27 @@ def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool]:
     if not clean_pat:
         raise ValueError(f"Invalid ignore pattern {pattern!r}: pattern cannot be empty")
     root_anchored = had_anchor or ("/" in clean_pat)
-    return clean_pat, dir_only, root_anchored
+    return clean_pat, dir_only, root_anchored, negated
 
 
-type _CompiledIgnoreRule = tuple[re.Pattern[str], bool, bool]
+@dataclass(frozen=True, slots=True)
+class _CompiledIgnoreRule:
+    """One compiled ignore rule, evaluated in caller order so negation wins last."""
+
+    regex: re.Pattern[str]
+    dir_only: bool
+    root_anchored: bool
+    negated: bool
+    # Root-anchored rules only: single-segment regexes for the fixed leading
+    # segments, stopping with ``None`` at the first segment containing ``**``.
+    # Proves a subtree cannot contain a re-included descendant, so it can be pruned.
+    prefix_segments: tuple[re.Pattern[str] | None, ...] = ()
+
+    def matches(self, rel_posix: str, name: str, *, is_dir: bool) -> bool:
+        """Whether this rule matches an entry, honouring dir-only and anchoring."""
+        if self.dir_only and not is_dir:
+            return False
+        return self.regex.match(rel_posix if self.root_anchored else name) is not None
 
 
 def _escape_char_class_char(ch: str) -> str:
@@ -233,21 +253,20 @@ def _parse_char_class(pattern: str, start: int, *, strict_docker: bool) -> tuple
     return f"(?!/)([{inner}])", j
 
 
-def _compile_ignore_rule(pattern: str, *, strict_docker: bool = False) -> _CompiledIgnoreRule:
-    """Compile an ignore pattern into ``(regex, dir_only, root_anchored)``."""
-    clean_pat, dir_only, root_anchored = normalize_glob_pattern(pattern)
+def _glob_regex(pattern: str, *, strict_docker: bool = False) -> str:
+    """Translate a normalized segment-aware glob into an anchored regular expression."""
     i = 0
-    n = len(clean_pat)
+    n = len(pattern)
     parts: list[str] = ["^"]
     try:
         while i < n:
-            ch = clean_pat[i]
+            ch = pattern[i]
             if ch == "*":
-                if i + 1 < n and clean_pat[i + 1] == "*":
+                if i + 1 < n and pattern[i + 1] == "*":
                     j = i + 2
-                    while j < n and clean_pat[j] == "*":
+                    while j < n and pattern[j] == "*":
                         j += 1
-                    if j < n and clean_pat[j] == "/":
+                    if j < n and pattern[j] == "/":
                         parts.append("(?:.*/)?")
                         i = j + 1
                     else:
@@ -260,54 +279,96 @@ def _compile_ignore_rule(pattern: str, *, strict_docker: bool = False) -> _Compi
                 parts.append("[^/]")
                 i += 1
             elif ch == "[":
-                fragment, i = _parse_char_class(clean_pat, i, strict_docker=strict_docker)
+                fragment, i = _parse_char_class(pattern, i, strict_docker=strict_docker)
                 parts.append(fragment)
             else:
                 parts.append(re.escape(ch))
                 i += 1
         parts.append("$")
-        return re.compile("".join(parts)), dir_only, root_anchored
     except (ValueError, re.error) as exc:
         raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+    return "".join(parts)
+
+
+def _split_glob_segments(pattern: str, *, strict_docker: bool) -> list[str]:
+    """Split a glob on ``/`` separators, skipping over ``[...]`` character classes.
+
+    Reuses ``_parse_char_class`` so the split agrees with the compiler: a ``/``
+    inside a class is a class member, and an unclosed class in direct ``copy()``
+    mode is a literal ``[`` whose following slashes really are separators.
+    """
+    segments: list[str] = []
+    start = 0
+    index = 0
+    while index < len(pattern):
+        if pattern[index] == "[":
+            _, index = _parse_char_class(pattern, index, strict_docker=strict_docker)
+            continue
+        if pattern[index] == "/":
+            segments.append(pattern[start:index])
+            start = index + 1
+        index += 1
+    segments.append(pattern[start:])
+    return segments
+
+
+def _prefix_segments(pattern: str, *, strict_docker: bool) -> tuple[re.Pattern[str] | None, ...]:
+    """Compile the fixed leading segments of a root-anchored pattern for pruning.
+
+    Compilation stops with ``None`` at the first segment containing ``**``: from
+    there the rule can match an arbitrary number of directories, so no later
+    segment can be assumed. An embedded ``**`` (possible only in direct ``copy()``
+    patterns) stops immediately, which is conservative but still safe.
+    """
+    segments: list[re.Pattern[str] | None] = []
+    for segment in _split_glob_segments(pattern, strict_docker=strict_docker):
+        if "**" in segment:
+            segments.append(None)
+            break
+        segments.append(re.compile(_glob_regex(segment, strict_docker=strict_docker)))
+    return tuple(segments)
+
+
+def _compile_ignore_rule(pattern: str, *, strict_docker: bool = False) -> _CompiledIgnoreRule:
+    """Compile one ignore pattern into a reusable, order-preserving rule."""
+    clean_pat, dir_only, root_anchored, negated = normalize_glob_pattern(pattern)
+    return _CompiledIgnoreRule(
+        regex=re.compile(_glob_regex(clean_pat, strict_docker=strict_docker)),
+        dir_only=dir_only,
+        root_anchored=root_anchored,
+        negated=negated,
+        prefix_segments=(
+            _prefix_segments(clean_pat, strict_docker=strict_docker) if root_anchored else ()
+        ),
+    )
 
 
 def _compile_ignore_rules(patterns: tuple[str, ...]) -> tuple[_CompiledIgnoreRule, ...]:
-    """Compile an ignore pattern tuple once for reuse across a tree walk."""
+    """Compile an ignore pattern tuple once, preserving order for last-match-wins."""
     return tuple(_compile_ignore_rule(raw) for raw in patterns)
-
-
-def _matches_compiled_rules(
-    rel_posix: str,
-    name: str,
-    rules: tuple[_CompiledIgnoreRule, ...],
-    *,
-    is_dir: bool = False,
-) -> bool:
-    for regex, dir_only, root_anchored in rules:
-        if dir_only and not is_dir:
-            continue
-        target = rel_posix if root_anchored else name
-        if regex.match(target) is not None:
-            return True
-    return False
 
 
 def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     """Compile a segment-aware glob pattern into an anchored regular expression."""
-    return _compile_ignore_rule(pattern)[0]
+    return _compile_ignore_rule(pattern).regex
 
 
 def _translate_dockerignore_rule(rule: str, where: str) -> str:
     """Validate one ``.dockerignore`` rule and translate it to a pattern for ``ignore=``.
 
-    ``where`` is the ``{path}:{lineno}`` prefix used for every diagnostic.
+    ``where`` is the ``{path}:{lineno}`` prefix used for every diagnostic. A
+    leading ``!`` is kept and re-prepended after translation, with whitespace
+    after it stripped as Docker's ignore-file parser does (``! app/`` negates
+    ``app``).
     """
-    if rule.startswith("!"):
-        raise ValueError(f"{where}: negation rules starting with '!' are not supported: {rule!r}")
-    if "\\" in rule:
+    negated = rule.startswith("!")
+    body = rule[1:].strip() if negated else rule
+    if negated and not body:
+        raise ValueError(f"{where}: negation rule {rule!r} cannot be empty")
+    if "\\" in body:
         raise ValueError(f"{where}: backslash escapes are not supported: {rule!r}")
 
-    segments = [segment for segment in rule.split("/") if segment not in ("", ".")]
+    segments = [segment for segment in body.split("/") if segment not in ("", ".")]
     if ".." in segments:
         raise ValueError(f"{where}: '..' path segments are not supported: {rule!r}")
     for segment in segments:
@@ -327,6 +388,8 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
     # basename at any depth — anchor them explicitly.
     if translated != "**" and "/" not in translated:
         translated = f"/{translated}"
+    if negated:
+        translated = f"!{translated}"
 
     try:
         _compile_ignore_rule(translated, strict_docker=True)
@@ -350,6 +413,12 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
       slash (``*.md``, ``build``) matches the root only — Docker's behaviour,
       distinct from ``.gitignore`` — while rules containing ``/`` or ``**`` are
       root-relative, so ``**/*.md`` matches at any depth.
+    - A leading ``!`` negates a rule. Rules apply in file order and the last
+      matching rule wins, so a deny-by-default ``*`` followed by re-inclusions
+      such as ``!app/`` and ``!web/public/brand/*.png`` ships exactly those
+      paths. Whitespace after ``!`` is dropped (``! app/`` negates ``app``),
+      ``!!foo`` negates the literal path ``!foo``, and a negated rule names a
+      path like any other rule.
     - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
       rule to directories. ``./foo`` normalizes to ``foo`` and redundant
       slashes collapse.
@@ -364,11 +433,12 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
         Translated ignore patterns in file order, ready to pass to ``ImageSpec.copy()``.
 
     Raises:
-        ValueError: Fail-closed on unsupported Docker syntax — leading ``!``
-            negation, backslash escapes, ``..`` path segments, ``**`` embedded in
-            a path segment, degenerate rules (``.``, ``/``, or empty after
-            normalization), ``[!...]`` character-class negation, and unclosed or
-            malformed character classes. Diagnostics cite ``{path}:{lineno}``.
+        ValueError: Fail-closed on unsupported Docker syntax — empty negation
+            (``!``, ``! ``), backslash escapes, ``..`` path segments, ``**``
+            embedded in a path segment, degenerate rules (``.``, ``/``, ``!./``,
+            or empty after normalization), ``[!...]`` character-class negation,
+            and unclosed or malformed character classes. Diagnostics cite
+            ``{path}:{lineno}``.
 
     File read and decode errors (``FileNotFoundError``, ``UnicodeDecodeError``)
     propagate unchanged.
@@ -383,48 +453,6 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
             continue
         patterns.append(_translate_dockerignore_rule(rule, f"{file_path}:{lineno}"))
     return tuple(patterns)
-
-
-def is_ignored(
-    rel_posix: str,
-    name: str,
-    patterns: tuple[str, ...],
-    *,
-    is_dir: bool = False,
-) -> bool:
-    """Return True if an entry matches any segment-aware ignore pattern.
-
-    Patterns with a leading ``/`` or ``./``, or containing an internal ``/``
-    (after stripping trailing ``/``), match against ``rel_posix`` only, where
-    ``*`` and ``?`` do not cross ``/`` and ``**`` matches across path segments.
-    Unanchored patterns without ``/`` match the entry basename at any depth.
-    Patterns ending with ``/`` match directories only.
-    """
-    if not patterns:
-        return False
-    return _matches_compiled_rules(rel_posix, name, _compile_ignore_rules(patterns), is_dir=is_dir)
-
-
-def make_copytree_ignore(
-    root: Path, patterns: tuple[str, ...]
-) -> Callable[[str | os.PathLike[str], list[str]], set[str]]:
-    """Build a ``shutil.copytree`` ignore callback with patterns compiled once."""
-    rules = _compile_ignore_rules(patterns)
-
-    def _ignore(directory: str | os.PathLike[str], names: list[str]) -> set[str]:
-        if not rules:
-            return set()
-        dir_path = Path(directory)
-        ignored: set[str] = set()
-        for name in names:
-            entry_path = dir_path / name
-            entry_st = os.lstat(entry_path)
-            rel = entry_path.relative_to(root).as_posix()
-            if _matches_compiled_rules(rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)):
-                ignored.add(name)
-        return ignored
-
-    return _ignore
 
 
 def symlinked_source_error(path: str) -> ValueError:
@@ -514,55 +542,163 @@ def validate_intra_tree_symlink(
         )
 
 
-def raise_walk_error(exc: OSError) -> None:
-    """Re-raise ``os.walk`` errors so an unreadable directory never hashes as empty."""
-    raise exc
+def _directory_state(
+    rules: tuple[_CompiledIgnoreRule, ...],
+    rel_posix: str,
+    name: str,
+    parent_matched: tuple[bool, ...],
+) -> tuple[tuple[bool, ...], bool, int]:
+    """Return ``(matched, ignored, last_exclusion)`` for a directory.
+
+    Every rule is evaluated, so ``matched`` records exactly which rules matched an
+    ancestor: skipping a rule whose parent did not match mis-orders rules such as
+    ``a``, ``!a/b``, ``a`` where the trailing exclusion must win again.
+    """
+    matched = list(parent_matched)
+    ignored = False
+    last_exclusion = -1
+    for index, rule in enumerate(rules):
+        if matched[index] or rule.matches(rel_posix, name, is_dir=True):
+            matched[index] = True
+            ignored = not rule.negated
+            if not rule.negated:
+                last_exclusion = index
+    return tuple(matched), ignored, last_exclusion
+
+
+def _file_is_ignored(
+    rules: tuple[_CompiledIgnoreRule, ...],
+    rel_posix: str,
+    name: str,
+    parent_matched: tuple[bool, ...],
+) -> bool:
+    """Return whether ordered last-match-wins rules exclude a non-directory entry."""
+    ignored = False
+    for index, rule in enumerate(rules):
+        # A rule that matched an ancestor applies to this file; otherwise only a
+        # rule that would actually flip the current state needs evaluating.
+        applies = parent_matched[index] or (
+            rule.negated == ignored and rule.matches(rel_posix, name, is_dir=False)
+        )
+        if applies:
+            ignored = not rule.negated
+    return ignored
+
+
+def _prefix_reaches_below(
+    prefix_segments: tuple[re.Pattern[str] | None, ...], dir_segments: tuple[str, ...]
+) -> bool:
+    """Whether a root-anchored rule's fixed prefix still admits a strict descendant."""
+    for prefix, segment in zip(prefix_segments, dir_segments, strict=False):
+        if prefix is None:
+            return True
+        if prefix.match(segment) is None:
+            return False
+    return len(prefix_segments) > len(dir_segments)
+
+
+def _negation_may_match_descendant(
+    rules: tuple[_CompiledIgnoreRule, ...], first_index: int, dir_segments: tuple[str, ...]
+) -> bool:
+    """Whether a later ``!`` rule can still match strictly below this directory.
+
+    Only negations after ``first_index`` (the last exclusion that applied here) can
+    re-include anything, and only if their fixed prefix agrees with this directory
+    or reaches into it through ``**``. Otherwise the whole subtree is excluded and
+    safe to prune without reading it.
+    """
+    for index in range(first_index + 1, len(rules)):
+        rule = rules[index]
+        if not rule.negated:
+            continue
+        if not rule.root_anchored or _prefix_reaches_below(rule.prefix_segments, dir_segments):
+            return True
+    return False
+
+
+def _scan_directory(
+    directory: Path,
+    rel_dir: str,
+    parent_matched: tuple[bool, ...],
+    rules: tuple[_CompiledIgnoreRule, ...],
+    entries: list[tuple[str, Path, os.stat_result]],
+) -> None:
+    """Append selected entries below ``directory`` depth-first, echoing kept ancestors.
+
+    An excluded directory is read only when a later negation can still match a
+    descendant; a subtree with no possible re-inclusion is never entered. It is
+    emitted, with its real ``lstat`` metadata, only when at least
+    one descendant is selected — never as an empty excluded directory.
+    """
+    with os.scandir(directory) as scan:
+        children = list(scan)
+    for child in children:
+        rel_posix = f"{rel_dir}/{child.name}" if rel_dir else child.name
+        child_path = Path(child.path)
+        child_st = child.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(child_st.st_mode):
+            if not _file_is_ignored(rules, rel_posix, child.name, parent_matched):
+                entries.append((rel_posix, child_path, child_st))
+            continue
+        matched, ignored, last_exclusion = _directory_state(
+            rules, rel_posix, child.name, parent_matched
+        )
+        descend = not ignored or _negation_may_match_descendant(
+            rules, last_exclusion, tuple(rel_posix.split("/"))
+        )
+        if not descend:
+            continue
+        entries_before = len(entries)
+        _scan_directory(child_path, rel_posix, matched, rules, entries)
+        if not ignored or len(entries) > entries_before:
+            entries.append((rel_posix, child_path, child_st))
 
 
 def iter_tree_entries(
     root: Path, ignore: tuple[str, ...]
 ) -> list[tuple[str, Path, os.stat_result]]:
-    """List every non-ignored entry under ``root``, sorted by relative POSIX path bytes.
+    """List every selected entry under ``root``, sorted by relative POSIX path bytes.
 
-    Ignored directories are pruned so their whole subtree stays out of the result,
-    and walk errors propagate instead of silently truncating the tree.
+    Ordered ignore rules decide inclusion (last match wins). Excluded directories
+    are pruned unless a later negation can match below them; when they are read,
+    they appear only if a descendant is selected. Each entry carries the real
+    ``lstat`` result, so mode bits of synthesized ancestors survive staging, and
+    unreadable directories that must be read propagate ``OSError`` rather than
+    silently truncating the tree.
     """
     rules = _compile_ignore_rules(ignore)
     entries: list[tuple[str, Path, os.stat_result]] = []
-    for dir_path, dirs, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
-        current = Path(dir_path)
-        dirs.sort(key=os.fsencode)
-        kept_dirs: list[str] = []
-        for name in dirs:
-            entry_path = current / name
-            entry_st = os.lstat(entry_path)
-            rel = entry_path.relative_to(root).as_posix()
-            if rules and _matches_compiled_rules(
-                rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)
-            ):
-                continue
-            kept_dirs.append(name)
-            entries.append((rel, entry_path, entry_st))
-        dirs[:] = kept_dirs
-        for name in files:
-            entry_path = current / name
-            entry_st = os.lstat(entry_path)
-            rel = entry_path.relative_to(root).as_posix()
-            if rules and _matches_compiled_rules(
-                rel, name, rules, is_dir=stat.S_ISDIR(entry_st.st_mode)
-            ):
-                continue
-            entries.append((rel, entry_path, entry_st))
+    _scan_directory(Path(root), "", (False,) * len(rules), rules, entries)
     entries.sort(key=lambda entry: os.fsencode(entry[0]))
     return entries
 
 
-def validate_tree_symlinks(root: Path, ignore: tuple[str, ...]) -> None:
-    """Validate every non-ignored symlink under ``root`` stays inside the tree."""
-    root_real = os.path.realpath(root)
-    for rel, entry_path, entry_st in iter_tree_entries(root, ignore):
+def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]) -> None:
+    """Stage exactly the entries ``iter_tree_entries`` selects into ``dst_root``.
+
+    The selection is computed once and then enforced by a pure membership
+    callback, so staging and hashing agree by construction and the callback needs
+    no ``lstat`` or regex work. Every selected symlink is containment-validated
+    and any selected special file is rejected before ``shutil.copytree`` runs,
+    which also keeps native ``copystat`` ordering for read-only directories.
+    """
+    selected: set[str] = set()
+    root_real = os.path.realpath(src_root)
+    for rel_posix, entry_path, entry_st in iter_tree_entries(src_root, ignore):
         if stat.S_ISLNK(entry_st.st_mode):
-            validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
+            validate_intra_tree_symlink(root_real, rel_posix, entry_path, os.readlink(entry_path))
+        elif not (stat.S_ISDIR(entry_st.st_mode) or stat.S_ISREG(entry_st.st_mode)):
+            raise ValueError(f"Unsupported file type for copy() staging: {entry_path}")
+        selected.add(rel_posix)
+
+    src = os.fspath(src_root)
+
+    def _ignore_unselected(directory: str, names: list[str]) -> set[str]:
+        rel_dir = os.path.relpath(directory, src)
+        prefix = "" if rel_dir == "." else f"{Path(rel_dir).as_posix()}/"
+        return {name for name in names if f"{prefix}{name}" not in selected}
+
+    shutil.copytree(src_root, dst_root, symlinks=True, ignore=_ignore_unselected)
 
 
 def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> bool:

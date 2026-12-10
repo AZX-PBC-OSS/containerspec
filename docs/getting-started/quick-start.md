@@ -142,7 +142,17 @@ build artifacts or caches from both content hashing and build-context staging:
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
   `content_hash=` skips hashing).
-- Negation patterns starting with `!` are not supported and raise `ValueError`.
+- A leading `!` negates a pattern and rules apply in the order given with the
+  last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
+  excludes everything except the `app` tree and brand PNGs. An ignore list
+  containing any `!` rule keeps the caller's exact order and duplicates; a
+  purely positive list stays order-independent. An empty negation (`"!"`) raises
+  `ValueError`.
+- A directory excluded by an earlier rule but containing a re-included
+  descendant is staged with only those descendants and keeps its original mode
+  bits. An excluded directory with no included descendant is never staged. When
+  no later negation can match below it, the excluded subtree is not read, so
+  unreadable or symlink-laden pruned subtrees cannot break a copy.
 - Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
   raise `ValueError` at construction time.
 
@@ -214,9 +224,13 @@ comments are skipped (an indented `#` is a literal rule); slash-free rules
 from `.gitignore` — while rules containing `/` or `**` are root-relative; a
 trailing `/` is dropped; `*` and `?` stay within one path segment, `**`
 crosses segments only when it is a whole path segment (`**/foo`, `foo/**`,
-`a/**/b`), and `[^...]` character classes are supported. Unsupported
-or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
-segments, `**` embedded in a path segment, degenerate rules, `[!...]`
+`a/**/b`), and `[^...]` character classes are supported. A leading `!`
+re-includes paths excluded by an earlier rule: rules apply in file order and
+the last match wins, so a deny-by-default `*` followed by `!app/` and
+`!web/public/brand/*.png` ships exactly those paths. Whitespace after `!` is
+dropped (`! app/` negates `app`) and a negated rule must still name a path.
+Unsupported or ambiguous syntax (empty negation `!`, backslash escapes, `..`
+path segments, `**` embedded in a path segment, degenerate rules, `[!...]`
 negation, unclosed or malformed character classes) fails closed with a
 `ValueError` citing `{path}:{lineno}`.
 A slash-free pattern passed straight to `copy(ignore=...)` instead matches

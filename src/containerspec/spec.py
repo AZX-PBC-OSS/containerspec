@@ -29,13 +29,12 @@ from containerspec._staging import (
     ensure_ignore_has_directory,
     hash_copy_sources,
     hash_staged_copy_sources,
-    make_copytree_ignore,
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
+    stage_directory_tree,
     staged_name,
     symlinked_source_error,
-    validate_tree_symlinks,
 )
 from containerspec.backends import BuildError
 from containerspec.distros import validate_distro
@@ -714,11 +713,20 @@ class ImageSpec:
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
         matching across segments. Patterns ending with a trailing ``/`` (such as
         ``"build/"`` or ``"node_modules/"``) match directories only, leaving
-        same-named regular files and symlinks untouched. Negation patterns
-        starting with ``!`` and malformed patterns (for example an invalid
-        character range like ``[z-a]``) raise ``ValueError`` at construction
-        time. Ignored files and directories are excluded from both content
-        hashing and the staged build context, and are never symlink-validated.
+        same-named regular files and symlinks untouched. A leading ``!`` negates a
+        pattern, and rules apply in the order given with the last match winning,
+        so ``("*", "!app/")`` excludes everything except the ``app`` tree. An
+        ignore list containing any ``!`` rule keeps the caller's exact order and
+        duplicates; a purely positive list stays order-independent. Malformed
+        patterns (for example an invalid character range like ``[z-a]`` or an
+        empty negation ``"!"``) raise ``ValueError`` at construction time.
+        Ignored files and directories are excluded from both content hashing and
+        the staged build context. A directory excluded by an earlier rule but
+        containing a re-included descendant is staged together with only those
+        descendants, keeping its original mode bits; an excluded directory with
+        no included descendant is never staged. When no later negation can match
+        below an excluded directory, it is not entered to be hashed or
+        symlink-validated.
 
         Symlinks inside a copied directory must use a relative target that stays
         inside that directory tree (``link -> target.txt``,
@@ -745,7 +753,13 @@ class ImageSpec:
             for pattern in ignore:
                 compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
                 cleaned.append(pattern)
-            ignore_patterns = tuple(sorted(set(cleaned)))
+            # A positive list is a commutative set, so canonicalising it keeps
+            # existing hashes and staged names stable. ``!`` makes last-match-wins
+            # order semantic, so those lists stay exactly as the caller wrote them.
+            if any(pattern.startswith("!") for pattern in cleaned):
+                ignore_patterns = tuple(cleaned)
+            else:
+                ignore_patterns = tuple(sorted(set(cleaned)))
 
         normalized_src = _normalize_copy_src(src)
         auto_hashed = content_hash is None
@@ -1659,6 +1673,8 @@ class ImageSpec:
                 layer_staged: list[str] = []
                 for source_idx, (src, src_path, st) in enumerate(src_stats):
                     is_dir = stat.S_ISDIR(st.st_mode)
+                    if not is_dir and not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Unsupported file type for copy() staging: {src_path}")
                     source_key = (src, is_dir, layer.ignore)
                     dest_name = staged_names.get(source_key)
                     if dest_name is None:
@@ -1691,17 +1707,9 @@ class ImageSpec:
                         ctx_dest = Path(context_dir) / dest_name
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
                         if is_dir:
-                            ignore_fn = (
-                                make_copytree_ignore(src_path, layer.ignore)
-                                if layer.ignore
-                                else None
-                            )
-                            # Validate every copied tree before staging so a rejected link
-                            # is reported by the path the caller wrote. ``copytree(symlinks=True)``
-                            # preserves link targets verbatim; for auto-hashed copies, the
-                            # staged re-hash below additionally re-checks containment.
-                            validate_tree_symlinks(src_path, layer.ignore)
-                            shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
+                            # Staging and hashing share one ordered selection, so a
+                            # denied-by-default tree stages exactly what it hashed.
+                            stage_directory_tree(src_path, ctx_dest, layer.ignore)
                         else:
                             shutil.copy2(src_path, ctx_dest)
                     layer_staged.append(dest_name)

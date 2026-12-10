@@ -557,6 +557,10 @@ class TestInputValidation:
         assert isinstance(spec_empty.layers[0], Copy)
         assert spec_empty.layers[0].ignore == ()
 
+        spec_negated = base.copy(str(src), "/app", ignore=["*", "!app/", "*.pyc", "!app/"])
+        assert isinstance(spec_negated.layers[0], Copy)
+        assert spec_negated.layers[0].ignore == ("*", "!app/", "*.pyc", "!app/")
+
         with pytest.raises(ValueError, match="empty or whitespace-only"):
             base.copy(str(src), "/app", ignore=[""])
         with pytest.raises(ValueError, match="empty or whitespace-only"):

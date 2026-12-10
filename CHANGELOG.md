@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.4.0...v0.5.0) (2026-12-10)
+
+
+### Features
+
+* **spec,context:** support hardened non-root user options, optional syntax directive, and .dockerignore negation ([#57](https://github.com/AZX-PBC-OSS/containerspec/issues/57)) ([9ac00e7](https://github.com/AZX-PBC-OSS/containerspec/commit/9ac00e7b0d8a7b011396da37340e25bd3a324a42))
+
 ## [0.4.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.3.1...v0.4.0) (2026-12-10)
 
 

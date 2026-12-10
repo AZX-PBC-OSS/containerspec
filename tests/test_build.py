@@ -822,6 +822,17 @@ class TestBuildMetadataEnrichment:
         no_home_explicit = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
             uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent"
         )
+        no_home_provisioned = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+        )
+        no_home_env_override = (
+            no_home_explicit.env({"HOME": "/var/lib/app"})
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+        )
         no_home_with_env = no_home.env({"HF_HOME": "/data/hf"})
         client = FakeDockerClient()
 
@@ -831,7 +842,8 @@ class TestBuildMetadataEnrichment:
             (no_home_explicit, None),
             (no_home.switch_user("app"), None),
             (no_home.switch_user("1000"), None),
-            (no_home.switch_user("app", home="/var/lib/app"), "/var/lib/app/.cache/huggingface"),
+            (no_home_provisioned, "/var/lib/app/.cache/huggingface"),
+            (no_home_env_override, "/var/lib/app/.cache/huggingface"),
             (no_home_with_env, "/data/hf"),
         ):
             result = await spec.build("warden/test", client=client, backend=FakeBackend())
@@ -839,6 +851,10 @@ class TestBuildMetadataEnrichment:
             assert isinstance(result, BuiltImage)
             assert result.hf_home == expected_hf_home
             assert result.uid == 1000
+
+        mismatched = no_home_explicit.switch_user("app", home="/var/lib/app")
+        with pytest.raises(ValueError, match="/etc/passwd home '/nonexistent'"):
+            await mismatched.build("warden/test", client=client, backend=FakeBackend())
 
 
 class TestBuildErrorHandling:

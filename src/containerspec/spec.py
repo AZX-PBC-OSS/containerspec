@@ -585,13 +585,24 @@ class ImageSpec:
                 precedes this layer, but set explicitly if .user() comes before any
                 package install on an Alpine base.
             create_home: Create the home directory (default True). Pass False for
-                hardened accounts that must not own a home directory: optional cache
-                mounts are omitted, and installers that render the home path
-                (``add_python()``, ``nvm_install()``, ``pnpm_install()``,
-                ``uvx_install()``, ``rust_install()``, ``brew_install()``) fail fast
-                unless ``switch_user(..., home=...)`` supplies one explicitly.
-            home: Absolute container path recorded as the account's home directory.
-                Defaults to ``/home/<name>``.
+                hardened accounts that must not own a home directory: ``home`` is
+                still recorded in ``/etc/passwd`` (driving runtime ``$HOME``),
+                while render-time optional cache mounts are omitted,
+                ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
+                stays ``None`` (unless ``ENV HF_HOME`` is set), and installers that
+                render the home path (``add_python()``, ``nvm_install()``,
+                ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
+                ``brew_install()``) fail fast. To opt back in after provisioning a
+                writable directory outside ``.user()``, either record the matching
+                ``home=`` on ``.user(..., create_home=False, home="/var/lib/app")``
+                and call ``.chown("/var/lib/app").switch_user("app", home="/var/lib/app")``,
+                or set ``.env({"HOME": "/var/lib/app"})`` before
+                ``.switch_user("app", home="/var/lib/app")``.
+            home: Absolute container path recorded as the account's home directory
+                in ``/etc/passwd`` (driving runtime ``$HOME``). Defaults to
+                ``/home/<name>``. When ``create_home=False``, render-time caches
+                and home-dependent installers ignore this path until it is
+                provisioned and opted into via ``switch_user(..., home=...)``.
             shell: Absolute container path to the account's login shell, for example
                 ``/usr/sbin/nologin``. Defaults to the distro's choice.
 
@@ -613,9 +624,14 @@ class ImageSpec:
     def switch_user(self, user: str, *, home: str | None = None) -> ImageSpec:
         """Emit a bare ``USER <user>`` directive without creating an account.
 
-        Pass an absolute ``home`` when switching to a numeric UID or an existing
-        account whose home directory differs from ``/home/<user>`` and subsequent
-        layers need the home path for caches or tool installs.
+        Pass an absolute ``home`` when switching to a numeric UID, an existing
+        base-image account whose home directory differs from ``/home/<user>``, or
+        a ``create_home=False`` account whose directory was provisioned outside
+        ``.user()`` and subsequent layers need the home path for caches or tool
+        installs. Because bare ``USER`` does not emit ``ENV HOME`` or alter
+        ``/etc/passwd``, rendering raises ``ValueError`` if ``home`` conflicts
+        with an active ``ENV HOME`` (including ``expand=True``) or with the
+        ``/etc/passwd`` home recorded by an earlier ``.user()`` layer.
 
         Raises:
             ValueError: If ``user`` is not a valid ``USER`` value or ``home`` is not
@@ -1404,7 +1420,8 @@ class ImageSpec:
         emitted only when ``buildkit=True`` and ``syntax`` is not ``None``, so
         ``buildkit=False`` stays the master portable switch regardless of
         ``syntax``. ``content_hash()``, ``tag()``, and ``build()`` are unaffected:
-        they always use the default BuildKit syntax directive.
+        they use the default BuildKit syntax directive in BuildKit mode (and omit
+        it in portable mode).
 
         With ``buildkit=False``, omits the ``# syntax=`` directive, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a

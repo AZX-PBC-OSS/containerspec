@@ -640,19 +640,124 @@ class TestCreateHomeDisabledUser:
 
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in df
 
-    def test_explicit_switch_user_home_restores_home_operations(self) -> None:
-        spec = (
-            ImageSpec.from_registry("base", pin_digest=False)
-            .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
-            .switch_user("app", home="/var/lib/app")
-            .uv_pip_install("httpx")
-            .add_python("3.12")
-        )
-
+    @pytest.mark.parametrize(
+        ("spec", "expect_env_home"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .chown("/var/lib/app")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                False,
+                id="matching-passwd-home",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app"})
+                .chown("/var/lib/app")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                True,
+                id="explicit-env-home",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .chown("/var/lib/app")
+                .switch_user("1000", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                False,
+                id="numeric-matching-passwd-home",
+            ),
+        ],
+    )
+    def test_explicit_switch_user_home_restores_home_operations(
+        self, spec: ImageSpec, expect_env_home: bool
+    ) -> None:
         df = spec.to_dockerfile()
 
         assert (
             "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
             in df
         )
+        assert "--no-cache" not in df
         assert "ENV VIRTUAL_ENV=/var/lib/app/.venv" in df
+        if expect_env_home:
+            assert "ENV HOME=/var/lib/app" in df
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+        assert len(spec.content_hash()) == 64
+
+    @pytest.mark.parametrize(
+        ("spec", "expected_match"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="explicit-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False)
+                .switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/home/app'",
+                id="default-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .switch_user("1000", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="numeric-uid-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_stage(
+                    ImageSpec.from_registry("base", pin_digest=False)
+                    .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                    .with_stage("base_stage")
+                ).switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="cross-stage-inherited-user-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .env({"HOME": "/srv/other"})
+                .switch_user("app", home="/var/lib/app"),
+                "ENV HOME='/srv/other'",
+                id="literal-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_stage(
+                    ImageSpec.from_registry("base", pin_digest=False)
+                    .env({"HOME": "/srv/other"})
+                    .with_stage("env_stage")
+                ).switch_user("1000:1000", home="/var/lib/app"),
+                "ENV HOME='/srv/other'",
+                id="cross-stage-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "$BASE_HOME/app"}, expand=True)
+                .switch_user("app", home="/var/lib/app"),
+                "expand=True",
+                id="expanded-env-home-mismatch",
+            ),
+        ],
+    )
+    def test_switch_user_home_mismatch_raises_consistently(
+        self, spec: ImageSpec, expected_match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=expected_match):
+            spec.to_dockerfile()
+        with pytest.raises(ValueError, match=expected_match):
+            spec.content_hash()
+        with pytest.raises(ValueError, match=expected_match):
+            spec._resolve_hf_home()

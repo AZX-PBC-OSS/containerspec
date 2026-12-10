@@ -26,7 +26,8 @@ content-hashed so the same configuration never rebuilds from scratch.
   builds can instead keep BuildKit and drop or replace the parser directive via
   `syntax=None` or `syntax="docker/dockerfile:1.10"`. This override affects only
   direct `to_dockerfile()` rendering; `content_hash()`, `tag()`, and `build()`
-  continue using the default BuildKit syntax directive. Explicit
+  use the default BuildKit syntax directive in BuildKit mode (and omit it in
+  portable mode). Explicit
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).

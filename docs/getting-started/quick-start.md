@@ -144,7 +144,7 @@ build artifacts or caches from both content hashing and build-context staging:
   `content_hash=` skips hashing).
 - A leading `!` negates a pattern and rules apply in the order given with the
   last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
-  excludes everything except the `app` tree and brand PNGs. An ignore list
+  excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
   containing any `!` rule keeps the caller's exact order and duplicates; a
   purely positive list stays order-independent. An empty negation (`"!"`) raises
   `ValueError`.
@@ -366,7 +366,10 @@ Key portable rendering and user-switching behaviors:
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
-  without creating an account; `home` must be an absolute path. Named users
+  without creating an account; `home` must be an absolute path and must agree
+  with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches
+  raise `ValueError` at render time because bare `USER` does not change runtime
+  `$HOME`). Named users
   without a known numeric uid omit BuildKit cache mounts (preventing root-owned
   `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
   followed by cache or tool installers need a known home: an explicit `home=`
@@ -377,15 +380,19 @@ Key portable rendering and user-switching behaviors:
   directory such as `/var/lib/app`, and an absolute `shell=` such as
   `/usr/sbin/nologin`. Custom options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
-  `switch_user()`. With `create_home=False`, optional cache mounts are omitted
-  and `uv_pip_install()` renders `--no-cache`,
+  `switch_user()`. With `create_home=False`, `home` is still recorded in
+  `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache
+  mounts are omitted and `uv_pip_install()` renders `--no-cache`,
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and the installers
   that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
-  `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`
-  unless `switch_user(..., home=...)` supplies a directory. `npm_install()`,
-  `yarn_install()`, and `go_install()` take no home path and so still render,
+  `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`.
+  `npm_install()`, `yarn_install()`, `go_install()`, and `cargo_install()` (when
+  `CARGO_HOME` is unset) take no home path and so still render,
   but they write their cache and global install prefix under the container's
-  `$HOME`, so place them before `.user()`.
+  `$HOME`, so place them before `.user()`. When provisioning a writable home
+  directory outside `.user()`, opt back in with matching runtime `$HOME` via
+  either `.user(..., create_home=False, home="/var/lib/app").chown("/var/lib/app").switch_user("app", home="/var/lib/app")`
+  or `.user(..., create_home=False, home="/nonexistent").env({"HOME": "/var/lib/app"}).chown("/var/lib/app").switch_user("app", home="/var/lib/app")`.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a
@@ -423,7 +430,8 @@ image is fetched. Non-`None` values are validated as image references (in both
 `ValueError`. `buildkit=False` always omits the directive regardless of
 `syntax`, so callers forwarding both flags never break when they toggle the
 portable switch. `content_hash()`, `tag()`, and `build()` are unaffected: they
-always use the default BuildKit syntax directive.
+use the default BuildKit syntax directive in BuildKit mode (and omit it in
+portable mode).
 
 ```python
 from containerspec import ImageSpec

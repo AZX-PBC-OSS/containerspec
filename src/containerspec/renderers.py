@@ -11,7 +11,7 @@ import importlib.resources
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, assert_never, cast
+from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
 
 from containerspec.distros import build_user_exists_check, get_profile, infer_distro_from_base
 from containerspec.layers import (
@@ -236,11 +236,18 @@ def _is_root_part(part: str) -> bool:
     return part == "root" or (part.isdigit() and int(part) == 0)
 
 
-def _empty_known_users() -> dict[str, tuple[int, int, str | None]]:
+class _KnownUser(NamedTuple):
+    uid: int
+    gid: int
+    home: str | None
+    passwd_home: str
+
+
+def _empty_known_users() -> dict[str, _KnownUser]:
     return {}
 
 
-def _empty_known_uids() -> dict[int, tuple[int, int, str | None]]:
+def _empty_known_uids() -> dict[int, _KnownUser]:
     return {}
 
 
@@ -258,8 +265,12 @@ class RenderContext:
     distro: str | None = None
     inferred_distro: str | None = None
     buildkit: bool = True
-    known_users: dict[str, tuple[int, int, str | None]] = field(default_factory=_empty_known_users)
-    known_uids: dict[int, tuple[int, int, str | None]] = field(default_factory=_empty_known_uids)
+    # Runtime $HOME override from ENV HOME=...: None when unset (runtime $HOME
+    # comes from /etc/passwd), literal path when expand=False, or "" when
+    # expand=True (runtime value cannot be statically verified).
+    env_home: str | None = None
+    known_users: dict[str, _KnownUser] = field(default_factory=_empty_known_users)
+    known_uids: dict[int, _KnownUser] = field(default_factory=_empty_known_uids)
 
     @property
     def known_home(self) -> str | None:
@@ -275,19 +286,23 @@ class RenderContext:
             return self.switched_home
         if self.switched_user is not None:
             identity = self._switched_identity()
-            return identity[2] if identity is not None else None
+            return identity.home if identity is not None else None
         if self.current_user is not None:
             return self.current_user.effective_home if self.current_user.create_home else None
         return None
 
-    def _switched_identity(self) -> tuple[int, int, str | None] | None:
-        """Recorded identity of the switched user, when a ``User`` layer created it."""
-        if self.switched_user is None:
-            return None
-        user_part = self.switched_user.partition(":")[0]
+    def _lookup_identity(self, user: str) -> _KnownUser | None:
+        """Look up a ``User``-created identity by username or numeric UID."""
+        user_part = user.partition(":")[0]
         if user_part.isdigit():
             return self.known_uids.get(int(user_part))
         return self.known_users.get(user_part)
+
+    def _switched_identity(self) -> _KnownUser | None:
+        """Recorded identity of the switched user, when a ``User`` layer created it."""
+        if self.switched_user is None:
+            return None
+        return self._lookup_identity(self.switched_user)
 
     @property
     def home(self) -> str:
@@ -297,7 +312,8 @@ class RenderContext:
         created with ``create_home=False``, including after a named or numeric
         ``switch_user()``. Unknown named users switched to without ``.user()`` keep
         the conventional ``/home/<name>`` assumption, and ``switch_user(...,
-        home=...)`` always restores home-based operations.
+        home=...)`` restores home-based operations when ``home`` agrees with the
+        account's runtime ``$HOME``.
         """
         resolved = self.known_home
         if resolved is not None:
@@ -306,7 +322,8 @@ class RenderContext:
             raise ValueError(
                 "Cannot determine home directory for the active user: it was created with "
                 "create_home=False. Place home-dependent installers before .user(), set "
-                "create_home=True, or pass home= to switch_user()"
+                "create_home=True, or provision the account's matching home= (or set "
+                '.env({"HOME": ...})) before calling switch_user(..., home=...)'
             )
         user_part = (self.switched_user or "").partition(":")[0]
         if user_part and not user_part.isdigit():
@@ -329,7 +346,7 @@ class RenderContext:
             if user_part.isdigit():
                 return int(user_part)
             if user_part in self.known_users:
-                return self.known_users[user_part][0]
+                return self.known_users[user_part].uid
             return None
         return self.current_user.uid if self.current_user else 0
 
@@ -343,15 +360,15 @@ class RenderContext:
                 if group_part.isdigit():
                     return int(group_part)
                 if group_part in self.known_users:
-                    return self.known_users[group_part][1]
+                    return self.known_users[group_part].gid
                 return None
             if _is_root_part(user_part):
                 return 0
             if user_part.isdigit():
                 uid_entry = self.known_uids.get(int(user_part))
-                return uid_entry[1] if uid_entry is not None else None
+                return uid_entry.gid if uid_entry is not None else None
             if user_part in self.known_users:
-                return self.known_users[user_part][1]
+                return self.known_users[user_part].gid
             return None
         return self.current_user.gid if self.current_user else 0
 
@@ -370,17 +387,55 @@ class RenderContext:
     def cargo_git(self) -> str:
         return f"{self.cargo_home or '/opt/cargo'}/git"
 
+    def _validate_switch_user_home(self, user: str, home: str) -> None:
+        """Ensure an explicit ``switch_user(..., home=...)`` agrees with runtime ``$HOME``."""
+        if self.env_home is not None:
+            if home != self.env_home:
+                if self.env_home:
+                    raise ValueError(
+                        f"switch_user({user!r}, home={home!r}) conflicts with active "
+                        f"ENV HOME={self.env_home!r}: a bare USER directive does not "
+                        f"override ENV HOME, so runtime $HOME would still be {self.env_home!r}. "
+                        f'Set .env({{"HOME": {home!r}}}) before switch_user() or pass '
+                        f"home={self.env_home!r}."
+                    )
+                raise ValueError(
+                    f"switch_user({user!r}, home={home!r}) cannot be verified against "
+                    "runtime $HOME because an active ENV HOME is empty or uses expand=True: "
+                    "a bare USER directive does not override ENV HOME. Set a literal "
+                    f'.env({{"HOME": {home!r}}}) before switch_user().'
+                )
+            return
+
+        identity = self._lookup_identity(user)
+        if identity is not None and home != identity.passwd_home:
+            raise ValueError(
+                f"switch_user({user!r}, home={home!r}) conflicts with the account's "
+                f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
+                f"not change runtime $HOME from {identity.passwd_home!r}. Create the home "
+                f"via .user(..., home={home!r}), record matching home={home!r} on "
+                f".user(..., create_home=False, home={home!r}) when provisioning it "
+                f'outside .user(), or set .env({{"HOME": {home!r}}}) before switch_user().'
+            )
+
     def update(self, layer: AnyLayer) -> None:
         """Update context state after a layer has been rendered."""
         if isinstance(layer, User):
-            user_home = layer.effective_home if layer.create_home else None
-            identity = (layer.uid, layer.gid, user_home)
+            identity = _KnownUser(
+                uid=layer.uid,
+                gid=layer.gid,
+                home=layer.effective_home if layer.create_home else None,
+                passwd_home=layer.effective_home,
+            )
             self.known_users[layer.name] = identity
             self.known_uids[layer.uid] = identity
             self.current_user = layer
             self.switched_user = None
             self.switched_home = None
             self.has_selected_user = True
+        elif isinstance(layer, Env):
+            if "HOME" in layer.vars:
+                self.env_home = layer.vars["HOME"] if not layer.expand else ""
         elif isinstance(layer, SwitchUser):
             self.has_selected_user = True
             user_part, _, group_part = layer.user.partition(":")
@@ -389,6 +444,8 @@ class RenderContext:
                 self.switched_user = None
                 self.switched_home = None
             else:
+                if layer.home is not None:
+                    self._validate_switch_user_home(layer.user, layer.home)
                 self.current_user = None
                 self.switched_user = layer.user
                 self.switched_home = layer.home

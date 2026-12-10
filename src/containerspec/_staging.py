@@ -598,16 +598,16 @@ def _prefix_reaches_below(
 
 
 def _negation_may_match_descendant(
-    rules: tuple[_CompiledIgnoreRule, ...], first_index: int, dir_segments: tuple[str, ...]
+    rules: tuple[_CompiledIgnoreRule, ...], last_exclusion_index: int, dir_segments: tuple[str, ...]
 ) -> bool:
     """Whether a later ``!`` rule can still match strictly below this directory.
 
-    Only negations after ``first_index`` (the last exclusion that applied here) can
+    Only negations after ``last_exclusion_index`` (the last exclusion that applied here) can
     re-include anything, and only if their fixed prefix agrees with this directory
     or reaches into it through ``**``. Otherwise the whole subtree is excluded and
     safe to prune without reading it.
     """
-    for index in range(first_index + 1, len(rules)):
+    for index in range(last_exclusion_index + 1, len(rules)):
         rule = rules[index]
         if not rule.negated:
             continue

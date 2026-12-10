@@ -736,7 +736,14 @@ def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> b
     if not is_dir and not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Unsupported file type for copy() hashing: {path}")
 
-    hash_entry(h, rel_path="", full_path=p, st=st)
+    if is_dir:
+        # Docker's ``COPY dir/ /dest/`` copies the directory's contents, so the
+        # host root directory's own mode never reaches the image. Hashing it
+        # would make identical trees depend on the build host's umask.
+        h.update(b"D")
+        h.update(frame(b""))
+    else:
+        hash_entry(h, rel_path="", full_path=p, st=st)
     if not is_dir:
         return False
 

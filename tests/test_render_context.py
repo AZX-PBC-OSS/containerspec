@@ -183,11 +183,11 @@ class TestRenderContextChownSandwich:
     def test_chown_rejects_active_user_without_numeric_identity(
         self, user: str, expected_unknown: str
     ) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user(user).chown("/data")
+        base = ImageSpec.from_registry("base", pin_digest=False).switch_user(user)
         with pytest.raises(
             ValueError, match=f"statically known numeric {expected_unknown}"
         ) as exc_info:
-            spec.to_dockerfile()
+            base.chown("/data")
         assert repr(user) in str(exc_info.value)
 
 
@@ -878,6 +878,23 @@ class TestEnvHomeRenderContext:
         assert "--mount=type=cache,target=/srv/app/.cache/uv,sharing=locked [" in df
         assert "/root/.cache/uv" not in df
         assert spec._resolve_hf_home() == "/srv/app/.cache/huggingface"
+
+    def test_expanded_hf_home_is_not_statically_known(self) -> None:
+        """The winning expanded HF_HOME cannot be resolved and must not fall through."""
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HF_HOME": "/old/hf"})
+            .env({"HF_HOME": "$HOME/.cache/hf"}, expand=True)
+        )
+
+        assert spec._resolve_hf_home() is None
+
+    def test_expand_true_with_a_literal_hf_home_stays_usable(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).env(
+            {"HF_HOME": "/data/hf"}, expand=True
+        )
+
+        assert spec._resolve_hf_home() == "/data/hf"
 
     @pytest.mark.parametrize(
         "spec",

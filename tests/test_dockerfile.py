@@ -10,7 +10,7 @@ import pytest
 
 from containerspec import ImageSpec
 from containerspec.distros import build_user_exists_check
-from containerspec.layers import Copy, CopyFromStage, Healthcheck
+from containerspec.layers import Chown, Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
@@ -274,7 +274,12 @@ class TestDockerfile:
             ImageSpec.from_registry("base", pin_digest=False).chown("/data", uid=1000)
 
     def test_chown_no_user_layer_raises(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).chown("/data")
+        with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
+            ImageSpec.from_registry("base", pin_digest=False).chown("/data")
+
+    def test_chown_without_user_still_fails_at_render_time_for_a_direct_layer(self) -> None:
+        spec = ImageSpec(base="base", pin_digest=False, layers=(Chown("/data"),))
+
         with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
             spec.to_dockerfile()
 

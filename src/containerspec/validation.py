@@ -20,6 +20,10 @@ import re
 from collections.abc import Mapping
 from typing import Final, cast
 
+# Keep numeric user/group identifiers within the signed 32-bit range accepted
+# consistently by the supported Dockerfile and user-management tooling.
+MAX_UID_GID: Final[int] = 2_147_483_647
+
 # Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
 # metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
 # semver characters ([], >=, <, >, !, ~, ,, ^, #) and a leading @ (npm scoped
@@ -32,7 +36,7 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 # newlines (which would break out of a command or inject a new directive).
 # fullmatch anchors implicitly and — unlike a trailing ``$`` — does not accept a
 # trailing newline. Allowlists by field kind:
-#   name     — user/stage names: strict, no slash/glob.
+#   name     — user names: strict, no slash/glob.
 #   version  — tool versions: also allow ``/`` and ``@`` (nvm ``lts/hydrogen``,
 #              uv ``pypy@3.10``); glob ``*`` stays out (dangerous in shell RUN).
 #   path     — COPY paths: also allow leading ``.``, ``..``, and glob syntax
@@ -40,6 +44,10 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 #   fs_path  — chown/workdir paths: NO glob/tilde, since those render into a
 #              shell-form RUN (or a directive) where the shell would expand them.
 _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# BuildKit's ``parseBuildStageName`` grammar: a letter first, then letters,
+# digits, ``.``, ``_``, or ``-``. Stage names are case-insensitive for identity
+# but keep the caller's casing in the emitted Dockerfile.
+_STAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9._-]*", re.ASCII)
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
 _PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
@@ -127,8 +135,18 @@ def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
 
 
 def validate_name(value: str, *, field: str) -> str:
-    """Validate a user/stage name against shell/directive injection."""
+    """Validate a user name against shell/directive injection."""
     return _validate(value, field=field, pattern=_NAME_PATTERN)
+
+
+def validate_stage_name(value: object, *, field: str = "stage name") -> str:
+    """Validate a stage name against BuildKit's ``parseBuildStageName`` grammar.
+
+    A stage name reaches ``FROM ... AS`` and ``COPY --from``, so it must not
+    carry shell/directive metacharacters. Caller casing is preserved for
+    rendering; stage identity comparisons are case-insensitive.
+    """
+    return _validate(value, field=field, pattern=_STAGE_NAME_PATTERN)
 
 
 def validate_version(value: str, *, field: str) -> str:
@@ -290,9 +308,33 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
     return value
 
 
+def _validate_numeric_uid_gid(part: str, *, field: str) -> None:
+    """Reject a numeric uid/gid above ``MAX_UID_GID`` without int-parsing huge strings."""
+    if not part.isdigit():
+        return
+    significant = part.lstrip("0")
+    if len(significant) > len(str(MAX_UID_GID)) or int(significant or "0") > MAX_UID_GID:
+        raise ValueError(f"{field} must be <= {MAX_UID_GID}, got {part!r}")
+
+
 def validate_user_spec(value: str, *, field: str) -> str:
     """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
-    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+    validated = _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+    user_part, _, group_part = validated.partition(":")
+    _validate_numeric_uid_gid(user_part, field=f"{field} user" if group_part else field)
+    if group_part:
+        _validate_numeric_uid_gid(group_part, field=f"{field} group")
+    return validated
+
+
+def is_root_user_part(part: str) -> bool:
+    """Whether a USER value or one of its parts names root.
+
+    Recognizes ``root``, every all-zero numeric spelling (``0``, ``00``, ...),
+    and grouped forms such as ``root:1000`` and ``0:1000``.
+    """
+    user_part = part.partition(":")[0]
+    return user_part == "root" or (user_part.isdigit() and not user_part.strip("0"))
 
 
 def validate_volume_path(value: object, *, field: str) -> str:

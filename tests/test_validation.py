@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from containerspec.validation import (
+    MAX_UID_GID,
+    is_root_user_part,
     validate_abs_fs_path,
     validate_bool,
     validate_directive_value,
@@ -16,8 +18,10 @@ from containerspec.validation import (
     validate_oci_digest,
     validate_package,
     validate_path,
+    validate_stage_name,
     validate_str,
     validate_tuple,
+    validate_user_spec,
     validate_version,
 )
 from tests.conftest import _sha256_digest
@@ -80,6 +84,7 @@ _VALID_IMAGE_REFS = [
 
 _SCALAR_VALIDATORS: list[Callable[..., str]] = [
     validate_name,
+    validate_stage_name,
     validate_version,
     validate_path,
 ]
@@ -164,6 +169,93 @@ def test_image_ref_digest_error_names_algorithm_and_length() -> None:
     assert "Invalid copy_from_image image digest" in message
     assert "sha256" in message
     assert "64 lowercase hex" in message
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("builder", id="lowercase"),
+        pytest.param("Builder", id="preserves-caller-casing"),
+        pytest.param("b", id="single-letter"),
+        pytest.param("build-stage_1.2", id="allowed-punctuation"),
+    ],
+)
+def test_accepts_buildkit_stage_names_unchanged(name: str) -> None:
+    assert validate_stage_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("1builder", id="leading-digit"),
+        pytest.param("_builder", id="leading-underscore"),
+        pytest.param("-builder", id="leading-dash"),
+        pytest.param("builder/app", id="slash"),
+        pytest.param("builder@sha256:abc", id="image-digest"),
+        pytest.param("builder user", id="space"),
+        pytest.param("büilder", id="non-ascii"),
+        pytest.param("builder\nUSER root", id="newline-injection"),
+        pytest.param("builder:", id="trailing-colon"),
+    ],
+)
+def test_rejects_names_outside_buildkit_stage_grammar(name: str) -> None:
+    with pytest.raises(ValueError, match="Invalid stage name"):
+        validate_stage_name(name)
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param("root", id="root"),
+        pytest.param("0", id="zero"),
+        pytest.param("00", id="zero-padded"),
+        pytest.param("000", id="zero-padded-long"),
+        pytest.param("root:1000", id="root-with-group"),
+        pytest.param("0:1000", id="zero-with-group"),
+        pytest.param("00:0", id="zero-padded-with-zero-group"),
+    ],
+)
+def test_is_root_user_part_recognizes_root_spellings(user: str) -> None:
+    assert is_root_user_part(user) is True
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param("app", id="named-user"),
+        pytest.param("1000", id="numeric-user"),
+        pytest.param("1000:0", id="numeric-user-zero-group"),
+        pytest.param("rooted", id="root-prefix"),
+    ],
+)
+def test_is_root_user_part_rejects_non_root_spellings(user: str) -> None:
+    assert is_root_user_part(user) is False
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param(f"{MAX_UID_GID}", id="uid-at-max"),
+        pytest.param(f"0:{MAX_UID_GID}", id="gid-at-max"),
+        pytest.param("app:1000", id="named-user-group"),
+        pytest.param("0000000000:1", id="padded-zero-uid"),
+    ],
+)
+def test_user_spec_accepts_values_within_uid_gid_bounds(user: str) -> None:
+    assert validate_user_spec(user, field="switch_user user") == user
+
+
+@pytest.mark.parametrize(
+    ("user", "field"),
+    [
+        pytest.param(f"{MAX_UID_GID + 1}", "switch_user user", id="uid-too-large"),
+        pytest.param(f"0:{MAX_UID_GID + 1}", "switch_user user group", id="gid-too-large"),
+        pytest.param("9" * 5000, "switch_user user", id="uid-beyond-int-parse-limit"),
+    ],
+)
+def test_user_spec_rejects_uid_gid_above_the_linux_maximum(user: str, field: str) -> None:
+    with pytest.raises(ValueError, match=rf"{field} must be <= {MAX_UID_GID}"):
+        validate_user_spec(user, field="switch_user user")
 
 
 @pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)

@@ -108,7 +108,7 @@ take packages raise `ValueError` if called with no arguments.
 | Method | Returns | Notes |
 |--------|---------|-------|
 | `from_registry(base, *, pin_digest=True, distro=None, stage_name=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string for daemonless targets). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference — including a malformed `@<digest>` payload — or if `distro` is not a known family. |
-| `from_stage(stage, *, stage_name=None, distro=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage, no registry digest resolution). |
+| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. Raises `TypeError` if `stage` is not a `StageSpec`. |
 | `with_stage(name)` | `StageSpec` | Create a named build stage (`StageSpec`) from this spec for use in multi-stage builds. See [Multi-stage builds](#multi-stage-builds). |
 
 #### Package managers / system installs
@@ -153,17 +153,17 @@ take packages raise `ValueError` if called with no arguments.
 | `label(labels)` | `ImageSpec` | `LABEL` metadata (`LABEL key="value"`, one sorted line per key). Keys follow an OCI-compatible allowlist (alphanumeric segments separated by `.`, `_`, `-`, or `/`) and reject the reserved `containerspec` / `containerspec.*` namespace; values are always double-quoted with `\`, `"`, and `$` escaped. Labels participate in `content_hash()` — compute the hash on the unlabeled spec first when stamping a version label (`base = ...; base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"})`). Do not store secrets in `.label()`. |
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
-| `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage (raises `ValueError` if no user has been selected, or if the active user's numeric uid/gid is not statically known). Renders a `USER root` sandwich when a non-root user is active. |
+| `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted; numeric values must not exceed `2_147_483_647`. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage. Raises `ValueError` when `.chown()` is called if no user has been selected, or if the active user's numeric uid/gid is not statically known. Renders a `USER root` sandwich when a non-root user is active. |
 | `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, `home` is still recorded in `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache mounts are omitted, `BuiltImage.hf_home` is `None`, and installers that render the home path raise `ValueError` until the directory is provisioned and opted into via `switch_user(..., home=...)` with matching `home` or explicit `ENV HOME`. |
-| `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account; `home` must be an absolute path and must agree with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches raise `ValueError` at render time because bare `USER` does not change runtime `$HOME`). Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers need a known home: an explicit `home=` or a preceding `.user(create_home=True)`. |
+| `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account; `home` must be an absolute path and must agree with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches raise `ValueError` at render time because bare `USER` does not change runtime `$HOME`). Passing `home=` for `root` or any zero uid spelling (`root`, `0`, `00`, `root:1000`, `0:1000`) raises `ValueError` at construction. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers need a known home: an explicit `home=` or a preceding `.user(create_home=True)`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
 | `expose(*ports)` | `ImageSpec` | `EXPOSE`. Ports sorted. |
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`). Invalid `src`, `dest`, `chown`, `ignore`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`). Invalid `src`, `dest`, `chown`, `ignore`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits (except a copied directory's own root mode, which Docker does not carry into the image) and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
 | `copy_from_stage(stage, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
-| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
+| `copy_from_image(image, src, dest, *, chown=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=`; a multi-source destination must end in `/`. Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
 #### Introspection / build
 
@@ -206,11 +206,12 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 `BuiltImage` fields: `tag` (`{name}:sha-{hash[:16]}`), `digest` (the built
 image's ID in the local Docker daemon, `sha256:...`, or `None` when the daemon
 did not report one — this is not a registry digest), `hf_home` (`str | None`,
-resolved from the `HF_HOME` env var else `{home}/.cache/huggingface` for the
-active user; `None` when a non-root user's home directory is not statically
-known, including accounts created with `create_home=False`), and `uid` (`int |
-None`, resolved from the active user; `0` for root and `None` when the numeric
-uid is not statically known).
+resolved from a statically known `HF_HOME` env var else
+`{home}/.cache/huggingface` for the active user; `None` when the winning
+`HF_HOME` uses variable expansion or a non-root user's home directory is not
+statically known, including accounts created with `create_home=False`), and `uid`
+(`int | None`, resolved from the active user; `0` for root and `None` when the
+numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
 `{artifact}.containerspec.json` recording the hash, canonical spec, artifact
@@ -273,7 +274,12 @@ install `buildah` or `docker buildx`).
 
 Use `with_stage()` to create a named build stage, then `copy_from_stage()` to
 pull artifacts from that stage into a runtime image (or `from_stage()` to
-inherit directly from a stage). The stage is rendered as a `FROM ... AS <name>`
+inherit directly from a stage). Stage names follow BuildKit's grammar (a letter
+followed by letters, digits, `.`, `_`, or `-`), preserve their caller casing in
+the rendered Dockerfile, and are compared case-insensitively: a case-variant
+duplicate or a non-stage `FROM` / bare `copy_from_image()` reference that would
+resolve to a stage raises `ValueError` before any network or staging work. The
+stage is rendered as a `FROM ... AS <name>`
 block before the runtime `FROM`; repeated references to the same stage
 deduplicate to a single `FROM ... AS <name>` block (raising `ValueError` if a
 duplicate stage name has a conflicting spec). For copying artifacts from an
@@ -470,8 +476,9 @@ does run, the staged build context also uses host-path-independent paths
 (`ctx_<sha256>` for directories and `ctx_<sha256>/<basename>` for files), so
 relocated identical sources emit byte-identical `COPY` instructions for BuildKit
 layer cache reuse across runs.
-For an auto-hashed source, changing its content, kind, mode bits, or image-facing
-basename does recalculate it.
+For an auto-hashed source, changing its content, kind, image-facing basename, or
+mode bits does recalculate it, except that a directory source's own root mode is
+ignored because Docker copies only its contents.
 
 A source passed with an explicit `content_hash=` is never statted, so it
 canonicalises as a file: a directory keeps its basename instead of `"."`, and a
@@ -599,7 +606,7 @@ With `create_home=False`, `home` is still recorded in `/etc/passwd` (driving
 runtime `$HOME`), while render-time consumers treat the account as having no
 statically known home: optional cache mounts are omitted and `uv_pip_install()`
 renders `--no-cache`, `BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
-is set, and the installers that render the home path into the Dockerfile —
+has a statically known literal value, and the installers that render the home path into the Dockerfile —
 `add_python()`, `nvm_install()`, `pnpm_install()`, `uvx_install()`,
 `rust_install()`, `brew_install()` — raise `ValueError` rather than falling back
 to `/home/<name>`. `npm_install()`, `yarn_install()`, and `go_install()` omit

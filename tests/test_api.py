@@ -33,6 +33,7 @@ from containerspec import (
     Volume,
     Workdir,
 )
+from containerspec.validation import MAX_UID_GID
 
 
 class TestImageSpecFluentApi:
@@ -121,10 +122,10 @@ class TestImageSpecFluentApi:
         assert spec.layers[0].path == "/app"
 
     def test_chown_default(self) -> None:
-        spec = ImageSpec.from_registry("base").chown("/foo")
-        assert isinstance(spec.layers[0], Chown)
-        assert spec.layers[0].uid is None
-        assert spec.layers[0].gid is None
+        spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="app").chown("/foo")
+        assert isinstance(spec.layers[1], Chown)
+        assert spec.layers[1].uid is None
+        assert spec.layers[1].gid is None
 
     def test_chown_explicit(self) -> None:
         spec = ImageSpec.from_registry("base").chown("/foo", uid=0, gid=0)
@@ -379,6 +380,19 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="chown gid must be >= 0"):
             base.chown("/data", uid=0, gid=-1)
 
+    def test_user_and_switch_user_reject_uid_gid_above_the_linux_maximum(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="user uid must be <="):
+            base.user(uid=MAX_UID_GID + 1, gid=1000, name="app")
+        with pytest.raises(ValueError, match="user gid must be <="):
+            base.user(uid=1000, gid=MAX_UID_GID + 1, name="app")
+        with pytest.raises(ValueError, match="switch_user user must be <="):
+            base.switch_user(str(MAX_UID_GID + 1))
+        with pytest.raises(ValueError, match="switch_user user group must be <="):
+            base.switch_user(f"1000:{MAX_UID_GID + 1}")
+        with pytest.raises(ValueError, match="copy chown"):
+            base.copy("a.py", "/app/", content_hash="sha256:abc", chown=f"{MAX_UID_GID + 1}:0")
+
     @pytest.mark.parametrize(
         ("create_home", "home", "shell"),
         [
@@ -516,6 +530,12 @@ class TestInputValidation:
             base.switch_user("1000:1000", home="/home/*")
         with pytest.raises(ValueError, match="Invalid switch_user home"):
             base.switch_user("1000:1000", home="var/lib/app")
+
+    @pytest.mark.parametrize("user", ["root", "0", "00", "root:1000", "0:1000"])
+    def test_switch_user_rejects_a_home_for_root(self, user: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="meaningless for root"):
+            base.switch_user(user, home="/home/app")
 
     def test_healthcheck_fluent_api(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -761,6 +781,12 @@ class TestImageSpecConstructionValidation:
                 id="non-bool-pin",
             ),
             pytest.param(
+                {"_base_is_stage": 1},
+                ValueError,
+                "base stage flag must be a bool",
+                id="non-bool-base-is-stage",
+            ),
+            pytest.param(
                 {"distro": ["debian"]},
                 ValueError,
                 "distro must be a str",
@@ -774,6 +800,12 @@ class TestImageSpecConstructionValidation:
                 ValueError,
                 "Invalid stage name",
                 id="invalid-stage-name",
+            ),
+            pytest.param(
+                {"stage_name": "1runtime"},
+                ValueError,
+                "Invalid stage name",
+                id="digit-prefixed-stage-name",
             ),
             pytest.param(
                 {"layers": [AptInstall(("git",))]},

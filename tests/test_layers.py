@@ -48,6 +48,7 @@ from containerspec.layers import (
     ZypperInstall,
     layer_payload,
 )
+from containerspec.validation import MAX_UID_GID
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -876,6 +877,41 @@ class TestPathAndUserLayerValidation:
         with pytest.raises(ValueError, match="uid and gid must both be specified"):
             Chown("/data", uid=1000)
 
+    @pytest.mark.parametrize(
+        ("layer", "match"),
+        [
+            pytest.param(
+                lambda: Chown("/data", uid=MAX_UID_GID + 1, gid=0),
+                "chown uid must be <=",
+                id="chown-uid",
+            ),
+            pytest.param(
+                lambda: Chown("/data", uid=0, gid=MAX_UID_GID + 1),
+                "chown gid must be <=",
+                id="chown-gid",
+            ),
+            pytest.param(
+                lambda: User(uid=MAX_UID_GID + 1, gid=0, name="app"),
+                "user uid must be <=",
+                id="user-uid",
+            ),
+            pytest.param(
+                lambda: User(uid=0, gid=MAX_UID_GID + 1, name="app"),
+                "user gid must be <=",
+                id="user-gid",
+            ),
+        ],
+    )
+    def test_uid_gid_layers_reject_values_above_the_linux_maximum(
+        self, layer: Callable[[], Layer], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer()
+
+    def test_uid_gid_layers_accept_the_linux_maximum(self) -> None:
+        assert User(uid=MAX_UID_GID, gid=0, name="app").uid == MAX_UID_GID
+        assert Chown("/data", uid=MAX_UID_GID, gid=MAX_UID_GID).uid == MAX_UID_GID
+
     def test_user_rejects_an_invalid_name(self) -> None:
         with pytest.raises(ValueError, match="Invalid user name"):
             User(uid=1000, gid=1000, name="app; id")
@@ -945,6 +981,20 @@ class TestPathAndUserLayerValidation:
     def test_switch_user_rejects_an_invalid_home(self) -> None:
         with pytest.raises(ValueError, match="Invalid switch_user home"):
             SwitchUser("1000:1000", home="/home/app\nUSER root")
+
+    @pytest.mark.parametrize(
+        "user",
+        [
+            pytest.param("root", id="root"),
+            pytest.param("0", id="zero"),
+            pytest.param("00", id="zero-padded"),
+            pytest.param("root:1000", id="root-with-group"),
+            pytest.param("0:1000", id="zero-with-group"),
+        ],
+    )
+    def test_switch_user_rejects_a_home_for_root_spellings(self, user: str) -> None:
+        with pytest.raises(ValueError, match="meaningless for root"):
+            SwitchUser(user, home="/home/app")
 
 
 class TestCommandLayerValidation:
@@ -1249,6 +1299,18 @@ class TestCopyFromStageLayerValidation:
     def test_rejects_an_invalid_stage_name(self) -> None:
         with pytest.raises(ValueError, match="Invalid copy_from_stage stage name"):
             CopyFromStage(stage_name="builder\nUSER root", src="/dist", dest="/srv")
+
+    @pytest.mark.parametrize(
+        "stage_name",
+        [
+            pytest.param("1builder", id="leading-digit"),
+            pytest.param("_builder", id="leading-underscore"),
+            pytest.param("builder/app", id="slash"),
+        ],
+    )
+    def test_rejects_names_outside_buildkit_stage_grammar(self, stage_name: str) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage stage name"):
+            CopyFromStage(stage_name=stage_name, src="/dist", dest="/srv")
 
 
 class TestCopyFromImageLayerValidation:

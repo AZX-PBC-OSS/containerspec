@@ -15,7 +15,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast, overload
 
@@ -83,6 +83,7 @@ from containerspec.renderers import (
     build_render_context,
     format_directive_value,
     render_layer,
+    resolve_chown_uid_gid,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
@@ -91,9 +92,9 @@ from containerspec.validation import (
     validate_env_mapping,
     validate_image_ref,
     validate_int,
-    validate_name,
     validate_oci_digest,
     validate_package,
+    validate_stage_name,
     validate_str,
     validate_tuple,
     validate_volume_path,
@@ -158,6 +159,23 @@ def _require_image_spec(spec: object) -> None:
         raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
 
 
+def _require_stage_spec(stage: object) -> StageSpec:
+    """Reject a non-``StageSpec`` argument at the construction boundary."""
+    if not isinstance(stage, StageSpec):
+        raise TypeError(f"stage must be a StageSpec, got {type(stage).__name__}")
+    return stage
+
+
+def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[str]) -> None:
+    """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
+    for layer in spec.layers:
+        if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
+            raise ValueError(
+                f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
+                "use copy_from_stage() to copy from a stage"
+            )
+
+
 @dataclass(frozen=True)
 class StageSpec:
     """A named build stage for multi-stage Dockerfiles.
@@ -170,7 +188,7 @@ class StageSpec:
     spec: ImageSpec
 
     def __post_init__(self) -> None:
-        validate_name(self.name, field="stage name")
+        validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
 
 
@@ -287,13 +305,17 @@ class ImageSpec:
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
     stage_name: str | None = None
+    # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
+    # sets it, so a registry base can never be mistaken for a stage by name.
+    _base_is_stage: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
         validate_bool(self.pin_digest, field="pin_digest")
+        validate_bool(self._base_is_stage, field="base stage flag")
         validate_distro(self.distro)
         if self.stage_name is not None:
-            validate_name(self.stage_name, field="stage name")
+            validate_stage_name(self.stage_name, field="stage name")
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
 
@@ -345,18 +367,28 @@ class ImageSpec:
         *,
         stage_name: str | None = None,
         distro: str | None = None,
+        pin_digest: bool | None = None,
     ) -> ImageSpec:
-        """Create an ImageSpec whose base is an earlier named build stage."""
+        """Create an ImageSpec whose base is an earlier named build stage.
+
+        ``pin_digest`` inherits ``stage.spec.pin_digest`` when omitted, so a child
+        of a digest-pinned stage stays pinned and a child of an unpinned stage
+        still pulls. Pass an explicit boolean to override either way.
+        """
+        stage = _require_stage_spec(stage)
+        if pin_digest is not None:
+            validate_bool(pin_digest, field="pin_digest")
         effective_distro = distro if distro is not None else stage.spec.distro
         spec = cls(
             base=stage.name,
-            pin_digest=False,
+            pin_digest=stage.spec.pin_digest if pin_digest is None else pin_digest,
             layers=(),
             stages=(stage,),
             distro=effective_distro,
             stage_name=stage_name,
+            _base_is_stage=True,
         )
-        spec._validate_final_stage_name({s.name for s in spec._collect_stages()})
+        spec._collect_stages()
         return spec
 
     def _with(self, layer: AnyLayer) -> ImageSpec:
@@ -554,7 +586,12 @@ class ImageSpec:
                 selected yet, or if the active user has no statically known numeric
                 uid and gid (for example ``switch_user("nobody")``).
         """
-        return self._with(Chown(path=path, uid=uid, gid=gid))
+        layer = Chown(path=path, uid=uid, gid=gid)
+        if uid is None and gid is None:
+            # Fail at construction when no preceding user can own the path;
+            # ``_render_chown`` keeps the same check for directly built layers.
+            resolve_chown_uid_gid(layer, build_render_context(self))
+        return self._with(layer)
 
     def user(
         self,
@@ -582,7 +619,8 @@ class ImageSpec:
                 still recorded in ``/etc/passwd`` (driving runtime ``$HOME``),
                 while render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
-                stays ``None`` (unless ``ENV HF_HOME`` is set), and installers that
+                stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
+                value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
                 ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
                 ``brew_install()``) fail fast. To opt back in after provisioning a
@@ -838,13 +876,15 @@ class ImageSpec:
             dest=dest,
             chown=chown,
         )
-        collected = self._with_stage(stage)._collect_stages()
-        self._validate_final_stage_name({s.name for s in collected})
-
         with_layer = self._with(layer)
-        if any(s.name == stage.name for s in with_layer.stages):
+        updated = with_layer._with_stage(stage)
+        # Validate the full candidate graph including the new layer and stage before
+        # deciding whether the stage is already registered, so duplicate-name conflicts
+        # and layer-level shadowing still fail eagerly.
+        updated._collect_stages()
+        if any(s.name.lower() == stage.name.lower() for s in with_layer.stages):
             return with_layer
-        return with_layer._with_stage(stage)
+        return updated
 
     def copy_from_image(
         self,
@@ -868,9 +908,15 @@ class ImageSpec:
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
         constructed, so an invalid reference or destination fails immediately.
+        An ``image`` matching a defined stage name is rejected to prevent
+        stage/registry ambiguity; use ``copy_from_stage()``.
         """
         normalized_src = _normalize_copy_src(src)
-        return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        updated = self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        # A bare copy_from_image() image that matches a stage name is ambiguous,
+        # so reject it as soon as the graph is known.
+        updated._collect_stages()
+        return updated
 
     def with_stage(self, name: str) -> StageSpec:
         """Create a named build stage from this spec for use in multi-stage builds."""
@@ -908,21 +954,16 @@ class ImageSpec:
     def _validate_final_stage_name(self, stage_names: set[str]) -> None:
         if self.stage_name is None:
             return
-        if self.stage_name in stage_names:
+        if self.stage_name.lower() in {name.lower() for name in stage_names}:
             raise ValueError(
                 f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
             )
 
-    def _pinned_from_ref(
-        self,
-        resolved_digests: Mapping[str, str],
-        *,
-        stage_names: set[str],
-    ) -> str:
+    def _pinned_from_ref(self, resolved_digests: Mapping[str, str]) -> str:
         if (
             self.pin_digest
+            and not self._base_is_stage
             and "@" not in self.base
-            and self.base not in stage_names
             and self.base in resolved_digests
         ):
             return f"{self.base}@{resolved_digests[self.base]}"
@@ -940,7 +981,7 @@ class ImageSpec:
         stage_names = {s.name for s, _ in stages_with_hashes}
         self._validate_final_stage_name(stage_names)
 
-        base_is_unpinned = self.pin_digest and "@" not in self.base and self.base not in stage_names
+        base_is_unpinned = self.pin_digest and not self._base_is_stage and "@" not in self.base
         if base_is_unpinned and self.base in resolved_digests:
             base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
         else:
@@ -968,7 +1009,7 @@ class ImageSpec:
                 extra={"reason": "no client available for daemonless target, using tag string"},
             )
 
-        from_ref = self._pinned_from_ref(resolved_digests, stage_names=stage_names)
+        from_ref = self._pinned_from_ref(resolved_digests)
 
         layers = [
             layer_payload(
@@ -1010,36 +1051,50 @@ class ImageSpec:
             ]
         return payload
 
-    def _collect_stages(
+    def _collect_stages(self) -> tuple[StageSpec, ...]:
+        """Collect transitive stages in dependency order and validate the stage graph."""
+        stages = self._collect_stages_unvalidated()
+        self._validate_stage_graph(stages)
+        return stages
+
+    def _collect_stages_unvalidated(
         self,
         *,
         _memo: dict[int, tuple[StageSpec, ...]] | None = None,
     ) -> tuple[StageSpec, ...]:
         """Collect all stages transitively in dependency order, deduplicating identical stages.
 
-        Raises ``ValueError`` if two stages share a name with different specs.
+        Raises ``ValueError`` when two stages share a name (case-insensitively) with
+        different specs, or when identical specs are spelled with different casing.
         """
         memo = _memo if _memo is not None else {}
         ordered: list[StageSpec] = []
-        seen_specs: dict[str, ImageSpec] = {}
+        seen: dict[str, tuple[str, ImageSpec]] = {}
 
         def _add(stage: StageSpec) -> None:
-            existing = seen_specs.get(stage.name)
+            key = stage.name.lower()
+            existing = seen.get(key)
             if existing is not None:
-                if existing is not stage.spec and existing != stage.spec:
+                existing_name, existing_spec = existing
+                if existing_name != stage.name:
+                    raise ValueError(
+                        f"Conflicting stage names {existing_name!r} and {stage.name!r} "
+                        "differ only in case; BuildKit stage names are case-insensitive"
+                    )
+                if existing_spec is not stage.spec and existing_spec != stage.spec:
                     raise ValueError(
                         f"Conflicting duplicate stage name {stage.name!r}: "
                         f"two stages share the name {stage.name!r} with different specs"
                     )
                 return
-            seen_specs[stage.name] = stage.spec
+            seen[key] = (stage.name, stage.spec)
             ordered.append(stage)
 
         def _visit(stage: StageSpec) -> None:
             spec_id = id(stage.spec)
             deps = memo.get(spec_id)
             if deps is None:
-                deps = stage.spec._collect_stages(_memo=memo)
+                deps = stage.spec._collect_stages_unvalidated(_memo=memo)
                 memo[spec_id] = deps
             for dep in deps:
                 _add(dep)
@@ -1049,6 +1104,31 @@ class ImageSpec:
             _visit(stage)
 
         return tuple(ordered)
+
+    def _validate_stage_graph(self, stages: tuple[StageSpec, ...]) -> None:
+        """Reject ambiguous stage references before any network or staging I/O."""
+        self._validate_final_stage_name({s.name for s in stages})
+        defined_names = {s.name.lower() for s in stages}
+        if self.stage_name is not None:
+            defined_names.add(self.stage_name.lower())
+
+        prior_names: set[str] = set()
+        for stage in stages:
+            spec = stage.spec
+            if not spec._base_is_stage and spec.base.lower() in prior_names:
+                raise ValueError(
+                    f"Stage {stage.name!r} has FROM {spec.base!r}, which shadows an earlier "
+                    "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
+                )
+            _reject_stage_shadowing_copy_from_images(spec, defined_names)
+            prior_names.add(stage.name.lower())
+
+        if not self._base_is_stage and self.base.lower() in prior_names:
+            raise ValueError(
+                f"FROM {self.base!r} shadows an earlier build stage of the same name; "
+                "use ImageSpec.from_stage() to build on a stage"
+            )
+        _reject_stage_shadowing_copy_from_images(self, defined_names)
 
     def _hash_collected_stages(
         self,
@@ -1060,7 +1140,8 @@ class ImageSpec:
     ) -> tuple[tuple[StageSpec, str], ...]:
         """Collect transitive stages in topological order and hash each stage once."""
         stage_memo: dict[int, tuple[StageSpec, ...]] = {}
-        ordered_stages = self._collect_stages(_memo=stage_memo)
+        ordered_stages = self._collect_stages_unvalidated(_memo=stage_memo)
+        self._validate_stage_graph(ordered_stages)
         if not ordered_stages:
             return ()
 
@@ -1089,8 +1170,6 @@ class ImageSpec:
         layers across all collected stages and ``self`` before returning.
         """
         stages = self._collect_stages()
-        stage_names = {s.name for s in stages}
-        self._validate_final_stage_name(stage_names)
         specs = (*(s.spec for s in stages), self)
         if not buildkit:
             # A portable custom uv pin is known to be invalid. Reject it before
@@ -1108,19 +1187,17 @@ class ImageSpec:
                 seen.add(ref)
                 ordered.append(ref)
 
-        def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
-            if spec.base not in visible_stages:
+        def _collect_from_spec(spec: ImageSpec) -> None:
+            if not spec._base_is_stage:
                 _add(spec.base, eligible=spec.pin_digest)
             for layer in spec.layers:
                 ref = _unpinned_image_ref(layer, buildkit=buildkit)
                 if ref is not None:
                     _add(ref, eligible=spec.pin_digest)
 
-        prior_stage_names: set[str] = set()
         for stage in stages:
-            _collect_from_spec(stage.spec, prior_stage_names)
-            prior_stage_names.add(stage.name)
-        _collect_from_spec(self, prior_stage_names)
+            _collect_from_spec(stage.spec)
+        _collect_from_spec(self)
 
         return tuple(ordered)
 
@@ -1496,9 +1573,7 @@ class ImageSpec:
     ) -> str:
         digests: Mapping[str, str] = resolved_digests or {}
         collected_stages = self._collect_stages()
-        stage_names = {s.name for s in collected_stages}
-        self._validate_final_stage_name(stage_names)
-        from_ref = self._pinned_from_ref(digests, stage_names=stage_names)
+        from_ref = self._pinned_from_ref(digests)
 
         if not collected_stages:
             final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
@@ -1514,9 +1589,8 @@ class ImageSpec:
             return "\n".join(lines) + "\n"
 
         lines: list[str] = []
-        prior_stage_names: set[str] = set()
         for stage_idx, stage in enumerate(collected_stages):
-            stage_from = stage.spec._pinned_from_ref(digests, stage_names=prior_stage_names)
+            stage_from = stage.spec._pinned_from_ref(digests)
             stage_staged = (
                 staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
             )
@@ -1534,7 +1608,6 @@ class ImageSpec:
                 )
             )
             lines.append("")
-            prior_stage_names.add(stage.name)
 
         final_staged = (
             staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
@@ -1788,9 +1861,13 @@ class ImageSpec:
             )
         return result
 
-    def _parent_stage(self) -> StageSpec | None:
+    def parent_stage(self) -> StageSpec | None:
+        """Return the registered build stage this spec builds FROM, when it is stage-derived."""
+        if not self._base_is_stage:
+            return None
+        base_lower = self.base.lower()
         for stage in self.stages:
-            if stage.name == self.base:
+            if stage.name.lower() == base_lower:
                 return stage
         return None
 
@@ -2016,7 +2093,10 @@ class ImageSpec:
                     except Exception as e:
                         raise _build_error(e) from e
 
-                pull = not self.pin_digest
+                pull = any(
+                    not spec.pin_digest
+                    for spec in (*(stage.spec for stage in self._collect_stages()), self)
+                )
 
                 staging = StagingHandoff()
                 try:
@@ -2076,15 +2156,21 @@ class ImageSpec:
     def _resolve_hf_home(self) -> str | None:
         """Resolve HF_HOME from env layers (last one wins) or the active user's home.
 
-        Returns ``None`` when a non-root user is active and its home directory is not
-        statically known, rather than claiming root's cache directory.
+        Returns ``None`` when the winning ``HF_HOME`` uses variable expansion, or
+        when a non-root user's home directory is not statically known, rather than
+        claiming an unresolved or root-owned cache directory.
         """
         current: ImageSpec | None = self
         while current is not None:
             for layer in reversed(current.layers):
                 if isinstance(layer, Env) and "HF_HOME" in layer.vars:
-                    return layer.vars["HF_HOME"]
-            parent = current._parent_stage()
+                    raw_hf_home = layer.vars["HF_HOME"]
+                    if layer.expand and "$" in raw_hf_home:
+                        # The winning HF_HOME expands at build time, so the host
+                        # cannot report a static cache path (mirrors ENV HOME).
+                        return None
+                    return raw_hf_home
+            parent = current.parent_stage()
             current = parent.spec if parent is not None else None
         home = build_render_context(self).known_home
         if home is None:

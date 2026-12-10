@@ -94,6 +94,32 @@ class TestBuildStringShortcut:
         assert kwargs["pull"] is True
 
 
+class TestBuildPullPolicy:
+    @pytest.mark.asyncio
+    async def test_pinned_stage_parent_does_not_force_a_pull(self) -> None:
+        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
+        stage = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
+        spec = ImageSpec.from_stage(stage).workdir("/app")
+        backend = FakeBackend()
+
+        await spec.build("warden/test", client=client, backend=backend)
+
+        assert backend.calls[0]["pull"] is False
+
+    @pytest.mark.asyncio
+    async def test_pinned_final_stage_with_an_unpinned_builder_pulls(self) -> None:
+        client = FakeDockerClient(registry_digests={"nginx:alpine": _sha256_digest("cd")})
+        builder = ImageSpec.from_registry("python:3.12", pin_digest=False).with_stage("builder")
+        spec = ImageSpec.from_registry("nginx:alpine", pin_digest=True).copy_from_stage(
+            builder, "/out", "/out"
+        )
+        backend = FakeBackend()
+
+        await spec.build("warden/test", client=client, backend=backend)
+
+        assert backend.calls[0]["pull"] is True
+
+
 class TestBuildStagedContextHandoff:
     @pytest.mark.parametrize(
         "content_hash", [None, "sha256:abc123"], ids=["auto-hashed", "explicit-hash"]
@@ -122,6 +148,23 @@ class TestBuildStagedContextHandoff:
         assert kwargs["context_path"] != "."
         assert f"COPY {src_file}" not in kwargs["dockerfile"]
         assert "COPY ctx_" in kwargs["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_source_root_mode_change_passes_staged_hash_verification(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "tree"
+        source.mkdir()
+        (source / "app.py").write_text("print('hi')\n")
+        source.chmod(0o755)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(str(source), "/app")
+        backend = FakeBackend()
+        source.chmod(0o700)
+
+        await spec.build("warden/test", client=FakeDockerClient(), backend=backend)
+
+        assert len(backend.calls) == 1
+        assert "COPY ctx_" in backend.calls[0]["dockerfile"]
 
     @pytest.mark.asyncio
     async def test_missing_explicit_hash_source_fails_before_backend(self, tmp_path: Path) -> None:
@@ -775,11 +818,18 @@ class TestBuildMetadataEnrichment:
             .user(uid=1000, gid=1000, name="app")
             .user(uid=2000, gid=2000, name="svc")
         )
+        spec_expanded_hf_home = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .env({"HF_HOME": "/first/hf"})
+            .env({"HF_HOME": "$HOME/custom/hf"}, expand=True)
+            .user(uid=1000, gid=1000, name="app")
+        )
 
         for spec, expected_uid, expected_hf_home in (
             (spec_user, 1000, "/custom/hf"),
             (spec_switch, 2000, "/custom/hf"),
             (spec_multi_user, 2000, "/home/svc/.cache/huggingface"),
+            (spec_expanded_hf_home, 1000, None),
         ):
             tag = spec.tag("warden/test", client=None)
             hit_client = FakeDockerClient(local_images={tag: "sha256:hit"})

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import ImageSpec
+from containerspec.layers import Chown
 from tests.conftest import _sha256_digest
 
 
@@ -471,7 +472,7 @@ class TestImageSpecHash:
                 id="busybox-add-python",
             ),
             pytest.param(
-                ImageSpec.from_registry("alpine:3.20", pin_digest=False).chown("/data"),
+                ImageSpec(base="alpine:3.20", pin_digest=False, layers=(Chown("/data"),)),
                 "no preceding",
                 id="chown-without-user",
             ),

@@ -58,7 +58,9 @@ from containerspec.layers import (
     uv_image_ref,
 )
 from containerspec.validation import (
+    MAX_UID_GID,
     escape_copy_literal,
+    is_root_user_part,
     require_buildkit_for_uv_version,
     validate_abs_fs_path,
     validate_image_ref,
@@ -238,11 +240,6 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
     return _cache_mount(f"{home.rstrip('/')}/{rel_path}", ctx, sharing=sharing)
 
 
-def _is_root_part(part: str) -> bool:
-    """Return True for ``"root"`` or any numeric zero spelling (``"0"``, ``"00"``, ...)."""
-    return part == "root" or (part.isdigit() and int(part) == 0)
-
-
 def _normalize_abs_path(path: str) -> str:
     """Normalize a POSIX path, collapsing POSIX-preserved leading ``//`` to ``/``."""
     norm = posixpath.normpath(path)
@@ -400,7 +397,7 @@ class RenderContext:
     def uid(self) -> int | None:
         if self.switched_user is not None:
             user_part = self.switched_user.partition(":")[0]
-            if user_part == "root":
+            if is_root_user_part(user_part):
                 return 0
             if user_part.isdigit():
                 return int(user_part)
@@ -414,14 +411,14 @@ class RenderContext:
         if self.switched_user is not None:
             user_part, sep, group_part = self.switched_user.partition(":")
             if sep:
-                if group_part == "root":
+                if is_root_user_part(group_part):
                     return 0
                 if group_part.isdigit():
                     return int(group_part)
                 if group_part in self.known_users:
                     return self.known_users[group_part].gid
                 return None
-            if _is_root_part(user_part):
+            if is_root_user_part(user_part):
                 return 0
             if user_part.isdigit():
                 uid_entry = self.known_uids.get(int(user_part))
@@ -503,7 +500,7 @@ class RenderContext:
         elif isinstance(layer, SwitchUser):
             self.has_selected_user = True
             user_part, _, group_part = layer.user.partition(":")
-            if _is_root_part(user_part) and (not group_part or _is_root_part(group_part)):
+            if is_root_user_part(user_part) and (not group_part or is_root_user_part(group_part)):
                 self.current_user = None
                 self.switched_user = None
                 self.switched_home = None
@@ -530,18 +527,16 @@ class RenderContext:
 def _root_base_image(spec: ImageSpec) -> str:
     """Walk parent stages to find the underlying registry base image reference."""
     current = spec
-    while True:
-        parent = next((s for s in current.stages if s.name == current.base), None)
-        if parent is None:
-            return current.base
+    while (parent := current.parent_stage()) is not None:
         current = parent.spec
+    return current.base
 
 
 def build_render_context(
     spec: ImageSpec, *, up_to: int | None = None, buildkit: bool = True
 ) -> RenderContext:
     """Build accumulated RenderContext for ``spec``, inheriting from a parent stage when present."""
-    parent = next((s for s in spec.stages if s.name == spec.base), None)
+    parent = spec.parent_stage()
     if parent is not None:
         ctx = build_render_context(parent.spec, up_to=None, buildkit=buildkit)
     else:
@@ -987,10 +982,13 @@ def _render_workdir(layer: Workdir) -> list[str]:
     return [f'# workdir("{layer.path}")', f"WORKDIR {layer.path}"]
 
 
-def _resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
+def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
     """Resolve the uid/gid a ``chown`` layer applies, honouring the active user."""
     if layer.uid is not None and layer.gid is not None:
-        return layer.uid, layer.gid
+        return (
+            validate_int(layer.uid, field="chown uid", min_value=0, max_value=MAX_UID_GID),
+            validate_int(layer.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID),
+        )
     if not ctx.has_selected_user:
         raise ValueError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '
@@ -1010,14 +1008,18 @@ def _resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
             f"or switch with a numeric uid:gid."
         )
     return (
-        validate_int(ctx.uid, field="chown uid (from active user)", min_value=0),
-        validate_int(ctx.gid, field="chown gid (from active user)", min_value=0),
+        validate_int(
+            ctx.uid, field="chown uid (from active user)", min_value=0, max_value=MAX_UID_GID
+        ),
+        validate_int(
+            ctx.gid, field="chown gid (from active user)", min_value=0, max_value=MAX_UID_GID
+        ),
     )
 
 
 def _render_chown(layer: Chown, ctx: RenderContext) -> list[str]:
     """Render chown with USER root sandwich when non-root user is active."""
-    uid, gid = _resolve_chown_uid_gid(layer, ctx)
+    uid, gid = resolve_chown_uid_gid(layer, ctx)
     path = layer.path
     source = " from active user" if layer.uid is None and layer.gid is None else ""
     lines: list[str] = [f'# chown("{path}") — resolved to uid={uid}, gid={gid}{source}']

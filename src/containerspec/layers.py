@@ -10,6 +10,8 @@ from typing import Any, ClassVar, Final, Literal, assert_never, cast
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
+    MAX_UID_GID,
+    is_root_user_part,
     validate_abs_fs_path,
     validate_bool,
     validate_copy_dest,
@@ -24,6 +26,7 @@ from containerspec.validation import (
     validate_name,
     validate_package,
     validate_path,
+    validate_stage_name,
     validate_str,
     validate_tuple,
     validate_user_spec,
@@ -241,9 +244,9 @@ class Chown(Layer):
                 f'chown("{self.path}"): uid and gid must both be specified or both omitted'
             )
         if self.uid is not None:
-            validate_int(self.uid, field="chown uid", min_value=0)
+            validate_int(self.uid, field="chown uid", min_value=0, max_value=MAX_UID_GID)
         if self.gid is not None:
-            validate_int(self.gid, field="chown gid", min_value=0)
+            validate_int(self.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID)
 
 
 @dataclass(frozen=True)
@@ -265,8 +268,8 @@ class User(Layer):
     shell: str | None = None
 
     def __post_init__(self) -> None:
-        validate_int(self.uid, field="user uid", min_value=0)
-        validate_int(self.gid, field="user gid", min_value=0)
+        validate_int(self.uid, field="user uid", min_value=0, max_value=MAX_UID_GID)
+        validate_int(self.gid, field="user gid", min_value=0, max_value=MAX_UID_GID)
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
@@ -295,6 +298,11 @@ class SwitchUser(Layer):
         validate_user_spec(self.user, field="switch_user user")
         if self.home is not None:
             validate_abs_fs_path(self.home, field="switch_user home")
+            if is_root_user_part(self.user):
+                raise ValueError(
+                    f"switch_user({self.user!r}, home={self.home!r}): a home directory is "
+                    "meaningless for root, whose runtime $HOME is /root"
+                )
 
 
 @dataclass(frozen=True)
@@ -516,7 +524,7 @@ class CopyFromStage(Layer):
     chown: str | None = None
 
     def __post_init__(self) -> None:
-        validate_name(self.stage_name, field="copy_from_stage stage name")
+        validate_stage_name(self.stage_name, field="copy_from_stage stage name")
         _validate_copy_fields(self, prefix="copy_from_stage")
 
     @property

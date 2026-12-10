@@ -32,8 +32,13 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
-- **Context-aware rendering** — cache mounts follow the active `USER`; `chown`
-  gets a `USER root` sandwich under non-root users.
+- **Context-aware rendering** — cache mounts follow the active `USER`, including
+  a custom `user(home=...)` service directory; `chown` gets a `USER root`
+  sandwich under non-root users.
+- **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
+  renders idempotent Shadow/BusyBox account creation for no-home service users
+  and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
+  optional home cache mounts and fail fast when an installer needs a home.
 - **Content-hash caching** — same spec, same hash, no rebuild. Each target
   caches on the spec's content hash, and hashes match across targets whenever
   `pin_digest` / `client` digest resolution and `buildkit` mode match (with

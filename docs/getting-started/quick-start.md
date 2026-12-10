@@ -64,9 +64,9 @@ print(rootfs.path, rootfs.hash, rootfs.size_mb)
 in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
 report one), `hf_home` (`str | None`, resolved from `HF_HOME` else
 `{home}/.cache/huggingface` for the active user; `None` when a non-root user's
-home directory is not statically known), and `uid` (`int | None`, resolved from
-the active user; `0` for root and `None` when the numeric uid is not statically
-known).
+home directory is not statically known, including accounts created with
+`create_home=False`), and `uid` (`int | None`, resolved from the active user; `0`
+for root and `None` when the numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
@@ -356,6 +356,16 @@ Key portable rendering and user-switching behaviors:
   BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
   switches such as `switch_user("1000:1000")` followed by cache or tool
   installers require either a preceding `.user()` or an explicit `home=`.
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)`**
+  creates the account and sets `USER uid:gid`. Pass `create_home=False` for
+  accounts that must not own a home directory, an absolute `home=` for a service
+  directory such as `/var/lib/app`, and an absolute `shell=` such as
+  `/usr/sbin/nologin`. Custom options render an idempotent `/etc/passwd` check
+  and follow the home through cache mounts, tool installers, and
+  `switch_user()`. With `create_home=False`, optional cache mounts are omitted,
+  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and home-dependent
+  installers raise `ValueError` unless `switch_user(..., home=...)` supplies a
+  directory.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a

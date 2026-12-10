@@ -558,19 +558,50 @@ class ImageSpec:
         """
         return self._with(Chown(path=path, uid=uid, gid=gid))
 
-    def user(self, *, uid: int, gid: int, name: str, alpine: bool = False) -> ImageSpec:
+    def user(
+        self,
+        *,
+        uid: int,
+        gid: int,
+        name: str,
+        alpine: bool = False,
+        create_home: bool = True,
+        home: str | None = None,
+        shell: str | None = None,
+    ) -> ImageSpec:
         """Create a non-root user.
 
         Args:
             uid: User ID.
             gid: Group ID.
-            name: Username (also used for group name and home directory).
+            name: Username (also used for group name and default home directory).
             alpine: Set True for Alpine/BusyBox-based images (uses addgroup/adduser -D
                 instead of groupadd/useradd). Inferred automatically if .apk_install()
                 precedes this layer, but set explicitly if .user() comes before any
                 package install on an Alpine base.
+            create_home: Create the home directory (default True). Pass False for
+                hardened accounts that must not own a home directory; home-based
+                installers then fail fast unless ``switch_user(..., home=...)``
+                supplies one explicitly.
+            home: Absolute container path recorded as the account's home directory.
+                Defaults to ``/home/<name>``.
+            shell: Absolute container path to the account's login shell, for example
+                ``/usr/sbin/nologin``. Defaults to the distro's choice.
+
+        ``home`` and ``shell`` are validated as absolute container paths; they are
+        never required to exist on the build host.
         """
-        return self._with(User(uid=uid, gid=gid, name=name, alpine=alpine))
+        return self._with(
+            User(
+                uid=uid,
+                gid=gid,
+                name=name,
+                alpine=alpine,
+                create_home=create_home,
+                home=home,
+                shell=shell,
+            )
+        )
 
     def switch_user(self, user: str, *, home: str | None = None) -> ImageSpec:
         """Emit a bare ``USER <user>`` directive without creating an account.

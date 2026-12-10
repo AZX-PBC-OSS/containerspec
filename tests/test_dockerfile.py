@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from containerspec import ImageSpec
+from containerspec.distros import build_user_exists_check
 from containerspec.layers import Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
@@ -753,6 +756,277 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert 'RUN ["/bin/bash", "-o", "pipefail", "-c",' in df
         assert "SHELL [" not in df
+
+
+_SHADOW_DISTROS = ("debian", "rhel", "fedora", "arch", "opensuse")
+_BUSYBOX_DISTROS = ("alpine", "busybox")
+
+
+def _passwd_check(comparisons: str) -> str:
+    """Expected pure-POSIX ``/etc/passwd`` idempotency check for user ``app``."""
+    return (
+        '(while IFS=: read -r n _ u g _ h s || [ -n "$n" ]; do '
+        '[ "$n" = "app" ] && [ "$u" = "1000" ] && [ "$g" = "1000" ] '
+        f"{comparisons} && exit 0; done < /etc/passwd; exit 1)"
+    )
+
+
+def _user_creation_line(dockerfile: str) -> str:
+    """Return the single RUN instruction that creates the account."""
+    lines = [
+        line
+        for line in dockerfile.splitlines()
+        if line.startswith("RUN ") and ("useradd" in line or "adduser" in line)
+    ]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+_HARDENED_USER_CASES = [
+    pytest.param(
+        True,
+        None,
+        "/usr/sbin/nologin",
+        _passwd_check(
+            '&& [ "$h" = "/home/app" ] && [ "$s" = "/usr/sbin/nologin" ] && [ -d "/home/app" ]'
+        ),
+        "useradd -u 1000 -g 1000 -m -d /home/app -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -h /home/app -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", shell="/usr/sbin/nologin")',
+        id="create-home-default-shell",
+    ),
+    pytest.param(
+        True,
+        "/var/lib/app",
+        None,
+        _passwd_check('&& [ "$h" = "/var/lib/app" ] && [ -d "/var/lib/app" ]'),
+        "useradd -u 1000 -g 1000 -m -d /var/lib/app app",
+        "adduser -u 1000 -G app -D -h /var/lib/app app",
+        '# user(uid=1000, gid=1000, name="app", home="/var/lib/app")',
+        id="custom-home",
+    ),
+    pytest.param(
+        True,
+        "/var/lib/app",
+        "/usr/sbin/nologin",
+        _passwd_check(
+            '&& [ "$h" = "/var/lib/app" ] && [ "$s" = "/usr/sbin/nologin" ] '
+            '&& [ -d "/var/lib/app" ]'
+        ),
+        "useradd -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -h /var/lib/app -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", home="/var/lib/app", shell="/usr/sbin/nologin")',
+        id="custom-home-nologin",
+    ),
+    pytest.param(
+        False,
+        None,
+        None,
+        _passwd_check('&& [ "$h" = "/home/app" ]'),
+        "useradd -u 1000 -g 1000 -M -d /home/app app",
+        "adduser -u 1000 -G app -D -H -h /home/app app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False)',
+        id="no-home",
+    ),
+    pytest.param(
+        False,
+        None,
+        "/usr/sbin/nologin",
+        _passwd_check('&& [ "$h" = "/home/app" ] && [ "$s" = "/usr/sbin/nologin" ]'),
+        "useradd -u 1000 -g 1000 -M -d /home/app -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -H -h /home/app -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, shell="/usr/sbin/nologin")',
+        id="no-home-nologin",
+    ),
+    pytest.param(
+        False,
+        "/nonexistent",
+        None,
+        _passwd_check('&& [ "$h" = "/nonexistent" ]'),
+        "useradd -u 1000 -g 1000 -M -d /nonexistent app",
+        "adduser -u 1000 -G app -D -H -h /nonexistent app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")',
+        id="no-create-nonexistent-home",
+    ),
+    pytest.param(
+        False,
+        "/nonexistent",
+        "/usr/sbin/nologin",
+        _passwd_check('&& [ "$h" = "/nonexistent" ] && [ "$s" = "/usr/sbin/nologin" ]'),
+        "useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -H -h /nonexistent -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, '
+        'home="/nonexistent", shell="/usr/sbin/nologin")',
+        id="hardened",
+    ),
+]
+
+
+def _run_passwd_check(
+    passwd_path: Path,
+    *,
+    name: str = "app",
+    uid: int = 1000,
+    gid: int = 1000,
+    home: str,
+    shell: str | None,
+    create_home: bool,
+) -> subprocess.CompletedProcess[str]:
+    command = build_user_exists_check(
+        name=name,
+        uid=uid,
+        gid=gid,
+        home=home,
+        shell=shell,
+        create_home=create_home,
+    ).replace("/etc/passwd", shlex.quote(str(passwd_path)))
+    return subprocess.run(  # noqa: S603  # fixed executable; the generated command is the behavior under test
+        ["/bin/sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+class TestHardenedUserRendering:
+    def test_passwd_check_accepts_exact_final_record_without_newline(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(
+            f"root:x:0:0::/root:/bin/sh\napp:x:1000:1000::{home}:/usr/sbin/nologin"
+        )
+
+        result = _run_passwd_check(  # noqa: S604  # login-shell path, not subprocess shell=True
+            passwd_path,
+            home=str(home),
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        ("field", "recorded_value"),
+        [
+            pytest.param("name", "other", id="name"),
+            pytest.param("uid", "1001", id="uid"),
+            pytest.param("gid", "1001", id="gid"),
+            pytest.param("home", "/srv/other", id="home"),
+            pytest.param("shell", "/bin/sh", id="shell"),
+        ],
+    )
+    def test_passwd_check_rejects_each_account_field_mismatch(
+        self, tmp_path: Path, field: str, recorded_value: str
+    ) -> None:
+        home = tmp_path / "home"
+        expected = {
+            "name": "app",
+            "password": "x",
+            "uid": "1000",
+            "gid": "1000",
+            "gecos": "",
+            "home": str(home),
+            "shell": "/usr/sbin/nologin",
+        }
+        recorded = {**expected, field: recorded_value}
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(":".join(recorded.values()) + "\n")
+
+        result = _run_passwd_check(  # noqa: S604  # login-shell path, not subprocess shell=True
+            passwd_path,
+            home=str(home),
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        assert result.returncode == 1, result.stderr
+
+    def test_passwd_check_requires_home_directory_only_when_creating_home(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(f"app:x:1000:1000::{home}:/bin/sh\n")
+
+        without_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=False)
+        missing_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=True)
+        home.mkdir()
+        existing_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=True)
+
+        assert without_home.returncode == 0, without_home.stderr
+        assert missing_home.returncode == 1, missing_home.stderr
+        assert existing_home.returncode == 0, existing_home.stderr
+
+    @pytest.mark.parametrize(
+        (
+            "create_home",
+            "home",
+            "shell",
+            "passwd_check",
+            "shadow_command",
+            "busybox_command",
+            "comment",
+        ),
+        _HARDENED_USER_CASES,
+    )
+    def test_custom_options_render_an_idempotent_check_and_distro_commands(
+        self,
+        create_home: bool,
+        home: str | None,
+        shell: str | None,
+        passwd_check: str,
+        shadow_command: str,
+        busybox_command: str,
+        comment: str,
+    ) -> None:
+        for distro in (*_SHADOW_DISTROS, *_BUSYBOX_DISTROS):
+            spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                create_home=create_home,
+                home=home,
+                shell=shell,
+            )
+            dockerfile = spec.to_dockerfile()
+            creation_line = _user_creation_line(dockerfile)
+            create_command = busybox_command if distro in _BUSYBOX_DISTROS else shadow_command
+
+            assert creation_line.startswith("RUN if ! (while IFS=: read -r n _ g _"), distro
+            assert creation_line.endswith(f"&& if ! {passwd_check}; then {create_command}; fi"), (
+                distro
+            )
+            assert "$(id -u app 2>/dev/null)" not in creation_line, distro
+            assert comment in dockerfile, distro
+            assert "USER 1000:1000" in dockerfile, distro
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_default_options_keep_the_legacy_creation_template(self, distro: str) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
+            uid=1000, gid=1000, name="app"
+        )
+        dockerfile = spec.to_dockerfile()
+        creation_line = _user_creation_line(dockerfile)
+        create_command = (
+            "adduser -u 1000 -G app -D -h /home/app app"
+            if distro in _BUSYBOX_DISTROS
+            else "useradd -u 1000 -g 1000 -m -d /home/app app"
+        )
+
+        assert '# user(uid=1000, gid=1000, name="app")' in dockerfile
+        assert "create_home" not in dockerfile
+        assert 'if ! { [ "$(id -u app 2>/dev/null)" = "1000" ]' in creation_line
+        assert creation_line.endswith(f"then {create_command}; fi")
+
+    def test_alpine_flag_selects_busybox_templates_for_custom_options(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", alpine=True, create_home=False
+        )
+
+        creation_line = _user_creation_line(spec.to_dockerfile())
+
+        assert creation_line.endswith("then adduser -u 1000 -G app -D -H -h /home/app app; fi")
 
 
 class TestNonBuildKitRendering:

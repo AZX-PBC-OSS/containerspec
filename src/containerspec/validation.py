@@ -179,9 +179,25 @@ def escape_copy_literal(path: str) -> str:
     return path.translate(_COPY_LITERAL_ESCAPES)
 
 
-def validate_fs_path(value: str, *, field: str) -> str:
+def validate_fs_path(value: object, *, field: str) -> str:
     """Validate a chown/workdir path — no glob/tilde (renders into shell form)."""
     return _validate(value, field=field, pattern=_FS_PATH_PATTERN)
+
+
+def validate_abs_fs_path(value: object, *, field: str) -> str:
+    """Validate an absolute container filesystem path rendered into shell form.
+
+    Wraps :func:`validate_fs_path` and additionally requires a leading ``/`` so a
+    relative path (which the target resolves against the build's working
+    directory) is rejected at construction. Host existence is never checked:
+    the path names a location inside the image, not on the build host.
+    """
+    validated = validate_fs_path(value, field=field)
+    if not validated.startswith("/"):
+        raise ValueError(
+            f"Invalid {field}: {validated!r}. Must be an absolute path starting with '/'"
+        )
+    return validated
 
 
 def validate_env_key(value: object, *, field: str) -> str:

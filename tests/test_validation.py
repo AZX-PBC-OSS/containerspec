@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from containerspec.validation import (
+    validate_abs_fs_path,
     validate_bool,
     validate_directive_value,
     validate_image_ref,
@@ -181,6 +182,52 @@ def test_scalar_validators_reject_empty_value(validate: Callable[..., str]) -> N
 @pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
 def test_scalar_validators_return_valid_value(validate: Callable[..., str]) -> None:
     assert validate("app-1", field="field") == "app-1"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/home/app", id="conventional-home"),
+        pytest.param("/var/lib/app", id="service-directory"),
+        pytest.param("/nonexistent", id="non-directory"),
+        pytest.param("/usr/sbin/nologin", id="login-shell"),
+        pytest.param("/opt/app-1", id="dotted-name"),
+    ],
+)
+def test_abs_fs_path_accepts_absolute_container_paths(path: str) -> None:
+    assert validate_abs_fs_path(path, field="user home") == path
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["home/app", "./home/app", "../home/app", "app"],
+    ids=["relative", "dot-relative", "dotdot-relative", "bare-name"],
+)
+def test_abs_fs_path_rejects_relative_paths(path: str) -> None:
+    with pytest.raises(ValueError, match="Must be an absolute path starting with '/'"):
+        validate_abs_fs_path(path, field="user home")
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("   ", "Invalid user home", id="whitespace"),
+        pytest.param("/home/app; id", "Invalid user home", id="semicolon"),
+        pytest.param("/home/$app", "Invalid user home", id="variable-expansion"),
+        pytest.param("/home/*", "Invalid user home", id="glob"),
+        pytest.param("/home/?", "Invalid user home", id="single-char-glob"),
+        pytest.param("~app", "Invalid user home", id="tilde"),
+        pytest.param("/home/app:1000", "Invalid user home", id="colon"),
+        pytest.param("/home/app\nUSER root", "Invalid user home", id="newline-injection"),
+        pytest.param("/home/app\n", "Invalid user home", id="trailing-newline"),
+    ],
+)
+def test_abs_fs_path_rejects_unsafe_values(value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_abs_fs_path(value, field="user home")
 
 
 _VALID_PACKAGE_NAMES = [

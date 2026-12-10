@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, assert_never, cast
 
-from containerspec.distros import get_profile, infer_distro_from_base
+from containerspec.distros import build_user_exists_check, get_profile, infer_distro_from_base
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -236,11 +236,11 @@ def _is_root_part(part: str) -> bool:
     return part == "root" or (part.isdigit() and int(part) == 0)
 
 
-def _empty_known_users() -> dict[str, tuple[int, int, str]]:
+def _empty_known_users() -> dict[str, tuple[int, int, str | None]]:
     return {}
 
 
-def _empty_known_uids() -> dict[int, tuple[int, int, str]]:
+def _empty_known_uids() -> dict[int, tuple[int, int, str | None]]:
     return {}
 
 
@@ -258,38 +258,56 @@ class RenderContext:
     distro: str | None = None
     inferred_distro: str | None = None
     buildkit: bool = True
-    known_users: dict[str, tuple[int, int, str]] = field(default_factory=_empty_known_users)
-    known_uids: dict[int, tuple[int, int, str]] = field(default_factory=_empty_known_uids)
+    known_users: dict[str, tuple[int, int, str | None]] = field(default_factory=_empty_known_users)
+    known_uids: dict[int, tuple[int, int, str | None]] = field(default_factory=_empty_known_uids)
 
     @property
     def known_home(self) -> str | None:
         """Return the active user's home directory when it is statically known.
 
-        ``None`` when a non-root user has no explicit ``home=`` and neither its name
-        nor numeric uid was recorded by a preceding ``User`` layer.
+        ``None`` when the active account was created with ``create_home=False``, and
+        when the active ``switch_user()`` target has no recorded home — an unknown
+        named or numeric user switched to without ``home=``.
         """
         if self.is_root:
             return "/root"
         if self.switched_home is not None:
             return self.switched_home
         if self.switched_user is not None:
-            user_part = self.switched_user.partition(":")[0]
-            if user_part.isdigit():
-                uid_entry = self.known_uids.get(int(user_part))
-                return uid_entry[2] if uid_entry is not None else None
-            if user_part in self.known_users:
-                return self.known_users[user_part][2]
-            return None
+            identity = self._switched_identity()
+            return identity[2] if identity is not None else None
         if self.current_user is not None:
-            return f"/home/{self.current_user.name}"
+            return self.current_user.effective_home if self.current_user.create_home else None
         return None
+
+    def _switched_identity(self) -> tuple[int, int, str | None] | None:
+        """Recorded identity of the switched user, when a ``User`` layer created it."""
+        if self.switched_user is None:
+            return None
+        user_part = self.switched_user.partition(":")[0]
+        if user_part.isdigit():
+            return self.known_uids.get(int(user_part))
+        return self.known_users.get(user_part)
 
     @property
     def home(self) -> str:
-        """The active user's home directory, assuming ``/home/<name>`` for named accounts."""
+        """The active user's home directory.
+
+        Raises rather than inventing ``/home/<name>`` when the active account was
+        created with ``create_home=False``, including after a named or numeric
+        ``switch_user()``. Unknown named users switched to without ``.user()`` keep
+        the conventional ``/home/<name>`` assumption, and ``switch_user(...,
+        home=...)`` always restores home-based operations.
+        """
         resolved = self.known_home
         if resolved is not None:
             return resolved
+        if self.current_user is not None or self._switched_identity() is not None:
+            raise ValueError(
+                "Cannot determine home directory for the active user: it was created with "
+                "create_home=False. Place home-dependent installers before .user(), set "
+                "create_home=True, or pass home= to switch_user()"
+            )
         user_part = (self.switched_user or "").partition(":")[0]
         if user_part and not user_part.isdigit():
             return f"/home/{user_part}"
@@ -355,7 +373,7 @@ class RenderContext:
     def update(self, layer: AnyLayer) -> None:
         """Update context state after a layer has been rendered."""
         if isinstance(layer, User):
-            user_home = f"/home/{layer.name}"
+            user_home = layer.effective_home if layer.create_home else None
             identity = (layer.uid, layer.gid, user_home)
             self.known_users[layer.name] = identity
             self.known_uids[layer.uid] = identity
@@ -792,16 +810,60 @@ def _render_switch_user(layer: SwitchUser) -> list[str]:
 
 
 def _render_user(layer: User, ctx: RenderContext) -> list[str]:
-    """Render user creation using distro-specific commands from DistroProfile."""
-    effective_distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
-    profile = get_profile(effective_distro)
+    """Render user creation using distro-specific commands from DistroProfile.
+
+    The all-default account keeps the legacy ``user_add`` template byte-for-byte.
+    Any custom option switches to the profile's ``user_add_create_home`` or
+    ``user_add_no_create_home`` template with an exact ``/etc/passwd`` check, and
+    fails closed when the profile cannot express the option set.
+    """
+    distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
+    profile = get_profile(distro)
     name = layer.name
     uid = layer.uid
     gid = layer.gid
     group_cmd = profile.group_add.format(gid=gid, name=name)
-    user_cmd = profile.user_add.format(uid=uid, gid=gid, name=name)
+
+    comment = f'# user(uid={uid}, gid={gid}, name="{name}"'
+    if not layer.create_home:
+        comment += ", create_home=False"
+    if layer.home is not None:
+        comment += f", home={json.dumps(layer.home)}"
+    if layer.shell is not None:
+        comment += f", shell={json.dumps(layer.shell)}"
+    comment += ")"
+
+    if layer.create_home and layer.home is None and layer.shell is None:
+        user_cmd = profile.user_add.format(uid=uid, gid=gid, name=name)
+    else:
+        template = (
+            profile.user_add_create_home if layer.create_home else profile.user_add_no_create_home
+        )
+        if template is None:
+            raise ValueError(
+                f"distro {distro or 'debian'!r} does not support custom user options "
+                "(create_home, home, shell); define user_add_create_home and "
+                "user_add_no_create_home on its DistroProfile"
+            )
+        home = layer.effective_home
+        shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
+        user_cmd = template.format(
+            user_exists=build_user_exists_check(
+                name=name,
+                uid=uid,
+                gid=gid,
+                home=home,
+                shell=layer.shell,
+                create_home=layer.create_home,
+            ),
+            uid=uid,
+            gid=gid,
+            name=name,
+            home=home,
+            shell_arg=shell_arg,
+        )
     return [
-        f'# user(uid={uid}, gid={gid}, name="{name}")',
+        comment,
         f"RUN {group_cmd} && {user_cmd}",
         f"USER {uid}:{gid}",
     ]

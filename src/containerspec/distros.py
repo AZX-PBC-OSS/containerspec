@@ -21,6 +21,12 @@ class DistroProfile:
     # ``None`` means the distro ships no supported curl installer; portable
     # rendering must not emit a package-manager command for it.
     ensure_curl: str | None
+    # Non-default ``User`` options (no home, custom home, custom shell) render
+    # through these two templates with an exact ``/etc/passwd`` existence check
+    # supplied as ``{user_exists}``. ``None`` means the distro profile cannot
+    # express those options, so rendering fails closed instead of guessing.
+    user_add_create_home: str | None = None
+    user_add_no_create_home: str | None = None
 
 
 # Pure-POSIX, zero-pipe, zero-regex idempotency checks (safe under
@@ -41,6 +47,54 @@ _SHADOW_GROUP_ADD = f"if ! {_GROUP_EXISTS_CHECK}; then groupadd -g {{gid}} {{nam
 _SHADOW_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then useradd -u {{uid}} -g {{gid}} -m -d /home/{{name}} {{name}}; fi"
 _BUSYBOX_GROUP_ADD = f"if ! {_GROUP_EXISTS_CHECK}; then addgroup -g {{gid}} {{name}}; fi"
 _BUSYBOX_USER_ADD = f"if ! {_USER_EXISTS_CHECK}; then adduser -u {{uid}} -G {{name}} -D -h /home/{{name}} {{name}}; fi"
+_SHADOW_USER_ADD_CREATE_HOME = (
+    "if ! {user_exists}; then useradd -u {uid} -g {gid} -m -d {home}{shell_arg} {name}; fi"
+)
+_SHADOW_USER_ADD_NO_CREATE_HOME = (
+    "if ! {user_exists}; then useradd -u {uid} -g {gid} -M -d {home}{shell_arg} {name}; fi"
+)
+_BUSYBOX_USER_ADD_CREATE_HOME = (
+    "if ! {user_exists}; then adduser -u {uid} -G {name} -D -h {home}{shell_arg} {name}; fi"
+)
+_BUSYBOX_USER_ADD_NO_CREATE_HOME = (
+    "if ! {user_exists}; then adduser -u {uid} -G {name} -D -H -h {home}{shell_arg} {name}; fi"
+)
+
+
+def build_user_exists_check(
+    *,
+    name: str,
+    uid: int,
+    gid: int,
+    home: str,
+    shell: str | None,
+    create_home: bool,
+) -> str:
+    """Build an exact ``/etc/passwd`` existence check for a custom user account.
+
+    Pure POSIX: a ``while read`` loop over the colon-delimited passwd fields, so it
+    runs unchanged under ``bash -o pipefail`` and BusyBox ``ash`` without spawning
+    ``id`` subprocesses, pipelines, or regexes. Every recorded field is compared
+    (name, uid, gid, home, plus shell and the home directory when the account was
+    created with them), so a re-run matches exactly what creation produced instead
+    of treating a same-named but differently configured account as present.
+    """
+    comparisons = [
+        f'[ "$n" = "{name}" ]',
+        f'[ "$u" = "{uid}" ]',
+        f'[ "$g" = "{gid}" ]',
+        f'[ "$h" = "{home}" ]',
+    ]
+    if shell is not None:
+        comparisons.append(f'[ "$s" = "{shell}" ]')
+    if create_home:
+        comparisons.append(f'[ -d "{home}" ]')
+    match = " && ".join(comparisons)
+    return (
+        '(while IFS=: read -r n _ u g _ h s || [ -n "$n" ]; do '
+        f"{match} && exit 0; "
+        "done < /etc/passwd; exit 1)"
+    )
 
 
 DISTRO_PROFILES: dict[str, DistroProfile] = {
@@ -52,36 +106,50 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
             "apt-get install -y --no-install-recommends curl ca-certificates && "
             "rm -rf /var/lib/apt/lists/*"
         ),
+        user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),
     "alpine": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
         user_add=_BUSYBOX_USER_ADD,
         ensure_curl="apk add --no-cache curl ca-certificates",
+        user_add_create_home=_BUSYBOX_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_BUSYBOX_USER_ADD_NO_CREATE_HOME,
     ),
     "rhel": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
+        user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),
     "fedora": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
+        user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),
     "arch": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
         ensure_curl="pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+        user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),
     "opensuse": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
         ensure_curl="zypper install -y curl ca-certificates && zypper clean -a",
+        user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),
     "busybox": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
         user_add=_BUSYBOX_USER_ADD,
         ensure_curl=None,
+        user_add_create_home=_BUSYBOX_USER_ADD_CREATE_HOME,
+        user_add_no_create_home=_BUSYBOX_USER_ADD_NO_CREATE_HOME,
     ),
 }
 

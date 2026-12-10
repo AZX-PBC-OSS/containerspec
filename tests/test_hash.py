@@ -105,6 +105,31 @@ class TestImageSpecHash:
         b = ImageSpec.from_registry("base", pin_digest=False).user(uid=1001, gid=1000, name="w")
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
+    @pytest.mark.parametrize(
+        ("create_home", "home", "shell"),
+        [
+            pytest.param(False, None, None, id="create-home"),
+            pytest.param(True, "/var/lib/app", None, id="home"),
+            pytest.param(True, None, "/usr/sbin/nologin", id="shell"),
+        ],
+    )
+    def test_user_options_feed_hash(
+        self, create_home: bool, home: str | None, shell: str | None
+    ) -> None:
+        default = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+        changed = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000,
+            gid=1000,
+            name="app",
+            create_home=create_home,
+            home=home,
+            shell=shell,
+        )
+
+        assert changed.content_hash(client=None) != default.content_hash(client=None)
+
     def test_tag_format(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
         tag = spec.tag("warden/vllm", client=None)

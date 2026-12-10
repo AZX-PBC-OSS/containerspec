@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from containerspec import ImageSpec
@@ -482,3 +484,162 @@ class TestSwitchUserRenderContext:
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in (
             after_child
         )
+
+
+class TestCustomHomePropagation:
+    def test_uv_cache_mount_uses_custom_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "/home/app/" not in df
+
+    def test_home_dependent_installers_use_custom_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/srv/app")
+            .add_python("3.12")
+            .nvm_install("22")
+            .pnpm_install("react")
+            .rust_install()
+            .brew_install("jq")
+            .uvx_install("ruff")
+        )
+
+        df = spec.to_dockerfile()
+
+        for expected in (
+            "ENV UV_PYTHON_INSTALL_DIR=/srv/app/.local/share/uv/python",
+            "uv venv --python 3.12 /srv/app/.venv",
+            "ENV NVM_DIR=/srv/app/.nvm",
+            "ENV PNPM_HOME=/srv/app/.local/share/pnpm",
+            "ENV CARGO_HOME=/srv/app/.cargo",
+            ">> /srv/app/.bashrc",
+            "ENV UV_TOOL_DIR=/srv/app/.local/share/uv/tools",
+        ):
+            assert expected in df
+        assert "/home/app/" not in df
+
+    @pytest.mark.parametrize("switched", ["app", "1000"], ids=["named", "numeric"])
+    def test_switch_user_restores_custom_home(self, switched: str) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .switch_user("root")
+            .switch_user(switched)
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+
+class TestCreateHomeDisabledUser:
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    def test_optional_home_cache_mounts_are_omitted(self, home: str | None) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home=home)
+            .uv_pip_install("httpx")
+            .pip_install("rich")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "--mount=type=cache" not in df
+        uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
+        assert uv_line == 'RUN ["uv", "pip", "install", "httpx"]'
+        pip_line = next(line for line in df.splitlines() if line.startswith('RUN ["pip"'))
+        assert pip_line == 'RUN ["pip", "install", "--no-cache-dir", "rich"]'
+
+    @pytest.mark.parametrize(
+        "install",
+        [
+            pytest.param(lambda base: base.add_python("3.12"), id="add-python"),
+            pytest.param(lambda base: base.nvm_install("22"), id="nvm"),
+            pytest.param(lambda base: base.pnpm_install("react"), id="pnpm"),
+            pytest.param(lambda base: base.rust_install(), id="rust"),
+            pytest.param(lambda base: base.brew_install("jq"), id="brew"),
+            pytest.param(lambda base: base.uvx_install("ruff"), id="uvx"),
+        ],
+    )
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    def test_home_dependent_installers_fail_fast(
+        self, install: Callable[[ImageSpec], ImageSpec], home: str | None
+    ) -> None:
+        spec = install(
+            ImageSpec.from_registry("base", pin_digest=False).user(
+                uid=1000, gid=1000, name="app", create_home=False, home=home
+            )
+        )
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "switched", [None, "app", "1000"], ids=["direct", "named-switch", "numeric-switch"]
+    )
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    def test_home_is_unknown_directly_and_after_switch_user(
+        self, switched: str | None, home: str | None
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home=home
+        )
+        if switched is not None:
+            spec = spec.switch_user(switched)
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.add_python("3.12").to_dockerfile()
+
+    def test_switch_to_unknown_named_user_keeps_legacy_home_fallback(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .switch_user("nobody")
+            .nvm_install("22")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV NVM_DIR=/home/nobody/.nvm" in df
+
+    def test_chown_and_numeric_identity_survive_create_home_false(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .chown("/data")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in df
+
+    def test_explicit_switch_user_home_restores_home_operations(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+            .switch_user("app", home="/var/lib/app")
+            .uv_pip_install("httpx")
+            .add_python("3.12")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "ENV VIRTUAL_ENV=/var/lib/app/.venv" in df

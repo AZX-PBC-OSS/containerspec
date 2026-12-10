@@ -158,6 +158,35 @@ class TestMultiStageBuild:
         assert "groupadd -g 1000 svc" in debian_child.to_dockerfile()
         assert "addgroup" not in debian_child.to_dockerfile()
 
+    def test_inherited_stage_propagates_custom_home(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage).uv_pip_install("httpx")
+
+        after_child = child.to_dockerfile().split("FROM base\n", 1)[1]
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in after_child
+        )
+
+    def test_inherited_stage_preserves_create_home_false(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage)
+
+        after_child = child.uv_pip_install("httpx").to_dockerfile().split("FROM base\n", 1)[1]
+        assert "--mount=type=cache" not in after_child
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            child.add_python("3.12").to_dockerfile()
+
     def test_transitive_stages_emitted_in_dependency_order_and_deduplicated(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
         deps = ImageSpec.from_stage(base).run_commands("echo deps").with_stage("deps")

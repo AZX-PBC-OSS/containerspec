@@ -154,7 +154,7 @@ take packages raise `ValueError` if called with no arguments.
 | `run_commands(*commands)` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. Raises `ValueError` if called with no commands. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
 | `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage (raises `ValueError` if no user has been selected, or if the active user's numeric uid/gid is not statically known). Renders a `USER root` sandwich when a non-root user is active. |
-| `user(*, uid, gid, name, alpine=False)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. |
+| `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, home-based installers and `BuiltImage.hf_home` treat the home as unknown until `switch_user(..., home=...)` supplies one. |
 | `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers require either a preceding `.user()` or explicit `home=`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
 | `expose(*ports)` | `ImageSpec` | `EXPOSE`. Ports sorted. |
@@ -208,8 +208,9 @@ image's ID in the local Docker daemon, `sha256:...`, or `None` when the daemon
 did not report one — this is not a registry digest), `hf_home` (`str | None`,
 resolved from the `HF_HOME` env var else `{home}/.cache/huggingface` for the
 active user; `None` when a non-root user's home directory is not statically
-known), and `uid` (`int | None`, resolved from the active user; `0` for root and
-`None` when the numeric uid is not statically known).
+known, including accounts created with `create_home=False`), and `uid` (`int |
+None`, resolved from the active user; `0` for root and `None` when the numeric
+uid is not statically known).
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
 `{artifact}.containerspec.json` recording the hash, canonical spec, artifact
@@ -528,8 +529,8 @@ user switches. You do not have to think about it; the rendered Dockerfile is
 correct for the state at each layer.
 
 **Cache mounts follow the active USER.** Tool cache targets are computed from
-the current `HOME`, which is `/home/<name>` when a non-root user is active and
-`/root` otherwise:
+the current `HOME` — a custom `user(home=...)`, `/home/<name>` for a conventional
+non-root user, and `/root` otherwise:
 
 ```python
 from containerspec import ImageSpec
@@ -552,6 +553,32 @@ account: named users without a known numeric uid omit BuildKit cache mounts
 (preventing root-owned `EACCES` errors), and numeric switches such as
 `switch_user("1000:1000")` followed by cache or tool installers require either a
 preceding `.user()` or an explicit `home=`.
+
+**Hardened non-root accounts.** `.user()` also accepts `create_home=False`, a
+custom absolute `home=`, and a login `shell=`. The account's home follows it
+through cache mounts, tool installers, and named or numeric `switch_user()`, so
+a service directory such as `/var/lib/app` is used instead of `/home/<name>`:
+
+```python
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .user(uid=1000, gid=1000, name="app", home="/var/lib/app", shell="/usr/sbin/nologin")
+    .uv_pip_install("httpx")
+)
+df = spec.to_dockerfile()
+# uv cache -> /var/lib/app/.cache/uv
+```
+
+Custom options render an idempotent `/etc/passwd` check (an existing account with
+matching name, uid, gid, home, any configured shell, and—when requested—an
+existing home directory is left untouched), while the all-default account keeps
+the original creation command unchanged.
+With `create_home=False` the account has no statically known home: optional
+cache mounts are omitted, `BuiltImage.hf_home` stays `None` unless
+`ENV HF_HOME=...` is set, and home-dependent installers raise `ValueError`
+rather than falling back to `/home/<name>`. Pass
+`switch_user("app", home="/var/lib/app")` when the directory is provisioned
+outside `.user()`.
 
 **chown gets a USER root sandwich.** Dockerfile's `USER` directive persists, so
 `RUN chown` fails with `EPERM` under a non-root user. ContainerSpec temporarily

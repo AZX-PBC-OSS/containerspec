@@ -9,6 +9,7 @@ from typing import Any, ClassVar, assert_never, cast
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
+    validate_abs_fs_path,
     validate_bool,
     validate_copy_dest,
     validate_directive_value,
@@ -224,16 +225,37 @@ class Chown(Layer):
 
 @dataclass(frozen=True)
 class User(Layer):
+    """Create a non-root account and switch to it.
+
+    ``create_home``, ``home``, and ``shell`` express hardened runtime accounts:
+    no home directory, a service directory (``/var/lib/app``), or a login shell
+    that cannot start an interactive session. The default ``create_home=True,
+    home=None, shell=None`` keeps the distro's conventional account creation.
+    """
+
     uid: int
     gid: int
     name: str
     alpine: bool = False
+    create_home: bool = True
+    home: str | None = None
+    shell: str | None = None
 
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0)
         validate_int(self.gid, field="user gid", min_value=0)
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
+        validate_bool(self.create_home, field="user create_home")
+        if self.home is not None:
+            validate_abs_fs_path(self.home, field="user home")
+        if self.shell is not None:
+            validate_abs_fs_path(self.shell, field="user shell")
+
+    @property
+    def effective_home(self) -> str:
+        """The home directory this account records in ``/etc/passwd``."""
+        return self.home if self.home is not None else f"/home/{self.name}"
 
 
 @dataclass(frozen=True)
@@ -606,13 +628,21 @@ def layer_payload(
         case Chown():
             return {"type": "chown", "path": layer.path, "uid": layer.uid, "gid": layer.gid}
         case User():
-            return {
+            user_payload: dict[str, Any] = {
                 "type": "user",
                 "uid": layer.uid,
                 "gid": layer.gid,
                 "name": layer.name,
                 "alpine": layer.alpine,
             }
+            # Omit defaults so every pre-existing spec keeps its canonical hash.
+            if not layer.create_home:
+                user_payload["create_home"] = False
+            if layer.home is not None:
+                user_payload["home"] = layer.home
+            if layer.shell is not None:
+                user_payload["shell"] = layer.shell
+            return user_payload
         case SwitchUser():
             switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}
             if layer.home is not None:

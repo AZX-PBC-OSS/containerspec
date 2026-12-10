@@ -811,6 +811,32 @@ class TestBuildMetadataEnrichment:
         assert result_user.uid == 1000
         assert result_user.hf_home == "/home/app/.cache/huggingface"
 
+    @pytest.mark.asyncio
+    async def test_custom_home_and_create_home_false_drive_hf_home(self) -> None:
+        custom_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", home="/var/lib/app"
+        )
+        no_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False
+        )
+        no_home_explicit = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent"
+        )
+        no_home_with_env = no_home.env({"HF_HOME": "/data/hf"})
+        client = FakeDockerClient()
+
+        for spec, expected_hf_home in (
+            (custom_home, "/var/lib/app/.cache/huggingface"),
+            (no_home, None),
+            (no_home_explicit, None),
+            (no_home_with_env, "/data/hf"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=FakeBackend())
+
+            assert isinstance(result, BuiltImage)
+            assert result.hf_home == expected_hf_home
+            assert result.uid == 1000
+
 
 class TestBuildErrorHandling:
     @pytest.mark.asyncio

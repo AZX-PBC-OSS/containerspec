@@ -693,6 +693,70 @@ class TestCreateHomeDisabledUser:
         assert len(spec.content_hash()) == 64
 
     @pytest.mark.parametrize(
+        ("spec", "expected_uv_target", "expected_hf_home"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app/")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="passwd-home-trailing-slash",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .switch_user("app", home="/var/lib/app/")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="switch-home-trailing-slash-vs-passwd",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app/"})
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="env-home-trailing-slash",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app"})
+                .switch_user("app", home="/var/lib/app/")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="switch-home-trailing-slash-vs-env",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="//")
+                .switch_user("app", home="/")
+                .uv_pip_install("httpx"),
+                "/.cache/uv",
+                "/.cache/huggingface",
+                id="passwd-home-double-root-slash",
+            ),
+        ],
+    )
+    def test_switch_user_home_matches_across_trailing_slashes(
+        self, spec: ImageSpec, expected_uv_target: str, expected_hf_home: str
+    ) -> None:
+        df = spec.to_dockerfile()
+
+        assert (
+            f"--mount=type=cache,target={expected_uv_target},sharing=locked,uid=1000,gid=1000" in df
+        )
+        assert "--no-cache" not in df
+        assert spec._resolve_hf_home() == expected_hf_home
+        assert len(spec.content_hash()) == 64
+
+    @pytest.mark.parametrize(
         ("spec", "expected_match"),
         [
             pytest.param(
@@ -741,6 +805,14 @@ class TestCreateHomeDisabledUser:
                 ).switch_user("1000:1000", home="/var/lib/app"),
                 "ENV HOME='/srv/other'",
                 id="cross-stage-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": ""}, expand=False)
+                .switch_user("app", home="/var/lib/app"),
+                "ENV HOME=''",
+                id="empty-env-home-mismatch",
             ),
             pytest.param(
                 ImageSpec.from_registry("base", pin_digest=False)

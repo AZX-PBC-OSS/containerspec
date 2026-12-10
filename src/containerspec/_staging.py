@@ -684,6 +684,8 @@ def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]
     no ``lstat`` or regex work. Every selected symlink is containment-validated
     and any selected special file is rejected before ``shutil.copytree`` runs,
     which also keeps native ``copystat`` ordering for read-only directories.
+    Materialized symlinks inside ``dst_root`` are re-validated after copying so
+    a selected path replaced by an escaping symlink mid-copy still fails closed.
     """
     selected: set[str] = set()
     root_real = os.path.realpath(src_root)
@@ -702,6 +704,11 @@ def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]
         return {name for name in names if f"{prefix}{name}" not in selected}
 
     shutil.copytree(src_root, dst_root, symlinks=True, ignore=_ignore_unselected)
+
+    dst_real = os.path.realpath(dst_root)
+    for rel_posix, staged_path, staged_st in iter_tree_entries(dst_root, ()):
+        if stat.S_ISLNK(staged_st.st_mode):
+            validate_intra_tree_symlink(dst_real, rel_posix, staged_path, os.readlink(staged_path))
 
 
 def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> bool:
@@ -797,21 +804,19 @@ def hash_copy_sources(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> 
     )
 
 
-def hash_staged_copy_sources(
-    pairs: Sequence[tuple[str, Path]], *, ignore: tuple[str, ...] = ()
-) -> str:
-    """Recompute a copy() source set's hash over its staged paths.
+def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]]) -> str:
+    """Recompute a copy() source set's hash over every byte in its staged paths.
 
     ``pairs`` holds each source as the caller wrote it beside the path it was
     staged to, so the canonical identity matches construction-time hashing for
-    relocated sources while a changed source kind, content, or order still busts
-    the comparison. A single-source copy is its own identity, so its staged
-    content digest is compared directly.
+    relocated sources while a changed source kind, content, order, or any
+    over-staged excluded file still busts the comparison. A single-source copy is
+    its own identity, so its staged content digest is compared directly.
     """
     if len(pairs) == 1:
-        return hash_path(str(pairs[0][1]), ignore=ignore)
+        return hash_path(str(pairs[0][1]))
     sources = [
-        (original_src, *_hash_source(str(staged_path), ignore=ignore))
+        (original_src, *_hash_source(str(staged_path), ignore=()))
         for original_src, staged_path in pairs
     ]
     return _combine_source_digests(sources)

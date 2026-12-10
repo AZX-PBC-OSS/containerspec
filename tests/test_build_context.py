@@ -578,6 +578,77 @@ class TestStagedContextSymlinksAndIntegrity:
             cleanup_build_context(context_dir)
 
     @pytest.mark.parametrize(
+        "content_hash",
+        [
+            pytest.param("sha256:abc", id="explicit-hash"),
+            pytest.param(None, id="auto-hashed"),
+        ],
+    )
+    def test_selected_file_replaced_with_escaping_symlink_before_copy_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content_hash: str | None
+    ) -> None:
+        """Post-copy symlink validation rejects escaping links materialized during staging."""
+        (tmp_path / "outside.txt").write_text("host secret\n")
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("x = 1\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", content_hash=content_hash
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_after_replacement(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+        ) -> Path:
+            (root / "app.py").unlink()
+            (root / "app.py").symlink_to("../outside.txt")
+            return real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+
+        monkeypatch.setattr(shutil, "copytree", copytree_after_replacement)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_over_staged_excluded_file_fails_staged_reverification(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Staged verification hashes every staged byte without re-applying ignore rules."""
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("x = 1\n")
+        (root / "leak.secret").write_text("top-secret\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", ignore=["*.secret"]
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_including_excluded(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+        ) -> Path:
+            staged_dir = real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+            (Path(staged_dir) / "leak.secret").write_text("top-secret\n")
+            return staged_dir
+
+        monkeypatch.setattr(shutil, "copytree", copytree_including_excluded)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize(
         ("link_rel", "target"),
         [
             pytest.param("link.txt", "/etc/hostname", id="absolute-target"),

@@ -238,6 +238,12 @@ def _is_root_part(part: str) -> bool:
     return part == "root" or (part.isdigit() and int(part) == 0)
 
 
+def _normalize_abs_path(path: str) -> str:
+    """Normalize a POSIX path, collapsing POSIX-preserved leading ``//`` to ``/``."""
+    norm = posixpath.normpath(path)
+    return f"/{norm.lstrip('/')}" if norm.startswith("//") else norm
+
+
 class _KnownUser(NamedTuple):
     uid: int
     gid: int
@@ -437,6 +443,7 @@ class RenderContext:
 
     def _validate_switch_user_home(self, user: str, home: str) -> None:
         """Ensure an explicit ``switch_user(..., home=...)`` agrees with runtime ``$HOME``."""
+        norm_home = _normalize_abs_path(home)
         if self.env_home_set:
             if self.env_home is None:
                 raise ValueError(
@@ -445,7 +452,7 @@ class RenderContext:
                     "(expand=True): a bare USER directive does not override ENV HOME. Set a "
                     f'literal .env({{"HOME": {home!r}}}) before switch_user().'
                 )
-            if home != self.env_home:
+            if norm_home != _normalize_abs_path(self.env_home):
                 hint = (
                     f" or pass home={self.env_home!r}." if self._safe_env_home is not None else "."
                 )
@@ -458,7 +465,7 @@ class RenderContext:
             return
 
         identity = self._lookup_identity(user)
-        if identity is not None and home != identity.passwd_home:
+        if identity is not None and norm_home != _normalize_abs_path(identity.passwd_home):
             raise ValueError(
                 f"switch_user({user!r}, home={home!r}) conflicts with the account's "
                 f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
@@ -960,8 +967,7 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
                 "user_add_no_create_home on its DistroProfile"
             )
         home = layer.effective_home
-        raw_parent = posixpath.dirname(posixpath.normpath(home))
-        home_parent = "/" if raw_parent.lstrip("/") == "" else raw_parent
+        home_parent = posixpath.dirname(_normalize_abs_path(home))
         shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
         user_cmd = template.format(
             user_exists=build_user_exists_check(

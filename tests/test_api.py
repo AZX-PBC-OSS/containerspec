@@ -489,6 +489,8 @@ class TestInputValidation:
             base.switch_user("1000:1000", home="/home/app\nUSER root")
         with pytest.raises(ValueError, match="Invalid switch_user home"):
             base.switch_user("1000:1000", home="/home/*")
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
+            base.switch_user("1000:1000", home="var/lib/app")
 
     def test_healthcheck_fluent_api(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

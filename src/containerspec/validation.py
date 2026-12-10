@@ -185,7 +185,7 @@ def validate_fs_path(value: object, *, field: str) -> str:
 
 
 def validate_abs_fs_path(value: object, *, field: str) -> str:
-    """Validate an absolute container filesystem path rendered into shell form.
+    """Validate an absolute container filesystem path.
 
     Wraps :func:`validate_fs_path` and additionally requires a leading ``/`` so a
     relative path (which the target resolves against the build's working

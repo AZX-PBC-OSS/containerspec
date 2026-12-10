@@ -559,6 +559,9 @@ class TestCreateHomeDisabledUser:
             .user(uid=1000, gid=1000, name="app", create_home=False, home=home)
             .uv_pip_install("httpx")
             .pip_install("rich")
+            .npm_install("left-pad")
+            .yarn_install("eslint")
+            .go_install("example.com/x@latest")
         )
 
         df = spec.to_dockerfile(buildkit=buildkit)
@@ -568,6 +571,11 @@ class TestCreateHomeDisabledUser:
         assert uv_line == 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]'
         pip_line = next(line for line in df.splitlines() if line.startswith('RUN ["pip"'))
         assert pip_line == 'RUN ["pip", "install", "--no-cache-dir", "rich"]'
+        # npm/yarn/go render no home path, only an optional home cache mount, so
+        # they keep rendering and resolve $HOME inside the container instead.
+        assert 'RUN ["npm", "install", "-g", "left-pad"]' in df
+        assert 'RUN ["yarn", "global", "add", "eslint"]' in df
+        assert 'RUN ["go", "install", "example.com/x@latest"]' in df
 
     @pytest.mark.parametrize(
         "install",

@@ -44,7 +44,7 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
-  optional home cache mounts and fail fast when an installer needs a home.
+  optional home cache mounts, and installers that render the home path fail fast.
 - **Content-hash caching** — same spec, same hash, no rebuild. Each target
   caches on the spec's content hash, and hashes match across targets whenever
   `pin_digest` / `client` digest resolution and `buildkit` mode match (with

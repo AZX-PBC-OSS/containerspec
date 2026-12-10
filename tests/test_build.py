@@ -829,6 +829,9 @@ class TestBuildMetadataEnrichment:
             (custom_home, "/var/lib/app/.cache/huggingface"),
             (no_home, None),
             (no_home_explicit, None),
+            (no_home.switch_user("app"), None),
+            (no_home.switch_user("1000"), None),
+            (no_home.switch_user("app", home="/var/lib/app"), "/var/lib/app/.cache/huggingface"),
             (no_home_with_env, "/data/hf"),
         ):
             result = await spec.build("warden/test", client=client, backend=FakeBackend())

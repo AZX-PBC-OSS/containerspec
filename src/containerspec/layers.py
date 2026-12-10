@@ -266,7 +266,7 @@ class SwitchUser(Layer):
     def __post_init__(self) -> None:
         validate_user_spec(self.user, field="switch_user user")
         if self.home is not None:
-            validate_fs_path(self.home, field="switch_user home")
+            validate_abs_fs_path(self.home, field="switch_user home")
 
 
 @dataclass(frozen=True)

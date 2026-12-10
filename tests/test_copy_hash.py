@@ -1001,6 +1001,21 @@ class TestCopyIgnoreNegation:
         excluded = base.copy(str(project), "/app", ignore=["!app/", "*"])
         assert staged_relative_files(excluded) == set()
 
+    def test_dot_negation_is_accepted_as_a_noop(self, tmp_path: Path) -> None:
+        """Direct ``!.`` stays symmetric with positive ``.`` and selects the whole tree."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "nested").mkdir(parents=True)
+        (project / "root.txt").write_text("root\n")
+        (project / "nested" / "keep.txt").write_text("nested\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["!."]
+        )
+
+        assert staged_relative_files(spec) == {"root.txt", "nested/keep.txt"}
+
     def test_double_bang_reincludes_literal_bang_filenames(self, tmp_path: Path) -> None:
         """``!!name`` strips one negation marker and matches a literal ``!name``."""
         from containerspec import ImageSpec

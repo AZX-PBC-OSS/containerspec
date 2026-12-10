@@ -585,9 +585,11 @@ class ImageSpec:
                 precedes this layer, but set explicitly if .user() comes before any
                 package install on an Alpine base.
             create_home: Create the home directory (default True). Pass False for
-                hardened accounts that must not own a home directory; home-based
-                installers then fail fast unless ``switch_user(..., home=...)``
-                supplies one explicitly.
+                hardened accounts that must not own a home directory: optional cache
+                mounts are omitted, and installers that render the home path
+                (``add_python()``, ``nvm_install()``, ``pnpm_install()``,
+                ``uvx_install()``, ``rust_install()``, ``brew_install()``) fail fast
+                unless ``switch_user(..., home=...)`` supplies one explicitly.
             home: Absolute container path recorded as the account's home directory.
                 Defaults to ``/home/<name>``.
             shell: Absolute container path to the account's login shell, for example
@@ -611,9 +613,13 @@ class ImageSpec:
     def switch_user(self, user: str, *, home: str | None = None) -> ImageSpec:
         """Emit a bare ``USER <user>`` directive without creating an account.
 
-        Pass ``home`` when switching to a numeric UID or an existing account
-        whose home directory differs from ``/home/<user>`` and subsequent
+        Pass an absolute ``home`` when switching to a numeric UID or an existing
+        account whose home directory differs from ``/home/<user>`` and subsequent
         layers need the home path for caches or tool installs.
+
+        Raises:
+            ValueError: If ``user`` is not a valid ``USER`` value or ``home`` is not
+                an absolute container path.
         """
         return self._with(SwitchUser(user=user, home=home))
 

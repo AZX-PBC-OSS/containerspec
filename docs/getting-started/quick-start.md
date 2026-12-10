@@ -366,10 +366,11 @@ Key portable rendering and user-switching behaviors:
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
-  without creating an account. Named users without a known numeric uid omit
-  BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
-  switches such as `switch_user("1000:1000")` followed by cache or tool
-  installers require either a preceding `.user()` or an explicit `home=`.
+  without creating an account; `home` must be an absolute path. Named users
+  without a known numeric uid omit BuildKit cache mounts (preventing root-owned
+  `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
+  followed by cache or tool installers need a known home: an explicit `home=`
+  or a preceding `.user(create_home=True)`.
 - **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)`**
   creates the account and sets `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
@@ -378,9 +379,13 @@ Key portable rendering and user-switching behaviors:
   and follow the home through cache mounts, tool installers, and
   `switch_user()`. With `create_home=False`, optional cache mounts are omitted
   and `uv_pip_install()` renders `--no-cache`,
-  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and home-dependent
-  installers raise `ValueError` unless `switch_user(..., home=...)` supplies a
-  directory.
+  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and the installers
+  that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
+  `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`
+  unless `switch_user(..., home=...)` supplies a directory. `npm_install()`,
+  `yarn_install()`, and `go_install()` take no home path and so still render,
+  but they write their cache and global install prefix under the container's
+  `$HOME`, so place them before `.user()`.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a

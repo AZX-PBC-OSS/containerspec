@@ -19,11 +19,12 @@ from docker.errors import ImageNotFound
 
 import containerspec.spec as spec_mod
 from containerspec import BuildError, ImageSpec, MissingToolError
+from tests.conftest import cleanup_build_context
 
 _CONTEXT_PREFIX = "containerspec-context-"
 
 _DETERMINISM_SCRIPT = """
-import json, shutil, sys
+import json, os, shutil, sys
 from pathlib import PurePosixPath
 from containerspec import ImageSpec
 from containerspec._staging import staged_name
@@ -35,7 +36,12 @@ context_dir, dockerfile = spec._prepare_build_context()
 try:
     names = [staged_name(item, basename=PurePosixPath(item).name) for item in tricky]
 finally:
-    shutil.rmtree(context_dir, ignore_errors=True)
+    if (
+        os.path.basename(context_dir).startswith("containerspec-context-")
+        and not os.path.islink(context_dir)
+        and os.path.isdir(context_dir)
+    ):
+        shutil.rmtree(context_dir, ignore_errors=True)
 sys.stdout.write(json.dumps({"dockerfile": dockerfile, "names": names}))
 """
 
@@ -246,6 +252,62 @@ class TestStagedContextCleanup:
 
         assert _leaked_context_dirs() == before
 
+    @pytest.mark.parametrize("raw_path", [".", ""], ids=["dot", "empty"])
+    def test_cleanup_build_context_refuses_cwd_and_empty_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_path: str
+    ) -> None:
+        sentinel = tmp_path / "sentinel.txt"
+        sentinel.write_text("keep\n")
+        monkeypatch.chdir(tmp_path)
+
+        cleanup_build_context(raw_path)
+
+        assert tmp_path.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_preserves_unprefixed_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        other_dir = tmp_path / "other-dir"
+        other_dir.mkdir()
+        sentinel = other_dir / "keep.txt"
+        sentinel.write_text("keep\n")
+
+        cleanup_build_context(str(other_dir))
+
+        assert other_dir.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_preserves_prefixed_symlink_and_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        target_dir = tmp_path / "real-target"
+        target_dir.mkdir()
+        sentinel = target_dir / "keep.txt"
+        sentinel.write_text("keep\n")
+        symlink_path = tmp_path / f"{_CONTEXT_PREFIX}link"
+        symlink_path.symlink_to(target_dir, target_is_directory=True)
+
+        cleanup_build_context(str(symlink_path))
+
+        assert symlink_path.is_symlink()
+        assert target_dir.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_removes_staged_context_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        staged_dir = tmp_path / f"{_CONTEXT_PREFIX}abc"
+        staged_dir.mkdir()
+        (staged_dir / "Dockerfile").write_text("FROM scratch\n")
+
+        cleanup_build_context(str(staged_dir))
+
+        assert not staged_dir.exists()
+
 
 class TestStagedContextDuplicateSources:
     def test_same_source_copied_twice_stages_once_and_rewrites_both(self, tmp_path: Path) -> None:
@@ -279,7 +341,7 @@ class TestStagedContextDuplicateSources:
             # The context Dockerfile on disk must match what the backend is told.
             assert (Path(context_dir) / "Dockerfile").read_text() == dockerfile
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_distinct_sources_sharing_a_basename_stay_separate(self, tmp_path: Path) -> None:
         """Same basename, different parents: two staged copies, no clobbering."""
@@ -303,7 +365,7 @@ class TestStagedContextDuplicateSources:
             assert (Path(context_dir) / targets["/a"] / "mod.py").read_text() == "first\n"
             assert (Path(context_dir) / targets["/b"] / "mod.py").read_text() == "second\n"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_trailing_separator_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
         """``copy("pkg/", ...)`` stages directly at ``ctx_<sha256>`` just like ``copy("pkg", ...)``."""
@@ -324,8 +386,8 @@ class TestStagedContextDuplicateSources:
             assert target == _copy_targets(df_plain)["/a"]
             assert (Path(ctx_sep) / target / "mod.py").read_text() == "x = 1\n"
         finally:
-            shutil.rmtree(ctx_plain, ignore_errors=True)
-            shutil.rmtree(ctx_sep, ignore_errors=True)
+            cleanup_build_context(ctx_plain)
+            cleanup_build_context(ctx_sep)
 
     def test_multi_source_and_chown_and_transitive_stage_rewriting(self, tmp_path: Path) -> None:
         """Multi-source COPY, --chown, and transitive stage Copy layers are all staged cleanly."""
@@ -364,7 +426,7 @@ class TestStagedContextDuplicateSources:
             assert "COPY --from=stage_b --chown=app:app /app/ /app/" in dockerfile
             assert "COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/" in dockerfile
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
 
 class TestStagedContextLiteralGlobSource:
@@ -384,7 +446,7 @@ class TestStagedContextLiteralGlobSource:
             assert _copy_targets(dockerfile)["/app/"] == staged[0].replace("[", "[[]")
             assert (Path(context_dir) / staged[0]).read_bytes() == b"wheel-bytes"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_multi_source_copy_escapes_each_literal_glob_filename(self, tmp_path: Path) -> None:
         filenames = ("artifact[1].whl", "wheel*.whl", "package?.whl", "weird[*]?.txt", "uv.lock")
@@ -412,7 +474,7 @@ class TestStagedContextLiteralGlobSource:
                 staged = Path(context_dir) / Path(token).parent / filename
                 assert staged.read_bytes() == b"source-bytes"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
 
 class TestStagedContextSymlinksAndIntegrity:
@@ -438,7 +500,7 @@ class TestStagedContextSymlinksAndIntegrity:
             assert os.readlink(staged_root / "dangling.txt") == "missing.txt"
             assert os.readlink(staged_root / "ping") == "pong"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
     def test_symlinked_source_root_rejected_at_staging(
@@ -508,7 +570,7 @@ class TestStagedContextSymlinksAndIntegrity:
 
         leaked = _leaked_context_dirs() - before
         for path in leaked:
-            shutil.rmtree(path, ignore_errors=True)
+            cleanup_build_context(str(path))
         assert not leaked
 
     def test_mutated_source_after_spec_construction_raises_with_both_digests(
@@ -619,7 +681,7 @@ class TestStagedContextSymlinksAndIntegrity:
             assert targets["/app/data.txt"].startswith("ctx_")
             assert (Path(context_dir) / targets["/app/data.txt"]).read_text() == "hello\n"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
 
 class TestMultiSourceStagedReverification:
@@ -658,7 +720,7 @@ class TestMultiSourceStagedReverification:
             assert (staged[1] / "mod.py").read_text() == (second_tree / "mod.py").read_text()
             assert staged[2].read_text() == lock.read_text()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_mutated_multi_source_member_fails_reverification(self, tmp_path: Path) -> None:
         """A tree that changed after construction must fail re-verification and clean up."""
@@ -710,7 +772,7 @@ class TestStagedContextIgnore:
             assert os.readlink(staged_root / "link.txt") == "target.txt"
             assert not (staged_root / "cache.pyc").exists()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_ignored_escaping_symlink_is_not_validated(self, tmp_path: Path) -> None:
         """ignore= runs before containment, so an excluded escaping link cannot break a copy."""
@@ -729,7 +791,7 @@ class TestStagedContextIgnore:
             assert (staged_root / "app.py").read_text() == "print(1)\n"
             assert not os.path.lexists(staged_root / "leak.txt")
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_staged_context_excludes_ignored_files_and_dirs(self, tmp_path: Path) -> None:
         src = tmp_path / "app"
@@ -760,7 +822,7 @@ class TestStagedContextIgnore:
             assert (staged_root / "build").is_dir()
             assert not (staged_root / "build" / "out.bin").exists()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_same_source_with_different_ignore_patterns_stages_separately(
         self, tmp_path: Path
@@ -792,7 +854,7 @@ class TestStagedContextIgnore:
             assert (no_md_dir / "cache.pyc").exists()
             assert not (no_md_dir / "README.md").exists()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_same_source_with_same_ignore_patterns_stages_once(self, tmp_path: Path) -> None:
         src = tmp_path / "pkg"
@@ -814,7 +876,7 @@ class TestStagedContextIgnore:
             assert targets["/b"] == staged[0]
             assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_same_source_copied_to_multiple_destinations_stages_once_and_rewrites_all(
         self, tmp_path: Path
@@ -840,7 +902,7 @@ class TestStagedContextIgnore:
             assert (Path(context_dir) / staged[0] / "keep.py").read_text() == "keep = 1\n"
             assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_cached_staged_hash_still_rejects_mismatched_second_layer(self, tmp_path: Path) -> None:
         """A cached staged hash must still be checked against every layer's expected hash."""
@@ -916,7 +978,7 @@ class TestStagedContextIgnore:
             assert not (staged_dir / "drop.pyc").exists()
             assert (Path(context_dir) / staged_readme_rel).read_text() == "# docs\n"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_prepare_build_context_emits_staging_telemetry(
         self,
@@ -960,7 +1022,7 @@ class TestStagedContextIgnore:
             assert getattr(complete, "staged_count", None) == 2
             assert getattr(complete, "elapsed_seconds", None) == 0.025
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_staged_name_with_ignore_differs_from_plain(self) -> None:
         from containerspec._staging import staged_name
@@ -1004,7 +1066,7 @@ class TestStagedContextIgnore:
             assert (staged_root / "scripts" / "build").read_text() == "#!/bin/sh\necho ok\n"
             assert os.readlink(staged_root / "links" / "build") == "../target_dir"
         finally:
-            shutil.rmtree(context_dir, ignore_errors=True)
+            cleanup_build_context(context_dir)
 
     def test_staged_context_segment_aware_glob_ignore(self, tmp_path: Path) -> None:
         src = tmp_path / "app"
@@ -1021,7 +1083,7 @@ class TestStagedContextIgnore:
             assert not (staged_root / "sub" / "a.py").exists()
             assert (staged_root / "sub" / "deep" / "b.py").exists()
         finally:
-            shutil.rmtree(ctx1, ignore_errors=True)
+            cleanup_build_context(ctx1)
 
         spec_double = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(src), "/app", ignore=["sub/**/*.py"]
@@ -1032,7 +1094,7 @@ class TestStagedContextIgnore:
             assert not (staged_root / "sub" / "a.py").exists()
             assert not (staged_root / "sub" / "deep" / "b.py").exists()
         finally:
-            shutil.rmtree(ctx2, ignore_errors=True)
+            cleanup_build_context(ctx2)
 
     def test_staged_context_leading_slash_and_dot_slash_ignore_are_root_anchored(
         self, tmp_path: Path
@@ -1056,7 +1118,7 @@ class TestStagedContextIgnore:
             assert not (staged_root / "out.txt").exists()
             assert (staged_root / "sub" / "out.txt").read_text() == "nested-out\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
     def test_prepare_build_context_writes_non_ascii_dockerfile_as_utf8(
         self, tmp_path: Path
@@ -1073,7 +1135,7 @@ class TestStagedContextIgnore:
             assert (Path(ctx) / "Dockerfile").read_bytes() == df.encode("utf-8")
             assert "café 日本語" in df
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
 
 class TestHostPathIndependentStaging:
@@ -1112,8 +1174,8 @@ class TestHostPathIndependentStaging:
             assert len(Path(staged_src).parent.name) == 4 + 64
             assert (Path(ctx_1) / staged_src).read_text() == "print('same')\n"
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     def test_relocated_identical_directory_with_different_basename_emits_identical_copy_line(
         self, tmp_path: Path
@@ -1148,8 +1210,8 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx_1) / staged_src / "main.py").read_text() == "print('worker')\n"
             assert (Path(ctx_2) / staged_src / "sub" / "mod.py").read_text() == "x = 42\n"
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     @pytest.mark.parametrize(
         "content_hash",
@@ -1182,7 +1244,7 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx) / tokens[0]).read_text() == "from-a\n"
             assert (Path(ctx) / tokens[1]).read_text() == "from-b\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
     def test_explicit_hash_distinct_files_do_not_clobber_and_relocated_source_matches(
         self, tmp_path: Path
@@ -1206,7 +1268,7 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx) / targets["/a/data.txt"]).read_text() == "alpha\n"
             assert (Path(ctx) / targets["/b/data.txt"]).read_text() == "beta\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
         # Relocating an explicit-hash file or directory emits the exact same staged path.
         tree_1 = tmp_path / "r1" / "worker-1"
@@ -1232,8 +1294,8 @@ class TestHostPathIndependentStaging:
             assert self._copy_lines(df_1) == self._copy_lines(df_2)
             assert "/" not in _copy_targets(df_1)["/srv"]
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     def test_explicit_hash_same_source_copied_twice_deduplicates_staging(
         self, tmp_path: Path
@@ -1253,7 +1315,7 @@ class TestHostPathIndependentStaging:
             assert targets["/a"] == targets["/b"]
             assert _staged_entries(ctx) == [targets["/a"]]
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
     def test_cross_stage_cache_isolation_when_sibling_source_changes(self, tmp_path: Path) -> None:
         src_dir = tmp_path / "pkg"
@@ -1279,7 +1341,7 @@ class TestHostPathIndependentStaging:
         try:
             targets_before = _copy_targets(df_before)
         finally:
-            shutil.rmtree(ctx_before, ignore_errors=True)
+            cleanup_build_context(ctx_before)
 
         readme.write_text("v2\n")
         spec_after = build_spec()
@@ -1294,7 +1356,7 @@ class TestHostPathIndependentStaging:
             assert a_dir_before == a_dir_after == targets_before["/backup"]
             assert a_readme_before != a_readme_after
         finally:
-            shutil.rmtree(ctx_after, ignore_errors=True)
+            cleanup_build_context(ctx_after)
 
     def test_manually_constructed_auto_hashed_copy_without_src_hashes_falls_back_cleanly(
         self, tmp_path: Path
@@ -1319,7 +1381,7 @@ class TestHostPathIndependentStaging:
             assert staged_src.endswith("/app.py")
             assert (Path(ctx) / staged_src).read_text() == "print('manual')\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
     @pytest.mark.parametrize("as_dir", [False, True], ids=["file", "directory"])
     def test_mutation_of_duplicate_content_source_is_detected(
@@ -1398,8 +1460,8 @@ class TestHostPathIndependentStaging:
 
             assert self._copy_lines(df_1) == self._copy_lines(df_2)
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     def test_explicit_hash_cross_stage_same_hash_stages_distinctly(self, tmp_path: Path) -> None:
         stage_file = tmp_path / "stage-dir" / "f.txt"
@@ -1429,7 +1491,7 @@ class TestHostPathIndependentStaging:
             assert (Path(ctx) / targets["/in/f.txt"]).read_text() == "from-stage\n"
             assert (Path(ctx) / targets["/out/f.txt"]).read_text() == "from-final\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
     def test_explicit_hash_staged_path_is_invariant_to_unrelated_stages_and_layers(
         self, tmp_path: Path
@@ -1470,8 +1532,8 @@ class TestHostPathIndependentStaging:
             assert targets_plain["/app/data.txt"] == targets_extra["/app/data.txt"]
             assert targets_plain["/app/pkg"] == targets_extra["/app/pkg"]
         finally:
-            shutil.rmtree(ctx_plain, ignore_errors=True)
-            shutil.rmtree(ctx_extra, ignore_errors=True)
+            cleanup_build_context(ctx_plain)
+            cleanup_build_context(ctx_extra)
 
     @pytest.mark.parametrize(
         "explicit_first",
@@ -1502,7 +1564,7 @@ class TestHostPathIndependentStaging:
             assert len(_staged_entries(ctx)) == 1
             assert (Path(ctx) / targets["/auto/app.py"]).read_text() == "print('v1')\n"
         finally:
-            shutil.rmtree(ctx, ignore_errors=True)
+            cleanup_build_context(ctx)
 
         # Post-construction mutation must still be caught by the auto-hashed layer
         # even when the explicit-hash layer staged the shared slot first.

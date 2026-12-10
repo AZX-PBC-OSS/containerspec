@@ -76,7 +76,6 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
-    frozen_mapping,
     layer_payload,
     uv_image_ref,
 )
@@ -87,14 +86,17 @@ from containerspec.renderers import (
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
-    neutralize_lone_surrogates,
     require_buildkit_for_uv_version,
-    validate_copy_dest,
-    validate_fs_path,
+    validate_bool,
+    validate_env_mapping,
     validate_image_ref,
     validate_int,
     validate_name,
     validate_oci_digest,
+    validate_package,
+    validate_str,
+    validate_tuple,
+    validate_volume_path,
 )
 
 if TYPE_CHECKING:
@@ -144,12 +146,26 @@ _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainer
 type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 
 
+def _require_image_spec(spec: object) -> None:
+    """Reject a non-``ImageSpec`` stage body at the construction boundary."""
+    if not isinstance(spec, ImageSpec):
+        raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
+
+
 @dataclass(frozen=True)
 class StageSpec:
-    """A named build stage for multi-stage Dockerfiles."""
+    """A named build stage for multi-stage Dockerfiles.
+
+    ``name`` must be a valid stage name and ``spec`` an :class:`ImageSpec`; both
+    are validated when the stage is constructed.
+    """
 
     name: str
     spec: ImageSpec
+
+    def __post_init__(self) -> None:
+        validate_name(self.name, field="stage name")
+        _require_image_spec(self.spec)
 
 
 def _serialize_canonical_payload(payload: dict[str, Any]) -> str:
@@ -162,21 +178,34 @@ def _hash_canonical_json(canonical_json: str) -> str:
     return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
-def _normalize_copy_src(src: str | Sequence[str]) -> str | tuple[str, ...]:
+def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
     """Normalize a COPY source argument to a single str or multi-element tuple."""
     if isinstance(src, str):
         return src
-    paths = tuple(src)
+    if not isinstance(src, Sequence):
+        raise TypeError(f"copy() src must be a str or sequence of str, got {type(src).__name__}")
+    # Elements are validated by the copy layer the caller constructs; this only
+    # narrows the container shape so the collapse below is well typed.
+    paths = tuple(cast(Sequence[object], src))
     if not paths:
         raise ValueError("copy source sequence cannot be empty")
-    if len(paths) == 1:
+    if len(paths) == 1 and isinstance(paths[0], str):
         return paths[0]
-    return paths
+    # Keep an invalid sole element in its tuple so the layer reports a scalar
+    # ValueError rather than misclassifying it as a wrong top-level container.
+    return cast(tuple[str, ...], paths)
 
 
-def _copy_source_paths(src: str | tuple[str, ...]) -> tuple[str, ...]:
-    """Expand a normalized COPY source into its individual source paths."""
-    return (src,) if isinstance(src, str) else src
+def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple[str, ...] | None:
+    """Normalize a fluent command sequence, rejecting a bare ``str``/``bytes``."""
+    if commands is None:
+        return None
+    if isinstance(commands, str | bytes):
+        raise TypeError(
+            f"{method}() expects a sequence of command arguments, not a bare "
+            f"{type(commands).__name__}"
+        )
+    return tuple(commands)
 
 
 def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
@@ -240,6 +269,10 @@ class ImageSpec:
 
     For multi-stage builds, use ``copy_from_stage()`` to compose a build stage
     into a runtime image.
+
+    Every field is validated when the spec is constructed: an invalid base image
+    reference, distro, stage name, or non-tuple layer/stage container fails
+    eagerly with ``ValueError``/``TypeError`` instead of at render time.
     """
 
     base: str
@@ -248,6 +281,15 @@ class ImageSpec:
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
     stage_name: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_image_ref(self.base, field="base image")
+        validate_bool(self.pin_digest, field="pin_digest")
+        validate_distro(self.distro)
+        if self.stage_name is not None:
+            validate_name(self.stage_name, field="stage name")
+        validate_tuple(self.layers, field="layers")
+        validate_tuple(self.stages, field="stages")
 
     @classmethod
     def from_registry(
@@ -272,16 +314,21 @@ class ImageSpec:
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
             stage_name: Optional ``AS <name>`` alias for the final stage.
+
+        Raises:
+            ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
+                valid image reference (including a malformed ``@<digest>`` payload);
+                or if ``distro`` is not a known distro family name.
         """
-        if not base or not base.strip():
+        validated_base = validate_str(base, field="base image")
+        if not validated_base.strip():
             raise ValueError("from_registry requires a non-empty base image reference")
-        validated_distro = validate_distro(distro)
         return cls(
-            base=base,
+            base=validated_base,
             pin_digest=pin_digest,
             layers=(),
             stages=(),
-            distro=validated_distro,
+            distro=distro,
             stage_name=stage_name,
         )
 
@@ -294,8 +341,7 @@ class ImageSpec:
         distro: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage."""
-        validated_distro = validate_distro(distro)
-        effective_distro = validated_distro if validated_distro is not None else stage.spec.distro
+        effective_distro = distro if distro is not None else stage.spec.distro
         spec = cls(
             base=stage.name,
             pin_digest=False,
@@ -316,12 +362,11 @@ class ImageSpec:
     def _with_packages(
         self,
         layer_cls: Callable[[tuple[str, ...]], AnyLayer],
-        method: str,
         packages: tuple[str, ...],
     ) -> ImageSpec:
-        if not packages:
-            raise ValueError(f"{method} requires at least one package")
-        return self._with(layer_cls(tuple(sorted(packages))))
+        # Validate before sorting so a non-str package raises ValueError
+        # instead of a sort TypeError; the layer then revalidates the frozen tuple.
+        return self._with(layer_cls(tuple(sorted(packages, key=validate_package))))
 
     def add_python(
         self,
@@ -365,7 +410,7 @@ class ImageSpec:
         )
 
     def apt_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(AptInstall, "apt_install", packages)
+        return self._with_packages(AptInstall, packages)
 
     def apt_update(self) -> ImageSpec:
         """Run apt-get update && apt-get dist-upgrade -y to bring base image to latest."""
@@ -380,10 +425,10 @@ class ImageSpec:
         )
 
     def apk_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(ApkInstall, "apk_install", packages)
+        return self._with_packages(ApkInstall, packages)
 
     def dnf_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(DnfInstall, "dnf_install", packages)
+        return self._with_packages(DnfInstall, packages)
 
     def dnf_update(self) -> ImageSpec:
         """Run dnf upgrade to bring base image to latest."""
@@ -391,7 +436,7 @@ class ImageSpec:
 
     def pacman_install(self, *packages: str) -> ImageSpec:
         """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
-        return self._with_packages(PacmanInstall, "pacman_install", packages)
+        return self._with_packages(PacmanInstall, packages)
 
     def pacman_update(self) -> ImageSpec:
         """Run pacman -Syu to bring Arch base to latest."""
@@ -403,11 +448,11 @@ class ImageSpec:
         Uses yay as the AUR helper. Requires yay installed (via run_commands or base image).
         Sorted within layer for hash stability.
         """
-        return self._with_packages(AurInstall, "aur_install", packages)
+        return self._with_packages(AurInstall, packages)
 
     def zypper_install(self, *packages: str) -> ImageSpec:
         """Install packages via zypper (openSUSE). Sorted within layer."""
-        return self._with_packages(ZypperInstall, "zypper_install", packages)
+        return self._with_packages(ZypperInstall, packages)
 
     def zypper_update(self) -> ImageSpec:
         """Run zypper update to bring openSUSE base to latest."""
@@ -415,24 +460,24 @@ class ImageSpec:
 
     def yarn_install(self, *packages: str) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node."""
-        return self._with_packages(YarnInstall, "yarn_install", packages)
+        return self._with_packages(YarnInstall, packages)
 
     def gem_install(self, *packages: str) -> ImageSpec:
         """Install Ruby gems. Requires Ruby in base image or installed via run_commands."""
-        return self._with_packages(GemInstall, "gem_install", packages)
+        return self._with_packages(GemInstall, packages)
 
     def go_install(self, *packages: str) -> ImageSpec:
         """Install Go packages. Requires Go in base image or installed via run_commands.
 
         Supports version pins (``pkg@v1.2.3``) and git URLs.
         """
-        return self._with_packages(GoInstall, "go_install", packages)
+        return self._with_packages(GoInstall, packages)
 
     def uv_pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvPipInstall, "uv_pip_install", packages)
+        return self._with_packages(UvPipInstall, packages)
 
     def pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PipInstall, "pip_install", packages)
+        return self._with_packages(PipInstall, packages)
 
     def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Set environment variables (ENV).
@@ -442,8 +487,12 @@ class ImageSpec:
         ``expand=True`` to allow intentional build-time variable expansion such
         as ``{"PATH": "/app/.venv/bin:$PATH"}``.
         """
-        sorted_vars = {k: vars[k] for k in sorted(vars)}
-        return self._with(Env(vars=frozen_mapping(sorted_vars), expand=expand))
+        # Validate before sorting so a non-str key raises ValueError instead
+        # of a sort TypeError; Env then freezes the validated, ordered mapping.
+        validated = validate_env_mapping(vars)
+        return self._with(
+            Env(vars={key: validated[key] for key in sorted(validated)}, expand=expand)
+        )
 
     def arg(
         self,
@@ -484,9 +533,7 @@ class ImageSpec:
         return self._with(Label(labels=labels))
 
     def run_commands(self, *commands: str) -> ImageSpec:
-        if not commands:
-            raise ValueError("run_commands requires at least one command")
-        return self._with(RunCommands(commands=tuple(commands)))
+        return self._with(RunCommands(commands=commands))
 
     def workdir(self, path: str) -> ImageSpec:
         """Set the working directory (WORKDIR).
@@ -532,17 +579,12 @@ class ImageSpec:
         whose home directory differs from ``/home/<user>`` and subsequent
         layers need the home path for caches or tool installs.
         """
-        if home is not None:
-            validate_fs_path(home, field="switch_user home")
         return self._with(SwitchUser(user=user, home=home))
 
     def entrypoint(self, commands: Sequence[str] | None) -> ImageSpec:
-        normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
-        return self._with(Entrypoint(commands=normalized))
+        return self._with(Entrypoint(commands=_normalize_commands(commands, method="entrypoint")))
 
     def expose(self, *ports: int) -> ImageSpec:
-        if not ports:
-            raise ValueError("expose requires at least one port")
         validated = tuple(
             sorted(
                 validate_int(p, field="expose port", min_value=1, max_value=65535) for p in ports
@@ -551,13 +593,11 @@ class ImageSpec:
         return self._with(Expose(ports=validated))
 
     def cmd(self, commands: Sequence[str] | None) -> ImageSpec:
-        normalized: tuple[str, ...] | None = tuple(commands) if commands is not None else None
-        return self._with(Cmd(commands=normalized))
+        return self._with(Cmd(commands=_normalize_commands(commands, method="cmd")))
 
     def volume(self, *paths: str) -> ImageSpec:
-        if not paths:
-            raise ValueError("volume requires at least one path")
-        return self._with(Volume(paths=tuple(sorted(paths))))
+        validated = tuple(sorted(validate_volume_path(path, field="volume path") for path in paths))
+        return self._with(Volume(paths=validated))
 
     def healthcheck(
         self,
@@ -651,6 +691,12 @@ class ImageSpec:
         itself. Pass the resolved target path (or its parent directory) instead of
         a symlink source.
 
+        Invalid arguments fail before any disk access: a non-``str``
+        ``content_hash``, an invalid ``src``/``dest``/``chown``, or a malformed
+        ``ignore`` pattern raises ``ValueError`` (a wrong container shape raises
+        ``TypeError``) even for sources that do not exist yet. ``content_hash``
+        itself stays opaque — it is never parsed as an OCI digest.
+
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
         """
@@ -659,29 +705,30 @@ class ImageSpec:
             if isinstance(ignore, str):
                 raise ValueError("copy() ignore must be a sequence of patterns, not a bare str")
             cleaned: list[str] = []
-            for pat in ignore:
-                compile_glob_pattern(pat)
-                cleaned.append(pat)
+            for pattern in ignore:
+                compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
+                cleaned.append(pattern)
             ignore_patterns = tuple(sorted(set(cleaned)))
 
         normalized_src = _normalize_copy_src(src)
-        src_paths = _copy_source_paths(normalized_src)
-        validate_copy_dest(dest, field="copy dest", source_count=len(src_paths))
-        if content_hash is not None:
-            return self._with(
-                Copy(
-                    src=normalized_src,
-                    dest=dest,
-                    content_hash=content_hash,
-                    chown=chown,
-                    ignore=ignore_patterns,
-                    auto_hashed=False,
-                )
-            )
+        auto_hashed = content_hash is None
+        # Construct and validate the layer before any stat/hash so an invalid
+        # source, destination, chown, ignore pattern, or content_hash fails fast
+        # without touching the filesystem.
+        layer = Copy(
+            src=normalized_src,
+            dest=dest,
+            content_hash="" if content_hash is None else content_hash,
+            chown=chown,
+            ignore=ignore_patterns,
+            auto_hashed=auto_hashed,
+        )
+        if not auto_hashed:
+            return self._with(layer)
         if ignore_patterns:
-            ensure_ignore_has_directory(src_paths)
+            ensure_ignore_has_directory(layer.src_paths)
         try:
-            source_hash = hash_copy_sources(src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(layer.src_paths, ignore=ignore_patterns)
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -690,13 +737,9 @@ class ImageSpec:
                 f"explicitly: copy({src!r}, {dest!r}, content_hash='sha256:...')"
             ) from None
         return self._with(
-            Copy(
-                src=normalized_src,
-                dest=dest,
+            replace(
+                layer,
                 content_hash=source_hash.digest,
-                chown=chown,
-                ignore=ignore_patterns,
-                auto_hashed=True,
                 src_is_dir=source_hash.src_is_dir,
                 src_hashes=source_hash.src_hashes,
             )
@@ -714,6 +757,8 @@ class ImageSpec:
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
+        The stage name and copy fields are validated when the layer is
+        constructed, before the stage graph is collected.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -721,22 +766,16 @@ class ImageSpec:
         ``ValueError``.
         """
         normalized_src = _normalize_copy_src(src)
-        validate_copy_dest(
-            dest,
-            field="copy_from_stage dest",
-            source_count=len(_copy_source_paths(normalized_src)),
+        layer = CopyFromStage(
+            stage_name=stage.name,
+            src=normalized_src,
+            dest=dest,
+            chown=chown,
         )
         collected = self._with_stage(stage)._collect_stages()
         self._validate_final_stage_name({s.name for s in collected})
 
-        with_layer = self._with(
-            CopyFromStage(
-                stage_name=stage.name,
-                src=normalized_src,
-                dest=dest,
-                chown=chown,
-            )
-        )
+        with_layer = self._with(layer)
         if any(s.name == stage.name for s in with_layer.stages):
             return with_layer
         return with_layer._with_stage(stage)
@@ -761,13 +800,10 @@ class ImageSpec:
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
+        The image reference and copy fields are validated when the layer is
+        constructed, so an invalid reference or destination fails immediately.
         """
         normalized_src = _normalize_copy_src(src)
-        validate_copy_dest(
-            dest,
-            field="copy_from_image dest",
-            source_count=len(_copy_source_paths(normalized_src)),
-        )
         return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
 
     def with_stage(self, name: str) -> StageSpec:
@@ -785,31 +821,30 @@ class ImageSpec:
         return self._with(NvmInstall(version=version))
 
     def npm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(NpmInstall, "npm_install", packages)
+        return self._with_packages(NpmInstall, packages)
 
     def pnpm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PnpmInstall, "pnpm_install", packages)
+        return self._with_packages(PnpmInstall, packages)
 
     def brew_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(BrewInstall, "brew_install", packages)
+        return self._with_packages(BrewInstall, packages)
 
     def rust_install(self) -> ImageSpec:
         """Install Rust via rustup. Sets PATH for cargo/rustc."""
         return self._with(RustInstall())
 
     def cargo_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(CargoInstall, "cargo_install", packages)
+        return self._with_packages(CargoInstall, packages)
 
     def uvx_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvxInstall, "uvx_install", packages)
+        return self._with_packages(UvxInstall, packages)
 
     def _validate_final_stage_name(self, stage_names: set[str]) -> None:
         if self.stage_name is None:
             return
-        validated_as = validate_name(self.stage_name, field="stage name")
-        if validated_as in stage_names:
+        if self.stage_name in stage_names:
             raise ValueError(
-                f"Final stage name {validated_as!r} conflicts with an earlier stage of the same name"
+                f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
             )
 
     def _pinned_from_ref(
@@ -1002,21 +1037,18 @@ class ImageSpec:
         seen: set[str] = set()
         ordered: list[str] = []
 
-        def _add(ref: str, *, field: str) -> None:
-            if "@" not in ref and ref not in seen:
-                validate_image_ref(ref, field=field)
+        def _add(ref: str, *, eligible: bool) -> None:
+            if eligible and "@" not in ref and ref not in seen:
                 seen.add(ref)
                 ordered.append(ref)
 
         def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
-            if not spec.pin_digest:
-                return
             if spec.base not in visible_stages:
-                _add(spec.base, field="base image")
+                _add(spec.base, eligible=spec.pin_digest)
             for layer in spec.layers:
                 ref = _unpinned_image_ref(layer, buildkit=buildkit)
                 if ref is not None:
-                    _add(ref, field="image reference")
+                    _add(ref, eligible=spec.pin_digest)
 
         prior_stage_names: set[str] = set()
         for stage in stages:
@@ -1101,8 +1133,9 @@ class ImageSpec:
                 or if ``buildkit=False`` is incompatible with custom ``uv_version``.
             TypeError: If ``resolver`` is not callable.
             RuntimeError: If the client or resolver returns ``None``, an empty string,
-                a non-string, or a malformed OCI digest. Provider exceptions propagate
-                unchanged.
+                a non-string, or a malformed OCI digest (``sha256``, ``sha512``, and
+                ``blake3`` must carry their exact lowercase hex payload). Provider
+                exceptions propagate unchanged.
         """
         if (client is None) == (resolver is None):
             raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
@@ -1312,8 +1345,9 @@ class ImageSpec:
         :meth:`resolve_digests`) via ``resolved_digests=`` to emit digest-pinned
         ``FROM`` and ``COPY --from`` references across all stages and layers where
         ``pin_digest=True``. Every entry is validated as a valid image reference
-        and OCI digest, and every eligible unpinned reference in the spec must be
-        present (extra valid entries are allowed); malformed or incomplete
+        and OCI digest (``sha256``, ``sha512``, and ``blake3`` require their exact
+        lowercase hex payload), and every eligible unpinned reference in the spec
+        must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
@@ -1345,8 +1379,7 @@ class ImageSpec:
 
         validated_from = validate_image_ref(from_ref, field="base image")
         if stage_as is not None:
-            validated_as = validate_name(stage_as, field="stage name")
-            lines.append(f"FROM {validated_from} AS {validated_as}")
+            lines.append(f"FROM {validated_from} AS {stage_as}")
         else:
             lines.append(f"FROM {validated_from}")
 
@@ -1454,10 +1487,7 @@ class ImageSpec:
 
         def _add_json_pair(key: str, raw: str) -> None:
             key_json = json.dumps(key)
-            normalized = neutralize_lone_surrogates(raw)
-            replacements[f"{key_json}: {json.dumps(normalized)}"] = f'{key_json}: "<redacted>"'
-            if normalized != raw:
-                replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
+            replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
 
         for spec in (*(s.spec for s in self._collect_stages()), self):
             for layer in spec.layers:
@@ -1469,23 +1499,16 @@ class ImageSpec:
                             if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
                                 _add_json_pair(k, v)
                 elif isinstance(layer, Arg) and layer.default:
-                    normalized = neutralize_lone_surrogates(layer.default)
                     formatted = format_directive_value(
-                        normalized, expand=layer.expand, quote_empty=True
+                        layer.default, expand=layer.expand, quote_empty=True
                     )
-                    _add_value("ARG", layer.name, normalized, formatted=formatted)
+                    _add_value("ARG", layer.name, layer.default, formatted=formatted)
                     if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
-                        layer.name, normalized
+                        layer.name, layer.default
                     ):
-                        candidates = (
-                            (normalized,)
-                            if normalized == layer.default
-                            else (normalized, layer.default)
+                        replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
+                            f'# arg("{layer.name}", "<redacted>")'
                         )
-                        for candidate in candidates:
-                            replacements[f'# arg("{layer.name}", {json.dumps(candidate)})'] = (
-                                f'# arg("{layer.name}", "<redacted>")'
-                            )
                         _add_json_pair("default", layer.default)
                 elif isinstance(layer, Label):
                     for k, v in layer.labels.items():

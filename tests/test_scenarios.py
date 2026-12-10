@@ -9,8 +9,9 @@ Runs in default CI without CONTAINERSPEC_E2E=1 and without a Docker daemon.
 from __future__ import annotations
 
 import asyncio
-import shutil
+import re
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,10 +20,18 @@ from docker.errors import ImageNotFound
 from containerspec import (
     BuildError,
     BuildKitBackend,
+    Copy,
     ImageSpec,
     load_dockerignore,
 )
-from tests.conftest import make_proc, staged_relative_files
+from tests.conftest import (
+    FakeBackend,
+    FakeDockerClient,
+    _sha256_digest,
+    cleanup_build_context,
+    make_proc,
+    staged_relative_files,
+)
 
 
 class TestPureDockerfileGeneration:
@@ -126,8 +135,8 @@ class TestComposedFeatureSlices:
             assert len(copy_1) == 1
             assert copy_1 == copy_2
         finally:
-            shutil.rmtree(ctx_1, ignore_errors=True)
-            shutil.rmtree(ctx_2, ignore_errors=True)
+            cleanup_build_context(ctx_1)
+            cleanup_build_context(ctx_2)
 
     def test_staged_context_applies_dockerignore_and_reverifies_sources(
         self, tmp_path: Path
@@ -185,3 +194,195 @@ class TestComposedFeatureSlices:
         finally:
             if saved_path is not None:
                 await asyncio.to_thread(Path(saved_path).unlink, missing_ok=True)
+
+
+class TestAssembledPipeline:
+    """One composed spec proving the validation slices interoperate end to end.
+
+    A ``pybase`` stage installs Python through a custom uv pin, a ``builder``
+    stage copies and hashes a local build tree, and the final stage copies from
+    that stage, two external images, and an auto-hashed local app tree while
+    carrying a POSIX ``surrogateescape`` token in ``ENV`` directives. The tests
+    drive the public entry points (``resolve_digests``, ``to_dockerfile``,
+    ``content_hash``, ``tag``, ``build``) with a fake registry and backend, so
+    digest pinning, eager validation, copy hashing, and output redaction are
+    exercised as one pipeline instead of in isolation.
+    """
+
+    _SECRET = "päss\udcff-token"
+    _NEUTRALIZED = "päss\ufffd-token"
+    _DIGESTS: ClassVar[dict[str, str]] = {
+        "python:3.12-slim": _sha256_digest("11"),
+        "ghcr.io/astral-sh/uv:0.14.0": "sha512:" + "22" * 64,
+        "ghcr.io/acme/runtime:2.0": "blake3:" + "33" * 32,
+        "ghcr.io/acme/toolchain:1.2": "sha256+b64:AbCdEf0123_-=",
+    }
+    _MALFORMED_DIGESTS: ClassVar[list[object]] = [
+        pytest.param("sha256:" + "a" * 63, id="sha256-short"),
+        pytest.param("sha256:" + "A" * 64, id="sha256-uppercase-hex"),
+        pytest.param("sha512:" + "A" * 128, id="sha512-uppercase-hex"),
+        pytest.param("blake3:" + "g" * 64, id="blake3-non-hex"),
+        pytest.param("sha256:", id="missing-payload"),
+    ]
+
+    @staticmethod
+    def _write_project(root: Path, *, main_source: str = "print('hello')\n") -> tuple[Path, Path]:
+        app = root / "app"
+        (app / "pkg").mkdir(parents=True)
+        (app / "main.py").write_text(main_source)
+        (app / "pkg" / "mod.py").write_text("x = 1\n")
+        (app / "debug.log").write_text("debug trace\n")
+        dist = root / "dist"
+        dist.mkdir()
+        (dist / "bundle.js").write_text("console.log('hello')\n")
+        (dist / "bundle.js.map").write_text("{}\n")
+        return app, dist
+
+    def _spec(self, root: Path, *, main_source: str = "print('hello')\n") -> ImageSpec:
+        app, dist = self._write_project(root, main_source=main_source)
+        pybase = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("pybase")
+        )
+        builder = (
+            ImageSpec.from_stage(pybase)
+            .copy(str(dist), "/build/dist/", ignore=("*.map",))
+            .run_commands("npm run build")
+            .env({"BUILD_TOKEN": self._SECRET})
+            .with_stage("builder")
+        )
+        return (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .copy_from_stage(builder, "/build/dist", "/app/dist/")
+            .copy_from_image("ghcr.io/acme/runtime:2.0", "/bin/tool", "/usr/local/bin/tool")
+            .copy_from_image("ghcr.io/acme/toolchain:1.2", "/bin/cc", "/usr/local/bin/cc")
+            .copy(str(app), "/app", ignore=("*.log",))
+            .env({"HF_TOKEN": self._SECRET})
+            .entrypoint(["python", "-m", "app"])
+        )
+
+    @pytest.mark.asyncio
+    async def test_resolved_digests_drive_render_hash_tag_and_build(self, tmp_path: Path) -> None:
+        spec = self._spec(tmp_path / "run")
+        client = FakeDockerClient(registry_digests=dict(self._DIGESTS))
+
+        resolved = await spec.resolve_digests(client=client)
+
+        assert resolved == self._DIGESTS
+        assert sorted(client.images.registry_calls) == sorted(self._DIGESTS)
+
+        dockerfile = spec.to_dockerfile(resolved_digests=resolved)
+        digest = spec.content_hash(resolved_digests=resolved)
+        tag = spec.tag("warden/assembled", resolved_digests=resolved)
+
+        assert digest == spec.content_hash(client=client)
+        assert tag == spec.tag("warden/assembled", client=client)
+
+        backend = FakeBackend()
+        built = await spec.build("warden/assembled", client=client, backend=backend)
+        built_dockerfile = backend.calls[0]["dockerfile"]
+
+        assert built.tag == tag
+        # build() stages local copy sources under ctx_*, so only the pinned
+        # registry references render byte-identically to to_dockerfile().
+        assert "COPY ctx_" in built_dockerfile
+
+        python_digest = self._DIGESTS["python:3.12-slim"]
+        uv_digest = self._DIGESTS["ghcr.io/astral-sh/uv:0.14.0"]
+        runtime_digest = self._DIGESTS["ghcr.io/acme/runtime:2.0"]
+        toolchain_digest = self._DIGESTS["ghcr.io/acme/toolchain:1.2"]
+        pinned_lines = [
+            f"FROM python:3.12-slim@{python_digest} AS pybase",
+            "FROM pybase AS builder",
+            f"FROM python:3.12-slim@{python_digest}",
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/",
+            "COPY --from=builder /build/dist /app/dist/",
+            f"COPY --from=ghcr.io/acme/runtime:2.0@{runtime_digest} /bin/tool /usr/local/bin/tool",
+            f"COPY --from=ghcr.io/acme/toolchain:1.2@{toolchain_digest} /bin/cc /usr/local/bin/cc",
+        ]
+        for line in pinned_lines:
+            assert line in dockerfile
+            assert line in built_dockerfile
+
+        copy_layer = next(layer for layer in spec.layers if isinstance(layer, Copy))
+        assert len(copy_layer.content_hash) == 64
+        assert len(copy_layer.src_hashes) == 1
+
+        assert "\udcff" not in dockerfile
+        assert self._NEUTRALIZED in dockerfile
+
+    def test_auto_hashed_copy_content_busts_the_assembled_cache_key(self, tmp_path: Path) -> None:
+        first = self._spec(tmp_path / "first")
+        relocated = self._spec(tmp_path / "relocated")
+        changed = self._spec(tmp_path / "changed", main_source="print('changed')\n")
+
+        baseline = first.content_hash(resolved_digests=self._DIGESTS)
+
+        assert relocated.content_hash(resolved_digests=self._DIGESTS) == baseline
+        assert changed.content_hash(resolved_digests=self._DIGESTS) != baseline
+
+    @pytest.mark.asyncio
+    async def test_failed_assembled_build_redacts_the_surrogate_normalized_token(
+        self, tmp_path: Path
+    ) -> None:
+        spec = self._spec(tmp_path / "run")
+        client = FakeDockerClient(registry_digests=dict(self._DIGESTS))
+        proc_fail = make_proc(
+            returncode=1,
+            stderr=f"step failed with ENV HF_TOKEN={self._NEUTRALIZED}".encode(),
+        )
+
+        saved_path: str | None = None
+        try:
+            with (
+                patch(
+                    "containerspec.backends.asyncio.create_subprocess_exec",
+                    return_value=proc_fail,
+                ),
+                pytest.raises(BuildError) as exc_info,
+            ):
+                await spec.build("warden/assembled", client=client, backend=BuildKitBackend())
+
+            err = exc_info.value
+            saved_path = err.dockerfile_path
+            assert err.stderr == "step failed with ENV HF_TOKEN=<redacted>"
+            assert self._NEUTRALIZED not in str(err)
+            assert self._SECRET not in str(err)
+        finally:
+            if saved_path is not None:
+                await asyncio.to_thread(Path(saved_path).unlink, missing_ok=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_digest", _MALFORMED_DIGESTS)
+    async def test_malformed_registry_digest_stops_resolution_and_build(
+        self, tmp_path: Path, bad_digest: str
+    ) -> None:
+        spec = self._spec(tmp_path / "run")
+        client = FakeDockerClient(
+            registry_digests={**self._DIGESTS, "ghcr.io/acme/runtime:2.0": bad_digest}
+        )
+        failure = "Digest resolution failed for 'ghcr.io/acme/runtime:2.0'"
+
+        with pytest.raises(RuntimeError, match=failure):
+            await spec.resolve_digests(client=client)
+        with pytest.raises(RuntimeError, match=failure):
+            await spec.build("warden/assembled", client=client, backend=FakeBackend())
+
+    @pytest.mark.parametrize("bad_digest", _MALFORMED_DIGESTS)
+    def test_malformed_resolved_digest_fails_every_render_entry_point(
+        self, tmp_path: Path, bad_digest: str
+    ) -> None:
+        spec = self._spec(tmp_path / "run")
+        resolved = {**self._DIGESTS, "ghcr.io/acme/runtime:2.0": bad_digest}
+
+        for render in (
+            lambda: spec.to_dockerfile(resolved_digests=resolved),
+            lambda: spec.content_hash(resolved_digests=resolved),
+            lambda: spec.tag("warden/assembled", resolved_digests=resolved),
+        ):
+            with pytest.raises(
+                ValueError,
+                match=re.escape("resolved_digests digest for 'ghcr.io/acme/runtime:2.0'"),
+            ):
+                render()

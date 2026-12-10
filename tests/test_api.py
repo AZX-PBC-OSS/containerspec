@@ -76,6 +76,14 @@ class TestImageSpecFluentApi:
         assert isinstance(spec.layers[0], Env)
         assert dict(spec.layers[0].vars) == {"A": "1", "B": "2"}
 
+    def test_env_allows_an_empty_mapping_and_freezes_it(self) -> None:
+        spec = ImageSpec.from_registry("base").env({})
+        layer = spec.layers[0]
+
+        assert isinstance(layer, Env)
+        assert isinstance(layer.vars, MappingProxyType)
+        assert dict(layer.vars) == {}
+
     def test_label_sorted_and_immutable(self) -> None:
         spec = ImageSpec.from_registry("base").label(
             {
@@ -258,6 +266,17 @@ class TestInputValidation:
     def test_from_registry_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="non-empty base"):
             ImageSpec.from_registry("")
+
+    def test_from_registry_rejects_a_non_str_base(self) -> None:
+        with pytest.raises(ValueError, match="base image must be a str"):
+            ImageSpec.from_registry(123)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_from_registry_rejects_an_unhashable_distro(self) -> None:
+        with pytest.raises(ValueError, match="distro must be a str"):
+            ImageSpec.from_registry(
+                "base",
+                distro=["debian"],  # type: ignore[arg-type]  # runtime type boundary
+            )
 
     def test_run_commands_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="at least one command"):
@@ -562,3 +581,171 @@ class TestInputValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match=match):
             base.label({"org.example.note": bad_value})
+
+
+class TestImageSpecConstructionValidation:
+    """Direct ``ImageSpec`` construction validates field-local state eagerly."""
+
+    @pytest.mark.parametrize(
+        ("overrides", "error", "match"),
+        [
+            pytest.param({"base": ""}, ValueError, "cannot be empty", id="empty-base"),
+            pytest.param(
+                {"base": "base\nUSER root"}, ValueError, "Invalid base image", id="base-injection"
+            ),
+            pytest.param(
+                {"base": "app@sha256:no"},
+                ValueError,
+                "Invalid base image digest",
+                id="malformed-base-digest",
+            ),
+            pytest.param(
+                {"pin_digest": 1},
+                ValueError,
+                "pin_digest must be a bool",
+                id="non-bool-pin",
+            ),
+            pytest.param(
+                {"distro": ["debian"]},
+                ValueError,
+                "distro must be a str",
+                id="unhashable-distro",
+            ),
+            pytest.param(
+                {"distro": "solaris"}, ValueError, "distro must be one of", id="unknown-distro"
+            ),
+            pytest.param(
+                {"stage_name": "bad\nUSER root"},
+                ValueError,
+                "Invalid stage name",
+                id="invalid-stage-name",
+            ),
+            pytest.param(
+                {"layers": [AptInstall(("git",))]},
+                TypeError,
+                "layers must be a tuple",
+                id="non-tuple-layers",
+            ),
+            pytest.param(
+                {"stages": [ImageSpec.from_registry("node:22", pin_digest=False).with_stage("b")]},
+                TypeError,
+                "stages must be a tuple",
+                id="non-tuple-stages",
+            ),
+        ],
+    )
+    def test_rejects_invalid_fields(
+        self, overrides: dict[str, object], error: type[Exception], match: str
+    ) -> None:
+        kwargs: dict[str, object] = {"base": "base", **overrides}
+
+        with pytest.raises(error, match=match):
+            ImageSpec(**kwargs)  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestFluentEagerValidation:
+    @pytest.mark.parametrize("method", ["entrypoint", "cmd"], ids=["entrypoint", "cmd"])
+    @pytest.mark.parametrize("commands", ["sh -c", b"sh -c"], ids=["str", "bytes"])
+    def test_command_methods_reject_a_bare_string(self, method: str, commands: str | bytes) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="expects a sequence of command arguments"):
+            getattr(base, method)(commands)
+
+    def test_env_rejects_a_non_mapping(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="env vars must be a mapping"):
+            base.env(["A=1"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_env_rejects_a_non_str_key_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="env key must be a str"):
+            base.env({1: "value", "A": "value"})  # type: ignore[dict-item]  # runtime type boundary
+
+    def test_package_installers_reject_a_non_str_package_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="package name must be a str"):
+            base.apt_install("git", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="volume path must be a str"):
+            base.volume("/data", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_expose_rejects_a_non_int_port_before_sorting(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="expose port must be an int"):
+            base.expose(8080, "8000")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("content_hash", [0, False], ids=["int", "bool"])
+    def test_copy_rejects_a_non_str_content_hash_before_disk_access(
+        self, content_hash: object
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy content_hash must be a str"):
+            base.copy(
+                "missing.py",
+                "/app/app.py",
+                content_hash=content_hash,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_copy_rejects_a_non_str_ignore_pattern_before_disk_access(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy ignore pattern must be a str"):
+            base.copy(
+                "missing.py",
+                "/app/app.py",
+                ignore=[1],  # type: ignore[list-item]  # runtime type boundary
+            )
+
+    def test_copy_rejects_an_invalid_source_before_disk_access(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="Invalid copy src"):
+            base.copy("missing file.py", "/app/app.py")
+
+    def test_copy_rejects_an_invalid_chown_before_disk_access(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="copy chown"):
+            base.copy("missing.py", "/app/app.py", chown="root; evil")
+
+    def test_copy_rejects_a_non_str_non_sequence_source(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="copy\\(\\) src must be a str or sequence of str"):
+            base.copy(1, "/app/app.py")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "method",
+        ["copy", "copy_from_stage", "copy_from_image"],
+        ids=["copy", "copy-from-stage", "copy-from-image"],
+    )
+    def test_copy_methods_reject_a_non_str_single_source_element(self, method: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+
+        with pytest.raises(ValueError, match=rf"{method} src must be a str"):
+            if method == "copy":
+                base.copy(
+                    [1],  # type: ignore[list-item]  # runtime type boundary
+                    "/app/",
+                )
+            elif method == "copy_from_stage":
+                base.copy_from_stage(
+                    stage,
+                    [1],  # type: ignore[list-item]  # runtime type boundary
+                    "/app/",
+                )
+            else:
+                base.copy_from_image(
+                    "img:latest",
+                    [1],  # type: ignore[list-item]  # runtime type boundary
+                    "/app/",
+                )
+
+    def test_env_rejects_a_non_bool_expand_flag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="env expand must be a bool"):
+            base.env({"A": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_rejects_a_non_bool_alpine_flag(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="user alpine must be a bool"):
+            base.user(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]  # runtime type boundary

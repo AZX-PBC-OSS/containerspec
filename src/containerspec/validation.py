@@ -6,6 +6,10 @@ directives, so a spec built from untrusted input could otherwise inject commands
 or directives at build time. Each field kind has a narrow allowlist; unsafe
 input is rejected with a clear ``ValueError`` rather than silently quoted.
 
+Layers and specs call these validators from ``__post_init__``, so invalid state
+is rejected at construction instead of at render time. Wrong container shapes
+(as opposed to wrong field values) raise ``TypeError``.
+
 A ``COPY`` source that names a real file is escaped by
 :func:`escape_copy_literal` so Docker's glob parser reads it as a literal name.
 """
@@ -44,14 +48,23 @@ _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # OCI / Docker LABEL keys: ASCII alphanumeric start/end with ``.``, ``_``, ``/``,
 # or ``-`` separators (covers reverse-DNS OCI keys and Kubernetes slashed keys).
 _LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", re.ASCII)
-# Image references (FROM): registry/repo:tag[@oci-digest].
-# Allows standard image reference characters plus an optional OCI digest suffix.
+# Image references (FROM): registry/repo:tag, optionally followed by ``@<oci-digest>``.
+# The digest suffix is validated separately by :func:`validate_oci_digest` so the
+# OCI digest grammar has a single source of truth.
+_IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", re.ASCII)
+# OCI digest: ``<algorithm>:<encoded>``. Registered algorithms are additionally
+# checked against their exact payload by :func:`validate_oci_digest`.
 _OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[a-z0-9]+(?:[+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+", re.ASCII
 )
-_IMAGE_REF_PATTERN = re.compile(
-    rf"[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@{_OCI_DIGEST_PATTERN.pattern})?", re.ASCII
-)
+# The OCI Image Spec (descriptor.md) fixes the payload of each registered digest
+# algorithm to its lowercase hex digest length; extension algorithms are not listed.
+_OCI_DIGEST_HEX_LENGTHS: Final[Mapping[str, int]] = {
+    "sha256": 64,
+    "sha512": 128,
+    "blake3": 64,
+}
+_LOWERCASE_HEX_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-f0-9]+", re.ASCII)
 # User/group specs (USER / COPY --chown): user, uid, user:group, uid:gid.
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
@@ -74,8 +87,10 @@ def neutralize_lone_surrogates(text: str) -> str:
     return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
-def validate_package(name: str) -> str:
+def validate_package(name: object) -> str:
     """Validate a package name against a safe pattern to prevent shell injection."""
+    if not isinstance(name, str):
+        raise ValueError(f"package name must be a str, got {type(name).__name__}: {name!r}")
     if not name:
         raise ValueError("Package name cannot be empty")
     if not _PKG_PATTERN.fullmatch(name):
@@ -85,7 +100,22 @@ def validate_package(name: str) -> str:
     return name
 
 
-def _validate(value: str, *, field: str, pattern: re.Pattern[str]) -> str:
+def validate_str(value: object, *, field: str) -> str:
+    """Require a ``str`` value without constraining its content."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    return value
+
+
+def validate_tuple(value: object, *, field: str) -> None:
+    """Reject a non-``tuple`` container shape at the construction boundary."""
+    if not isinstance(value, tuple):
+        raise TypeError(f"{field} must be a tuple, got {type(value).__name__}")
+
+
+def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
     if not value:
         raise ValueError(f"{field} cannot be empty")
     if not pattern.fullmatch(value):
@@ -106,12 +136,12 @@ def validate_version(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_VERSION_PATTERN)
 
 
-def validate_path(value: str, *, field: str) -> str:
+def validate_path(value: object, *, field: str) -> str:
     """Validate a COPY path (globbing allowed) against shell/directive injection."""
     return _validate(value, field=field, pattern=_PATH_PATTERN)
 
 
-def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
+def validate_copy_dest(value: object, *, field: str, source_count: int) -> None:
     """Validate a COPY destination, requiring a directory form for multiple sources.
 
     ``COPY a b /dest`` treats ``/dest`` as a single file name, so classic
@@ -123,10 +153,9 @@ def validate_copy_dest(value: str, *, field: str, source_count: int) -> str:
     validated = validate_path(value, field=field)
     if source_count > 1 and not validated.endswith("/"):
         raise ValueError(
-            f"Invalid {field}: {value!r}. A COPY with {source_count} sources requires "
-            f"a directory destination ending in '/' — write {value + '/'!r}"
+            f"Invalid {field}: {validated!r}. A COPY with {source_count} sources requires "
+            f"a directory destination ending in '/' — write {validated + '/'!r}"
         )
-    return validated
 
 
 # Docker evaluates COPY sources as Go glob patterns, and BuildKit resolves a
@@ -155,7 +184,7 @@ def validate_fs_path(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_FS_PATH_PATTERN)
 
 
-def validate_env_key(value: str, *, field: str) -> str:
+def validate_env_key(value: object, *, field: str) -> str:
     """Validate an environment variable name (leading underscore allowed)."""
     return _validate(value, field=field, pattern=_ENV_KEY_PATTERN)
 
@@ -189,13 +218,43 @@ def validate_label_mapping(value: object) -> dict[str, str]:
     return dict(validated_items)
 
 
-def validate_image_ref(value: str, *, field: str) -> str:
-    """Validate a FROM image reference against directive injection."""
-    return _validate(value, field=field, pattern=_IMAGE_REF_PATTERN)
+def validate_env_mapping(value: object) -> dict[str, str]:
+    """Validate and lone-surrogate-normalize an ``ENV`` mapping, preserving order."""
+    if not isinstance(value, Mapping):
+        raise TypeError(f"env vars must be a mapping of str to str, got {type(value).__name__}")
+    raw_mapping = cast(Mapping[object, object], value)
+    validated: dict[str, str] = {}
+    for key, raw_value in raw_mapping.items():
+        key_name = validate_env_key(key, field="env key")
+        validated[key_name] = validate_directive_value(
+            raw_value, field=f"env value for {key_name!r}"
+        )
+    return validated
+
+
+def validate_image_ref(value: object, *, field: str) -> str:
+    """Validate a FROM image reference against directive injection.
+
+    Any ``@<digest>`` suffix is delegated to :func:`validate_oci_digest`, so an
+    image reference inherits the strict registered-algorithm payload checks.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+    name, separator, digest = value.partition("@")
+    _validate(name, field=field, pattern=_IMAGE_NAME_PATTERN)
+    if separator:
+        validate_oci_digest(digest, field=f"{field} digest")
+    return value
 
 
 def validate_oci_digest(value: object, *, field: str = "digest") -> str:
-    """Validate an OCI digest string (``<algorithm>:<encoded>``)."""
+    """Validate an OCI digest string (``<algorithm>:<encoded>``).
+
+    Registered algorithms (``sha256``, ``sha512``, ``blake3``) must carry exactly
+    their lowercase hex payload, as the OCI Image Spec requires. Unregistered or
+    extension algorithms keep the generic OCI grammar so newer algorithms still
+    pass through.
+    """
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value or not _OCI_DIGEST_PATTERN.fullmatch(value):
@@ -203,12 +262,37 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
             f"Invalid {field}: {value!r}. Must match OCI digest grammar "
             "(<algorithm>:<encoded>, e.g. 'sha256:...')"
         )
+    algorithm, _, encoded = value.partition(":")
+    expected_length = _OCI_DIGEST_HEX_LENGTHS.get(algorithm)
+    if expected_length is not None and (
+        len(encoded) != expected_length or _LOWERCASE_HEX_PATTERN.fullmatch(encoded) is None
+    ):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Algorithm {algorithm!r} requires exactly "
+            f"{expected_length} lowercase hex characters ([a-f0-9])"
+        )
     return value
 
 
 def validate_user_spec(value: str, *, field: str) -> str:
     """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
     return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+
+
+def validate_volume_path(value: object, *, field: str) -> str:
+    """Validate a ``VOLUME`` path: a non-blank string (newlines are JSON-escaped)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value.strip():
+        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+    return value
+
+
+def validate_bool(value: object, *, field: str) -> bool:
+    """Require an actual ``bool`` flag, rejecting ints and other truthy values."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a bool, got {type(value).__name__}: {value!r}")
+    return value
 
 
 def validate_duration(value: str, *, field: str) -> str:

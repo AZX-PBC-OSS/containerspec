@@ -5,10 +5,30 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, assert_never
+from typing import Any, ClassVar, assert_never, cast
 
-from containerspec._staging import canonical_copy_src
-from containerspec.validation import validate_int, validate_label_mapping, validate_uv_pin
+from containerspec._staging import canonical_copy_src, compile_glob_pattern
+from containerspec.validation import (
+    validate_bool,
+    validate_copy_dest,
+    validate_directive_value,
+    validate_duration,
+    validate_env_key,
+    validate_env_mapping,
+    validate_fs_path,
+    validate_image_ref,
+    validate_int,
+    validate_label_mapping,
+    validate_name,
+    validate_package,
+    validate_path,
+    validate_str,
+    validate_tuple,
+    validate_user_spec,
+    validate_uv_pin,
+    validate_version,
+    validate_volume_path,
+)
 
 # Registry image that provides the uv/uvx binaries; a custom ``uv_version``
 # renders ``<repository>:<version>`` so the reference format lives in one place.
@@ -26,55 +46,101 @@ class Layer:
 
 
 @dataclass(frozen=True)
+class _PackageInstall(Layer):
+    """Base for package-install layers: validates the package tuple eagerly."""
+
+    packages: tuple[str, ...]
+    _LABEL: ClassVar[str] = "package install"
+
+    def __post_init__(self) -> None:
+        validate_tuple(self.packages, field=f"{self._LABEL} packages")
+        if not self.packages:
+            raise ValueError(f"{self._LABEL} requires at least one package")
+        for package in cast(tuple[object, ...], self.packages):
+            validate_package(package)
+
+
+def _validate_command_sequence(commands: object, *, field: str) -> None:
+    """Require a tuple of strings; a bare ``str`` is not a command sequence."""
+    validate_tuple(commands, field=field)
+    for index, command in enumerate(cast(tuple[object, ...], commands)):
+        if not isinstance(command, str):
+            raise ValueError(f"{field}[{index}] must be a str, got {type(command).__name__}")
+
+
+def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
+    """Validate a copy layer's ``src`` container shape and return its source paths."""
+    raw_paths: tuple[object, ...]
+    if isinstance(src, str):
+        raw_paths = (src,)
+    elif isinstance(src, tuple):
+        if not src:
+            raise ValueError(f"{prefix} src requires at least one source")
+        raw_paths = cast(tuple[object, ...], src)
+    else:
+        raise TypeError(f"{prefix} src must be a str or tuple of str, got {type(src).__name__}")
+    return tuple(validate_path(path, field=f"{prefix} src") for path in raw_paths)
+
+
+def _validate_copy_fields(layer: Copy | CopyFromStage | CopyFromImage, *, prefix: str) -> None:
+    """Validate the source, destination, and chown fields shared by every copy layer."""
+    source_count = len(_copy_src_paths(layer.src, prefix=prefix))
+    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=source_count)
+    if layer.chown is not None:
+        validate_user_spec(layer.chown, field=f"{prefix} chown")
+
+
+@dataclass(frozen=True)
 class AddPython(Layer):
     version: str
     uv_version: str | None = None
     uv_digest: str | None = None
 
     def __post_init__(self) -> None:
+        validate_version(self.version, field="add_python version")
         uv_version, uv_digest = validate_uv_pin(self.uv_version, self.uv_digest)
         object.__setattr__(self, "uv_version", uv_version)
         object.__setattr__(self, "uv_digest", uv_digest)
 
 
 @dataclass(frozen=True)
-class AptInstall(Layer):
-    packages: tuple[str, ...]
+class AptInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "apt_install"
 
 
 @dataclass(frozen=True)
-class ApkInstall(Layer):
-    packages: tuple[str, ...]
+class ApkInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "apk_install"
 
 
 @dataclass(frozen=True)
-class DnfInstall(Layer):
-    packages: tuple[str, ...]
+class DnfInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "dnf_install"
 
 
 @dataclass(frozen=True)
-class PacmanInstall(Layer):
-    packages: tuple[str, ...]
+class PacmanInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "pacman_install"
 
 
 @dataclass(frozen=True)
-class ZypperInstall(Layer):
-    packages: tuple[str, ...]
+class ZypperInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "zypper_install"
 
 
 @dataclass(frozen=True)
-class AurInstall(Layer):
-    packages: tuple[str, ...]
+class AurInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "aur_install"
 
 
 @dataclass(frozen=True)
-class UvPipInstall(Layer):
-    packages: tuple[str, ...]
+class UvPipInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "uv_pip_install"
 
 
 @dataclass(frozen=True)
-class PipInstall(Layer):
-    packages: tuple[str, ...]
+class PipInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "pip_install"
 
 
 @dataclass(frozen=True)
@@ -82,12 +148,26 @@ class Env(Layer):
     vars: Mapping[str, str]
     expand: bool = False
 
+    def __post_init__(self) -> None:
+        validate_bool(self.expand, field="env expand")
+        object.__setattr__(self, "vars", frozen_mapping(validate_env_mapping(self.vars)))
+
 
 @dataclass(frozen=True)
 class Arg(Layer):
     name: str
     default: str | None = None
     expand: bool = False
+
+    def __post_init__(self) -> None:
+        validate_env_key(self.name, field="arg name")
+        validate_bool(self.expand, field="arg expand")
+        if self.default is not None:
+            object.__setattr__(
+                self,
+                "default",
+                validate_directive_value(self.default, field=f"arg default for {self.name!r}"),
+            )
 
 
 @dataclass(frozen=True)
@@ -103,10 +183,25 @@ class Label(Layer):
 class RunCommands(Layer):
     commands: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        validate_tuple(self.commands, field="run_commands commands")
+        if not self.commands:
+            raise ValueError("run_commands requires at least one command")
+        validated: list[str] = []
+        for index, raw_command in enumerate(cast(tuple[object, ...], self.commands)):
+            command = validate_directive_value(raw_command, field=f"run_commands command {index}")
+            if not command.strip():
+                raise ValueError(f"run_commands command {index} cannot be blank")
+            validated.append(command)
+        object.__setattr__(self, "commands", tuple(validated))
+
 
 @dataclass(frozen=True)
 class Workdir(Layer):
     path: str
+
+    def __post_init__(self) -> None:
+        validate_fs_path(self.path, field="workdir path")
 
 
 @dataclass(frozen=True)
@@ -116,6 +211,7 @@ class Chown(Layer):
     gid: int | None = None
 
     def __post_init__(self) -> None:
+        validate_fs_path(self.path, field="chown path")
         if (self.uid is None) != (self.gid is None):
             raise ValueError(
                 f'chown("{self.path}"): uid and gid must both be specified or both omitted'
@@ -136,6 +232,8 @@ class User(Layer):
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0)
         validate_int(self.gid, field="user gid", min_value=0)
+        validate_name(self.name, field="user name")
+        validate_bool(self.alpine, field="user alpine")
 
 
 @dataclass(frozen=True)
@@ -143,10 +241,19 @@ class SwitchUser(Layer):
     user: str
     home: str | None = None
 
+    def __post_init__(self) -> None:
+        validate_user_spec(self.user, field="switch_user user")
+        if self.home is not None:
+            validate_fs_path(self.home, field="switch_user home")
+
 
 @dataclass(frozen=True)
 class Entrypoint(Layer):
     commands: tuple[str, ...] | None
+
+    def __post_init__(self) -> None:
+        if self.commands is not None:
+            _validate_command_sequence(self.commands, field="entrypoint commands")
 
 
 @dataclass(frozen=True)
@@ -154,9 +261,10 @@ class Expose(Layer):
     ports: tuple[int, ...]
 
     def __post_init__(self) -> None:
+        validate_tuple(self.ports, field="expose ports")
         if not self.ports:
             raise ValueError("expose requires at least one port")
-        for port in self.ports:
+        for port in cast(tuple[object, ...], self.ports):
             validate_int(port, field="expose port", min_value=1, max_value=65535)
 
 
@@ -164,14 +272,21 @@ class Expose(Layer):
 class Cmd(Layer):
     commands: tuple[str, ...] | None
 
+    def __post_init__(self) -> None:
+        if self.commands is not None:
+            _validate_command_sequence(self.commands, field="cmd commands")
+
 
 @dataclass(frozen=True)
 class Volume(Layer):
     paths: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        validate_tuple(self.paths, field="volume paths")
         if not self.paths:
             raise ValueError("volume requires at least one path")
+        for path in cast(tuple[object, ...], self.paths):
+            validate_volume_path(path, field="volume path")
 
 
 @dataclass(frozen=True)
@@ -198,16 +313,37 @@ class Healthcheck(Layer):
                 raise ValueError("healthcheck(None) does not accept timing/retry options")
             return
         if isinstance(self.cmd, str):
-            if not self.cmd or not self.cmd.strip():
+            if not self.cmd.strip():
                 raise ValueError("healthcheck command cannot be empty")
-        elif not self.cmd:
-            raise ValueError("healthcheck command sequence cannot be empty")
+            object.__setattr__(
+                self, "cmd", validate_directive_value(self.cmd, field="healthcheck cmd")
+            )
+        else:
+            _validate_command_sequence(self.cmd, field="healthcheck command")
+            if not self.cmd:
+                raise ValueError("healthcheck command sequence cannot be empty")
+        for kw_name, duration in (
+            ("interval", self.interval),
+            ("timeout", self.timeout),
+            ("start_period", self.start_period),
+            ("start_interval", self.start_interval),
+        ):
+            if duration is not None:
+                validate_duration(duration, field=f"healthcheck {kw_name}")
         if self.retries is not None:
             validate_int(self.retries, field="healthcheck retries", min_value=1)
 
 
 @dataclass(frozen=True)
 class Copy(Layer):
+    """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
+
+    Every field is validated at construction, so an invalid source, destination,
+    chown, ignore pattern, or boolean flag raises before any filesystem access.
+    ``content_hash`` stays opaque to this layer: any ``str`` (including ``""``)
+    is accepted because a caller-supplied digest need not be an OCI digest.
+    """
+
     src: str | tuple[str, ...]
     dest: str
     content_hash: str = ""
@@ -224,6 +360,25 @@ class Copy(Layer):
     # staging addresses each source by content without extra I/O. Empty for
     # explicit-hash layers.
     src_hashes: tuple[str, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        _validate_copy_fields(self, prefix="copy")
+        validate_str(self.content_hash, field="copy content_hash")
+        validate_tuple(self.ignore, field="copy ignore")
+        for index, pattern in enumerate(self.ignore):
+            compile_glob_pattern(validate_str(pattern, field=f"copy ignore[{index}]"))
+        validate_bool(self.auto_hashed, field="copy auto_hashed")
+        validate_tuple(self.src_is_dir, field="copy src_is_dir")
+        for index, is_dir in enumerate(self.src_is_dir):
+            validate_bool(is_dir, field=f"copy src_is_dir[{index}]")
+        if self.src_is_dir and len(self.src_is_dir) != len(self.src_paths):
+            raise ValueError(
+                f"copy src_is_dir must be empty or carry one entry per source "
+                f"({len(self.src_paths)}), got {len(self.src_is_dir)}"
+            )
+        validate_tuple(self.src_hashes, field="copy src_hashes")
+        for index, src_hash in enumerate(self.src_hashes):
+            validate_str(src_hash, field=f"copy src_hashes[{index}]")
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -249,20 +404,23 @@ class Copy(Layer):
 class NvmInstall(Layer):
     version: str
 
-
-@dataclass(frozen=True)
-class NpmInstall(Layer):
-    packages: tuple[str, ...]
+    def __post_init__(self) -> None:
+        validate_version(self.version, field="nvm version")
 
 
 @dataclass(frozen=True)
-class PnpmInstall(Layer):
-    packages: tuple[str, ...]
+class NpmInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "npm_install"
 
 
 @dataclass(frozen=True)
-class BrewInstall(Layer):
-    packages: tuple[str, ...]
+class PnpmInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "pnpm_install"
+
+
+@dataclass(frozen=True)
+class BrewInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "brew_install"
 
 
 @dataclass(frozen=True)
@@ -271,36 +429,45 @@ class RustInstall(Layer):
 
 
 @dataclass(frozen=True)
-class CargoInstall(Layer):
-    packages: tuple[str, ...]
+class CargoInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "cargo_install"
 
 
 @dataclass(frozen=True)
-class UvxInstall(Layer):
-    packages: tuple[str, ...]
+class UvxInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "uvx_install"
 
 
 @dataclass(frozen=True)
-class YarnInstall(Layer):
-    packages: tuple[str, ...]
+class YarnInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "yarn_install"
 
 
 @dataclass(frozen=True)
-class GemInstall(Layer):
-    packages: tuple[str, ...]
+class GemInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "gem_install"
 
 
 @dataclass(frozen=True)
-class GoInstall(Layer):
-    packages: tuple[str, ...]
+class GoInstall(_PackageInstall):
+    _LABEL: ClassVar[str] = "go_install"
 
 
 @dataclass(frozen=True)
 class CopyFromStage(Layer):
+    """Copy from a named build stage (``COPY --from=<stage>``).
+
+    The stage name and the shared copy fields are validated at construction.
+    """
+
     stage_name: str
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_name(self.stage_name, field="copy_from_stage stage name")
+        _validate_copy_fields(self, prefix="copy_from_stage")
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -309,10 +476,19 @@ class CopyFromStage(Layer):
 
 @dataclass(frozen=True)
 class CopyFromImage(Layer):
+    """Copy from an external image (``COPY --from=<image>``).
+
+    The image reference and the shared copy fields are validated at construction.
+    """
+
     image: str
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_image_ref(self.image, field="copy_from_image image")
+        _validate_copy_fields(self, prefix="copy_from_image")
 
     @property
     def src_paths(self) -> tuple[str, ...]:

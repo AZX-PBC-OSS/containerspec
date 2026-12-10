@@ -1,13 +1,52 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from containerspec import ImageSpec
-from containerspec.layers import AddPython, Layer, layer_payload
+from containerspec.layers import (
+    AddPython,
+    AnyLayer,
+    ApkInstall,
+    AptInstall,
+    Arg,
+    AurInstall,
+    BrewInstall,
+    CargoInstall,
+    Chown,
+    Cmd,
+    Copy,
+    CopyFromImage,
+    CopyFromStage,
+    DnfInstall,
+    Entrypoint,
+    Env,
+    Expose,
+    GemInstall,
+    GoInstall,
+    Healthcheck,
+    Label,
+    Layer,
+    NpmInstall,
+    NvmInstall,
+    PacmanInstall,
+    PipInstall,
+    PnpmInstall,
+    RunCommands,
+    SwitchUser,
+    User,
+    UvPipInstall,
+    UvxInstall,
+    Volume,
+    Workdir,
+    YarnInstall,
+    ZypperInstall,
+    layer_payload,
+)
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -15,7 +54,46 @@ def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
     return next(layer for layer in payload["layers"] if layer["type"] == layer_type)
 
 
+_PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
+    (AptInstall, "apt_install"),
+    (ApkInstall, "apk_install"),
+    (DnfInstall, "dnf_install"),
+    (PacmanInstall, "pacman_install"),
+    (ZypperInstall, "zypper_install"),
+    (AurInstall, "aur_install"),
+    (UvPipInstall, "uv_pip_install"),
+    (PipInstall, "pip_install"),
+    (NpmInstall, "npm_install"),
+    (PnpmInstall, "pnpm_install"),
+    (BrewInstall, "brew_install"),
+    (CargoInstall, "cargo_install"),
+    (UvxInstall, "uvx_install"),
+    (YarnInstall, "yarn_install"),
+    (GemInstall, "gem_install"),
+    (GoInstall, "go_install"),
+]
+_PACKAGE_INSTALL_IDS = [label for _, label in _PACKAGE_INSTALL_LAYERS]
+
+
 class TestLayerPayload:
+    @pytest.mark.parametrize(
+        ("layer_cls", "layer_type"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_package_install_payload_names_its_layer_type(
+        self, layer_cls: Callable[..., AnyLayer], layer_type: str
+    ) -> None:
+        spec = ImageSpec(base="base", pin_digest=False, layers=(layer_cls(("git", "curl")),))
+
+        assert _layer_payload(spec, layer_type) == {
+            "type": layer_type,
+            "packages": ["git", "curl"],
+        }
+
+    def test_rust_install_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).rust_install()
+
+        assert _layer_payload(spec, "rust_install") == {"type": "rust_install"}
+
     def test_run_commands_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).run_commands("echo hi")
         assert _layer_payload(spec, "run_commands") == {
@@ -593,3 +671,549 @@ class TestAddPythonUvPinning:
             f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:{'ab' * 32} /uv /uvx /bin/"
             in dockerfile
         )
+
+
+class TestPackageInstallLayerValidation:
+    """Construction-time validation shared by all 16 package-install layers."""
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_accepts_a_valid_package_tuple(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        layer = layer_cls(("git", "curl"))
+
+        assert layer.packages == ("git", "curl")  # type: ignore[attr-defined]  # Layer-typed factory result
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_rejects_a_non_tuple_package_container(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(TypeError, match=rf"{label} packages must be a tuple"):
+            layer_cls(["git"])  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    def test_requires_at_least_one_package(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} requires at least one package"):
+            layer_cls(())
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize(
+        ("package", "match"),
+        [
+            pytest.param("git; rm -rf /", "Invalid package name", id="shell-metacharacters"),
+            pytest.param(123, "package name must be a str", id="non-str"),
+        ],
+    )
+    def test_rejects_an_invalid_package(
+        self, layer_cls: Callable[..., Layer], label: str, package: object, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer_cls((package,))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestEnvLayerValidation:
+    def test_rejects_non_mapping_vars(self) -> None:
+        with pytest.raises(TypeError, match="env vars must be a mapping"):
+            Env(["A"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="env expand must be a bool"):
+            Env({"A": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_allows_an_empty_mapping_and_freezes_it(self) -> None:
+        source: dict[str, str] = {}
+        layer = Env(source)
+        source["A"] = "1"
+
+        assert dict(layer.vars) == {}
+        with pytest.raises(TypeError):
+            cast(dict[str, str], layer.vars)["A"] = "1"
+
+    def test_preserves_direct_constructor_key_order(self) -> None:
+        layer = Env({"B": "2", "A": "1"})
+
+        assert list(layer.vars) == ["B", "A"]
+
+    def test_defaults_to_literal_dollar_expansion(self) -> None:
+        payload = layer_payload(Env({"PATH": "$HOME/bin"}))
+
+        assert payload == {"type": "env", "vars": {"PATH": "$HOME/bin"}, "expand": False}
+
+    @pytest.mark.parametrize(
+        "key", ["", "A B", "A=B", "A\nB"], ids=["empty", "space", "equals", "newline"]
+    )
+    def test_rejects_an_invalid_key(self, key: str) -> None:
+        with pytest.raises(ValueError, match="env key"):
+            Env({key: "value"})
+
+    def test_rejects_a_non_str_value(self) -> None:
+        with pytest.raises(ValueError, match="env value for 'PORT' must be a str"):
+            Env({"PORT": 8080})  # type: ignore[dict-item]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates_in_values(self) -> None:
+        layer = Env({"PASSWORD": "päss\udcff-token"})
+
+        assert layer.vars["PASSWORD"] == "päss\ufffd-token"
+
+
+class TestArgLayerValidation:
+    def test_rejects_an_invalid_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid arg name"):
+            Arg("BAD NAME")
+
+    def test_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="arg expand must be a bool"):
+            Arg("TOKEN", expand="yes")  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates_in_the_default(self) -> None:
+        layer = Arg("TOKEN", "päss\udcff")
+
+        assert layer.default == "päss\ufffd"
+
+    def test_defaults_to_literal_dollar_expansion(self) -> None:
+        payload = layer_payload(Arg("PATH", "$HOME/bin"))
+
+        assert payload == {
+            "type": "arg",
+            "name": "PATH",
+            "default": "$HOME/bin",
+            "expand": False,
+        }
+
+
+class TestRunCommandsLayerValidation:
+    def test_rejects_a_non_tuple_command_container(self) -> None:
+        with pytest.raises(TypeError, match="run_commands commands must be a tuple"):
+            RunCommands(["echo hi"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands requires at least one command"):
+            RunCommands(())
+
+    def test_rejects_a_blank_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands command 0 cannot be blank"):
+            RunCommands(("   ",))
+
+    def test_rejects_a_non_str_command(self) -> None:
+        with pytest.raises(ValueError, match="run_commands command 1 must be a str"):
+            RunCommands(("echo hi", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_normalizes_lone_surrogates(self) -> None:
+        layer = RunCommands(("echo päss\udcff",))
+
+        assert layer.commands == ("echo päss\ufffd",)
+
+
+class TestPathAndUserLayerValidation:
+    def test_workdir_rejects_a_shell_metacharacter_path(self) -> None:
+        with pytest.raises(ValueError, match="Invalid workdir path"):
+            Workdir("/app; rm -rf /")
+
+    def test_chown_rejects_a_shell_metacharacter_path(self) -> None:
+        with pytest.raises(ValueError, match="Invalid chown path"):
+            Chown("/data; rm -rf /", uid=1000, gid=1000)
+
+    def test_chown_requires_uid_and_gid_together(self) -> None:
+        with pytest.raises(ValueError, match="uid and gid must both be specified"):
+            Chown("/data", uid=1000)
+
+    def test_user_rejects_an_invalid_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid user name"):
+            User(uid=1000, gid=1000, name="app; id")
+
+    def test_user_rejects_a_non_bool_alpine_flag(self) -> None:
+        with pytest.raises(ValueError, match="user alpine must be a bool"):
+            User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_defaults_to_the_base_image_distro(self) -> None:
+        payload = layer_payload(User(uid=1000, gid=1000, name="app"))
+
+        assert payload["alpine"] is False
+
+    def test_switch_user_rejects_an_invalid_user_spec(self) -> None:
+        with pytest.raises(ValueError, match="Invalid switch_user user"):
+            SwitchUser("root; id")
+
+    def test_switch_user_rejects_an_invalid_home(self) -> None:
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
+            SwitchUser("1000:1000", home="/home/app\nUSER root")
+
+
+class TestCommandLayerValidation:
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_rejects_a_bare_string(self, layer_cls: Callable[..., Layer]) -> None:
+        with pytest.raises(TypeError, match="must be a tuple"):
+            layer_cls("sh -c")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_rejects_a_non_str_element(self, layer_cls: Callable[..., Layer]) -> None:
+        with pytest.raises(ValueError, match=r"commands\[1\] must be a str"):
+            layer_cls(("sh", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("layer_cls", [Entrypoint, Cmd], ids=["entrypoint", "cmd"])
+    def test_allows_none_and_an_empty_tuple(self, layer_cls: Callable[..., Layer]) -> None:
+        assert layer_cls(None).commands is None  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer_cls(()).commands == ()  # type: ignore[attr-defined]  # Layer-typed factory result
+
+
+class TestExposeLayerValidation:
+    def test_preserves_direct_constructor_port_order(self) -> None:
+        assert Expose((8080, 80)).ports == (8080, 80)
+
+    def test_rejects_a_non_tuple_port_container(self) -> None:
+        with pytest.raises(TypeError, match="expose ports must be a tuple"):
+            Expose([8080])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_port(self) -> None:
+        with pytest.raises(ValueError, match="expose requires at least one port"):
+            Expose(())
+
+    def test_accepts_the_inclusive_port_bounds(self) -> None:
+        assert Expose((1, 65535)).ports == (1, 65535)
+
+    @pytest.mark.parametrize(
+        ("port", "match"),
+        [
+            pytest.param(0, "must be >= 1", id="zero"),
+            pytest.param(65536, "must be <= 65535", id="too-large"),
+            pytest.param(True, "must be an int", id="bool"),
+        ],
+    )
+    def test_rejects_an_invalid_port(self, port: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            Expose((port,))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestVolumeLayerValidation:
+    def test_preserves_direct_constructor_path_order(self) -> None:
+        assert Volume(("/data", "/cache")).paths == ("/data", "/cache")
+
+    def test_rejects_a_non_tuple_path_container(self) -> None:
+        with pytest.raises(TypeError, match="volume paths must be a tuple"):
+            Volume(["/data"])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_requires_at_least_one_path(self) -> None:
+        with pytest.raises(ValueError, match="volume requires at least one path"):
+            Volume(())
+
+    @pytest.mark.parametrize(
+        ("path", "match"),
+        [
+            pytest.param(1, "volume path must be a str", id="non-str"),
+            pytest.param("  ", "cannot be empty or whitespace-only", id="blank"),
+        ],
+    )
+    def test_rejects_an_invalid_path(self, path: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            Volume((path,))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_allows_a_non_blank_path_containing_a_newline(self) -> None:
+        path = "/data\ncache"
+        layer = Volume((path,))
+
+        assert layer.paths == (path,)
+
+
+class TestHealthcheckLayerValidation:
+    def test_rejects_a_non_tuple_exec_command(self) -> None:
+        with pytest.raises(TypeError, match="healthcheck command must be a tuple"):
+            Healthcheck(1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_an_empty_exec_command(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck command sequence cannot be empty"):
+            Healthcheck(())
+
+    def test_rejects_a_non_str_exec_element(self) -> None:
+        with pytest.raises(ValueError, match=r"healthcheck command\[1\] must be a str"):
+            Healthcheck(("true", 1))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_blank_shell_command(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck command cannot be empty"):
+            Healthcheck("   ")
+
+    def test_rejects_an_invalid_duration(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck interval"):
+            Healthcheck("true", interval="10d")
+
+    def test_rejects_invalid_retries(self) -> None:
+        with pytest.raises(ValueError, match="healthcheck retries must be >= 1"):
+            Healthcheck("true", retries=0)
+
+    def test_normalizes_lone_surrogates_in_a_shell_command(self) -> None:
+        layer = Healthcheck("true päss\udcff")
+
+        assert layer.cmd == "true päss\ufffd"
+
+
+class TestToolVersionLayerValidation:
+    @pytest.mark.parametrize(
+        ("layer_cls", "argument", "match"),
+        [
+            pytest.param(NvmInstall, "20; rm -rf /", "Invalid nvm version", id="nvm"),
+            pytest.param(AddPython, "3.12; rm -rf /", "Invalid add_python version", id="python"),
+        ],
+    )
+    def test_rejects_a_shell_metacharacter_version(
+        self, layer_cls: Callable[..., Layer], argument: str, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer_cls(argument)
+
+
+type _CopyLayer = Copy | CopyFromStage | CopyFromImage
+
+_COPY_LAYER_BUILDERS = [
+    pytest.param(lambda src, dest, **kwargs: Copy(src=src, dest=dest, **kwargs), id="copy"),
+    pytest.param(
+        lambda src, dest, **kwargs: CopyFromStage(
+            stage_name="builder", src=src, dest=dest, **kwargs
+        ),
+        id="copy_from_stage",
+    ),
+    pytest.param(
+        lambda src, dest, **kwargs: CopyFromImage(
+            image="ghcr.io/acme/tools:1.0", src=src, dest=dest, **kwargs
+        ),
+        id="copy_from_image",
+    ),
+]
+
+
+class TestCopyLayerValidation:
+    """Construction-time validation shared by ``Copy``, ``CopyFromStage``, and ``CopyFromImage``."""
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    @pytest.mark.parametrize("src", ["app.py", ("app.py", "lib/")], ids=["single", "multi"])
+    def test_accepts_single_and_multi_source_shapes(
+        self, build: Callable[..., _CopyLayer], src: str | tuple[str, ...]
+    ) -> None:
+        layer = build(src, "/app/")
+
+        assert layer.src_paths == ((src,) if isinstance(src, str) else src)
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_a_non_str_non_tuple_source(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(TypeError, match="src must be a str or tuple of str"):
+            build(["app.py"], "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_preserves_a_one_source_tuple_shape(self, build: Callable[..., _CopyLayer]) -> None:
+        layer = build(("app.py",), "/app/")
+
+        assert layer.src == ("app.py",)
+        assert layer.src_paths == ("app.py",)
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_requires_at_least_one_source(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="src requires at least one source"):
+            build((), "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_a_non_str_source_element(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="src must be a str"):
+            build(("app.py", 1), "/app/")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_an_invalid_destination(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="dest"):
+            build("app.py", "/app\nUSER root")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_requires_a_directory_destination_for_multiple_sources(
+        self, build: Callable[..., _CopyLayer]
+    ) -> None:
+        with pytest.raises(ValueError, match="requires a directory destination"):
+            build(("app.py", "lib/"), "/app")
+
+    @pytest.mark.parametrize("build", _COPY_LAYER_BUILDERS)
+    def test_rejects_an_invalid_chown(self, build: Callable[..., _CopyLayer]) -> None:
+        with pytest.raises(ValueError, match="chown"):
+            build("app.py", "/app/", chown="root; evil")
+
+
+class TestCopyLayerFieldValidation:
+    def test_keeps_content_hash_and_src_hashes_opaque(self) -> None:
+        """A caller-supplied hash is a cache key, not an OCI digest."""
+        layer = Copy(
+            src="app.py",
+            dest="/app/app.py",
+            content_hash="sha256:no",
+            src_hashes=("not-a-digest", "length-is-not-checked"),
+        )
+
+        assert layer.content_hash == "sha256:no"
+        assert layer.src_hashes == ("not-a-digest", "length-is-not-checked")
+
+    def test_preserves_direct_ignore_order(self) -> None:
+        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc"))
+
+        assert layer.ignore == ("z*.pyc", "a*.pyc")
+
+    def test_allows_an_empty_content_hash(self) -> None:
+        assert Copy(src="app.py", dest="/app/app.py").content_hash == ""
+
+    def test_defaults_to_unstatted_glob_sources_for_explicit_hashes(self) -> None:
+        layer = Copy(src="dist/*.whl", dest="/app/", content_hash="sha256:abc")
+
+        assert layer.canonical_src == "dist/*.whl"
+        assert layer_payload(layer)["src"] == "dist/*.whl"
+
+    @pytest.mark.parametrize("value", [0, False, None], ids=["zero", "false", "none"])
+    def test_rejects_a_non_str_content_hash(self, value: object) -> None:
+        with pytest.raises(ValueError, match="copy content_hash must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                content_hash=value,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_tuple_ignore(self) -> None:
+        with pytest.raises(TypeError, match="copy ignore must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                ignore=["*.pyc"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_str_ignore_pattern(self) -> None:
+        with pytest.raises(ValueError, match=r"copy ignore\[0\] must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                ignore=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_malformed_ignore_pattern(self) -> None:
+        with pytest.raises(ValueError, match="Invalid ignore pattern"):
+            Copy(src="app.py", dest="/app/app.py", ignore=("[z-a]",))
+
+    def test_rejects_a_non_bool_auto_hashed(self) -> None:
+        with pytest.raises(ValueError, match="copy auto_hashed must be a bool"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                auto_hashed=1,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_tuple_src_is_dir(self) -> None:
+        with pytest.raises(TypeError, match="copy src_is_dir must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_is_dir=[False],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_bool_src_is_dir_entry(self) -> None:
+        with pytest.raises(ValueError, match=r"copy src_is_dir\[0\] must be a bool"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_is_dir=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_requires_src_is_dir_to_match_the_source_count(self) -> None:
+        with pytest.raises(ValueError, match="one entry per source"):
+            Copy(src=("a.py", "b.py"), dest="/app/", src_is_dir=(False,))
+
+    def test_rejects_a_non_tuple_src_hashes(self) -> None:
+        with pytest.raises(TypeError, match="copy src_hashes must be a tuple"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_hashes=["abc"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_str_src_hash(self) -> None:
+        with pytest.raises(ValueError, match=r"copy src_hashes\[0\] must be a str"):
+            Copy(
+                src="app.py",
+                dest="/app/app.py",
+                src_hashes=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+
+class TestCopyFromStageLayerValidation:
+    def test_rejects_an_invalid_stage_name(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage stage name"):
+            CopyFromStage(stage_name="builder\nUSER root", src="/dist", dest="/srv")
+
+
+class TestCopyFromImageLayerValidation:
+    def test_rejects_an_invalid_image_reference(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image image"):
+            CopyFromImage(image="img\nUSER root", src="/dist", dest="/srv")
+
+    def test_rejects_a_malformed_digest_payload(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image image digest"):
+            CopyFromImage(image="img:1@sha256:no", src="/dist", dest="/srv")
+
+
+def test_directive_value_layers_store_neutralized_lone_surrogates() -> None:
+    """Directive layers neutralize lone surrogates once, at construction time."""
+    surrogate = "päss\udcff"
+    neutralized = "päss\ufffd"
+
+    assert Label({"com.example.note": surrogate}).labels["com.example.note"] == neutralized
+    assert Env({"A": surrogate}).vars["A"] == neutralized
+    assert Arg("A", surrogate).default == neutralized
+    assert RunCommands((f"echo {surrogate}",)).commands == (f"echo {neutralized}",)
+    assert Healthcheck(f"true {surrogate}").cmd == f"true {neutralized}"
+
+
+@pytest.mark.parametrize(
+    "make_layer",
+    [
+        pytest.param(lambda value: Label({"com.example.note": value}), id="label"),
+        pytest.param(lambda value: Env({"PASSWORD": value}), id="env"),
+        pytest.param(lambda value: Arg("PASSWORD", value), id="arg"),
+        pytest.param(lambda value: RunCommands((f"echo {value}",)), id="run-commands"),
+        pytest.param(lambda value: Healthcheck(f"true {value}"), id="healthcheck"),
+    ],
+)
+def test_directive_surrogates_stay_consistent_across_render_and_hash(
+    make_layer: Callable[[str], AnyLayer],
+) -> None:
+    spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\udcff"),))
+    neutralized_spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\ufffd"),))
+
+    dockerfile = spec.to_dockerfile()
+
+    assert "\udcff" not in dockerfile
+    assert "päss\ufffd" in dockerfile
+    assert dockerfile == neutralized_spec.to_dockerfile()
+    assert spec.content_hash(client=None) == neutralized_spec.content_hash(client=None)
+
+
+@pytest.mark.parametrize(
+    "make_layer",
+    [
+        pytest.param(lambda value: Entrypoint((value,)), id="entrypoint"),
+        pytest.param(lambda value: Cmd((value,)), id="cmd"),
+        pytest.param(lambda value: Volume((value,)), id="volume"),
+        pytest.param(lambda value: Healthcheck((value,)), id="healthcheck"),
+    ],
+)
+def test_exec_form_layers_preserve_lone_surrogates(
+    make_layer: Callable[[str], AnyLayer],
+) -> None:
+    spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\udcff"),))
+    neutralized_spec = ImageSpec(base="base", pin_digest=False, layers=(make_layer("päss\ufffd"),))
+
+    dockerfile = spec.to_dockerfile()
+    digest = spec.content_hash(client=None)
+
+    assert "\\udcff" in dockerfile
+    assert "\\ufffd" not in dockerfile
+    assert len(digest) == 64
+    assert all(ch in "0123456789abcdef" for ch in digest)
+    assert digest != neutralized_spec.content_hash(client=None)

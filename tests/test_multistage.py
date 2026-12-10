@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
+from tests.conftest import _sha256_digest
 
 
 class TestMultiStageBuild:
@@ -15,6 +16,18 @@ class TestMultiStageBuild:
         assert isinstance(stage, StageSpec)
         assert stage.name == "builder"
         assert stage.spec.base == "node:22"
+
+    def test_with_stage_rejects_an_invalid_stage_name(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False)
+        with pytest.raises(ValueError, match="Invalid stage name"):
+            builder.with_stage("builder\nUSER root")
+
+    def test_stage_spec_rejects_a_non_image_spec_body(self) -> None:
+        with pytest.raises(TypeError, match="stage spec must be an ImageSpec"):
+            StageSpec(
+                name="builder",
+                spec="node:22",  # type: ignore[arg-type]  # runtime type boundary
+            )
 
     def test_copy_from_stage_layer(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False)
@@ -212,6 +225,20 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="Conflicting duplicate stage name 'shared'"):
             spec.copy_from_stage(stage_two, "/out", "/out")
 
+    def test_direct_spec_construction_defers_transitive_stage_conflicts(self) -> None:
+        shared_a = ImageSpec(base="base", pin_digest=False).with_stage("shared")
+        shared_b = ImageSpec(base="base", pin_digest=False).workdir("/other").with_stage("shared")
+        parent = StageSpec(
+            name="parent",
+            spec=ImageSpec(base="base", pin_digest=False, stages=(shared_a, shared_b)),
+        )
+
+        spec = ImageSpec(base="base", pin_digest=False, stages=(parent,))
+
+        assert spec.stages == (parent,)
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'shared'"):
+            spec.to_dockerfile()
+
     def test_final_stage_name_colliding_with_earlier_stage_raises(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("app")
         with pytest.raises(ValueError, match="conflicts with an earlier stage"):
@@ -233,7 +260,7 @@ class TestMultiStageBuild:
     @pytest.mark.asyncio
     async def test_to_dockerfile_pins_stage_digests_and_resolves_once_per_ref(self) -> None:
         client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:1111aaaa")
+        client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("11"))
 
         builder = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
@@ -246,8 +273,9 @@ class TestMultiStageBuild:
 
         digests = await runtime.resolve_digests(client=client)
         df = runtime.to_dockerfile(resolved_digests=digests)
-        assert "FROM python:3.12-slim@sha256:1111aaaa AS builder\n" in df
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        base_digest = _sha256_digest("11")
+        assert f"FROM python:3.12-slim@{base_digest} AS builder\n" in df
+        assert f"FROM python:3.12-slim@{base_digest}\n" in df
         client.images.get_registry_data.assert_called_once_with("python:3.12-slim")
 
     @pytest.mark.asyncio
@@ -297,7 +325,7 @@ class TestMultiStageBuild:
     @pytest.mark.asyncio
     async def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
-        pinned_ref = "python:3.12-slim@sha256:deadbeef"
+        pinned_ref = f"python:3.12-slim@{_sha256_digest('de')}"
         builder = ImageSpec.from_registry(pinned_ref, pin_digest=True).with_stage("builder")
         runtime = ImageSpec.from_stage(builder)
 
@@ -346,7 +374,7 @@ class TestMultiStageBuild:
             spec = ImageSpec.from_stage(stage).run_commands(f"echo step {i}")
 
         client = MagicMock()
-        client.images.get_registry_data.return_value = MagicMock(id="sha256:aaa111")
+        client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("aa"))
 
         digest = spec.content_hash(client=client)
 
@@ -370,8 +398,8 @@ class TestMultiStageBuild:
         self,
     ) -> None:
         digests = {
-            "node:22": "sha256:builder1111",
-            "nginx:alpine": "sha256:runtime1111",
+            "node:22": _sha256_digest("b1"),
+            "nginx:alpine": _sha256_digest("a1"),
         }
         client = MagicMock()
         client.images.get_registry_data.side_effect = lambda ref: MagicMock(id=digests[ref])
@@ -390,7 +418,7 @@ class TestMultiStageBuild:
         assert payload_1["stages"][0]["hash"] == builder.content_hash(client=client)
         hash_1 = runtime.content_hash(client=client)
 
-        digests["node:22"] = "sha256:builder2222"
+        digests["node:22"] = _sha256_digest("b2")
         payload_2 = runtime._canonical_payload(client=client)
         assert payload_2["stages"][0]["hash"] == builder.content_hash(client=client)
         assert payload_2["stages"][0]["hash"] != payload_1["stages"][0]["hash"]

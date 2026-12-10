@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -38,7 +37,9 @@ from tests.conftest import (
     FakeClock,
     FakeDockerClient,
     FakeDockerImage,
+    _sha256_digest,
     assert_no_secret_in_logs,
+    cleanup_build_context,
     log_records,
     make_proc,
     write_artifact_sidecar,
@@ -284,7 +285,7 @@ class TestBuildContextCleanup:
             assert "denied" in getattr(failure, "error", "")
             assert not log_records(caplog, "containerspec.context.cleaned")
         finally:
-            shutil.rmtree(staged, ignore_errors=True)
+            cleanup_build_context(str(staged))
 
 
 class TestBuildStagingCancellation:
@@ -638,11 +639,12 @@ class TestBuildOciTarget:
 class TestResolvedDigestsDockerfile:
     @pytest.mark.asyncio
     async def test_pins_from_with_digest_when_pin_digest_true(self) -> None:
-        client = FakeDockerClient(registry_digests={"base": "sha256:abc123"})
+        base_digest = _sha256_digest("ab")
+        client = FakeDockerClient(registry_digests={"base": base_digest})
         spec = ImageSpec.from_registry("base", pin_digest=True).uv_pip_install("vllm")
         digests = await spec.resolve_digests(client=client)
         df = spec.to_dockerfile(resolved_digests=digests)
-        assert "FROM base@sha256:abc123" in df
+        assert f"FROM base@{base_digest}" in df
 
     @pytest.mark.asyncio
     async def test_no_digest_pin_when_pin_digest_false(self) -> None:
@@ -1996,10 +1998,12 @@ class TestBuildMultiStageDigestPinning:
 
     @pytest.mark.asyncio
     async def test_resolves_unique_registry_digests_once_and_pins_stages_and_final(self) -> None:
+        py_base = _sha256_digest("11")
+        node_base = _sha256_digest("22")
         client = FakeDockerClient(
             registry_digests={
-                "python:3.12-slim": "sha256:1111aaaa",
-                "node:22-slim": "sha256:2222bbbb",
+                "python:3.12-slim": py_base,
+                "node:22-slim": node_base,
             }
         )
 
@@ -2018,16 +2022,18 @@ class TestBuildMultiStageDigestPinning:
         assert len(client.images.registry_calls) == 2
 
         df = backend.calls[0]["dockerfile"]
-        assert "FROM node:22-slim@sha256:2222bbbb AS frontend\n" in df
-        assert "FROM python:3.12-slim@sha256:1111aaaa AS wheels\n" in df
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
+        assert f"FROM node:22-slim@{node_base} AS frontend\n" in df
+        assert f"FROM python:3.12-slim@{py_base} AS wheels\n" in df
+        assert f"FROM python:3.12-slim@{py_base}\n" in df
 
     @pytest.mark.asyncio
     async def test_copy_from_image_pins_digest_in_build_dockerfile(self) -> None:
+        py_base = _sha256_digest("11")
+        assets_digest = _sha256_digest("33")
         client = FakeDockerClient(
             registry_digests={
-                "python:3.12-slim": "sha256:1111aaaa",
-                "ghcr.io/acme/assets:latest": "sha256:3333cccc",
+                "python:3.12-slim": py_base,
+                "ghcr.io/acme/assets:latest": assets_digest,
             }
         )
 
@@ -2039,8 +2045,8 @@ class TestBuildMultiStageDigestPinning:
         await spec.build("warden/app", client=client, backend=backend)
 
         df = backend.calls[0]["dockerfile"]
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
-        assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+        assert f"FROM python:3.12-slim@{py_base}\n" in df
+        assert f"COPY --from=ghcr.io/acme/assets:latest@{assets_digest} /assets /srv/assets" in df
 
     @pytest.mark.asyncio
     async def test_staged_build_pins_resolved_digests_and_matches_precomputed_tag(
@@ -2049,9 +2055,11 @@ class TestBuildMultiStageDigestPinning:
         app_file = tmp_path / "app.py"
         app_file.write_text("print('hello')\n")
 
+        py_base = _sha256_digest("11")
+        assets_digest = _sha256_digest("33")
         digests = {
-            "python:3.12-slim": "sha256:1111aaaa",
-            "ghcr.io/acme/assets:latest": "sha256:3333cccc",
+            "python:3.12-slim": py_base,
+            "ghcr.io/acme/assets:latest": assets_digest,
         }
         client = FakeDockerClient(registry_digests=digests)
         spec = (
@@ -2068,8 +2076,8 @@ class TestBuildMultiStageDigestPinning:
         assert isinstance(result, BuiltImage)
         assert result.tag == expected_tag
         df = backend.calls[0]["dockerfile"]
-        assert "FROM python:3.12-slim@sha256:1111aaaa\n" in df
-        assert "COPY --from=ghcr.io/acme/assets:latest@sha256:3333cccc /assets /srv/assets" in df
+        assert f"FROM python:3.12-slim@{py_base}\n" in df
+        assert f"COPY --from=ghcr.io/acme/assets:latest@{assets_digest} /assets /srv/assets" in df
         assert "COPY ctx_" in df
         assert " /app/app.py" in df
 

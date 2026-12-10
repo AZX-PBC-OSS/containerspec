@@ -56,19 +56,8 @@ from containerspec.layers import (
 from containerspec.validation import (
     escape_copy_literal,
     require_buildkit_for_uv_version,
-    validate_copy_dest,
-    validate_directive_value,
-    validate_duration,
-    validate_env_key,
-    validate_fs_path,
     validate_image_ref,
     validate_int,
-    validate_label_key,
-    validate_name,
-    validate_package,
-    validate_path,
-    validate_user_spec,
-    validate_version,
 )
 
 if TYPE_CHECKING:
@@ -566,7 +555,7 @@ def _render_add_python(
     *,
     resolved_digests: Mapping[str, str] | None = None,
 ) -> list[str]:
-    version = validate_version(layer.version, field="add_python version")
+    version = layer.version
     require_buildkit_for_uv_version(layer.uv_version, buildkit=ctx.buildkit)
     if _add_python_distro(spec, ctx) == "busybox":
         raise ValueError(
@@ -622,7 +611,6 @@ def _render_add_python(
 
 def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     mounts = [
         _cache_mount("/var/cache/apt", ctx, root_only=True),
         _cache_mount("/var/lib/apt", ctx, root_only=True),
@@ -636,30 +624,28 @@ def _render_apt_install(layer: AptInstall, ctx: RenderContext) -> list[str]:
         f"# apt_install({pkgs_repr})",
         "ENV DEBIAN_FRONTEND=noninteractive",
         _exec_run(mounts, ["apt-get", "update"]),
-        _exec_run(mounts, ["apt-get", "install", "-y", "--no-install-recommends", *validated]),
+        _exec_run(mounts, ["apt-get", "install", "-y", "--no-install-recommends", *layer.packages]),
     ]
 
 
 def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# apk_install({pkgs_repr})",
         _exec_run(
             [_cache_mount("/var/cache/apk", ctx, root_only=True)],
-            ["apk", "add", "--no-cache", *validated],
+            ["apk", "add", "--no-cache", *layer.packages],
         ),
     ]
 
 
 def _render_dnf_install(layer: DnfInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# dnf_install({pkgs_repr})",
         _exec_run(
             [_cache_mount("/var/cache/dnf", ctx, root_only=True)],
-            ["dnf", "install", "-y", *validated],
+            ["dnf", "install", "-y", *layer.packages],
         ),
         _exec_run([], ["dnf", "clean", "all"]),
     ]
@@ -667,26 +653,24 @@ def _render_dnf_install(layer: DnfInstall, ctx: RenderContext) -> list[str]:
 
 def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     # UV_LINK_MODE persists via ENV for subsequent layers (standard pattern).
     return [
         f"# uv_pip_install({pkgs_repr})",
         "ENV UV_LINK_MODE=copy",
         _exec_run(
             [_home_cache_mount(".cache/uv", ctx)],
-            ["uv", "pip", "install", *validated],
+            ["uv", "pip", "install", *layer.packages],
         ),
     ]
 
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# pip_install({pkgs_repr})",
         _exec_run(
             [_home_cache_mount(".cache/pip", ctx)],
-            ["pip", "install", "--no-cache-dir", *validated],
+            ["pip", "install", "--no-cache-dir", *layer.packages],
         ),
     ]
 
@@ -726,52 +710,37 @@ def format_directive_value(
 def _render_env(layer: Env) -> list[str]:
     lines = [f"# env({json.dumps(dict(layer.vars))})"]
     for k, v in layer.vars.items():
-        # Keys are env-var names; values may hold anything EXCEPT control
-        # characters (a tab/newline can start a second ENV assignment or a new
-        # directive) or a trailing backslash (a line-continuation that swallows
-        # the next directive).
-        validate_env_key(k, field="env key")
-        validated = validate_directive_value(v, field=f"env value for {k!r}")
-        formatted = format_directive_value(validated, expand=layer.expand)
+        formatted = format_directive_value(v, expand=layer.expand)
         lines.append(f"ENV {k}={formatted}")
     return lines
 
 
 def _render_arg(layer: Arg) -> list[str]:
-    name = validate_env_key(layer.name, field="arg name")
     if layer.default is None:
-        return [f'# arg("{name}")', f"ARG {name}"]
-    default = validate_directive_value(layer.default, field=f"arg default for {name!r}")
-    comment = f'# arg("{name}", {json.dumps(default)})'
-    formatted = format_directive_value(default, expand=layer.expand, quote_empty=True)
-    return [comment, f"ARG {name}={formatted}"]
+        return [f'# arg("{layer.name}")', f"ARG {layer.name}"]
+    comment = f'# arg("{layer.name}", {json.dumps(layer.default)})'
+    formatted = format_directive_value(layer.default, expand=layer.expand, quote_empty=True)
+    return [comment, f"ARG {layer.name}={formatted}"]
 
 
 def _render_label(layer: Label) -> list[str]:
     lines = [f"# label({json.dumps(dict(layer.labels))})"]
     for k, v in layer.labels.items():
-        key = validate_label_key(k, field="label key")
-        validated = validate_directive_value(v, field=f"label value for {key!r}")
-        formatted = format_directive_value(validated, expand=False, always_quote=True)
-        lines.append(f"LABEL {key}={formatted}")
+        formatted = format_directive_value(v, expand=False, always_quote=True)
+        lines.append(f"LABEL {k}={formatted}")
     return lines
 
 
 def _render_run_commands(layer: RunCommands) -> list[str]:
-    validated = [
-        validate_directive_value(cmd, field=f"run_commands command {idx}")
-        for idx, cmd in enumerate(layer.commands)
-    ]
-    cmds_repr = ", ".join(json.dumps(cmd) for cmd in validated)
-    if len(validated) == 1:
-        return [f"# run_commands({cmds_repr})", f"RUN {validated[0]}"]
-    chained = " && ".join(validated)
+    cmds_repr = ", ".join(json.dumps(cmd) for cmd in layer.commands)
+    if len(layer.commands) == 1:
+        return [f"# run_commands({cmds_repr})", f"RUN {layer.commands[0]}"]
+    chained = " && ".join(layer.commands)
     return [f"# run_commands({cmds_repr})", f"RUN {chained}"]
 
 
 def _render_workdir(layer: Workdir) -> list[str]:
-    path = validate_fs_path(layer.path, field="workdir path")
-    return [f'# workdir("{path}")', f"WORKDIR {path}"]
+    return [f'# workdir("{layer.path}")', f"WORKDIR {layer.path}"]
 
 
 def _resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
@@ -805,7 +774,7 @@ def _resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
 def _render_chown(layer: Chown, ctx: RenderContext) -> list[str]:
     """Render chown with USER root sandwich when non-root user is active."""
     uid, gid = _resolve_chown_uid_gid(layer, ctx)
-    path = validate_fs_path(layer.path, field="chown path")
+    path = layer.path
     source = " from active user" if layer.uid is None and layer.gid is None else ""
     lines: list[str] = [f'# chown("{path}") — resolved to uid={uid}, gid={gid}{source}']
 
@@ -819,17 +788,14 @@ def _render_chown(layer: Chown, ctx: RenderContext) -> list[str]:
 
 
 def _render_switch_user(layer: SwitchUser) -> list[str]:
-    user = validate_user_spec(layer.user, field="switch_user user")
-    if layer.home is not None:
-        validate_fs_path(layer.home, field="switch_user home")
-    return [f'# switch_user("{user}")', f"USER {user}"]
+    return [f'# switch_user("{layer.user}")', f"USER {layer.user}"]
 
 
 def _render_user(layer: User, ctx: RenderContext) -> list[str]:
     """Render user creation using distro-specific commands from DistroProfile."""
     effective_distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
     profile = get_profile(effective_distro)
-    name = validate_name(layer.name, field="user name")
+    name = layer.name
     uid = layer.uid
     gid = layer.gid
     group_cmd = profile.group_add.format(gid=gid, name=name)
@@ -880,9 +846,8 @@ def _render_healthcheck(layer: Healthcheck) -> list[str]:
         ("--start-interval", "start_interval", layer.start_interval),
     ):
         if val is not None:
-            validated = validate_duration(val, field=f"healthcheck {kw_name}")
-            flags.append(f"{flag_name}={validated}")
-            comment_opts.append(f'{kw_name}="{validated}"')
+            flags.append(f"{flag_name}={val}")
+            comment_opts.append(f'{kw_name}="{val}"')
 
     if layer.retries is not None:
         flags.append(f"--retries={layer.retries}")
@@ -893,9 +858,8 @@ def _render_healthcheck(layer: Healthcheck) -> list[str]:
         cmd_repr = f"[{cmds_repr}]"
         cmd_part = f"CMD {json.dumps(list(layer.cmd))}"
     else:
-        cmd = validate_directive_value(layer.cmd, field="healthcheck cmd")
-        cmd_repr = json.dumps(cmd)
-        cmd_part = f"CMD {cmd}"
+        cmd_repr = json.dumps(layer.cmd)
+        cmd_part = f"CMD {layer.cmd}"
 
     comment_args = ", ".join([cmd_repr, *comment_opts])
     directive = f"HEALTHCHECK {' '.join(flags)} {cmd_part}" if flags else f"HEALTHCHECK {cmd_part}"
@@ -906,23 +870,18 @@ def _format_copy_parts(
     src: str | tuple[str, ...],
     dest: str,
     chown: str | None,
-    *,
-    prefix: str,
-) -> tuple[str, str, str, str]:
-    """Validate and format COPY sources, destination, optional chown flag, and comment args."""
+) -> tuple[str, str, str]:
+    """Format already-validated COPY sources, chown flag, and comment args."""
     raw_srcs = (src,) if isinstance(src, str) else src
-    validated_srcs = [validate_path(s, field=f"{prefix} src") for s in raw_srcs]
-    validated_dest = validate_copy_dest(dest, field=f"{prefix} dest", source_count=len(raw_srcs))
-    srcs_str = " ".join(validated_srcs)
-    src_repr = f'"{validated_srcs[0]}"' if isinstance(src, str) else json.dumps(validated_srcs)
+    srcs_str = " ".join(raw_srcs)
+    src_repr = f'"{raw_srcs[0]}"' if isinstance(src, str) else json.dumps(list(raw_srcs))
     if chown is not None:
-        validated_chown = validate_user_spec(chown, field=f"{prefix} chown")
-        chown_flag = f"--chown={validated_chown} "
-        chown_repr = f', chown="{validated_chown}"'
+        chown_flag = f"--chown={chown} "
+        chown_repr = f', chown="{chown}"'
     else:
         chown_flag = ""
         chown_repr = ""
-    return srcs_str, validated_dest, chown_flag, f'{src_repr}, "{validated_dest}"{chown_repr}'
+    return srcs_str, chown_flag, f'{src_repr}, "{dest}"{chown_repr}'
 
 
 def _copy_src_tokens(layer: Copy, *, canonical: bool = False) -> tuple[str, ...]:
@@ -947,18 +906,9 @@ def _render_copy(
     canonical_copy_sources: bool = False,
     staged_sources: Sequence[str] | None = None,
 ) -> list[str]:
-    """Render a ``COPY`` layer, optionally by canonical or staged source identity.
-
-    The raw sources are validated before any substitution: a host parent that
-    canonicalisation or staging replaces must still pass the allowlist, or the
-    discarded directory could smuggle a directive or shell metacharacter past it.
-    """
-    for raw_src in layer.src_paths:
-        validate_path(raw_src, field="copy src")
+    """Render a ``COPY`` layer, optionally by canonical or staged source identity."""
     source = layer.canonical_src if canonical_copy_sources else layer.src
-    _, dest, chown_flag, comment_args = _format_copy_parts(
-        source, layer.dest, layer.chown, prefix="copy"
-    )
+    _, chown_flag, comment_args = _format_copy_parts(source, layer.dest, layer.chown)
     if staged_sources is not None:
         if len(staged_sources) != len(layer.src_paths):
             raise ValueError(
@@ -971,18 +921,15 @@ def _render_copy(
         sources = " ".join(_copy_src_tokens(layer, canonical=canonical_copy_sources))
     return [
         f"# copy({comment_args})",
-        f"COPY {chown_flag}{sources} {dest}",
+        f"COPY {chown_flag}{sources} {layer.dest}",
     ]
 
 
 def _render_copy_from_stage(layer: CopyFromStage) -> list[str]:
-    stage_name = validate_name(layer.stage_name, field="copy_from_stage stage name")
-    srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, prefix="copy_from_stage"
-    )
+    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
     return [
-        f'# copy_from_stage("{stage_name}", {comment_args})',
-        f"COPY --from={stage_name} {chown_flag}{srcs_str} {dest}",
+        f'# copy_from_stage("{layer.stage_name}", {comment_args})',
+        f"COPY --from={layer.stage_name} {chown_flag}{srcs_str} {layer.dest}",
     ]
 
 
@@ -992,7 +939,7 @@ def _render_copy_from_image(
     *,
     resolved_digests: Mapping[str, str] | None = None,
 ) -> list[str]:
-    image = validate_image_ref(layer.image, field="copy_from_image image")
+    image = layer.image
     from_ref = image
     if (
         spec.pin_digest
@@ -1004,17 +951,15 @@ def _render_copy_from_image(
             f"{image}@{resolved_digests[image]}",
             field="copy_from_image image",
         )
-    srcs_str, dest, chown_flag, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, prefix="copy_from_image"
-    )
+    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
     return [
         f'# copy_from_image("{image}", {comment_args})',
-        f"COPY --from={from_ref} {chown_flag}{srcs_str} {dest}",
+        f"COPY --from={from_ref} {chown_flag}{srcs_str} {layer.dest}",
     ]
 
 
 def _render_nvm_install(layer: NvmInstall, ctx: RenderContext) -> list[str]:
-    version = validate_version(layer.version, field="nvm version")
+    version = layer.version
     # If we're still root at this point, a later .user() may switch to a
     # non-root account that needs to run the installed node/npm/npx. /root
     # is mode 0700 (unreadable by others), so installing under ctx.home
@@ -1061,19 +1006,17 @@ def _render_nvm_install(layer: NvmInstall, ctx: RenderContext) -> list[str]:
 
 def _render_npm_install(layer: NpmInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# npm_install({pkgs_repr})",
         _exec_run(
             [_home_cache_mount(".npm", ctx)],
-            ["npm", "install", "-g", *validated],
+            ["npm", "install", "-g", *layer.packages],
         ),
     ]
 
 
 def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     # pnpm refuses `add -g` unless PNPM_HOME is set and its bin dir is on
     # PATH. Root uses /opt/pnpm so a later non-root .user() can traverse it;
     # non-root installs under its own writable home directory.
@@ -1086,14 +1029,13 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
         f"ENV PATH={pnpm_home}/bin:$PATH",
         _exec_run(
             [_home_cache_mount(".local/share/pnpm/store", ctx)],
-            ["pnpm", "add", "-g", *validated],
+            ["pnpm", "add", "-g", *layer.packages],
         ),
     ]
 
 
 def _render_brew_install(layer: BrewInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     brew_prefix = "/home/linuxbrew/.linuxbrew"
     brew_cmd = (
         "if ! command -v brew &>/dev/null; then "
@@ -1105,7 +1047,7 @@ def _render_brew_install(layer: BrewInstall, ctx: RenderContext) -> list[str]:
         f"# brew_install({pkgs_repr})",
         _exec_run([], ["/bin/bash", "-o", "pipefail", "-c", brew_cmd]),
         f"ENV PATH={brew_prefix}/bin:$PATH",
-        _exec_run([], ["brew", "install", *validated]),
+        _exec_run([], ["brew", "install", *layer.packages]),
     ]
 
 
@@ -1141,21 +1083,19 @@ def _render_rust_install(ctx: RenderContext) -> list[str]:
 
 def _render_cargo_install(layer: CargoInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     registry = ctx.cargo_registry()
     git = ctx.cargo_git()
     return [
         f"# cargo_install({pkgs_repr})",
         _exec_run(
             [_cache_mount(registry, ctx), _cache_mount(git, ctx)],
-            ["cargo", "install", *validated],
+            ["cargo", "install", *layer.packages],
         ),
     ]
 
 
 def _render_uvx_install(layer: UvxInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     if ctx.is_root:
         lines = [
             f"# uvx_install({pkgs_repr})",
@@ -1170,43 +1110,39 @@ def _render_uvx_install(layer: UvxInstall, ctx: RenderContext) -> list[str]:
             f"ENV PATH={ctx.home}/.local/bin:$PATH",
         ]
     cache_mount = _home_cache_mount(".cache/uv", ctx)
-    for pkg in validated:
+    for pkg in layer.packages:
         lines.append(_exec_run([cache_mount], ["uv", "tool", "install", pkg]))
     return lines
 
 
 def _render_pacman_install(layer: PacmanInstall) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# pacman_install({pkgs_repr})",
-        _exec_run([], ["pacman", "-S", "--noconfirm", "--needed", *validated]),
+        _exec_run([], ["pacman", "-S", "--noconfirm", "--needed", *layer.packages]),
         _exec_run([], ["pacman", "-Scc", "--noconfirm"]),
     ]
 
 
 def _render_aur_install(layer: AurInstall) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# aur_install({pkgs_repr})",
-        _exec_run([], ["yay", "-S", "--noconfirm", *validated]),
+        _exec_run([], ["yay", "-S", "--noconfirm", *layer.packages]),
     ]
 
 
 def _render_zypper_install(layer: ZypperInstall) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# zypper_install({pkgs_repr})",
-        _exec_run([], ["zypper", "install", "-y", *validated]),
+        _exec_run([], ["zypper", "install", "-y", *layer.packages]),
         _exec_run([], ["zypper", "clean", "-a"]),
     ]
 
 
 def _render_yarn_install(layer: YarnInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     # yarn isn't bundled with nvm-installed node (only official Docker node
     # images ship it via corepack), so yarn_install() must not assume it's
     # already on PATH — bootstrap it via npm first, same pattern as pnpm.
@@ -1215,27 +1151,25 @@ def _render_yarn_install(layer: YarnInstall, ctx: RenderContext) -> list[str]:
         _exec_run([], ["npm", "install", "-g", "yarn"]),
         _exec_run(
             [_home_cache_mount(".cache/yarn", ctx)],
-            ["yarn", "global", "add", *validated],
+            ["yarn", "global", "add", *layer.packages],
         ),
     ]
 
 
 def _render_gem_install(layer: GemInstall) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# gem_install({pkgs_repr})",
-        _exec_run([], ["gem", "install", *validated]),
+        _exec_run([], ["gem", "install", *layer.packages]),
     ]
 
 
 def _render_go_install(layer: GoInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
-    validated = [validate_package(p) for p in layer.packages]
     return [
         f"# go_install({pkgs_repr})",
         _exec_run(
             [_home_cache_mount(".cache/go-build", ctx)],
-            ["go", "install", *validated],
+            ["go", "install", *layer.packages],
         ),
     ]

@@ -29,13 +29,12 @@ from containerspec._staging import (
     ensure_ignore_has_directory,
     hash_copy_sources,
     hash_staged_copy_sources,
-    make_copytree_ignore,
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
+    stage_directory_tree,
     staged_name,
     symlinked_source_error,
-    validate_tree_symlinks,
 )
 from containerspec.backends import BuildError
 from containerspec.distros import validate_distro
@@ -139,6 +138,12 @@ _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 # (``org.opencontainers.image.authors`` contains ``auth``) and must never be
 # scrubbed from build diagnostics.
 _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
+
+# BuildKit Dockerfile frontend directive emitted by ``to_dockerfile()`` unless
+# the caller overrides it (or omits the directive entirely) via ``syntax=``.
+# ``content_hash()``, ``tag()``, and ``build()`` always hash and build against
+# this default so rendered-output hashes stay stable across ``syntax=`` overrides.
+_DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
 
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
@@ -558,26 +563,79 @@ class ImageSpec:
         """
         return self._with(Chown(path=path, uid=uid, gid=gid))
 
-    def user(self, *, uid: int, gid: int, name: str, alpine: bool = False) -> ImageSpec:
+    def user(
+        self,
+        *,
+        uid: int,
+        gid: int,
+        name: str,
+        alpine: bool = False,
+        create_home: bool = True,
+        home: str | None = None,
+        shell: str | None = None,
+    ) -> ImageSpec:
         """Create a non-root user.
 
         Args:
             uid: User ID.
             gid: Group ID.
-            name: Username (also used for group name and home directory).
+            name: Username (also used for group name and default home directory).
             alpine: Set True for Alpine/BusyBox-based images (uses addgroup/adduser -D
                 instead of groupadd/useradd). Inferred automatically if .apk_install()
                 precedes this layer, but set explicitly if .user() comes before any
                 package install on an Alpine base.
+            create_home: Create the home directory (default True). Pass False for
+                hardened accounts that must not own a home directory: ``home`` is
+                still recorded in ``/etc/passwd`` (driving runtime ``$HOME``),
+                while render-time optional cache mounts are omitted,
+                ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
+                stays ``None`` (unless ``ENV HF_HOME`` is set), and installers that
+                render the home path (``add_python()``, ``nvm_install()``,
+                ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
+                ``brew_install()``) fail fast. To opt back in after provisioning a
+                writable directory outside ``.user()``, either record the matching
+                ``home=`` on ``.user(..., create_home=False, home="/var/lib/app")``
+                and call ``.chown("/var/lib/app").switch_user("app", home="/var/lib/app")``,
+                or set ``.env({"HOME": "/var/lib/app"})`` before
+                ``.switch_user("app", home="/var/lib/app")``.
+            home: Absolute container path recorded as the account's home directory
+                in ``/etc/passwd`` (driving runtime ``$HOME``). Defaults to
+                ``/home/<name>``. When ``create_home=False``, render-time caches
+                and home-dependent installers ignore this path until it is
+                provisioned and opted into via ``switch_user(..., home=...)``.
+            shell: Absolute container path to the account's login shell, for example
+                ``/usr/sbin/nologin``. Defaults to the distro's choice.
+
+        ``home`` and ``shell`` are validated as absolute container paths; they are
+        never required to exist on the build host.
         """
-        return self._with(User(uid=uid, gid=gid, name=name, alpine=alpine))
+        return self._with(
+            User(
+                uid=uid,
+                gid=gid,
+                name=name,
+                alpine=alpine,
+                create_home=create_home,
+                home=home,
+                shell=shell,
+            )
+        )
 
     def switch_user(self, user: str, *, home: str | None = None) -> ImageSpec:
         """Emit a bare ``USER <user>`` directive without creating an account.
 
-        Pass ``home`` when switching to a numeric UID or an existing account
-        whose home directory differs from ``/home/<user>`` and subsequent
-        layers need the home path for caches or tool installs.
+        Pass an absolute ``home`` when switching to a numeric UID, an existing
+        base-image account whose home directory differs from ``/home/<user>``, or
+        a ``create_home=False`` account whose directory was provisioned outside
+        ``.user()`` and subsequent layers need the home path for caches or tool
+        installs. Because bare ``USER`` does not emit ``ENV HOME`` or alter
+        ``/etc/passwd``, rendering raises ``ValueError`` if ``home`` conflicts
+        with an active ``ENV HOME`` (including ``expand=True``) or with the
+        ``/etc/passwd`` home recorded by an earlier ``.user()`` layer.
+
+        Raises:
+            ValueError: If ``user`` is not a valid ``USER`` value or ``home`` is not
+                an absolute container path.
         """
         return self._with(SwitchUser(user=user, home=home))
 
@@ -677,11 +735,20 @@ class ImageSpec:
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
         matching across segments. Patterns ending with a trailing ``/`` (such as
         ``"build/"`` or ``"node_modules/"``) match directories only, leaving
-        same-named regular files and symlinks untouched. Negation patterns
-        starting with ``!`` and malformed patterns (for example an invalid
-        character range like ``[z-a]``) raise ``ValueError`` at construction
-        time. Ignored files and directories are excluded from both content
-        hashing and the staged build context, and are never symlink-validated.
+        same-named regular files and symlinks untouched. A leading ``!`` negates a
+        pattern, and rules apply in the order given with the last match winning,
+        so ``("*", "!app/")`` excludes everything except the ``app`` tree. An
+        ignore list containing any ``!`` rule keeps the caller's exact order and
+        duplicates; a purely positive list stays order-independent. Malformed
+        patterns (for example an invalid character range like ``[z-a]`` or an
+        empty negation ``"!"``) raise ``ValueError`` at construction time.
+        Ignored files and directories are excluded from both content hashing and
+        the staged build context. A directory excluded by an earlier rule but
+        containing a re-included descendant is staged together with only those
+        descendants, keeping its original mode bits; an excluded directory with
+        no included descendant is never staged. When no later negation can match
+        below an excluded directory, it is not entered to be hashed or
+        symlink-validated.
 
         Symlinks inside a copied directory must use a relative target that stays
         inside that directory tree (``link -> target.txt``,
@@ -708,7 +775,13 @@ class ImageSpec:
             for pattern in ignore:
                 compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
                 cleaned.append(pattern)
-            ignore_patterns = tuple(sorted(set(cleaned)))
+            # A positive list is a commutative set, so canonicalising it keeps
+            # existing hashes and staged names stable. ``!`` makes last-match-wins
+            # order semantic, so those lists stay exactly as the caller wrote them.
+            if any(pattern.startswith("!") for pattern in cleaned):
+                ignore_patterns = tuple(cleaned)
+            else:
+                ignore_patterns = tuple(sorted(set(cleaned)))
 
         normalized_src = _normalize_copy_src(src)
         auto_hashed = content_hash is None
@@ -1326,15 +1399,31 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
-        With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
-        BuildKit ``--mount=type=cache`` flags, and, for ``add_python()`` without a
-        custom ``uv_version``, digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
+        With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``
+        (overridable via ``syntax=``), BuildKit ``--mount=type=cache`` flags, and,
+        for ``add_python()`` without a custom ``uv_version``, digest-pinned
+        ``COPY --from=ghcr.io/astral-sh/uv:...``.
 
-        With ``buildkit=False``, omits ``# syntax=docker/dockerfile:1.7``, omits
+        The ``syntax=`` argument controls the ``# syntax=`` header for callers that
+        pin a custom or digest-pinned frontend image (for example
+        ``syntax="docker/dockerfile:1.10"`` or
+        ``syntax="docker/dockerfile:1.7@sha256:..."``) and accepts ``None`` to omit
+        the directive entirely (for air-gapped environments where BuildKit's
+        built-in frontend already supports the emitted features). Non-``None``
+        values are validated as image references in both ``buildkit`` modes and
+        reject injection or malformed digests with ``ValueError``. The directive is
+        emitted only when ``buildkit=True`` and ``syntax`` is not ``None``, so
+        ``buildkit=False`` stays the master portable switch regardless of
+        ``syntax``. ``content_hash()``, ``tag()``, and ``build()`` are unaffected:
+        they use the default BuildKit syntax directive in BuildKit mode (and omit
+        it in portable mode).
+
+        With ``buildkit=False``, omits the ``# syntax=`` directive, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a
         SHA-256-verified tarball download (avoiding implicit BuildKit directives
         and implicit external-image ``COPY --from``). Explicit
@@ -1354,12 +1443,14 @@ class ImageSpec:
         raises ``ValueError`` otherwise: portable rendering can only verify the
         built-in uv tarball against its baked-in checksums.
         """
+        if syntax is not None:
+            validate_image_ref(syntax, field="syntax")
         digests = (
             self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
             if resolved_digests is not None
             else None
         )
-        return self._render_dockerfile(buildkit=buildkit, resolved_digests=digests)
+        return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
 
     def _render_stage_body(
         self,
@@ -1369,13 +1460,14 @@ class ImageSpec:
         include_header: bool,
         stage_as: str | None,
         resolved_digests: Mapping[str, str],
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         canonical_copy_sources: bool = False,
         staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
     ) -> list[str]:
         """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
         lines: list[str] = []
-        if include_header and buildkit:
-            lines.append("# syntax=docker/dockerfile:1.7")
+        if include_header and buildkit and syntax is not None:
+            lines.append(f"# syntax={syntax}")
 
         validated_from = validate_image_ref(from_ref, field="base image")
         if stage_as is not None:
@@ -1405,6 +1497,7 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
@@ -1422,14 +1515,12 @@ class ImageSpec:
                 include_header=True,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                syntax=syntax,
                 staged_copy_sources=final_staged,
             )
             return "\n".join(lines) + "\n"
 
         lines: list[str] = []
-        if buildkit:
-            lines.append("# syntax=docker/dockerfile:1.7")
-
         prior_stage_names: set[str] = set()
         for stage_idx, stage in enumerate(collected_stages):
             stage_from = stage.spec._pinned_from_ref(digests, stage_names=prior_stage_names)
@@ -1440,9 +1531,12 @@ class ImageSpec:
                 stage.spec._render_stage_body(
                     from_ref=stage_from,
                     buildkit=buildkit,
-                    include_header=False,
+                    # The first stage carries the (single) syntax header so the
+                    # directive is emitted through the same path as single-stage specs.
+                    include_header=stage_idx == 0,
                     stage_as=stage.name,
                     resolved_digests=digests,
+                    syntax=syntax,
                     staged_copy_sources=stage_staged,
                 )
             )
@@ -1459,6 +1553,7 @@ class ImageSpec:
                 include_header=False,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                syntax=syntax,
                 staged_copy_sources=final_staged,
             )
         )
@@ -1601,6 +1696,8 @@ class ImageSpec:
                 layer_staged: list[str] = []
                 for source_idx, (src, src_path, st) in enumerate(src_stats):
                     is_dir = stat.S_ISDIR(st.st_mode)
+                    if not is_dir and not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Unsupported file type for copy() staging: {src_path}")
                     source_key = (src, is_dir, layer.ignore)
                     dest_name = staged_names.get(source_key)
                     if dest_name is None:
@@ -1633,17 +1730,9 @@ class ImageSpec:
                         ctx_dest = Path(context_dir) / dest_name
                         ctx_dest.parent.mkdir(parents=True, exist_ok=True)
                         if is_dir:
-                            ignore_fn = (
-                                make_copytree_ignore(src_path, layer.ignore)
-                                if layer.ignore
-                                else None
-                            )
-                            # Validate every copied tree before staging so a rejected link
-                            # is reported by the path the caller wrote. ``copytree(symlinks=True)``
-                            # preserves link targets verbatim; for auto-hashed copies, the
-                            # staged re-hash below additionally re-checks containment.
-                            validate_tree_symlinks(src_path, layer.ignore)
-                            shutil.copytree(src_path, ctx_dest, symlinks=True, ignore=ignore_fn)
+                            # Staging and hashing share one ordered selection, so a
+                            # denied-by-default tree stages exactly what it hashed.
+                            stage_directory_tree(src_path, ctx_dest, layer.ignore)
                         else:
                             shutil.copy2(src_path, ctx_dest)
                     layer_staged.append(dest_name)
@@ -1659,7 +1748,8 @@ class ImageSpec:
                             (src, Path(context_dir) / dest_name)
                             for src, dest_name in zip(layer.src_paths, layer_staged, strict=True)
                         ]
-                        staged_hash = hash_staged_copy_sources(staged_pairs, ignore=layer.ignore)
+                        # Hash every staged byte without re-filtering so any over-staged excluded file fails verification.
+                        staged_hash = hash_staged_copy_sources(staged_pairs)
                         staged_hashes[hash_key] = staged_hash
                     if staged_hash != layer.content_hash:
                         raise ValueError(
@@ -2006,7 +2096,7 @@ class ImageSpec:
         home = build_render_context(self).known_home
         if home is None:
             return None
-        return f"{home}/.cache/huggingface"
+        return f"{home.rstrip('/')}/.cache/huggingface"
 
     def _resolve_uid(self) -> int | None:
         """Resolve uid from user/switch_user layers and inherited stages."""

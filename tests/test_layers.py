@@ -165,6 +165,27 @@ class TestLayerPayload:
             == hashlib.sha256(spec.to_dockerfile().encode("utf-8")).hexdigest()
         )
 
+    def test_user_payload_records_only_non_default_options(self) -> None:
+        default_layer = User(uid=1000, gid=1000, name="app")
+        hardened_layer = User(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+            uid=1000,
+            gid=1000,
+            name="app",
+            create_home=False,
+            home="/var/lib/app",
+            shell="/usr/sbin/nologin",
+        )
+
+        default_payload = layer_payload(default_layer)
+        hardened_payload = layer_payload(hardened_layer)
+
+        assert "create_home" not in default_payload
+        assert "home" not in default_payload
+        assert "shell" not in default_payload
+        assert hardened_payload["create_home"] is False
+        assert hardened_payload["home"] == "/var/lib/app"
+        assert hardened_payload["shell"] == "/usr/sbin/nologin"
+
     def test_copy_payload(self, tmp_path) -> None:
         from containerspec.layers import Copy
 
@@ -473,6 +494,18 @@ class TestLayerPayload:
         ignore_payload = _layer_payload(with_ignore, "copy")
         assert ignore_payload["ignore"] == ["*.pyc", "node_modules"]
         assert plain.content_hash(client=None) != with_ignore.content_hash(client=None)
+
+    def test_copy_negation_ignore_payload_preserves_order_and_duplicates(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with_negation = base.copy(
+            "app",
+            "/app",
+            content_hash="sha256:1",
+            ignore=["*", "!app/", "*.pyc", "!app/"],
+        )
+
+        payload = _layer_payload(with_negation, "copy")
+        assert payload["ignore"] == ["*", "!app/", "*.pyc", "!app/"]
 
 
 class TestLayerAffectsHash:
@@ -835,6 +868,55 @@ class TestPathAndUserLayerValidation:
         with pytest.raises(ValueError, match="user alpine must be a bool"):
             User(uid=1000, gid=1000, name="app", alpine=1)  # type: ignore[arg-type]  # runtime type boundary
 
+    def test_user_rejects_a_non_bool_create_home_flag(self) -> None:
+        with pytest.raises(ValueError, match="user create_home must be a bool"):
+            User(uid=1000, gid=1000, name="app", create_home=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("option", "value", "match"),
+        [
+            pytest.param("home", "home/app", "Must be an absolute path", id="home-relative"),
+            pytest.param("home", "/home/app; id", "Invalid user home", id="home-semicolon"),
+            pytest.param("home", "/home/app\nUSER root", "Invalid user home", id="home-newline"),
+            pytest.param(
+                "shell", "usr/sbin/nologin", "Must be an absolute path", id="shell-relative"
+            ),
+            pytest.param("shell", "/usr/sbin/nologin:1", "Invalid user shell", id="shell-colon"),
+            pytest.param("shell", "/bin/*", "Invalid user shell", id="shell-glob"),
+        ],
+    )
+    def test_user_rejects_invalid_home_and_shell(self, option: str, value: str, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            if option == "home":
+                User(uid=1000, gid=1000, name="app", home=value)
+            else:
+                User(uid=1000, gid=1000, name="app", shell=value)
+
+    @pytest.mark.parametrize(
+        ("create_home", "home", "shell", "expected_home"),
+        [
+            pytest.param(True, None, None, "/home/app", id="all-default"),
+            pytest.param(True, None, "/usr/sbin/nologin", "/home/app", id="default-home"),
+            pytest.param(True, "/var/lib/app", None, "/var/lib/app", id="custom-home"),
+            pytest.param(False, None, None, "/home/app", id="no-home"),
+            pytest.param(False, "/nonexistent", None, "/nonexistent", id="no-create-nonexistent"),
+        ],
+    )
+    def test_user_accepts_option_combinations_without_host_checks(
+        self, create_home: bool, home: str | None, shell: str | None, expected_home: str
+    ) -> None:
+        layer = User(
+            uid=1000,
+            gid=1000,
+            name="app",
+            create_home=create_home,
+            home=home,
+            shell=shell,
+        )
+
+        assert layer.effective_home == expected_home
+        assert layer.create_home is create_home
+
     def test_user_defaults_to_the_base_image_distro(self) -> None:
         payload = layer_payload(User(uid=1000, gid=1000, name="app"))
 
@@ -1055,9 +1137,14 @@ class TestCopyLayerFieldValidation:
         assert layer.src_hashes == ("not-a-digest", "length-is-not-checked")
 
     def test_preserves_direct_ignore_order(self) -> None:
-        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc"))
+        layer = Copy(src="app.py", dest="/app/", ignore=("z*.pyc", "a*.pyc", "!z*.pyc"))
 
-        assert layer.ignore == ("z*.pyc", "a*.pyc")
+        assert layer.ignore == ("z*.pyc", "a*.pyc", "!z*.pyc")
+
+    @pytest.mark.parametrize("pattern", ["!", "!   "])
+    def test_rejects_an_empty_negation_ignore_pattern(self, pattern: str) -> None:
+        with pytest.raises(ValueError, match="negation cannot be empty"):
+            Copy(src="app.py", dest="/app/app.py", ignore=(pattern,))
 
     def test_allows_an_empty_content_hash(self) -> None:
         assert Copy(src="app.py", dest="/app/app.py").content_hash == ""

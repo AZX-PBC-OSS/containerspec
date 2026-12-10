@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from containerspec import ImageSpec
+from containerspec.distros import build_user_exists_check
 from containerspec.layers import Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
@@ -755,6 +758,295 @@ class TestDockerfile:
         assert "SHELL [" not in df
 
 
+_SHADOW_DISTROS = ("debian", "rhel", "fedora", "arch", "opensuse")
+_BUSYBOX_DISTROS = ("alpine", "busybox")
+
+
+def _passwd_check(comparisons: str) -> str:
+    """Expected pure-POSIX ``/etc/passwd`` idempotency check for user ``app``."""
+    return (
+        '(while IFS=: read -r n _ u g _ h s || [ -n "$n" ]; do '
+        '[ "$n" = "app" ] && [ "$u" = "1000" ] && [ "$g" = "1000" ] '
+        f"{comparisons} && exit 0; done < /etc/passwd; exit 1)"
+    )
+
+
+def _user_creation_line(dockerfile: str) -> str:
+    """Return the single RUN instruction that creates the account."""
+    lines = [
+        line
+        for line in dockerfile.splitlines()
+        if line.startswith("RUN ") and ("useradd" in line or "adduser" in line)
+    ]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+_HARDENED_USER_CASES = [
+    pytest.param(
+        True,
+        None,
+        "/usr/sbin/nologin",
+        _passwd_check(
+            '&& [ "$h" = "/home/app" ] && [ "$s" = "/usr/sbin/nologin" ] && [ -d "/home/app" ]'
+        ),
+        "mkdir -p /home && useradd -u 1000 -g 1000 -m -d /home/app -s /usr/sbin/nologin app "
+        "&& [ -d /home/app ] && chown 1000:1000 /home/app",
+        "mkdir -p /home && adduser -u 1000 -G app -D -h /home/app -s /usr/sbin/nologin app "
+        "&& [ -d /home/app ] && chown 1000:1000 /home/app",
+        '# user(uid=1000, gid=1000, name="app", shell="/usr/sbin/nologin")',
+        id="create-home-default-shell",
+    ),
+    pytest.param(
+        True,
+        "/var/lib/app",
+        None,
+        _passwd_check('&& [ "$h" = "/var/lib/app" ] && [ -d "/var/lib/app" ]'),
+        "mkdir -p /var/lib && useradd -u 1000 -g 1000 -m -d /var/lib/app app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        "mkdir -p /var/lib && adduser -u 1000 -G app -D -h /var/lib/app app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        '# user(uid=1000, gid=1000, name="app", home="/var/lib/app")',
+        id="custom-home",
+    ),
+    pytest.param(
+        True,
+        "/srv/app/data",
+        None,
+        _passwd_check('&& [ "$h" = "/srv/app/data" ] && [ -d "/srv/app/data" ]'),
+        "mkdir -p /srv/app && useradd -u 1000 -g 1000 -m -d /srv/app/data app "
+        "&& [ -d /srv/app/data ] && chown 1000:1000 /srv/app/data",
+        "mkdir -p /srv/app && adduser -u 1000 -G app -D -h /srv/app/data app "
+        "&& [ -d /srv/app/data ] && chown 1000:1000 /srv/app/data",
+        '# user(uid=1000, gid=1000, name="app", home="/srv/app/data")',
+        id="nested-custom-home",
+    ),
+    pytest.param(
+        True,
+        "/var/lib/app",
+        "/usr/sbin/nologin",
+        _passwd_check(
+            '&& [ "$h" = "/var/lib/app" ] && [ "$s" = "/usr/sbin/nologin" ] '
+            '&& [ -d "/var/lib/app" ]'
+        ),
+        "mkdir -p /var/lib && useradd -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        "mkdir -p /var/lib && adduser -u 1000 -G app -D -h /var/lib/app -s /usr/sbin/nologin app "
+        "&& [ -d /var/lib/app ] && chown 1000:1000 /var/lib/app",
+        '# user(uid=1000, gid=1000, name="app", home="/var/lib/app", shell="/usr/sbin/nologin")',
+        id="custom-home-nologin",
+    ),
+    pytest.param(
+        False,
+        None,
+        None,
+        _passwd_check('&& [ "$h" = "/home/app" ]'),
+        "useradd -u 1000 -g 1000 -M -d /home/app app",
+        "adduser -u 1000 -G app -D -H -h /home/app app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False)',
+        id="no-home",
+    ),
+    pytest.param(
+        False,
+        None,
+        "/usr/sbin/nologin",
+        _passwd_check('&& [ "$h" = "/home/app" ] && [ "$s" = "/usr/sbin/nologin" ]'),
+        "useradd -u 1000 -g 1000 -M -d /home/app -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -H -h /home/app -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, shell="/usr/sbin/nologin")',
+        id="no-home-nologin",
+    ),
+    pytest.param(
+        False,
+        "/nonexistent",
+        None,
+        _passwd_check('&& [ "$h" = "/nonexistent" ]'),
+        "useradd -u 1000 -g 1000 -M -d /nonexistent app",
+        "adduser -u 1000 -G app -D -H -h /nonexistent app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")',
+        id="no-create-nonexistent-home",
+    ),
+    pytest.param(
+        False,
+        "/nonexistent",
+        "/usr/sbin/nologin",
+        _passwd_check('&& [ "$h" = "/nonexistent" ] && [ "$s" = "/usr/sbin/nologin" ]'),
+        "useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin app",
+        "adduser -u 1000 -G app -D -H -h /nonexistent -s /usr/sbin/nologin app",
+        '# user(uid=1000, gid=1000, name="app", create_home=False, '
+        'home="/nonexistent", shell="/usr/sbin/nologin")',
+        id="hardened",
+    ),
+]
+
+
+def _run_passwd_check(
+    passwd_path: Path,
+    *,
+    name: str = "app",
+    uid: int = 1000,
+    gid: int = 1000,
+    home: str,
+    shell: str | None,
+    create_home: bool,
+) -> subprocess.CompletedProcess[str]:
+    command = build_user_exists_check(
+        name=name,
+        uid=uid,
+        gid=gid,
+        home=home,
+        shell=shell,
+        create_home=create_home,
+    ).replace("/etc/passwd", shlex.quote(str(passwd_path)))
+    return subprocess.run(  # noqa: S603  # fixed executable; the generated command is the behavior under test
+        ["/bin/sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+class TestHardenedUserRendering:
+    def test_passwd_check_accepts_exact_final_record_without_newline(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(
+            f"root:x:0:0::/root:/bin/sh\napp:x:1000:1000::{home}:/usr/sbin/nologin"
+        )
+
+        result = _run_passwd_check(  # noqa: S604  # login-shell path, not subprocess shell=True
+            passwd_path,
+            home=str(home),
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        ("field", "recorded_value"),
+        [
+            pytest.param("name", "other", id="name"),
+            pytest.param("uid", "1001", id="uid"),
+            pytest.param("gid", "1001", id="gid"),
+            pytest.param("home", "/srv/other", id="home"),
+            pytest.param("shell", "/bin/sh", id="shell"),
+        ],
+    )
+    def test_passwd_check_rejects_each_account_field_mismatch(
+        self, tmp_path: Path, field: str, recorded_value: str
+    ) -> None:
+        home = tmp_path / "home"
+        expected = {
+            "name": "app",
+            "password": "x",
+            "uid": "1000",
+            "gid": "1000",
+            "gecos": "",
+            "home": str(home),
+            "shell": "/usr/sbin/nologin",
+        }
+        recorded = {**expected, field: recorded_value}
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(":".join(recorded.values()) + "\n")
+
+        result = _run_passwd_check(  # noqa: S604  # login-shell path, not subprocess shell=True
+            passwd_path,
+            home=str(home),
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        assert result.returncode == 1, result.stderr
+
+    def test_passwd_check_requires_home_directory_only_when_creating_home(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        passwd_path = tmp_path / "passwd"
+        passwd_path.write_text(f"app:x:1000:1000::{home}:/bin/sh\n")
+
+        without_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=False)
+        missing_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=True)
+        home.mkdir()
+        existing_home = _run_passwd_check(passwd_path, home=str(home), shell=None, create_home=True)
+
+        assert without_home.returncode == 0, without_home.stderr
+        assert missing_home.returncode == 1, missing_home.stderr
+        assert existing_home.returncode == 0, existing_home.stderr
+
+    @pytest.mark.parametrize(
+        (
+            "create_home",
+            "home",
+            "shell",
+            "passwd_check",
+            "shadow_command",
+            "busybox_command",
+            "comment",
+        ),
+        _HARDENED_USER_CASES,
+    )
+    def test_custom_options_render_an_idempotent_check_and_distro_commands(
+        self,
+        create_home: bool,
+        home: str | None,
+        shell: str | None,
+        passwd_check: str,
+        shadow_command: str,
+        busybox_command: str,
+        comment: str,
+    ) -> None:
+        for distro in (*_SHADOW_DISTROS, *_BUSYBOX_DISTROS):
+            spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                create_home=create_home,
+                home=home,
+                shell=shell,
+            )
+            dockerfile = spec.to_dockerfile()
+            creation_line = _user_creation_line(dockerfile)
+            create_command = busybox_command if distro in _BUSYBOX_DISTROS else shadow_command
+
+            assert creation_line.startswith("RUN if ! (while IFS=: read -r n _ g _"), distro
+            assert creation_line.endswith(f"&& if ! {passwd_check}; then {create_command}; fi"), (
+                distro
+            )
+            assert "$(id -u app 2>/dev/null)" not in creation_line, distro
+            assert comment in dockerfile, distro
+            assert "USER 1000:1000" in dockerfile, distro
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_default_options_keep_the_legacy_creation_template(self, distro: str) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
+            uid=1000, gid=1000, name="app"
+        )
+        dockerfile = spec.to_dockerfile()
+        creation_line = _user_creation_line(dockerfile)
+        create_command = (
+            "adduser -u 1000 -G app -D -h /home/app app"
+            if distro in _BUSYBOX_DISTROS
+            else "useradd -u 1000 -g 1000 -m -d /home/app app"
+        )
+
+        assert '# user(uid=1000, gid=1000, name="app")' in dockerfile
+        assert "create_home" not in dockerfile
+        assert 'if ! { [ "$(id -u app 2>/dev/null)" = "1000" ]' in creation_line
+        assert creation_line.endswith(f"then {create_command}; fi")
+
+    def test_alpine_flag_selects_busybox_templates_for_custom_options(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", alpine=True, create_home=False
+        )
+
+        creation_line = _user_creation_line(spec.to_dockerfile())
+
+        assert creation_line.endswith("then adduser -u 1000 -G app -D -H -h /home/app app; fi")
+
+
 class TestNonBuildKitRendering:
     def test_omits_syntax_header_and_leading_blank_lines(self) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).workdir("/app")
@@ -1434,3 +1726,117 @@ class TestLabelRendering:
         workdir_idx = df.index("WORKDIR /app")
         second_idx = df.index('LABEL org.opencontainers.image.version="2.0.0"')
         assert first_idx < workdir_idx < second_idx
+
+
+class TestSyntaxDirective:
+    """``to_dockerfile(syntax=...)`` controls the ``# syntax=`` parser directive."""
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_default_syntax_directive_is_emitted_once_in_buildkit_and_omitted_in_portable_mode(
+        self, buildkit: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+        df = spec.to_dockerfile(buildkit=buildkit)
+
+        if buildkit:
+            assert df.startswith("# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n")
+            assert df.count("# syntax=") == 1
+        else:
+            assert df.startswith("FROM alpine:3.20\n")
+            assert "# syntax=" not in df
+
+    def test_syntax_none_omits_header_while_retaining_buildkit_features(self) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile(syntax=None)
+
+        assert df.startswith("FROM python:3.12-slim\n")
+        assert "# syntax=" not in df
+        # Dropping the parser directive must not silently drop BuildKit features
+        # that BuildKit's built-in frontend already supports without it.
+        assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked" in df
+        assert "COPY --from=ghcr.io/astral-sh/uv:" in df
+
+    @pytest.mark.parametrize(
+        "syntax",
+        [
+            "docker/dockerfile:1.10",
+            f"docker/dockerfile:1.7@{_sha256_digest('ab')}",
+        ],
+        ids=["custom-version", "digest-pinned"],
+    )
+    def test_custom_syntax_emitted_exactly_once_at_the_top(self, syntax: str) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+        df = spec.to_dockerfile(syntax=syntax)
+
+        assert df.startswith(f"# syntax={syntax}\nFROM alpine:3.20\n")
+        assert df.count("# syntax=") == 1
+
+    def test_syntax_override_does_not_change_content_hash_or_tag(self) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+        )
+        expected_hash = spec.content_hash(client=None)
+        expected_tag = spec.tag("app", client=None)
+
+        for syntax in (
+            None,
+            "docker/dockerfile:1.10",
+            f"docker/dockerfile:1.7@{_sha256_digest('ab')}",
+        ):
+            spec.to_dockerfile(syntax=syntax)
+            assert spec.content_hash(client=None) == expected_hash
+            assert spec.tag("app", client=None) == expected_tag
+
+    @pytest.mark.parametrize("syntax", [None, "docker/dockerfile:1.10"], ids=["none", "custom"])
+    def test_buildkit_false_is_the_master_portable_switch_and_omits_the_header(
+        self, syntax: str | None
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile(buildkit=False, syntax=syntax)
+
+        assert df.startswith("FROM python:3.12-slim\n")
+        assert "# syntax=" not in df
+        assert "--mount=type=cache" not in df
+
+    @pytest.mark.parametrize(
+        "syntax",
+        [
+            7,
+            "",
+            "   ",
+            "docker/dockerfile:1.7\nUSER root",
+            "# syntax=docker/dockerfile:1.7",
+            "docker/dockerfile:1.7;rm -rf /",
+            "docker/dockerfile:1.7@sha256:ab",
+        ],
+        ids=[
+            "non-str",
+            "empty",
+            "whitespace",
+            "newline-injection",
+            "directive-prefix",
+            "shell-metacharacters",
+            "malformed-digest",
+        ],
+    )
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_invalid_syntax_is_rejected_in_both_buildkit_modes(
+        self, syntax: object, buildkit: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        with pytest.raises(ValueError, match="syntax"):
+            spec.to_dockerfile(
+                buildkit=buildkit,
+                syntax=syntax,  # type: ignore[arg-type]  # runtime type boundary
+            )

@@ -64,9 +64,9 @@ print(rootfs.path, rootfs.hash, rootfs.size_mb)
 in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
 report one), `hf_home` (`str | None`, resolved from `HF_HOME` else
 `{home}/.cache/huggingface` for the active user; `None` when a non-root user's
-home directory is not statically known), and `uid` (`int | None`, resolved from
-the active user; `0` for root and `None` when the numeric uid is not statically
-known).
+home directory is not statically known, including accounts created with
+`create_home=False`), and `uid` (`int | None`, resolved from the active user; `0`
+for root and `None` when the numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
@@ -142,7 +142,17 @@ build artifacts or caches from both content hashing and build-context staging:
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
   `content_hash=` skips hashing).
-- Negation patterns starting with `!` are not supported and raise `ValueError`.
+- A leading `!` negates a pattern and rules apply in the order given with the
+  last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
+  excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
+  containing any `!` rule keeps the caller's exact order and duplicates; a
+  purely positive list stays order-independent. An empty negation (`"!"`) raises
+  `ValueError`.
+- A directory excluded by an earlier rule but containing a re-included
+  descendant is staged with only those descendants and keeps its original mode
+  bits. An excluded directory with no included descendant is never staged. When
+  no later negation can match below it, the excluded subtree is not read, so
+  unreadable or symlink-laden pruned subtrees cannot break a copy.
 - Malformed or empty patterns (for example `[z-a]`, `"/"`, `"//"`, or `"./"`)
   raise `ValueError` at construction time.
 
@@ -214,9 +224,16 @@ comments are skipped (an indented `#` is a literal rule); slash-free rules
 from `.gitignore` — while rules containing `/` or `**` are root-relative; a
 trailing `/` is dropped; `*` and `?` stay within one path segment, `**`
 crosses segments only when it is a whole path segment (`**/foo`, `foo/**`,
-`a/**/b`), and `[^...]` character classes are supported. Unsupported
-or ambiguous syntax (leading `!` negation, backslash escapes, `..` path
-segments, `**` embedded in a path segment, degenerate rules, `[!...]`
+`a/**/b`), and `[^...]` character classes are supported. A leading `!`
+re-includes paths excluded by an earlier rule: rules apply in file order and
+the last match wins, so a deny-by-default `*` followed by `!app/` and
+`!web/public/brand/*.png` ships exactly those paths. Whitespace after `!` is
+dropped (`! app/` negates `app`) and a negated rule must still name a path.
+Re-excluding an ancestor after a deeper re-inclusion (for example `a`, `!a/b`,
+`a`) strictly excludes `a/b` under last-match-wins semantics, intentionally
+stricter than Docker/Moby's daemon (which still includes `a/b`).
+Unsupported or ambiguous syntax (empty negation `!`, backslash escapes, `..`
+path segments, `**` embedded in a path segment, degenerate rules, `[!...]`
 negation, unclosed or malformed character classes) fails closed with a
 `ValueError` citing `{path}:{lineno}`.
 A slash-free pattern passed straight to `copy(ignore=...)` instead matches
@@ -352,10 +369,36 @@ Key portable rendering and user-switching behaviors:
   execute upstream installer scripts fetched at build time without content
   digests; treat them as floating upstream inputs.
 - **`switch_user(user, *, home=None)`** emits a bare `USER <user>` switch
-  without creating an account. Named users without a known numeric uid omit
-  BuildKit cache mounts (preventing root-owned `EACCES` errors), and numeric
-  switches such as `switch_user("1000:1000")` followed by cache or tool
-  installers require either a preceding `.user()` or an explicit `home=`.
+  without creating an account; `home` must be an absolute path and must agree
+  with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches
+  raise `ValueError` at render time because bare `USER` does not change runtime
+  `$HOME`). Named users
+  without a known numeric uid omit BuildKit cache mounts (preventing root-owned
+  `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
+  followed by cache or tool installers need a known home: an explicit `home=`
+  or a preceding `.user(create_home=True)`.
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)`**
+  creates the account and sets `USER uid:gid`. Pass `create_home=False` for
+  accounts that must not own a home directory, an absolute `home=` for a service
+  directory such as `/var/lib/app`, and an absolute `shell=` such as
+  `/usr/sbin/nologin`. Custom options render an idempotent `/etc/passwd` check
+  and follow the home through cache mounts, tool installers, and
+  `switch_user()`. With `create_home=False`, `home` is still recorded in
+  `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache
+  mounts are omitted and `uv_pip_install()` renders `--no-cache`,
+  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and the installers
+  that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
+  `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`.
+  `npm_install()`, `yarn_install()`, and `go_install()` omit their optional home
+  cache mounts and still render, while still writing caches or global installs
+  under the container's `$HOME`; `cargo_install()` mounts `/opt/cargo/registry`
+  and `/opt/cargo/git` when no earlier `rust_install()` set `CARGO_HOME`, while
+  Cargo's default install prefix still follows `$HOME/.cargo` when `CARGO_HOME`
+  is unset. Because a `create_home=False` account does not own `$HOME`, place
+  these installers before `.user()`. When provisioning a writable home
+  directory outside `.user()`, opt back in with matching runtime `$HOME` via
+  either `.user(..., create_home=False, home="/var/lib/app").chown("/var/lib/app").switch_user("app", home="/var/lib/app")`
+  or `.user(..., create_home=False, home="/nonexistent").env({"HOME": "/var/lib/app"}).chown("/var/lib/app").switch_user("app", home="/var/lib/app")`.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a
@@ -379,6 +422,40 @@ Key portable rendering and user-switching behaviors:
   mode as `build()`, or read `BuiltImage.tag` returned by `build()`.
   `auto_detect_backend()` checks `docker buildx version` and falls back to
   `DockerBackend` when `docker` or `buildx` is unavailable.
+
+### Customizing or omitting the `# syntax=` directive
+
+`syntax=` controls the `# syntax=` parser directive emitted in BuildKit mode.
+Pass a custom frontend image (`syntax="docker/dockerfile:1.10"`), a
+digest-pinned one (`syntax="docker/dockerfile:1.7@sha256:..."`), or
+`syntax=None` to omit the directive entirely — useful for air-gapped
+environments where BuildKit's built-in frontend already supports the emitted
+`--mount=type=cache` flags and `COPY --from` lines, so no external frontend
+image is fetched. Non-`None` values are validated as image references (in both
+`buildkit` modes) and reject injection or malformed digests with a
+`ValueError`. `buildkit=False` always omits the directive regardless of
+`syntax`, so callers forwarding both flags never break when they toggle the
+portable switch. `content_hash()`, `tag()`, and `build()` are unaffected: they
+use the default BuildKit syntax directive in BuildKit mode (and omit it in
+portable mode).
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .apt_install("curl", "git")
+    .add_python("3.12")
+    .uv_pip_install("httpx")
+)
+
+# Omits the `# syntax=` parser directive so BuildKit uses its built-in frontend
+# instead of fetching one. Images the spec references itself (add_python()'s
+# `COPY --from=ghcr.io/astral-sh/uv:...`) still need a registry or local mirror.
+airgapped_dockerfile = spec.to_dockerfile(syntax=None)
+# Or select a specific frontend version (a `@sha256:...` digest pins it exactly):
+pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
+```
 
 ## Caching
 

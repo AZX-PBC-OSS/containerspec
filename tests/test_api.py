@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from types import MappingProxyType
 
 import pytest
@@ -378,6 +379,130 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="chown gid must be >= 0"):
             base.chown("/data", uid=0, gid=-1)
 
+    @pytest.mark.parametrize(
+        ("create_home", "home", "shell"),
+        [
+            pytest.param(True, None, None, id="all-default"),
+            pytest.param(True, None, "/usr/sbin/nologin", id="default-home-nologin"),
+            pytest.param(True, "/var/lib/app", None, id="custom-home"),
+            pytest.param(True, "/var/lib/app", "/usr/sbin/nologin", id="custom-home-nologin"),
+            pytest.param(False, None, None, id="no-home"),
+            pytest.param(False, None, "/usr/sbin/nologin", id="no-home-nologin"),
+            pytest.param(False, "/nonexistent", None, id="no-create-nonexistent-home"),
+            pytest.param(False, "/nonexistent", "/usr/sbin/nologin", id="hardened"),
+        ],
+    )
+    def test_user_accepts_all_option_combinations(
+        self, create_home: bool, home: str | None, shell: str | None
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=create_home, home=home, shell=shell
+        )
+
+        assert spec.layers[0] == User(
+            uid=1000, gid=1000, name="app", create_home=create_home, home=home, shell=shell
+        )
+        assert '# user(uid=1000, gid=1000, name="app"' in spec.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        ("build", "match"),
+        [
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", create_home=1),  # type: ignore[arg-type]  # runtime type boundary
+                "user create_home must be a bool",
+                id="create-home-int",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", create_home="yes"),  # type: ignore[arg-type]  # runtime type boundary
+                "user create_home must be a bool",
+                id="create-home-str",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="home/app"),
+                "Must be an absolute path",
+                id="home-relative",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/home/app; id"),
+                "Invalid user home",
+                id="home-semicolon",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/home/$app"),
+                "Invalid user home",
+                id="home-variable",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/home/app\nUSER root"),
+                "Invalid user home",
+                id="home-newline-injection",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/home/*"),
+                "Invalid user home",
+                id="home-glob",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="~app"),
+                "Invalid user home",
+                id="home-tilde",
+            ),
+            pytest.param(
+                lambda base: base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                    uid=1000, gid=1000, name="app", shell="usr/sbin/nologin"
+                ),
+                "Must be an absolute path",
+                id="shell-relative",
+            ),
+            pytest.param(
+                lambda base: base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                    uid=1000, gid=1000, name="app", shell="/usr/sbin/nologin:1000"
+                ),
+                "Invalid user shell",
+                id="shell-colon",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/"),
+                "cannot be used with create_home=True",
+                id="home-root-with-create-home",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="//"),
+                "cannot be used with create_home=True",
+                id="home-double-slash-with-create-home",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", home="/."),
+                "cannot be used with create_home=True",
+                id="home-root-dot-with-create-home",
+            ),
+            pytest.param(
+                lambda base: base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                    uid=1000, gid=1000, name="app", shell="/bin/sh\nUSER root"
+                ),
+                "Invalid user shell",
+                id="shell-newline-injection",
+            ),
+        ],
+    )
+    def test_user_rejects_invalid_options_at_construction(
+        self, build: Callable[[ImageSpec], ImageSpec], match: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(ValueError, match=match):
+            build(base)
+
+    def test_user_accepts_root_home_when_create_home_is_false(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home="/"
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.create_home is False
+        assert layer.home == "/"
+        assert layer.effective_home == "/"
+
     def test_switch_user_home_validation(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         spec = base.switch_user("1000:1000", home="/home/app")
@@ -389,6 +514,8 @@ class TestInputValidation:
             base.switch_user("1000:1000", home="/home/app\nUSER root")
         with pytest.raises(ValueError, match="Invalid switch_user home"):
             base.switch_user("1000:1000", home="/home/*")
+        with pytest.raises(ValueError, match="Invalid switch_user home"):
+            base.switch_user("1000:1000", home="var/lib/app")
 
     def test_healthcheck_fluent_api(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -457,6 +584,10 @@ class TestInputValidation:
         assert isinstance(spec_empty.layers[0], Copy)
         assert spec_empty.layers[0].ignore == ()
 
+        spec_negated = base.copy(str(src), "/app", ignore=["*", "!app/", "*.pyc", "!app/"])
+        assert isinstance(spec_negated.layers[0], Copy)
+        assert spec_negated.layers[0].ignore == ("*", "!app/", "*.pyc", "!app/")
+
         with pytest.raises(ValueError, match="empty or whitespace-only"):
             base.copy(str(src), "/app", ignore=[""])
         with pytest.raises(ValueError, match="empty or whitespace-only"):
@@ -500,6 +631,30 @@ class TestInputValidation:
 
         with pytest.raises(ValueError, match="'customos'"):
             ImageSpec.from_registry("base", pin_digest=False, distro="unknownos")
+
+    def test_custom_profile_rejects_custom_user_options_and_names_the_distro(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        monkeypatch.setitem(
+            DISTRO_PROFILES,
+            "customos",
+            DistroProfile(
+                group_add="custom-groupadd {gid} {name}",
+                user_add="custom-useradd {uid} {gid} {name}",
+                ensure_curl=None,
+            ),
+        )
+        base = ImageSpec.from_registry("customos:1.0", pin_digest=False, distro="customos")
+
+        # The legacy all-default account still renders through ``user_add``.
+        legacy = base.user(uid=1000, gid=1000, name="app")
+        assert "custom-useradd 1000 1000 app" in legacy.to_dockerfile()
+
+        hardened = base.user(uid=1000, gid=1000, name="app", create_home=False)
+        with pytest.raises(ValueError, match=r"'customos'.*does not support custom user options"):
+            hardened.to_dockerfile()
 
     def test_label_rejects_empty_and_non_mapping_inputs(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

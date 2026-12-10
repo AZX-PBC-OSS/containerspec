@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from containerspec import ImageSpec
@@ -314,7 +316,7 @@ class TestSwitchUserRenderContext:
 
         assert "ENV NVM_DIR=/home/nobody/.nvm" in df
 
-    def test_switch_user_named_non_root_updates_home_and_omits_numeric_cache_owner(self) -> None:
+    def test_unknown_named_user_disables_uv_cache_and_allows_explicit_chown(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("cennan")
@@ -323,7 +325,7 @@ class TestSwitchUserRenderContext:
         )
         df = spec.to_dockerfile()
         uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
-        assert uv_line == 'RUN ["uv", "pip", "install", "httpx"]'
+        assert uv_line == 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]'
         assert "--mount=type=cache" not in uv_line
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER cennan" in df
 
@@ -370,7 +372,7 @@ class TestSwitchUserRenderContext:
         self,
     ) -> None:
         # Package installs with optional home cache mounts degrade cleanly under
-        # buildkit=True by omitting the cache mount instead of crashing.
+        # buildkit=True: the cache mount is omitted and uv skips its $HOME cache.
         install_spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("1000:1000")
@@ -382,7 +384,7 @@ class TestSwitchUserRenderContext:
         )
         install_df = install_spec.to_dockerfile(buildkit=True)
         assert "--mount=type=cache" not in install_df
-        assert 'RUN ["uv", "pip", "install", "httpx"]' in install_df
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in install_df
         assert 'RUN ["pip", "install", "--no-cache-dir", "rich"]' in install_df
 
         # Layers that actually install into $HOME still fail closed without home=.
@@ -482,3 +484,506 @@ class TestSwitchUserRenderContext:
         assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in (
             after_child
         )
+
+
+class TestCustomHomePropagation:
+    def test_uv_cache_mount_uses_custom_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "/home/app/" not in df
+
+    def test_home_dependent_installers_use_custom_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/srv/app")
+            .add_python("3.12")
+            .nvm_install("22")
+            .pnpm_install("react")
+            .rust_install()
+            .brew_install("jq")
+            .uvx_install("ruff")
+        )
+
+        df = spec.to_dockerfile()
+
+        for expected in (
+            "ENV UV_PYTHON_INSTALL_DIR=/srv/app/.local/share/uv/python",
+            "uv venv --python 3.12 /srv/app/.venv",
+            "ENV NVM_DIR=/srv/app/.nvm",
+            "ENV PNPM_HOME=/srv/app/.local/share/pnpm",
+            "ENV CARGO_HOME=/srv/app/.cargo",
+            ">> /srv/app/.bashrc",
+            "ENV UV_TOOL_DIR=/srv/app/.local/share/uv/tools",
+        ):
+            assert expected in df
+        assert "/home/app/" not in df
+
+    @pytest.mark.parametrize("switched", ["app", "1000"], ids=["named", "numeric"])
+    def test_switch_user_restores_custom_home(self, switched: str) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .switch_user("root")
+            .switch_user(switched)
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+
+class TestCreateHomeDisabledUser:
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_optional_home_cache_mounts_are_omitted_and_installs_avoid_the_home(
+        self, home: str | None, buildkit: bool
+    ) -> None:
+        """A home-less account drops the optional cache mount, and uv renders
+        ``--no-cache`` so its default ``$HOME/.cache/uv`` is never touched."""
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home=home)
+            .uv_pip_install("httpx")
+            .pip_install("rich")
+            .npm_install("left-pad")
+            .yarn_install("eslint")
+            .go_install("example.com/x@latest")
+        )
+
+        df = spec.to_dockerfile(buildkit=buildkit)
+
+        assert "--mount=type=cache" not in df
+        uv_line = next(line for line in df.splitlines() if '"uv", "pip"' in line)
+        assert uv_line == 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]'
+        pip_line = next(line for line in df.splitlines() if line.startswith('RUN ["pip"'))
+        assert pip_line == 'RUN ["pip", "install", "--no-cache-dir", "rich"]'
+        # npm/yarn/go render no home path, only an optional home cache mount, so
+        # they keep rendering and resolve $HOME inside the container instead.
+        assert 'RUN ["npm", "install", "-g", "left-pad"]' in df
+        assert 'RUN ["yarn", "global", "add", "eslint"]' in df
+        assert 'RUN ["go", "install", "example.com/x@latest"]' in df
+
+    @pytest.mark.parametrize(
+        "install",
+        [
+            pytest.param(lambda base: base.add_python("3.12"), id="add-python"),
+            pytest.param(lambda base: base.nvm_install("22"), id="nvm"),
+            pytest.param(lambda base: base.pnpm_install("react"), id="pnpm"),
+            pytest.param(lambda base: base.rust_install(), id="rust"),
+            pytest.param(lambda base: base.brew_install("jq"), id="brew"),
+            pytest.param(lambda base: base.uvx_install("ruff"), id="uvx"),
+        ],
+    )
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    def test_home_dependent_installers_fail_fast(
+        self, install: Callable[[ImageSpec], ImageSpec], home: str | None
+    ) -> None:
+        spec = install(
+            ImageSpec.from_registry("base", pin_digest=False).user(
+                uid=1000, gid=1000, name="app", create_home=False, home=home
+            )
+        )
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "switched", [None, "app", "1000"], ids=["direct", "named-switch", "numeric-switch"]
+    )
+    @pytest.mark.parametrize("home", [None, "/nonexistent"], ids=["default-home", "explicit-home"])
+    def test_home_is_unknown_directly_and_after_switch_user(
+        self, switched: str | None, home: str | None
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home=home
+        )
+        if switched is not None:
+            spec = spec.switch_user(switched)
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.add_python("3.12").to_dockerfile()
+
+    def test_switch_to_unknown_named_user_keeps_legacy_home_fallback(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .switch_user("nobody")
+            .nvm_install("22")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV NVM_DIR=/home/nobody/.nvm" in df
+
+    def test_chown_and_numeric_identity_survive_create_home_false(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .chown("/data")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER 1000:1000" in df
+
+    @pytest.mark.parametrize(
+        ("spec", "expect_env_home"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .chown("/var/lib/app")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                False,
+                id="matching-passwd-home",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app"})
+                .chown("/var/lib/app")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                True,
+                id="explicit-env-home",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .chown("/var/lib/app")
+                .switch_user("1000", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                False,
+                id="numeric-matching-passwd-home",
+            ),
+        ],
+    )
+    def test_explicit_switch_user_home_restores_home_operations(
+        self, spec: ImageSpec, expect_env_home: bool
+    ) -> None:
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "--no-cache" not in df
+        assert "ENV VIRTUAL_ENV=/var/lib/app/.venv" in df
+        if expect_env_home:
+            assert "ENV HOME=/var/lib/app" in df
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+        assert len(spec.content_hash()) == 64
+
+    @pytest.mark.parametrize(
+        ("spec", "expected_uv_target", "expected_hf_home"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app/")
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="passwd-home-trailing-slash",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .switch_user("app", home="/var/lib/app/")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="switch-home-trailing-slash-vs-passwd",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app/"})
+                .switch_user("app", home="/var/lib/app")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="env-home-trailing-slash",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "/var/lib/app"})
+                .switch_user("app", home="/var/lib/app/")
+                .uv_pip_install("httpx"),
+                "/var/lib/app/.cache/uv",
+                "/var/lib/app/.cache/huggingface",
+                id="switch-home-trailing-slash-vs-env",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="//")
+                .switch_user("app", home="/")
+                .uv_pip_install("httpx"),
+                "/.cache/uv",
+                "/.cache/huggingface",
+                id="passwd-home-double-root-slash",
+            ),
+        ],
+    )
+    def test_switch_user_home_matches_across_trailing_slashes(
+        self, spec: ImageSpec, expected_uv_target: str, expected_hf_home: str
+    ) -> None:
+        df = spec.to_dockerfile()
+
+        assert (
+            f"--mount=type=cache,target={expected_uv_target},sharing=locked,uid=1000,gid=1000" in df
+        )
+        assert "--no-cache" not in df
+        assert spec._resolve_hf_home() == expected_hf_home
+        assert len(spec.content_hash()) == 64
+
+    @pytest.mark.parametrize(
+        ("spec", "expected_match"),
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="explicit-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False)
+                .switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/home/app'",
+                id="default-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .switch_user("1000", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="numeric-uid-passwd-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_stage(
+                    ImageSpec.from_registry("base", pin_digest=False)
+                    .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                    .with_stage("base_stage")
+                ).switch_user("app", home="/var/lib/app"),
+                "/etc/passwd home '/nonexistent'",
+                id="cross-stage-inherited-user-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+                .env({"HOME": "/srv/other"})
+                .switch_user("app", home="/var/lib/app"),
+                "ENV HOME='/srv/other'",
+                id="literal-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_stage(
+                    ImageSpec.from_registry("base", pin_digest=False)
+                    .env({"HOME": "/srv/other"})
+                    .with_stage("env_stage")
+                ).switch_user("1000:1000", home="/var/lib/app"),
+                "ENV HOME='/srv/other'",
+                id="cross-stage-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": ""}, expand=False)
+                .switch_user("app", home="/var/lib/app"),
+                "ENV HOME=''",
+                id="empty-env-home-mismatch",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+                .env({"HOME": "$BASE_HOME/app"}, expand=True)
+                .switch_user("app", home="/var/lib/app"),
+                "expand=True",
+                id="expanded-env-home-mismatch",
+            ),
+        ],
+    )
+    def test_switch_user_home_mismatch_raises_consistently(
+        self, spec: ImageSpec, expected_match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=expected_match):
+            spec.to_dockerfile()
+        with pytest.raises(ValueError, match=expected_match):
+            spec.content_hash()
+        with pytest.raises(ValueError, match=expected_match):
+            spec._resolve_hf_home()
+
+
+class TestEnvHomeRenderContext:
+    def test_root_env_home_drives_cache_mount_and_hf_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HOME": "/srv/app"})
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "--mount=type=cache,target=/srv/app/.cache/uv,sharing=locked [" in df
+        assert "/root/.cache/uv" not in df
+        assert spec._resolve_hf_home() == "/srv/app/.cache/huggingface"
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .env({"HOME": "/srv/app"})
+                .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                id="env-before-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+                .env({"HOME": "/srv/app"})
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                id="env-after-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+                .switch_user("root")
+                .switch_user("app")
+                .env({"HOME": "/srv/app"})
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                id="env-after-bare-switch-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("base", pin_digest=False)
+                .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+                .switch_user("root")
+                .switch_user("app", home="/var/lib/app")
+                .env({"HOME": "/srv/app"})
+                .uv_pip_install("httpx")
+                .add_python("3.12"),
+                id="env-after-explicit-switch-user",
+            ),
+        ],
+    )
+    def test_env_home_overrides_passwd_home_for_active_user(self, spec: ImageSpec) -> None:
+        df = spec.to_dockerfile()
+
+        assert "--mount=type=cache,target=/srv/app/.cache/uv,sharing=locked,uid=1000,gid=1000" in df
+        assert "ENV UV_PYTHON_INSTALL_DIR=/srv/app/.local/share/uv/python" in df
+        assert "ENV VIRTUAL_ENV=/srv/app/.venv" in df
+        assert "/var/lib/app/.cache/uv" not in df
+        assert spec._resolve_hf_home() == "/srv/app/.cache/huggingface"
+
+    def test_create_home_false_with_env_home_stays_disabled_until_switch_user_opt_in(
+        self,
+    ) -> None:
+        base = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+            .env({"HOME": "/srv/app"})
+        )
+        uv_df = base.uv_pip_install("httpx").to_dockerfile()
+
+        assert "--mount=type=cache" not in uv_df
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in uv_df
+        assert base._resolve_hf_home() is None
+        with pytest.raises(ValueError, match="create_home=False"):
+            base.add_python("3.12").to_dockerfile()
+
+    def test_expand_true_with_literal_home_and_expanded_sibling_remains_usable(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent")
+            .env({"HOME": "/var/lib/app", "PYTHONPATH": "$APP_HOME/lib"}, expand=True)
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+            .uv_pip_install("httpx")
+            .add_python("3.12")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "ENV VIRTUAL_ENV=/var/lib/app/.venv" in df
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    @pytest.mark.parametrize(
+        ("env_vars", "expand", "error_match"),
+        [
+            pytest.param({"HOME": "$BASE/app"}, True, "expand=True", id="expanded-var"),
+            pytest.param({"HOME": ""}, False, "ENV HOME=''", id="empty"),
+            pytest.param({"HOME": "rel/path"}, False, "ENV HOME='rel/path'", id="relative"),
+            pytest.param({"HOME": "/a b"}, False, "ENV HOME='/a b'", id="whitespace"),
+            pytest.param({"HOME": "/a,readonly"}, False, "ENV HOME='/a,readonly'", id="comma"),
+        ],
+    )
+    def test_unresolvable_or_unsafe_env_home_disables_caches_and_fails_installers(
+        self, env_vars: dict[str, str], expand: bool, error_match: str
+    ) -> None:
+        base = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .env(env_vars, expand=expand)
+        )
+        uv_df = base.uv_pip_install("httpx").to_dockerfile()
+
+        assert "--mount=type=cache" not in uv_df
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in uv_df
+        assert base._resolve_hf_home() is None
+        with pytest.raises(ValueError, match=error_match):
+            base.add_python("3.12").to_dockerfile()
+
+    @pytest.mark.parametrize(
+        ("env_home", "expected_uv_target", "expected_hf_home"),
+        [
+            pytest.param("/", "/.cache/uv", "/.cache/huggingface", id="root-slash"),
+            pytest.param(
+                "/srv/app/",
+                "/srv/app/.cache/uv",
+                "/srv/app/.cache/huggingface",
+                id="trailing-slash",
+            ),
+        ],
+    )
+    def test_trailing_slash_env_home_avoids_double_slashes(
+        self, env_home: str, expected_uv_target: str, expected_hf_home: str
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HOME": env_home})
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert f"--mount=type=cache,target={expected_uv_target},sharing=locked [" in df
+        assert "//.cache" not in df
+        assert spec._resolve_hf_home() == expected_hf_home

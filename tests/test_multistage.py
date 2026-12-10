@@ -158,6 +158,36 @@ class TestMultiStageBuild:
         assert "groupadd -g 1000 svc" in debian_child.to_dockerfile()
         assert "addgroup" not in debian_child.to_dockerfile()
 
+    def test_inherited_stage_propagates_custom_home(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage).uv_pip_install("httpx")
+
+        after_child = child.to_dockerfile().split("FROM base\n", 1)[1]
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in after_child
+        )
+
+    def test_inherited_stage_preserves_create_home_false(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage)
+
+        after_child = child.uv_pip_install("httpx").to_dockerfile().split("FROM base\n", 1)[1]
+        assert "--mount=type=cache" not in after_child
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in after_child
+
+        with pytest.raises(ValueError, match="create_home=False"):
+            child.add_python("3.12").to_dockerfile()
+
     def test_transitive_stages_emitted_in_dependency_order_and_deduplicated(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
         deps = ImageSpec.from_stage(base).run_commands("echo deps").with_stage("deps")
@@ -424,3 +454,52 @@ class TestMultiStageBuild:
         assert payload_2["stages"][0]["hash"] != payload_1["stages"][0]["hash"]
         hash_2 = runtime.content_hash(client=client)
         assert hash_1 != hash_2
+
+
+class TestMultiStageSyntaxDirective:
+    """``to_dockerfile(syntax=...)`` emits the parser directive once per Dockerfile."""
+
+    @staticmethod
+    def _multistage_spec() -> ImageSpec:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+            .with_stage("builder")
+        )
+        return (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy_from_stage(builder, "/opt/venv", "/opt/venv")
+            .pip_install("rich")
+        )
+
+    def test_default_emits_the_default_directive_exactly_once_at_the_top(self) -> None:
+        df = self._multistage_spec().to_dockerfile()
+
+        assert df.startswith("# syntax=docker/dockerfile:1.7\nFROM python:3.12-slim AS builder\n")
+        assert df.count("# syntax=") == 1
+
+    def test_syntax_none_omits_header_while_retaining_buildkit_features(self) -> None:
+        df = self._multistage_spec().to_dockerfile(syntax=None)
+
+        assert df.startswith("FROM python:3.12-slim AS builder\n")
+        assert "# syntax=" not in df
+        # Dropping the parser directive must not silently drop BuildKit features
+        # that BuildKit's built-in frontend already supports without it.
+        assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked" in df
+        assert "COPY --from=ghcr.io/astral-sh/uv:" in df
+        assert "COPY --from=builder" in df
+
+    @pytest.mark.parametrize(
+        "syntax",
+        [
+            "docker/dockerfile:1.10",
+            f"docker/dockerfile:1.7@{_sha256_digest('ab')}",
+        ],
+        ids=["custom-version", "digest-pinned"],
+    )
+    def test_custom_syntax_emitted_exactly_once_at_the_top(self, syntax: str) -> None:
+        df = self._multistage_spec().to_dockerfile(syntax=syntax)
+
+        assert df.startswith(f"# syntax={syntax}\nFROM python:3.12-slim AS builder\n")
+        assert df.count("# syntax=") == 1

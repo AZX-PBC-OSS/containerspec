@@ -811,6 +811,57 @@ class TestBuildMetadataEnrichment:
         assert result_user.uid == 1000
         assert result_user.hf_home == "/home/app/.cache/huggingface"
 
+    @pytest.mark.asyncio
+    async def test_custom_home_and_create_home_false_drive_hf_home(self) -> None:
+        custom_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", home="/var/lib/app"
+        )
+        no_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False
+        )
+        no_home_explicit = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, home="/nonexistent"
+        )
+        no_home_provisioned = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+        )
+        no_home_env_override = (
+            no_home_explicit.env({"HOME": "/var/lib/app"})
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+        )
+        no_home_env_without_switch = no_home_explicit.env({"HOME": "/srv/app"})
+        no_home_with_env = no_home.env({"HF_HOME": "/data/hf"})
+        root_env_home = ImageSpec.from_registry("python:3.12", pin_digest=False).env(
+            {"HOME": "/srv/app"}
+        )
+        client = FakeDockerClient()
+
+        for spec, expected_hf_home, expected_uid in (
+            (custom_home, "/var/lib/app/.cache/huggingface", 1000),
+            (no_home, None, 1000),
+            (no_home_explicit, None, 1000),
+            (no_home.switch_user("app"), None, 1000),
+            (no_home.switch_user("1000"), None, 1000),
+            (no_home_provisioned, "/var/lib/app/.cache/huggingface", 1000),
+            (no_home_env_override, "/var/lib/app/.cache/huggingface", 1000),
+            (no_home_env_without_switch, None, 1000),
+            (no_home_with_env, "/data/hf", 1000),
+            (root_env_home, "/srv/app/.cache/huggingface", 0),
+        ):
+            result = await spec.build("warden/test", client=client, backend=FakeBackend())
+
+            assert isinstance(result, BuiltImage)
+            assert result.hf_home == expected_hf_home
+            assert result.uid == expected_uid
+
+        mismatched = no_home_explicit.switch_user("app", home="/var/lib/app")
+        with pytest.raises(ValueError, match="/etc/passwd home '/nonexistent'"):
+            await mismatched.build("warden/test", client=client, backend=FakeBackend())
+
 
 class TestBuildErrorHandling:
     @pytest.mark.asyncio

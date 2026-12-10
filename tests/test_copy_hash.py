@@ -643,16 +643,17 @@ class TestCopyIgnoreHashing:
         assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
         assert spec_a.content_hash(client=None) == spec_a_reordered.content_hash(client=None)
 
-    def test_negation_ignore_pattern_raises_value_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("pattern", ["!", "!   "])
+    def test_empty_negation_pattern_raises_value_error(self, tmp_path: Path, pattern: str) -> None:
         from containerspec import ImageSpec
 
         project = tmp_path / "project"
         project.mkdir()
         (project / "keep.txt").write_text("keep\n")
 
-        with pytest.raises(ValueError, match="does not support negation patterns"):
+        with pytest.raises(ValueError, match="negation cannot be empty"):
             ImageSpec.from_registry("base", pin_digest=False).copy(
-                str(project), "/app", ignore=["*.txt", "!keep.txt"]
+                str(project), "/app", ignore=["*.txt", pattern]
             )
 
     def test_single_star_does_not_cross_directory_separator(self, tmp_path: Path) -> None:
@@ -746,7 +747,7 @@ class TestCopyIgnoreHashing:
             warnings.simplefilter("error", FutureWarning)
             assert _pattern_ignores(tmp_path, pattern, rel_path) is ignored
 
-    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//"])
+    @pytest.mark.parametrize("pattern", ["[z-a]", "[!a-]", "./", "/", "//", "!/", "!./", "!///"])
     def test_malformed_glob_pattern_raises_at_construction(
         self, tmp_path: Path, pattern: str
     ) -> None:
@@ -933,6 +934,259 @@ class TestCopyIgnoreHashing:
             )
 
 
+class TestCopyIgnoreNegation:
+    """Ordered ``!`` rules re-include exactly what a later rule matches."""
+
+    @staticmethod
+    def _write_dockerignore(tmp_path: Path, text: str) -> tuple[str, ...]:
+        from containerspec._staging import load_dockerignore
+
+        path = tmp_path / ".dockerignore"
+        path.write_text(text, encoding="utf-8")
+        return load_dockerignore(path)
+
+    def test_deny_by_default_ships_only_reincluded_paths(self, tmp_path: Path) -> None:
+        """``*`` plus ``!`` re-inclusions excludes and includes exactly those paths."""
+        from containerspec import ImageSpec
+
+        patterns = self._write_dockerignore(
+            tmp_path, "*\n!app/\n**/*.png\n!web/public/brand/*.png\n"
+        )
+        assert patterns == ("/*", "!/app", "**/*.png", "!web/public/brand/*.png")
+
+        project = tmp_path / "project"
+        (project / "app" / "img").mkdir(parents=True)
+        (project / "web" / "public" / "brand").mkdir(parents=True)
+        (project / "secrets").mkdir()
+        (project / "app" / "main.py").write_text("print(1)\n")
+        (project / "app" / "img" / "logo.png").write_bytes(b"app-png")
+        (project / "web" / "public" / "brand" / "logo.png").write_bytes(b"brand-png")
+        (project / "web" / "public" / "other.txt").write_text("other\n")
+        (project / "secrets" / "key.pem").write_text("secret\n")
+        (project / "README.md").write_text("readme\n")
+
+        def build() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=patterns
+            )
+
+        spec = build()
+        assert staged_relative_files(spec) == {"app/main.py", "web/public/brand/logo.png"}
+
+        (project / "app" / "main.py").write_text("print(2)\n")
+        mutated_included = build()
+        assert mutated_included.content_hash(client=None) != spec.content_hash(client=None)
+
+        (project / "secrets" / "key.pem").write_text("rotated\n")
+        (project / "README.md").write_text("readme v2\n")
+        (project / "web" / "public" / "other.txt").write_text("other v2\n")
+        (project / "app" / "img" / "logo.png").write_bytes(b"app-png-v2")
+        rebuilt = build()
+        assert rebuilt.content_hash(client=None) == mutated_included.content_hash(client=None)
+        assert staged_relative_files(rebuilt) == {"app/main.py", "web/public/brand/logo.png"}
+
+    def test_direct_negation_order_is_semantic(self, tmp_path: Path) -> None:
+        """``("*", "!app/")`` and ``("!app/", "*")`` select opposite trees."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "app").mkdir(parents=True)
+        (project / "app" / "main.py").write_text("print(1)\n")
+        (project / "drop.txt").write_text("drop\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        included = base.copy(str(project), "/app", ignore=["*", "!app/"])
+        assert staged_relative_files(included) == {"app/main.py"}
+
+        excluded = base.copy(str(project), "/app", ignore=["!app/", "*"])
+        assert staged_relative_files(excluded) == set()
+
+    def test_dot_negation_is_accepted_as_a_noop(self, tmp_path: Path) -> None:
+        """Direct ``!.`` stays symmetric with positive ``.`` and selects the whole tree."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "nested").mkdir(parents=True)
+        (project / "root.txt").write_text("root\n")
+        (project / "nested" / "keep.txt").write_text("nested\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["!."]
+        )
+
+        assert staged_relative_files(spec) == {"root.txt", "nested/keep.txt"}
+
+    def test_double_bang_reincludes_literal_bang_filenames(self, tmp_path: Path) -> None:
+        """``!!name`` strips one negation marker and matches a literal ``!name``."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "nested").mkdir(parents=True)
+        (project / "!keep.txt").write_text("root literal bang\n")
+        (project / "nested" / "!keep.txt").write_text("nested literal bang\n")
+        (project / "keep.txt").write_text("ordinary\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*", "!!keep.txt"]
+        )
+
+        assert staged_relative_files(spec) == {"!keep.txt", "nested/!keep.txt"}
+
+    def test_standalone_double_star_negation_reincludes_nested_tree(self, tmp_path: Path) -> None:
+        """A later ``!**`` reverses a deny-by-default rule at every depth."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "app" / "nested").mkdir(parents=True)
+        (project / "root.txt").write_text("root\n")
+        (project / "app" / "nested" / "keep.txt").write_text("nested\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*", "!**"]
+        )
+
+        assert staged_relative_files(spec) == {"root.txt", "app/nested/keep.txt"}
+
+    def test_later_exclusion_beats_an_earlier_reinclusion(self, tmp_path: Path) -> None:
+        """Ancestor re-exclusion (``a``, ``!a/b``, ``a``) strictly excludes ``a/b`` under last-match-wins semantics, intentionally stricter than Docker/Moby's daemon behaviour."""
+        from containerspec import ImageSpec
+
+        patterns = self._write_dockerignore(tmp_path, "a\n!a/b\na\n")
+        assert patterns == ("/a", "!a/b", "/a")
+        project = tmp_path / "project"
+        (project / "a").mkdir(parents=True)
+        (project / "a" / "b").write_text("b\n")
+        (project / "a" / "c").write_text("c\n")
+        (project / "keep.py").write_text("keep\n")
+
+        def build() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=patterns
+            )
+
+        spec = build()
+        assert staged_relative_files(spec) == {"keep.py"}
+        (project / "a" / "b").write_text("changed\n")
+        assert build().content_hash(client=None) == spec.content_hash(client=None)
+
+    def test_duplicate_reexclusion_removes_the_reincluded_tree(self, tmp_path: Path) -> None:
+        """``A``, ``!A``, ``A`` ends excluded because the last match wins."""
+        from containerspec import ImageSpec
+
+        patterns = self._write_dockerignore(tmp_path, "A\n!A\nA\n")
+        assert patterns == ("/A", "!/A", "/A")
+        project = tmp_path / "project"
+        (project / "A").mkdir(parents=True)
+        (project / "A" / "inside.txt").write_text("inside\n")
+        (project / "keep.py").write_text("keep\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=patterns
+        )
+        assert staged_relative_files(spec) == {"keep.py"}
+
+    def test_negation_class_with_a_slash_reaches_nested_descendants(self, tmp_path: Path) -> None:
+        """A ``/`` inside ``[...]`` is not a separator, so pruning must still descend."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "sub" / "ax" / "y").mkdir(parents=True)
+        (project / "sub" / "ax" / "y" / "keep.txt").write_text("keep\n")
+        (project / "sub" / "ax" / "y" / "drop.txt").write_text("drop\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=["*", "!sub/[a/]x/y/keep.txt"]
+        )
+        assert staged_relative_files(spec) == {"sub/ax/y/keep.txt"}
+
+    def test_nested_rules_select_only_the_deepest_reinclusion(self, tmp_path: Path) -> None:
+        """Re-excluding ``app/*`` and re-including one nested path filters by depth."""
+        from containerspec import ImageSpec
+
+        patterns = self._write_dockerignore(
+            tmp_path,
+            "*\n!app/\napp/*\n!app/config/\napp/config/*\n!app/config/*.json\n",
+        )
+        project = tmp_path / "project"
+        (project / "app" / "config").mkdir(parents=True)
+        (project / "app" / "main.py").write_text("print(1)\n")
+        (project / "app" / "config" / "settings.json").write_text("{}\n")
+        (project / "app" / "config" / "readme.txt").write_text("readme\n")
+
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=patterns
+        )
+        assert staged_relative_files(spec) == {"app/config/settings.json"}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_pruned_excluded_subtree_is_never_read(self, tmp_path: Path) -> None:
+        """An unreadable dir and an escaping link inside a pruned tree never break a copy."""
+        from containerspec import ImageSpec
+
+        patterns = self._write_dockerignore(tmp_path, "*\n!app/\n")
+        project = tmp_path / "project"
+        (project / "app").mkdir(parents=True)
+        (project / "app" / "main.py").write_text("print(1)\n")
+        locked = project / "secrets" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "secret.txt").write_text("secret\n")
+        (project / "secrets" / "leak").symlink_to("/etc/hostname")
+        locked.chmod(0o000)
+        try:
+            spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=patterns
+            )
+            assert staged_relative_files(spec) == {"app/main.py"}
+            hash_before = spec.content_hash(client=None)
+        finally:
+            locked.chmod(0o755)
+
+        (locked / "secret.txt").write_text("changed\n")
+        rebuilt = ImageSpec.from_registry("base", pin_digest=False).copy(
+            str(project), "/app", ignore=patterns
+        )
+        assert rebuilt.content_hash(client=None) == hash_before
+        assert staged_relative_files(rebuilt) == {"app/main.py"}
+
+    def test_escaping_symlink_in_a_reincluded_path_is_rejected(self, tmp_path: Path) -> None:
+        """Re-including a subtree restores symlink containment validation for it."""
+        from containerspec import ImageSpec
+
+        (tmp_path / "outside.txt").write_text("outside\n")
+        project = tmp_path / "project"
+        (project / "app").mkdir(parents=True)
+        (project / "app" / "leak").symlink_to("../../outside.txt")
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=["/*", "!/app"]
+            )
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unreadable_directory_needed_for_reinclusion_propagates(self, tmp_path: Path) -> None:
+        """A negation that may match below an unreadable dir must fail, not silently skip."""
+        from containerspec import ImageSpec
+
+        project = tmp_path / "project"
+        (project / "app" / "locked").mkdir(parents=True)
+        (project / "app" / "locked" / "keep.txt").write_text("keep\n")
+        locked = project / "app" / "locked"
+        locked.chmod(0o000)
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        try:
+            pruned = base.copy(str(project), "/app", ignore=["/*", "!/app", "app/locked"])
+            assert staged_relative_files(pruned) == set()
+
+            with pytest.raises(PermissionError):
+                base.copy(
+                    str(project),
+                    "/app",
+                    ignore=["/*", "!/app", "app/locked", "!app/locked/keep.txt"],
+                )
+        finally:
+            locked.chmod(0o755)
+
+
 class TestLoadDockerignore:
     """load_dockerignore() translates .dockerignore rules into copy() ignore patterns."""
 
@@ -980,10 +1234,36 @@ class TestLoadDockerignore:
         path.write_bytes(b"\xef\xbb\xbf*.log\n")
         assert load_dockerignore(path) == ("/*.log",)
 
+    def test_translates_negation_rules_in_file_order(self, tmp_path: Path) -> None:
+        """A leading ``!`` survives translation; whitespace after it is stripped."""
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(
+            tmp_path,
+            "*\n!app/\n! web/public/brand/*.png\n!!literal\n!**\n",
+        )
+        assert load_dockerignore(path) == (
+            "/*",
+            "!/app",
+            "!web/public/brand/*.png",
+            "!/!literal",
+            "!**",
+        )
+
     @pytest.mark.parametrize(
         ("rule", "problem"),
         [
-            pytest.param("!keep.txt", "negation rules starting with '!'", id="negation"),
+            pytest.param("!", "cannot be empty", id="bare-negation"),
+            pytest.param("! ", "cannot be empty", id="negation-with-space"),
+            pytest.param("!/", "does not name any path", id="negated-slash"),
+            pytest.param("!.", "does not name any path", id="negated-dot"),
+            pytest.param("!./", "does not name any path", id="negated-dot-slash"),
+            pytest.param("!../x", "'..' path segments", id="negated-parent-segment"),
+            pytest.param(
+                "!a**b.txt", "'**' must be a whole path segment", id="negated-embedded-double-star"
+            ),
+            pytest.param("!a\\b.txt", "backslash escapes", id="negated-backslash-escape"),
+            pytest.param("![!a-z]*", "'[!'", id="negated-bang-class"),
             pytest.param("a\\b.txt", "backslash escapes", id="backslash-escape"),
             pytest.param("src/../secrets", "'..' path segments", id="parent-segment"),
             pytest.param(

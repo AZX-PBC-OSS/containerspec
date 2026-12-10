@@ -22,18 +22,30 @@ content-hashed so the same configuration never rebuilds from scratch.
   and cache mounts by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
   `add_python()` to a SHA-256-verified tarball download (avoiding implicit
-  BuildKit directives and implicit external-image `COPY --from`). Explicit
+  BuildKit directives and implicit external-image `COPY --from`). Air-gapped
+  builds can instead keep BuildKit and drop or replace the parser directive via
+  `syntax=None` or `syntax="docker/dockerfile:1.10"`. This override affects only
+  direct `to_dockerfile()` rendering; `content_hash()`, `tag()`, and `build()`
+  use the default BuildKit syntax directive in BuildKit mode (and omit it in
+  portable mode). Explicit
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
-  hashing. Builds still require local sources.
+  hashing. Builds still require local sources. Ordered `.dockerignore` rules with
+  `!` re-inclusion are supported through `load_dockerignore()`, and hashing and
+  build-context staging select exactly the same entries.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
-- **Context-aware rendering** — cache mounts follow the active `USER`; `chown`
-  gets a `USER root` sandwich under non-root users.
+- **Context-aware rendering** — cache mounts follow the active `USER`, including
+  a custom `user(home=...)` service directory; `chown` gets a `USER root`
+  sandwich under non-root users.
+- **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
+  renders idempotent Shadow/BusyBox account creation for no-home service users
+  and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
+  optional home cache mounts, and installers that render the home path fail fast.
 - **Content-hash caching** — same spec, same hash, no rebuild. Each target
   caches on the spec's content hash, and hashes match across targets whenever
   `pin_digest` / `client` digest resolution and `buildkit` mode match (with

@@ -8,9 +8,11 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -518,6 +520,130 @@ class TestStagedContextSymlinksAndIntegrity:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="is a symlink"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_special_file_source_is_rejected_before_copy_with_explicit_hash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit hash must not let a FIFO source reach a blocking file copy."""
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(pipe), "/app/pipe", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        def fail_if_copied(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a special file source must be rejected before copy2")
+
+        monkeypatch.setattr(shutil, "copy2", fail_if_copied)
+        with pytest.raises(ValueError, match="Unsupported file type for copy\\(\\) staging"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_symlink_added_after_selection_is_not_staged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The membership filter excludes an unvalidated link added before copying."""
+        (tmp_path / "outside.txt").write_text("outside\n")
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("x = 1\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", content_hash="sha256:abc"
+        )
+        real_copytree = shutil.copytree
+
+        def copy_with_late_link(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+        ) -> Path:
+            (root / "late-link").symlink_to("../outside.txt")
+            return real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+
+        monkeypatch.setattr(shutil, "copytree", copy_with_late_link)
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert (staged_root / "app.py").read_text() == "x = 1\n"
+            assert not os.path.lexists(staged_root / "late-link")
+        finally:
+            cleanup_build_context(context_dir)
+
+    @pytest.mark.parametrize(
+        "content_hash",
+        [
+            pytest.param("sha256:abc", id="explicit-hash"),
+            pytest.param(None, id="auto-hashed"),
+        ],
+    )
+    def test_selected_file_replaced_with_escaping_symlink_before_copy_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content_hash: str | None
+    ) -> None:
+        """Post-copy symlink validation rejects escaping links materialized during staging."""
+        (tmp_path / "outside.txt").write_text("host secret\n")
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("x = 1\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", content_hash=content_hash
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_after_replacement(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+        ) -> Path:
+            (root / "app.py").unlink()
+            (root / "app.py").symlink_to("../outside.txt")
+            return real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+
+        monkeypatch.setattr(shutil, "copytree", copytree_after_replacement)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_over_staged_excluded_file_fails_staged_reverification(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Staged verification hashes every staged byte without re-applying ignore rules."""
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("x = 1\n")
+        (root / "leak.secret").write_text("top-secret\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root), "/app", ignore=["*.secret"]
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_including_excluded(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+        ) -> Path:
+            staged_dir = real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+            (Path(staged_dir) / "leak.secret").write_text("top-secret\n")
+            return staged_dir
+
+        monkeypatch.setattr(shutil, "copytree", copytree_including_excluded)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
@@ -1117,6 +1243,146 @@ class TestStagedContextIgnore:
             assert (staged_root / "sub" / "dist" / "nested.bin").read_bytes() == b"nested"
             assert not (staged_root / "out.txt").exists()
             assert (staged_root / "sub" / "out.txt").read_text() == "nested-out\n"
+        finally:
+            cleanup_build_context(ctx)
+
+    def test_deny_by_default_stages_only_reincluded_entries(self, tmp_path: Path) -> None:
+        src = tmp_path / "project"
+        (src / "app" / "img").mkdir(parents=True)
+        (src / "web" / "public" / "brand").mkdir(parents=True)
+        (src / "empty_excluded").mkdir()
+        (src / "app" / "main.py").write_text("print(1)\n")
+        (src / "app" / "img" / "logo.png").write_bytes(b"app-png")
+        (src / "web" / "public" / "brand" / "logo.png").write_bytes(b"brand-png")
+        (src / "web" / "public" / "other.txt").write_text("other\n")
+        (src / "secrets").mkdir()
+        (src / "secrets" / "key.pem").write_text("secret\n")
+        (src / "README.md").write_text("readme\n")
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src),
+            "/app",
+            ignore=["/*", "!/app", "**/*.png", "!web/public/brand/*.png"],
+        )
+        ctx, df = spec._prepare_build_context()
+        try:
+            staged_root = Path(ctx) / _copy_targets(df)["/app"]
+            staged = sorted(
+                entry.relative_to(staged_root).as_posix() for entry in staged_root.rglob("*")
+            )
+            assert staged == [
+                "app",
+                "app/img",
+                "app/main.py",
+                "web",
+                "web/public",
+                "web/public/brand",
+                "web/public/brand/logo.png",
+            ]
+            assert not (staged_root / "empty_excluded").exists()
+            assert not (staged_root / "secrets").exists()
+        finally:
+            cleanup_build_context(ctx)
+
+    def test_reincluded_ancestors_keep_their_mode_bits(self, tmp_path: Path) -> None:
+        src = tmp_path / "project"
+        brand = src / "web" / "public" / "brand"
+        brand.mkdir(parents=True)
+        (brand / "logo.png").write_bytes(b"brand-png")
+        (src / "web" / "public" / "other.txt").write_text("other\n")
+        # ``web`` is excluded by ``/*`` and only staged because a re-included
+        # descendant needs it, so its mode must survive the lazy synthesis.
+        os.chmod(src / "web", 0o750)  # noqa: S103  # test fixture for restricted directory
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", ignore=["/*", "!web/public/brand/*.png"]
+        )
+        ctx, df = spec._prepare_build_context()
+        try:
+            staged_root = Path(ctx) / _copy_targets(df)["/app"]
+            web = staged_root / "web"
+            assert stat.S_IMODE(web.stat().st_mode) == 0o750
+            assert (web / "public" / "brand" / "logo.png").read_bytes() == b"brand-png"
+            assert not (web / "public" / "other.txt").exists()
+        finally:
+            cleanup_build_context(ctx)
+
+    def test_read_only_reincluded_directory_is_staged(self, tmp_path: Path) -> None:
+        from containerspec._staging import remove_tree
+
+        src = tmp_path / "project" / "app"
+        vendor = src / "vendor"
+        vendor.mkdir(parents=True)
+        (vendor / "lib.py").write_text("x = 1\n")
+        os.chmod(vendor, 0o555)  # noqa: S103  # test fixture for read-only directory
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", ignore=["/*", "!/vendor"]
+        )
+        ctx, df = spec._prepare_build_context()
+        try:
+            staged_root = Path(ctx) / _copy_targets(df)["/app"]
+            assert (staged_root / "vendor" / "lib.py").read_text() == "x = 1\n"
+            assert stat.S_IMODE((staged_root / "vendor").stat().st_mode) == 0o555
+        finally:
+            remove_tree(ctx)
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_special_file_in_directory_is_rejected_with_explicit_hash(self, tmp_path: Path) -> None:
+        """Staging rejects a selected special file even when hashing was skipped."""
+        src = tmp_path / "project"
+        src.mkdir()
+        (src / "main.py").write_text("print(1)\n")
+        os.mkfifo(src / "pipe")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="Unsupported file type for copy\\(\\) staging"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_escaping_symlink_at_reincluded_path_is_rejected_at_staging(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "outside.txt").write_text("outside\n")
+        src = tmp_path / "project"
+        (src / "app").mkdir(parents=True)
+        (src / "app" / "leak").symlink_to("../../outside.txt")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", content_hash="sha256:abc", ignore=["/*", "!/app"]
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_pruned_excluded_tree_is_not_read_during_staging(self, tmp_path: Path) -> None:
+        src = tmp_path / "project"
+        (src / "app").mkdir(parents=True)
+        (src / "app" / "main.py").write_text("print(1)\n")
+        locked = src / "secrets" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "secret.txt").write_text("secret\n")
+        (src / "secrets" / "leak").symlink_to("/etc/hostname")
+        locked.chmod(0o000)
+
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app", content_hash="sha256:abc", ignore=["/*", "!/app"]
+        )
+        try:
+            ctx, df = spec._prepare_build_context()
+        finally:
+            locked.chmod(0o755)
+        try:
+            staged_root = Path(ctx) / _copy_targets(df)["/app"]
+            assert (staged_root / "app" / "main.py").read_text() == "print(1)\n"
+            assert not (staged_root / "secrets").exists()
         finally:
             cleanup_build_context(ctx)
 

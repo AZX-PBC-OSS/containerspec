@@ -463,14 +463,26 @@ def cleanup_build_context(context_dir: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def staged_relative_files(spec: ImageSpec) -> set[str]:
-    """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
+def staged_relative_tree(spec: ImageSpec) -> tuple[set[str], set[str]]:
+    """``(files, directories)`` staged under the build context's ``ctx_*`` tree, relative to it.
+
+    Directories are reported too so lazily synthesized ancestors of re-included
+    files are observable alongside the staged files themselves.
+    """
     context_dir, _ = spec._prepare_build_context()
     try:
         ctx_root = next(Path(context_dir).glob("ctx_*"))
-        return {p.relative_to(ctx_root).as_posix() for p in ctx_root.rglob("*") if p.is_file()}
+        entries = list(ctx_root.rglob("*"))
+        files = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_file()}
+        dirs = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_dir()}
+        return files, dirs
     finally:
         cleanup_build_context(context_dir)
+
+
+def staged_relative_files(spec: ImageSpec) -> set[str]:
+    """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
+    return staged_relative_tree(spec)[0]
 
 
 def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:

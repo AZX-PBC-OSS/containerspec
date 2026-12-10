@@ -1333,6 +1333,367 @@ class TestPortableAndExpressiveBuilds:
         finally:
             _unlink_if_present(saved_path)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro", "nologin_shell", "conflict_stderr"),
+        [
+            pytest.param(
+                "debian:bookworm-slim",
+                "debian",
+                "/usr/sbin/nologin",
+                "already exists",
+                id="debian",
+            ),
+            pytest.param("alpine:3.20", "alpine", "/sbin/nologin", "in use", id="alpine"),
+        ],
+    )
+    async def test_hardened_user_idempotency_and_conflict_detection(
+        self,
+        base: str,
+        distro: str,
+        nologin_shell: str,
+        conflict_stderr: str,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import BuildError, ImageSpec
+
+        base_spec = ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+        created = base_spec.user(
+            uid=10001,
+            gid=10001,
+            name="app",
+            create_home=False,
+            home="/nonexistent",
+            shell=nologin_shell,
+        ).switch_user("root")
+        idempotent_spec = created.user(
+            uid=10001,
+            gid=10001,
+            name="app",
+            create_home=False,
+            home="/nonexistent",
+            shell=nologin_shell,
+        ).entrypoint([])
+        built = await idempotent_spec.build(
+            docker_tag_factory(f"containerspec-test-hardened-user-{distro}"),
+            backend=_default_buildkit_backend(),
+        )
+        check = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "id -u && id -g && getent passwd app && test ! -d /nonexistent",
+            timeout=30,
+        )
+        assert check.returncode == 0, check.stderr.decode()
+        lines = check.stdout.decode().splitlines()
+        assert lines[0] == "10001"
+        assert lines[1] == "10001"
+        passwd_fields = lines[2].split(":")
+        assert passwd_fields[0] == "app"
+        assert passwd_fields[2] == "10001"
+        assert passwd_fields[3] == "10001"
+        assert passwd_fields[5] == "/nonexistent"
+        assert passwd_fields[6] == nologin_shell
+
+        conflict_spec = created.user(
+            uid=10001,
+            gid=10001,
+            name="app",
+            create_home=False,
+            home="/var/lib/app",
+            shell=nologin_shell,
+        ).entrypoint([])
+        saved_path: str | None = None
+        try:
+            with pytest.raises(BuildError) as exc_info:
+                await conflict_spec.build(
+                    docker_tag_factory(f"containerspec-test-hardened-conflict-{distro}"),
+                    backend=_default_buildkit_backend(),
+                )
+            saved_path = exc_info.value.dockerfile_path
+            cause = exc_info.value.__cause__
+            assert isinstance(cause, BuildError)
+            assert cause.stderr is not None and conflict_stderr in cause.stderr
+        finally:
+            _unlink_if_present(saved_path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro"),
+        [
+            pytest.param("debian:bookworm-slim", "debian", id="debian"),
+            pytest.param("alpine:3.20", "alpine", id="alpine"),
+        ],
+    )
+    async def test_custom_home_create_home_nested_and_preexisting_dir(
+        self, base: str, distro: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        base_spec = ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+
+        nested_spec = (
+            base_spec.user(uid=10001, gid=10001, name="app", create_home=True, home="/srv/app/data")
+            .switch_user("root")
+            .user(uid=10001, gid=10001, name="app", create_home=True, home="/srv/app/data")
+            .entrypoint([])
+        )
+        nested_built = await nested_spec.build(
+            docker_tag_factory(f"containerspec-test-nested-home-{distro}"),
+            backend=_default_buildkit_backend(),
+        )
+        nested_check = _docker_run(
+            nested_built.tag,
+            "sh",
+            "-c",
+            "test -d /srv/app/data "
+            "&& stat -c %u:%g /srv/app/data "
+            "&& touch /srv/app/data/write-ok "
+            '&& printf "%s\\n" "$HOME"',
+            timeout=30,
+        )
+        assert nested_check.returncode == 0, nested_check.stderr.decode()
+        nested_lines = nested_check.stdout.decode().splitlines()
+        assert nested_lines == ["10001:10001", "/srv/app/data"]
+
+        preexisting_spec = (
+            base_spec.run_commands("mkdir -p /var/lib/app")
+            .user(uid=10001, gid=10001, name="app", create_home=True, home="/var/lib/app")
+            .entrypoint([])
+        )
+        preexisting_built = await preexisting_spec.build(
+            docker_tag_factory(f"containerspec-test-preexisting-home-{distro}"),
+            backend=_default_buildkit_backend(),
+        )
+        preexisting_check = _docker_run(
+            preexisting_built.tag,
+            "sh",
+            "-c",
+            "stat -c %u:%g /var/lib/app && touch /var/lib/app/write-ok",
+            timeout=30,
+        )
+        assert preexisting_check.returncode == 0, preexisting_check.stderr.decode()
+        assert preexisting_check.stdout.decode().strip() == "10001:10001"
+
+    @pytest.mark.asyncio
+    async def test_env_home_aligns_cache_mount_hf_home_and_runtime_home(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .env({"HOME": "/srv/app"})
+            .uv_pip_install("packaging")
+            .entrypoint([])
+        )
+        df = spec.to_dockerfile()
+        assert "--mount=type=cache,target=/srv/app/.cache/uv,sharing=locked [" in df
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-env-home-root"),
+            backend=_default_buildkit_backend(),
+        )
+        assert built.hf_home == "/srv/app/.cache/huggingface"
+        check = _docker_run(
+            built.tag,
+            "python",
+            "-c",
+            "import os, packaging; print(os.environ['HOME'], packaging.__name__)",
+            timeout=60,
+        )
+        assert check.returncode == 0, check.stderr.decode()
+        assert check.stdout.decode().strip() == "/srv/app packaging"
+
+    @pytest.mark.asyncio
+    async def test_hardened_user_uv_pip_install_no_home_and_provisioned_home(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        python_base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        with_python = python_base.add_python("3.12")
+        no_home_spec = (
+            with_python.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                uid=10001,
+                gid=10001,
+                name="app",
+                create_home=False,
+                home="/nonexistent",
+                shell="/usr/sbin/nologin",
+            )
+            .chown("/opt/venv")
+            .uv_pip_install("packaging")
+            .entrypoint([])
+        )
+        no_home_built = await no_home_spec.build(
+            docker_tag_factory("containerspec-test-hardened-no-home-uv"),
+            backend=_default_buildkit_backend(),
+        )
+        assert no_home_built.hf_home is None
+        no_home_check = _docker_run(
+            no_home_built.tag,
+            "sh",
+            "-c",
+            "test ! -d /nonexistent && python -c \"import os, packaging; print(os.environ['HOME'], packaging.__name__)\"",
+            timeout=60,
+        )
+        assert no_home_check.returncode == 0, no_home_check.stderr.decode()
+        assert no_home_check.stdout.decode().strip() == "/nonexistent packaging"
+
+        provisioned_spec = (
+            python_base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                uid=10001,
+                gid=10001,
+                name="app",
+                create_home=False,
+                home="/var/lib/app",
+                shell="/usr/sbin/nologin",
+            )
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+            .add_python("3.12")
+            .uv_pip_install("packaging")
+            .entrypoint([])
+        )
+        provisioned_built = await provisioned_spec.build(
+            docker_tag_factory("containerspec-test-hardened-provisioned-uv"),
+            backend=_default_buildkit_backend(),
+        )
+        assert provisioned_built.hf_home == "/var/lib/app/.cache/huggingface"
+        provisioned_check = _docker_run(
+            provisioned_built.tag,
+            "python",
+            "-c",
+            "import os, sys, packaging; print(os.environ['HOME'], sys.prefix, packaging.__name__)",
+            timeout=60,
+        )
+        assert provisioned_check.returncode == 0, provisioned_check.stderr.decode()
+        assert (
+            provisioned_check.stdout.decode().strip() == "/var/lib/app /var/lib/app/.venv packaging"
+        )
+
+        env_home_spec = (
+            python_base.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
+                uid=10001,
+                gid=10001,
+                name="app",
+                create_home=False,
+                home="/nonexistent",
+                shell="/usr/sbin/nologin",
+            )
+            .env({"HOME": "/var/lib/app"})
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+            .add_python("3.12")
+            .uv_pip_install("packaging")
+            .entrypoint([])
+        )
+        env_home_built = await env_home_spec.build(
+            docker_tag_factory("containerspec-test-hardened-env-home-uv"),
+            backend=_default_buildkit_backend(),
+        )
+        assert env_home_built.hf_home == "/var/lib/app/.cache/huggingface"
+        env_home_check = _docker_run(
+            env_home_built.tag,
+            "python",
+            "-c",
+            "import os, sys, packaging; print(os.environ['HOME'], sys.prefix, packaging.__name__)",
+            timeout=60,
+        )
+        assert env_home_check.returncode == 0, env_home_check.stderr.decode()
+        assert env_home_check.stdout.decode().strip() == "/var/lib/app /var/lib/app/.venv packaging"
+
+    @pytest.mark.asyncio
+    async def test_dockerignore_negation_with_synthesized_ancestors_and_pruned_symlink(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec, load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "app").mkdir(parents=True)
+        (project / "web" / "public" / "brand").mkdir(parents=True)
+        (project / "secrets").mkdir(parents=True)
+        (project / ".dockerignore").write_text(
+            "*\n!app/\n**/*.png\n!web/public/brand/*.png\n",
+            encoding="utf-8",
+        )
+        (project / "app" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        (project / "app" / "icon.png").write_bytes(b"app-png")
+        (project / "web" / "public" / "brand" / "logo.png").write_bytes(b"brand-png")
+        (project / "web" / "public" / "hero.png").write_bytes(b"hero-png")
+        (project / "README.md").write_text("docs\n", encoding="utf-8")
+        (project / "secrets" / "leak").symlink_to("/etc/passwd")
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(
+                str(project),
+                "/app",
+                ignore=load_dockerignore(project / ".dockerignore"),
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-dockerignore-negation"),
+            backend=_default_buildkit_backend(),
+        )
+        check = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            " && ".join(
+                [
+                    "test -f /app/app/main.py",
+                    "test -f /app/web/public/brand/logo.png",
+                    "test ! -e /app/app/icon.png",
+                    "test ! -e /app/web/public/hero.png",
+                    "test ! -e /app/README.md",
+                    "test ! -e /app/secrets",
+                    "cat /app/web/public/brand/logo.png",
+                ]
+            ),
+            timeout=30,
+        )
+        assert check.returncode == 0, check.stderr.decode()
+        assert check.stdout == b"brand-png"
+
+    def test_to_dockerfile_syntax_none_builds_with_buildkit(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("jq")
+            .entrypoint([])
+        )
+        df = spec.to_dockerfile(syntax=None)
+        assert "# syntax=" not in df
+        assert "--mount=type=cache" in df
+
+        (tmp_path / "Dockerfile").write_text(df, encoding="utf-8")
+        repo = docker_tag_factory("containerspec-test-syntax-none")
+        tag = f"{repo}:latest"
+        cmd = ["docker", "buildx", "build"]
+        builder = os.environ.get("BUILDX_BUILDER")
+        if builder:
+            cmd.extend(["--builder", builder])
+        cmd.extend(["--load", "-t", tag, str(tmp_path)])
+        build_result = subprocess.run(  # noqa: S603
+            cmd,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert build_result.returncode == 0, build_result.stderr.decode(errors="replace")
+
+        run_result = _docker_run(tag, "jq", "--version", timeout=30)
+        assert run_result.returncode == 0, run_result.stderr.decode()
+        assert b"jq-" in run_result.stdout
+
 
 @pytest.mark.buildah_e2e
 class TestBuildahIntegration:

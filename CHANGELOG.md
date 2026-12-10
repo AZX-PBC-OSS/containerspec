@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.3.1...v0.4.0) (2026-12-10)
+
+
+### Features
+
+* enforce OCI digest payload checks and eager layer/spec validation ([#54](https://github.com/AZX-PBC-OSS/containerspec/issues/54)) ([be91a24](https://github.com/AZX-PBC-OSS/containerspec/commit/be91a249965833245054466efcde2aab008a91f2)), closes [#52](https://github.com/AZX-PBC-OSS/containerspec/issues/52) [#53](https://github.com/AZX-PBC-OSS/containerspec/issues/53)
+
 ## [0.3.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.3.0...v0.3.1) (2026-12-09)
 
 

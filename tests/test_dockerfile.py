@@ -684,6 +684,58 @@ class TestDockerfile:
         assert '["apk", "add", "--no-cache", "curl", "git"]' in df
         assert "apk add --no-cache curl git" not in df
 
+    def test_gem_install_renders_sorted_exec_form(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).gem_install("rubocop", "bundler")
+        df = spec.to_dockerfile()
+        assert 'RUN ["gem", "install", "bundler", "rubocop"]' in df
+        assert "gem install " not in df
+
+    def test_go_install_renders_sorted_exec_form_and_cache_mount(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).go_install(
+            "golang.org/x/tools/gopls@latest",
+            "github.com/junegunn/fzf@latest",
+        )
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/go-build,sharing=locked "
+            '["go", "install", "github.com/junegunn/fzf@latest", '
+            '"golang.org/x/tools/gopls@latest"]'
+        ) in df_bk
+        assert "go install " not in df_bk
+        assert (
+            'RUN ["go", "install", "github.com/junegunn/fzf@latest", '
+            '"golang.org/x/tools/gopls@latest"]'
+        ) in df_plain
+        assert "--mount=" not in df_plain
+
+    def test_yarn_install_bootstraps_yarn_and_renders_sorted_exec_form(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).yarn_install("prettier", "eslint")
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert 'RUN ["npm", "install", "-g", "yarn"]' in df_bk
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/yarn,sharing=locked "
+            '["yarn", "global", "add", "eslint", "prettier"]'
+        ) in df_bk
+        assert "yarn global add " not in df_bk
+        assert 'RUN ["npm", "install", "-g", "yarn"]' in df_plain
+        assert 'RUN ["yarn", "global", "add", "eslint", "prettier"]' in df_plain
+        assert "--mount=" not in df_plain
+
+    def test_cargo_install_renders_sorted_exec_form_and_cache_mounts(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).cargo_install("ripgrep", "fd-find")
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert (
+            "RUN --mount=type=cache,target=/opt/cargo/registry,sharing=locked "
+            "--mount=type=cache,target=/opt/cargo/git,sharing=locked "
+            '["cargo", "install", "fd-find", "ripgrep"]'
+        ) in df_bk
+        assert "cargo install " not in df_bk
+        assert 'RUN ["cargo", "install", "fd-find", "ripgrep"]' in df_plain
+        assert "--mount=" not in df_plain
+
     def test_nvm_install_uses_scoped_pipefail_without_mutating_shell(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).nvm_install("22")
         df = spec.to_dockerfile()

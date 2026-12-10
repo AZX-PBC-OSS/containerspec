@@ -36,8 +36,10 @@ context_dir, dockerfile = spec._prepare_build_context()
 try:
     names = [staged_name(item, basename=PurePosixPath(item).name) for item in tricky]
 finally:
-    if os.path.basename(context_dir).startswith("containerspec-context-") and os.path.isdir(
-        context_dir
+    if (
+        os.path.basename(context_dir).startswith("containerspec-context-")
+        and not os.path.islink(context_dir)
+        and os.path.isdir(context_dir)
     ):
         shutil.rmtree(context_dir, ignore_errors=True)
 sys.stdout.write(json.dumps({"dockerfile": dockerfile, "names": names}))
@@ -249,6 +251,62 @@ class TestStagedContextCleanup:
             await spec.build("warden/test", client=client, backend=backend)
 
         assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize("raw_path", [".", ""], ids=["dot", "empty"])
+    def test_cleanup_build_context_refuses_cwd_and_empty_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_path: str
+    ) -> None:
+        sentinel = tmp_path / "sentinel.txt"
+        sentinel.write_text("keep\n")
+        monkeypatch.chdir(tmp_path)
+
+        cleanup_build_context(raw_path)
+
+        assert tmp_path.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_preserves_unprefixed_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        other_dir = tmp_path / "other-dir"
+        other_dir.mkdir()
+        sentinel = other_dir / "keep.txt"
+        sentinel.write_text("keep\n")
+
+        cleanup_build_context(str(other_dir))
+
+        assert other_dir.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_preserves_prefixed_symlink_and_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        target_dir = tmp_path / "real-target"
+        target_dir.mkdir()
+        sentinel = target_dir / "keep.txt"
+        sentinel.write_text("keep\n")
+        symlink_path = tmp_path / f"{_CONTEXT_PREFIX}link"
+        symlink_path.symlink_to(target_dir, target_is_directory=True)
+
+        cleanup_build_context(str(symlink_path))
+
+        assert symlink_path.is_symlink()
+        assert target_dir.is_dir()
+        assert sentinel.read_text() == "keep\n"
+
+    def test_cleanup_build_context_removes_staged_context_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        staged_dir = tmp_path / f"{_CONTEXT_PREFIX}abc"
+        staged_dir.mkdir()
+        (staged_dir / "Dockerfile").write_text("FROM scratch\n")
+
+        cleanup_build_context(str(staged_dir))
+
+        assert not staged_dir.exists()
 
 
 class TestStagedContextDuplicateSources:

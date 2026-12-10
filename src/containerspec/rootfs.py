@@ -14,6 +14,7 @@ from typing import Any
 
 from containerspec._process import run_cleanup_command, run_command
 from containerspec._staging import remove_tree_async
+from containerspec.validation import validate_image_ref
 
 logger = logging.getLogger("containerspec")
 
@@ -118,6 +119,7 @@ async def convert_oci_to_rootfs(
     The converter_image must have oci2rootfs CLI installed. Build one from
     https://github.com/arcboxlabs/oci2rootfs or provide your own.
     """
+    validate_image_ref(converter_image, field="converter_image")
     size_str = f"{size_mb}M"
     work_dir = tempfile.mkdtemp(prefix="containerspec-oci2rootfs-")
     container_name = f"containerspec-oci2rootfs-{uuid.uuid4().hex[:12]}"

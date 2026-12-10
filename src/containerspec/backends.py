@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import csv
+import io
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
@@ -18,6 +24,7 @@ from containerspec._process import (
     BoundedRedactingTail,
     RedactedText,
     redact_text,
+    run_bounded_cleanup,
     run_cleanup_command,
     run_command,
 )
@@ -27,6 +34,7 @@ from containerspec._staging import run_with_context_lease
 logger = logging.getLogger("containerspec")
 
 _BUILDAH_CLEANUP_TIMEOUT_SECONDS: float = 30.0
+_DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS: float = 30.0
 _BUILDAH_MISSING_CONTAINER_MARKERS = (
     "container not known",
     "no such container",
@@ -178,6 +186,227 @@ def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
     return lines[0].strip()
 
 
+def _format_buildx_output(output_type: str, output_path: str | None) -> str:
+    """Format a ``docker buildx build --output`` value as a CSV record.
+
+    BuildKit parses the flag as CSV, so an unescaped comma in either field splits
+    the record and an embedded quote truncates it. ``csv.writer`` produces the
+    same quoting as BuildKit's ``go-csvvalue`` for these fields, and
+    ``lineterminator=""`` leaves simple paths byte-identical.
+    """
+    if not output_type or any(character in output_type for character in ',"=\r\n\x00'):
+        raise BuildError(
+            f"Invalid buildx output_type: {output_type!r}. Must be non-empty and free of "
+            "commas, quotes, equals signs, NUL, CR, and LF"
+        )
+    if not output_path:
+        return f"type={output_type}"
+    if any(character in output_path for character in "\x00\r\n"):
+        raise BuildError(
+            f"Invalid buildx output_path: {output_path!r}. NUL, CR, and LF are not allowed"
+        )
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="").writerow([f"type={output_type}", f"dest={output_path}"])
+    return buffer.getvalue()
+
+
+def _close_client_in_worker(client: Any) -> None:
+    """Best-effort close for a client whose caller already gave up waiting."""
+    try:
+        client.close()
+    except Exception as close_err:
+        logger.warning(
+            "containerspec.docker.client_close_failed",
+            extra={"error": redact_text(str(close_err))},
+        )
+
+
+class _DockerClientHandoff:
+    """Single-owner handoff for a Docker client created on an uninterruptible worker thread.
+
+    ``docker.from_env()`` cannot be interrupted, so a cancelled caller may give up
+    while the worker is still creating the client. Whichever side arrives second
+    closes it, so a late-returning client is never leaked.
+    """
+
+    def __init__(self, factory: Callable[[], Any]) -> None:
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._client: Any = None
+        self._abandoned = False
+
+    def acquire(self) -> Any:
+        """Run on the worker thread: return the client, or close it if the caller gave up."""
+        client = self._factory()
+        with self._lock:
+            if not self._abandoned:
+                self._client = client
+                return client
+        # The caller already returned; this worker owns cleanup now.
+        _close_client_in_worker(client)
+        return None
+
+    def abandon(self) -> Any:
+        """Give up waiting: return an already-created client, or hand cleanup to the worker."""
+        with self._lock:
+            client, self._client = self._client, None
+            if client is None:
+                self._abandoned = True
+            return client
+
+
+async def open_docker_client() -> Any:
+    """Create a Docker client on a worker thread, closing a late client if cancelled.
+
+    Cancellation must not leak the client that ``docker.from_env()`` finishes
+    creating after the caller stopped waiting, so ownership is handed over rather
+    than dropped: the caller closes an already-created client and the worker
+    closes one that arrives afterwards.
+    """
+    import docker
+
+    handoff = _DockerClientHandoff(docker.from_env)
+    worker = asyncio.create_task(asyncio.to_thread(handoff.acquire))
+    try:
+        return await asyncio.shield(worker)
+    except BaseException:
+        worker.cancel()
+        if worker.done() and not worker.cancelled():
+            # Retrieve a worker failure that lost the race with cancellation so it
+            # is not reported as an unhandled task exception.
+            worker.exception()
+        late_client = handoff.abandon()
+        if late_client is not None:
+            await close_docker_client(late_client, primary_failed=True)
+        raise
+
+
+async def close_docker_client(client: Any, *, primary_failed: bool) -> None:
+    """Close a self-created Docker client under bounded, redacted teardown.
+
+    Caller-supplied clients are never passed here. When ``primary_failed`` is true
+    the build's own exception is already propagating, so a close failure is logged
+    and suppressed instead of replacing it; otherwise the failure is raised so a
+    leaked daemon connection cannot masquerade as a successful build.
+    """
+    timed_out, was_cancelled, close_err = await run_bounded_cleanup(
+        asyncio.to_thread(client.close),
+        timeout=_DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS,
+        label="docker.client.close",
+    )
+    failure: Exception | None = close_err
+    if timed_out and failure is None:
+        failure = TimeoutError(
+            f"docker client close timed out after {_DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS:g}s"
+        )
+    if failure is not None:
+        logger.warning(
+            "containerspec.docker.client_close_failed",
+            extra={"error": redact_text(str(failure))},
+        )
+    if primary_failed:
+        return
+    if was_cancelled:
+        raise asyncio.CancelledError
+    if failure is not None:
+        raise failure
+
+
+class DockerClientOwner:
+    """Deferred ownership of a self-created Docker client.
+
+    Docker SDK calls are blocking and run on worker threads, so a cancelled caller
+    can return while a worker is still using the client. Closing the client in the
+    caller's teardown would then pull the connection out from under that worker;
+    instead the caller relinquishes ownership and whichever of the caller and the
+    in-flight workers finishes last closes it. Caller-supplied clients are never
+    owned here and are never closed by this module.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self._client: Any = client
+        self._lock = threading.Lock()
+        self._workers = 0
+        self._released = False
+
+    def owns(self, client: Any) -> bool:
+        """Whether ``client`` is the client this owner is responsible for."""
+        return client is not None and self._client is client
+
+    def acquire(self) -> bool:
+        """Lease the client to a worker about to start.
+
+        The owning build stops issuing client work before releasing, so acquiring
+        afterwards is a programming error rather than a usable state.
+        """
+        with self._lock:
+            if self._released:
+                raise RuntimeError("Docker client lease acquired after release")
+            self._workers += 1
+            return True
+
+    def release(self) -> None:
+        """Release a worker lease, closing the client after the caller released it."""
+        to_close: Any = None
+        with self._lock:
+            self._workers -= 1
+            if self._workers == 0 and self._released:
+                to_close, self._client = self._client, None
+        if to_close is not None:
+            _close_client_in_worker(to_close)
+
+    def release_owner(self) -> Any | None:
+        """Relinquish caller ownership, returning the client if no worker still uses it."""
+        with self._lock:
+            self._released = True
+            if self._workers == 0:
+                client, self._client = self._client, None
+                return client
+            return None
+
+
+_current_client_owner: ContextVar[DockerClientOwner | None] = ContextVar(
+    "containerspec_docker_client_owner", default=None
+)
+
+
+@contextlib.contextmanager
+def bind_docker_client_owner(owner: DockerClientOwner | None) -> Generator[None]:
+    """Bind the self-created client owner so nested backends and targets can lease it."""
+    token = _current_client_owner.set(owner)
+    try:
+        yield
+    finally:
+        _current_client_owner.reset(token)
+
+
+def docker_client_lease(client: Any) -> DockerClientOwner | None:
+    """Return the bound lease for ``client`` when this build created it."""
+    owner = _current_client_owner.get()
+    return owner if owner is not None and owner.owns(client) else None
+
+
+def _context_is_empty(context_path: str) -> bool:
+    """Whether ``context_path`` is an existing directory with no entries."""
+    with os.scandir(context_path) as entries:
+        return next(entries, None) is None
+
+
+def ensure_compatible_docker_clients(held_client: Any, forwarded_client: Any) -> None:
+    """Reject two different caller-supplied Docker clients for one build.
+
+    ``build()`` also calls this before staging so the conflict fails as the
+    ``ValueError`` it is, rather than wrapped in a build failure with a saved
+    Dockerfile.
+    """
+    if (
+        held_client is not None
+        and forwarded_client is not None
+        and held_client is not forwarded_client
+    ):
+        raise ValueError("Conflicting Docker clients passed to DockerBackend and build()")
+
+
 @dataclass(frozen=True)
 class BuildKitBackend:
     """Build via ``docker buildx build`` CLI. Supports all output types.
@@ -221,10 +450,7 @@ class BuildKitBackend:
             cmd: list[str] = ["docker", "buildx", "build"]
             if self.builder:
                 cmd.extend(["--builder", self.builder])
-            if output_path:
-                output_val = f"type={output_type},dest={output_path}"
-            else:
-                output_val = f"type={output_type}"
+            output_val = _format_buildx_output(output_type, output_path)
             cmd.extend(["--output", output_val, "--tag", tag, "-f", dockerfile_path])
             if pull:
                 cmd.append("--pull")
@@ -266,6 +492,12 @@ class BuildahBackend:
     @property
     def supports_buildkit(self) -> bool:
         return True
+
+    def preflight(self) -> None:
+        """Fail before staging when the ``buildah`` CLI is not on PATH."""
+        from containerspec.rootfs import check_buildah
+
+        check_buildah()
 
     async def solve_and_export(
         self,
@@ -406,7 +638,13 @@ class BuildahBackend:
 
 @dataclass(frozen=True)
 class DockerBackend:
-    """Build via docker-py. Docker target only (fallback when buildx unavailable)."""
+    """Build via docker-py. Docker target only (fallback when buildx unavailable).
+
+    ``build()`` reuses ``client`` when one is supplied here, and
+    ``DockerTarget.export()`` forwards its build client so a fallback build never
+    opens a second daemon connection. Only a client this backend creates itself is
+    closed, and only after every worker still leasing it has exited.
+    """
 
     client: Any = None
 
@@ -424,41 +662,27 @@ class DockerBackend:
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
+        client: Any = None,
     ) -> None:
         if output_type != "docker":
             raise BuildError(
                 f"DockerBackend does not support output_type='{output_type}'. "
                 "Use BuildKitBackend or BuildahBackend for non-Docker targets."
             )
-        import io
+        ensure_compatible_docker_clients(self.client, client)
 
-        local_client: Any = None
-        if self.client is not None:
-            active_client = self.client
-        else:
-            import docker
-
-            local_client = await asyncio.to_thread(docker.from_env)
-            active_client = local_client
+        active_client = self.client if self.client is not None else client
+        local_owner: DockerClientOwner | None = None
+        if active_client is None:
+            active_client = await open_docker_client()
+            local_owner = DockerClientOwner(active_client)
+        client_owner = (
+            local_owner if local_owner is not None else docker_client_lease(active_client)
+        )
 
         primary_failed = False
         try:
             logger.info("containerspec.docker.build", extra={"tag": tag})
-            build_kwargs: dict[str, Any] = {
-                "tag": tag,
-                "pull": pull,
-                "rm": True,
-                "labels": labels,
-            }
-            if context_path and context_path != ".":
-                # The staged context is self-contained: _prepare_build_context wrote
-                # the rewritten Dockerfile into it. ``dockerfile`` must stay a
-                # context-relative name — the daemon resolves it inside the uploaded
-                # context, so an absolute host path would not be found.
-                build_kwargs["dockerfile"] = "Dockerfile"
-                build_kwargs["path"] = context_path
-            else:
-                build_kwargs["fileobj"] = io.BytesIO(dockerfile.encode())
             docker_build_errors: tuple[type[Exception], ...]
             try:
                 from docker.errors import BuildError as DockerBuildError
@@ -468,6 +692,21 @@ class DockerBackend:
                 docker_build_errors = (DockerBuildError,)
 
             def _run_docker_build() -> None:
+                build_kwargs: dict[str, Any] = {
+                    "tag": tag,
+                    "pull": pull,
+                    "rm": True,
+                    "labels": labels,
+                }
+                if context_path and context_path != "." and not _context_is_empty(context_path):
+                    # The staged context is self-contained: _prepare_build_context wrote
+                    # the rewritten Dockerfile into it. ``dockerfile`` must stay a
+                    # context-relative name — the daemon resolves it inside the uploaded
+                    # context, so an absolute host path would not be found.
+                    build_kwargs["dockerfile"] = "Dockerfile"
+                    build_kwargs["path"] = context_path
+                else:
+                    build_kwargs["fileobj"] = io.BytesIO(dockerfile.encode())
                 try:
                     active_client.images.build(**build_kwargs)
                 except docker_build_errors as exc:
@@ -485,22 +724,20 @@ class DockerBackend:
                         returncode=returncode,
                     ) from exc
 
-            await run_with_context_lease(context_path, _run_docker_build)
+            await run_with_context_lease(
+                context_path,
+                _run_docker_build,
+                additional_leases=() if client_owner is None else (client_owner,),
+            )
             logger.info("containerspec.docker.complete", extra={"tag": tag})
         except BaseException:
             primary_failed = True
             raise
         finally:
-            if local_client is not None:
-                try:
-                    await asyncio.to_thread(local_client.close)
-                except Exception as close_err:
-                    logger.warning(
-                        "containerspec.docker.client_close_failed",
-                        extra={"error": redact_text(str(close_err))},
-                    )
-                    if not primary_failed:
-                        raise
+            if local_owner is not None:
+                deferred_client = local_owner.release_owner()
+                if deferred_client is not None:
+                    await close_docker_client(deferred_client, primary_failed=primary_failed)
 
 
 def _probe_docker_buildx() -> tuple[bool, str | None]:

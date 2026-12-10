@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -25,13 +26,19 @@ from containerspec._process import (
     track_abandoned_task,
     wait_absorbing_cancel,
 )
-from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
+from containerspec._staging import (
+    file_sha256,
+    remove_tree_async,
+    run_with_lease,
+    validate_and_hash_artifact,
+)
 from containerspec.rootfs import (
     check_mke2fs,
     convert_oci_to_rootfs,
     create_ext4,
     write_sidecar,
 )
+from containerspec.validation import validate_artifact_path, validate_image_ref, validate_repo_name
 
 logger = logging.getLogger("containerspec")
 
@@ -496,6 +503,9 @@ class DockerTarget:
 
     name: str
 
+    def __post_init__(self) -> None:
+        validate_repo_name(self.name, field="DockerTarget name")
+
     @property
     def needs_client(self) -> bool:
         return True
@@ -531,16 +541,27 @@ class DockerTarget:
         pull: bool,
         context_path: str = ".",
     ) -> BuiltImage:
-        await backend.solve_and_export(
-            dockerfile=dockerfile,
-            tag=tag,
-            output_type="docker",
-            output_path=None,
-            labels={"containerspec.image_spec": canonical_json},
-            pull=pull,
-            context_path=context_path,
+        solve_kwargs: dict[str, Any] = {
+            "dockerfile": dockerfile,
+            "tag": tag,
+            "output_type": "docker",
+            "output_path": None,
+            "labels": {"containerspec.image_spec": canonical_json},
+            "pull": pull,
+            "context_path": context_path,
+        }
+        from containerspec.backends import DockerBackend, docker_client_lease
+
+        if isinstance(backend, DockerBackend):
+            # Forward the build's client so the fallback build reuses its daemon
+            # connection instead of opening another one.
+            solve_kwargs["client"] = client
+        await backend.solve_and_export(**solve_kwargs)
+        digest = await run_with_lease(
+            docker_client_lease(client),
+            functools.partial(_resolve_local_image_digest, client, tag),
+            abandoned_extra={"operation": "resolve_local_digest"},
         )
-        digest = await asyncio.to_thread(_resolve_local_image_digest, client, tag)
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
@@ -577,6 +598,8 @@ class FirecrackerRootfsTarget:
             raise ValueError(
                 f"FirecrackerRootfsTarget size_mb must be a positive integer, got {self.size_mb!r}"
             )
+        validate_artifact_path(self.path, field="FirecrackerRootfsTarget path")
+        validate_image_ref(self.converter_image, field="converter_image")
 
     @property
     def name(self) -> str:
@@ -602,6 +625,8 @@ class FirecrackerRootfsTarget:
 
     def preflight_export(self) -> None:
         _require_publish_lock_support()
+        if self.converter == "mke2fs":
+            check_mke2fs()
 
     async def export(
         self,
@@ -672,6 +697,9 @@ class OciTarget:
     """Build an OCI tarball. No Docker daemon needed."""
 
     path: str
+
+    def __post_init__(self) -> None:
+        validate_artifact_path(self.path, field="OciTarget path")
 
     @property
     def name(self) -> str:

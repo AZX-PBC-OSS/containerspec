@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Final, cast
 
 # Keep numeric user/group identifiers within the signed 32-bit range accepted
@@ -60,6 +61,23 @@ _LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", 
 # The digest suffix is validated separately by :func:`validate_oci_digest` so the
 # OCI digest grammar has a single source of truth.
 _IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", re.ASCII)
+# Untagged repository names follow upstream ``distribution/reference``'s
+# ``NameRegexp``: an optional registry ``domain/`` prefix followed by lowercase
+# ``pathComponent`` segments. The separator allows ``.``, a single ``_``, ``__``,
+# or a run of ``-`` so ``team__app`` and ``team--app`` stay valid while
+# ``team___app`` and ``team..app`` do not.
+_REPO_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*"
+_REPO_DOMAIN_COMPONENT = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+_REPO_DOMAIN = rf"{_REPO_DOMAIN_COMPONENT}(?:\.{_REPO_DOMAIN_COMPONENT})*"
+_REPO_IPV6_ADDRESS = r"\[[a-fA-F0-9:]+\]"
+_REPO_HOST = rf"(?:{_REPO_DOMAIN}|{_REPO_IPV6_ADDRESS})"
+_REPO_DOMAIN_AND_PORT = rf"{_REPO_HOST}(?::[0-9]+)?"
+_REPO_NAME_PATTERN = re.compile(
+    rf"(?:{_REPO_DOMAIN_AND_PORT}/)?{_REPO_PATH_COMPONENT}(?:/{_REPO_PATH_COMPONENT})*",
+    re.ASCII,
+)
+# Upstream ``reference.NameTotalLengthMax``.
+_REPO_NAME_MAX_LENGTH: Final[int] = 255
 # OCI digest: ``<algorithm>:<encoded>``. Registered algorithms are additionally
 # checked against their exact payload by :func:`validate_oci_digest`.
 _OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -264,6 +282,53 @@ def validate_env_mapping(value: object) -> dict[str, str]:
             raw_value, field=f"env value for {key_name!r}"
         )
     return validated
+
+
+def validate_repo_name(value: object, *, field: str = "repository name") -> str:
+    """Validate an untagged repository name against upstream ``distribution/reference``.
+
+    Accepts an optional registry ``domain/`` prefix (DNS hostname in any case,
+    ``localhost``, IPv4, bracketed IPv6, optionally with ``:port``) followed by
+    one or more lowercase path components. Tags, digests, uppercase path
+    components, and names longer than 255 characters are rejected. A single-label
+    uppercase prefix such as ``MyRegistry/app`` is a valid registry host and is
+    therefore accepted, matching upstream's ambiguity-resolving parse.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value:
+        raise ValueError(f"Invalid {field}: cannot be empty")
+    if len(value) > _REPO_NAME_MAX_LENGTH:
+        raise ValueError(
+            f"Invalid {field}: {value!r} is {len(value)} characters; "
+            f"repository names are limited to {_REPO_NAME_MAX_LENGTH}"
+        )
+    if not _REPO_NAME_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be an untagged repository name with "
+            "lowercase path components and an optional registry domain; tags and "
+            "digests are not allowed"
+        )
+    return value
+
+
+def validate_artifact_path(value: object, *, field: str = "output path") -> str:
+    """Validate a filesystem path that names a build artifact.
+
+    Artifact paths are written by the file targets and appear in sidecar and
+    publication diagnostics, so non-string or blank values, embedded NUL/CR/LF
+    characters, and directory-only values such as filesystem roots, ``.``, and
+    ``..`` are rejected at construction instead of after staging.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value.strip():
+        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+    if any(character in value for character in "\x00\r\n"):
+        raise ValueError(f"Invalid {field}: {value!r}. NUL, CR, and LF are not allowed")
+    if Path(value).name in ("", ".", ".."):
+        raise ValueError(f"Invalid {field}: {value!r}. Must name an artifact file, not a directory")
+    return value
 
 
 def validate_image_ref(value: object, *, field: str) -> str:

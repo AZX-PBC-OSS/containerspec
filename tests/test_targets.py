@@ -21,6 +21,7 @@ from containerspec import (
     DockerTarget,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
+    MissingToolError,
     OciArtifact,
     OciTarget,
 )
@@ -237,6 +238,21 @@ class TestDockerTarget:
         target = DockerTarget(name="warden/vllm")
         assert target.name == "warden/vllm"
         assert isinstance(target, AtomicCacheTarget)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("--file", id="flag-like"),
+            pytest.param("warden/app:latest", id="tag"),
+            pytest.param("warden/App", id="uppercase-path"),
+            pytest.param("warden app", id="space"),
+            pytest.param("a" * 256, id="over-max-length"),
+        ],
+    )
+    def test_rejects_invalid_repository_names(self, name: str) -> None:
+        with pytest.raises(ValueError, match="DockerTarget name"):
+            DockerTarget(name=name)
 
     def test_needs_client_true(self) -> None:
         assert DockerTarget(name="x").needs_client is True
@@ -482,6 +498,68 @@ class TestFirecrackerRootfsTarget:
 
 
 class TestFirecrackerRootfsConverter:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("   ", id="whitespace"),
+            pytest.param("/", id="root"),
+            pytest.param(".", id="dot"),
+            pytest.param("..", id="dot-dot"),
+            pytest.param("a\nb", id="newline"),
+        ],
+    )
+    def test_rejects_invalid_artifact_paths(self, path: str) -> None:
+        with pytest.raises(ValueError, match="FirecrackerRootfsTarget path"):
+            FirecrackerRootfsTarget(path=path)
+
+    @pytest.mark.parametrize(
+        "converter_image",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("bad image", id="space"),
+            pytest.param("img\nUSER root", id="newline-injection"),
+            pytest.param("img@", id="missing-digest"),
+        ],
+    )
+    def test_rejects_invalid_converter_images(self, converter_image: str) -> None:
+        with pytest.raises(ValueError, match="converter_image"):
+            FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter_image=converter_image)
+
+    def test_preflight_checks_publish_lock_before_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+
+        with (
+            patch("containerspec.targets._fcntl", None),
+            patch("containerspec.targets.check_mke2fs", autospec=True) as check,
+            pytest.raises(RuntimeError, match=r"POSIX fcntl\.flock"),
+        ):
+            target.preflight_export()
+
+        check.assert_not_called()
+
+    def test_preflight_reports_missing_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+
+        with (
+            patch(
+                "containerspec.targets.check_mke2fs",
+                side_effect=MissingToolError("mke2fs not found"),
+            ),
+            pytest.raises(MissingToolError, match="mke2fs not found"),
+        ):
+            target.preflight_export()
+
+    def test_oci2rootfs_preflight_does_not_require_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(
+            path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="oci2rootfs"
+        )
+
+        with patch("containerspec.targets.check_mke2fs", autospec=True) as check:
+            target.preflight_export()
+
+        check.assert_not_called()
+
     def test_default_converter_is_mke2fs(self) -> None:
         t = FirecrackerRootfsTarget(path="/tmp/rootfs.ext4")
         assert t.converter == "mke2fs"
@@ -710,6 +788,21 @@ class TestFirecrackerRootfsExport:
 
 
 class TestOciTarget:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("   ", id="whitespace"),
+            pytest.param("/", id="root"),
+            pytest.param(".", id="dot"),
+            pytest.param("..", id="dot-dot"),
+            pytest.param("a\x00b", id="nul"),
+        ],
+    )
+    def test_rejects_invalid_artifact_paths(self, path: str) -> None:
+        with pytest.raises(ValueError, match="OciTarget path"):
+            OciTarget(path=path)
+
     def test_needs_client_false(self) -> None:
         assert OciTarget(path="/tmp/tar.tar").needs_client is False
 

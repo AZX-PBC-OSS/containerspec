@@ -272,6 +272,31 @@ class TestWriteSidecar:
 
 
 class TestConvertOciToRootfs:
+    @pytest.mark.parametrize(
+        "converter_image",
+        [
+            pytest.param("bad image", id="space"),
+            pytest.param("img\nUSER root", id="newline-injection"),
+            pytest.param("img@", id="missing-digest"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_rejects_an_invalid_converter_image_before_running(
+        self, converter_image: str
+    ) -> None:
+        with (
+            patch("containerspec.rootfs.asyncio.create_subprocess_exec") as mock_exec,
+            pytest.raises(ValueError, match="converter_image"),
+        ):
+            await convert_oci_to_rootfs(
+                oci_tar_path="/tmp/oci.tar",
+                dest="/tmp/rootfs.ext4",
+                size_mb=512,
+                converter_image=converter_image,
+            )
+
+        mock_exec.assert_not_called()
+
     @patch("shutil.move")
     @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio

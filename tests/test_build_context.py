@@ -1837,3 +1837,28 @@ class TestHostPathIndependentStaging:
         src.write_text("print('v2-mutated')\n")
         with pytest.raises(ValueError, match="changed after spec construction"):
             spec._prepare_build_context()
+
+
+class TestZeroCopyContext:
+    def test_render_failure_leaves_no_temporary_context(self, _isolate_tempdir: Path) -> None:
+        spec = ImageSpec.from_registry("python:3.12").add_python("3.12", uv_version="0.14.0")
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec._prepare_build_context(buildkit=False)
+
+        assert list(_isolate_tempdir.iterdir()) == []
+
+    def test_prepares_an_isolated_empty_directory_instead_of_the_working_directory(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert context_dir != "."
+            assert Path(context_dir).is_dir()
+            assert Path(context_dir).name.startswith(_CONTEXT_PREFIX)
+            assert list(Path(context_dir).iterdir()) == []
+            assert dockerfile == spec.to_dockerfile(buildkit=True)
+        finally:
+            cleanup_build_context(context_dir)

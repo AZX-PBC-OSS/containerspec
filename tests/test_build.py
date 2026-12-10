@@ -17,6 +17,7 @@ from docker.errors import APIError
 
 from containerspec import (
     AtomicCacheTarget,
+    BuildahBackend,
     BuildError,
     BuildKitBackend,
     BuildTarget,
@@ -54,6 +55,19 @@ def _path_exists(path: str | Path) -> bool:
 
 def _is_file(path: str | Path) -> bool:
     return Path(path).is_file()
+
+
+def _observe_client_close(client: FakeDockerClient) -> threading.Event:
+    """Wrap ``client.close`` so a test can await the close it observes."""
+    closed = threading.Event()
+    real_close = client.close
+
+    def close() -> None:
+        real_close()
+        closed.set()
+
+    client.close = close  # type: ignore[method-assign]  # observable close barrier
+    return closed
 
 
 class TestBuildStringShortcut:
@@ -331,6 +345,67 @@ class TestBuildContextCleanup:
             cleanup_build_context(str(staged))
 
 
+class TestZeroCopyBuildContext:
+    """A spec without ``Copy`` layers still gets an isolated, disposable context."""
+
+    @pytest.mark.asyncio
+    async def test_stages_an_empty_temp_context_and_removes_it_after_success(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        observed: dict[str, object] = {}
+
+        def snapshot(context: str) -> tuple[bool, list[str]]:
+            return os.path.isdir(context), os.listdir(context)
+
+        async def inspect(**kwargs: object) -> None:
+            context = str(kwargs["context_path"])
+            observed["is_dir"], observed["entries"] = await asyncio.to_thread(snapshot, context)
+
+        backend = FakeBackend(on_export=inspect)
+        await spec.build("warden/test", client=FakeDockerClient(), backend=backend)
+
+        kwargs = backend.calls[0]
+        staged = Path(kwargs["context_path"])
+        assert staged != Path(".")
+        assert staged.name.startswith("containerspec-context-")
+        assert observed == {"is_dir": True, "entries": []}
+        assert kwargs["dockerfile"] == spec.to_dockerfile(buildkit=True)
+        assert not _path_exists(staged)
+
+    @pytest.mark.asyncio
+    async def test_removes_the_temp_context_after_an_export_failure(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        backend = FakeBackend(error=BuildError("build failed"))
+
+        with pytest.raises(BuildError, match="build failed"):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=backend)
+
+        staged = Path(backend.calls[0]["context_path"])
+        assert staged != Path(".")
+        assert not _path_exists(staged)
+
+    @pytest.mark.asyncio
+    async def test_removes_the_temp_context_after_export_cancellation(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        export_started = asyncio.Event()
+
+        async def hold(**kwargs: object) -> None:
+            export_started.set()
+            await asyncio.Event().wait()
+
+        backend = FakeBackend(on_export=hold)
+        task = asyncio.create_task(
+            spec.build("warden/test", client=FakeDockerClient(), backend=backend)
+        )
+        await export_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        staged = Path(backend.calls[0]["context_path"])
+        assert staged != Path(".")
+        assert not _path_exists(staged)
+
+
 class TestBuildStagingCancellation:
     @pytest.mark.asyncio
     async def test_cancelling_mid_staging_leaves_no_context_directory(self, tmp_path: Path) -> None:
@@ -571,6 +646,7 @@ class TestBuildStagingCancellation:
         assert "Dockerfile" in files_read
         assert "app.py" in files_read
         assert not context.exists()
+        assert client.closed is False
 
 
 class TestBuildRootfsTarget:
@@ -593,7 +669,11 @@ class TestBuildRootfsTarget:
         assert kwargs["output_type"] == "local"
         assert kwargs["output_path"] is not None
         assert kwargs["labels"] == {"containerspec.image_spec": spec._canonical_json(client=None)}
-        assert kwargs["context_path"] == "."
+        staged_dir = Path(kwargs["context_path"])
+        # A zero-Copy build still gets an isolated, empty context instead of the host
+        # working directory, and build() removes it once the export finishes.
+        assert not _path_exists(staged_dir)
+        assert staged_dir.name.startswith("containerspec-context-")
         assert kwargs["pull"] is True
         assert rootfs_path.read_bytes() == EXT4_IMAGE_BYTES
         assert isinstance(result, FirecrackerRootfs)
@@ -724,6 +804,472 @@ class TestBuildClientAndBackendResolution:
         # negotiating a second daemon connection.
         assert detect.call_args.kwargs["client"] is fake_client
         assert isinstance(detect.call_args.kwargs["target"], DockerTarget)
+
+
+class TestBuildClientLifetime:
+    """``build()`` owns every Docker client it creates and never one it was given."""
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_a_cache_hit(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        tag = spec.tag("warden/test", client=None)
+        client = FakeDockerClient(local_images={tag: "sha256:cached"})
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            result = await spec.build("warden/test", client=None, backend=FakeBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest == "sha256:cached"
+        fake_docker.from_env.assert_called_once_with()
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_a_successful_build(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            await spec.build("warden/test", client=None, backend=FakeBackend())
+
+        fake_docker.from_env.assert_called_once_with()
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_a_build_failure(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        backend = FakeBackend(error=BuildError("buildx failed", cmd=["docker", "buildx"]))
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(BuildError, match="buildx failed"),
+        ):
+            await spec.build("warden/test", client=None, backend=backend)
+
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_close_failure_after_a_successful_build_is_not_reported_as_success(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        client.close = MagicMock(side_effect=RuntimeError("close failed"))
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(RuntimeError, match="close failed"),
+        ):
+            await spec.build("warden/test", backend=FakeBackend())
+
+        client.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_close_failure_does_not_mask_the_build_failure(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        client.close = MagicMock(side_effect=RuntimeError("close failed"))
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        backend = FakeBackend(error=BuildError("build failed"))
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(BuildError, match="build failed") as exc_info,
+        ):
+            await spec.build("warden/test", backend=backend)
+
+        assert "close failed" not in str(exc_info.value)
+        client.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_digest_resolution_failure(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+        client = FakeDockerClient(registry_error=RuntimeError("registry unavailable"))
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        backend = FakeBackend()
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(RuntimeError, match="registry unavailable"),
+        ):
+            await spec.build("warden/test", client=None, backend=backend)
+
+        assert client.closed is True
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_a_preflight_failure(
+        self, tmp_path: Path
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = FirecrackerRootfsTarget(
+            path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="oci2rootfs"
+        )
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            patch("containerspec.targets._fcntl", None),
+            pytest.raises(BuildError, match=r"POSIX fcntl\.flock"),
+        ):
+            await spec.build(target, client=None, backend=FakeBackend())
+
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_self_created_client_closes_after_post_acquisition_cancellation(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        export_started = asyncio.Event()
+
+        async def hold(**kwargs: object) -> None:
+            export_started.set()
+            await asyncio.Event().wait()
+
+        backend = FakeBackend(on_export=hold)
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(spec.build("warden/test", client=None, backend=backend))
+            await export_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_mid_acquisition_cancellation_closes_the_late_client_exactly_once(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        started = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        late_client = MagicMock()
+        late_client.close.side_effect = closed.set
+        fake_docker = MagicMock()
+
+        def from_env() -> MagicMock:
+            started.set()
+            assert release.wait(timeout=5)
+            return late_client
+
+        fake_docker.from_env.side_effect = from_env
+        backend = FakeBackend()
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(spec.build("warden/test", client=None, backend=backend))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            release.set()
+            assert await asyncio.to_thread(closed.wait, 5)
+
+        late_client.close.assert_called_once_with()
+        late_client.images.build.assert_not_called()
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_cancellation_does_not_close_a_client_while_its_build_is_running(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        build_started = threading.Event()
+        release_build = threading.Event()
+        build_finished = threading.Event()
+        client_state_during_build: list[bool] = []
+        client: FakeDockerClient
+
+        def build(**kwargs: Any) -> tuple[FakeDockerImage, list[object]]:
+            build_started.set()
+            try:
+                assert release_build.wait(timeout=5)
+                client_state_during_build.append(client.closed)
+                return FakeDockerImage(), []
+            finally:
+                build_finished.set()
+
+        client = FakeDockerClient(on_build=build)
+        client_closed = _observe_client_close(client)
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(
+                spec.build("warden/test", client=None, backend=DockerBackend())
+            )
+            assert await asyncio.to_thread(build_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            release_build.set()
+            assert await asyncio.to_thread(build_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        assert client_state_during_build == [False]
+
+    @pytest.mark.asyncio
+    async def test_cancellation_does_not_close_a_client_while_a_digest_lookup_is_running(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+        lookup_started = threading.Event()
+        release_lookup = threading.Event()
+        lookup_finished = threading.Event()
+        client_state_during_lookup: list[bool] = []
+        client = FakeDockerClient()
+        client_closed = _observe_client_close(client)
+
+        def get_registry_data(ref: str) -> MagicMock:
+            lookup_started.set()
+            try:
+                assert release_lookup.wait(timeout=5)
+                client_state_during_lookup.append(client.closed)
+                return MagicMock(id="sha256:" + "1" * 64)
+            finally:
+                lookup_finished.set()
+
+        client.images.get_registry_data = get_registry_data  # type: ignore[method-assign]  # observable blocking lookup
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(
+                spec.build("warden/test", client=None, backend=FakeBackend())
+            )
+            assert await asyncio.to_thread(lookup_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            release_lookup.set()
+            assert await asyncio.to_thread(lookup_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        assert client_state_during_lookup == [False]
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "blocking_lookup",
+        [1, 2],
+        ids=["cache-lookup", "post-build-digest-lookup"],
+    )
+    async def test_cancellation_defers_client_close_for_image_lookup_workers(
+        self, blocking_lookup: int
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        lookup_started = threading.Event()
+        release_lookup = threading.Event()
+        lookup_finished = threading.Event()
+        client_closed = threading.Event()
+        client_state_during_lookup: list[bool] = []
+        client = FakeDockerClient()
+        real_get = client.images.get
+        real_close = client.close
+        lookup_count = 0
+        close_count = 0
+
+        def get(tag: str) -> FakeDockerImage:
+            nonlocal lookup_count
+            lookup_count += 1
+            if lookup_count != blocking_lookup:
+                return real_get(tag)
+            lookup_started.set()
+            try:
+                assert release_lookup.wait(timeout=5)
+                client_state_during_lookup.append(client.closed)
+                return FakeDockerImage(id="sha256:local-image")
+            finally:
+                lookup_finished.set()
+
+        def close() -> None:
+            nonlocal close_count
+            close_count += 1
+            real_close()
+            client_closed.set()
+
+        client.images.get = get  # type: ignore[method-assign]  # observable blocking lookup
+        client.close = close  # type: ignore[method-assign]  # observable close barrier
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = client
+        backend = FakeBackend()
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(spec.build("warden/test", client=None, backend=backend))
+            assert await asyncio.to_thread(lookup_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert client.closed is False
+            release_lookup.set()
+            assert await asyncio.to_thread(lookup_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        assert client_state_during_lookup == [False]
+        assert close_count == 1
+        assert len(backend.calls) == (blocking_lookup - 1)
+
+    @pytest.mark.asyncio
+    async def test_caller_supplied_client_is_never_closed(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+
+        await spec.build("warden/test", client=client, backend=FakeBackend())
+
+        assert client.closed is False
+
+    @pytest.mark.asyncio
+    async def test_backend_held_client_is_reused_without_opening_another(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            await spec.build("warden/test", client=None, backend=DockerBackend(client=client))
+
+        fake_docker.from_env.assert_not_called()
+        assert len(client.images.build_calls) == 1
+        assert client.closed is False
+
+    @pytest.mark.asyncio
+    async def test_build_client_is_forwarded_to_a_docker_backend(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        fake_docker = MagicMock()
+
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            await spec.build("warden/test", client=client, backend=DockerBackend())
+
+        fake_docker.from_env.assert_not_called()
+        assert len(client.images.build_calls) == 1
+        assert client.closed is False
+
+    @pytest.mark.asyncio
+    async def test_conflicting_clients_raise_before_building(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+        build_client = FakeDockerClient()
+        backend_client = FakeDockerClient()
+
+        with pytest.raises(ValueError, match="Conflicting Docker clients"):
+            await spec.build(
+                "warden/test",
+                client=build_client,
+                backend=DockerBackend(client=backend_client),
+            )
+
+        assert build_client.images.registry_calls == []
+        assert backend_client.images.registry_calls == []
+        assert build_client.images.build_calls == []
+        assert backend_client.images.build_calls == []
+        assert build_client.closed is False
+        assert backend_client.closed is False
+
+
+class TestBuildPreflights:
+    @pytest.mark.asyncio
+    async def test_missing_mke2fs_fails_before_staging(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+
+        with (
+            patch(
+                "containerspec.targets.check_mke2fs",
+                side_effect=MissingToolError("mke2fs not found"),
+            ),
+            patch.object(ImageSpec, "_prepare_build_context", autospec=True) as mock_stage,
+            pytest.raises(MissingToolError, match="mke2fs not found"),
+        ):
+            await spec.build(target, client=None, backend=FakeBackend())
+
+        mock_stage.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cache_hit_skips_the_mke2fs_preflight(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        rootfs_path = tmp_path / "rootfs.ext4"
+        rootfs_path.write_bytes(EXT4_IMAGE_BYTES)
+        hash_16 = spec.content_hash(client=None)[:16]
+        write_artifact_sidecar(
+            tmp_path / "rootfs.ext4.containerspec.json",
+            artifact_path=rootfs_path,
+            hash_16=hash_16,
+            spec_json=spec._canonical_json(client=None),
+            target_params={"size_mb": 64, "converter": "mke2fs"},
+        )
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+
+        with (
+            patch("containerspec.targets._fcntl", None),
+            patch(
+                "containerspec.targets.check_mke2fs",
+                side_effect=MissingToolError("mke2fs not found"),
+            ),
+        ):
+            result = await spec.build(target, client=None, backend=FakeBackend())
+
+        assert isinstance(result, FirecrackerRootfs)
+        assert result.hash == hash_16
+
+    @pytest.mark.asyncio
+    async def test_missing_buildah_fails_before_staging(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = OciTarget(path=str(tmp_path / "image.tar"))
+
+        with (
+            patch("containerspec.rootfs.shutil.which", return_value=None),
+            patch.object(ImageSpec, "_prepare_build_context", autospec=True) as mock_stage,
+            pytest.raises(MissingToolError, match="buildah not found"),
+        ):
+            await spec.build(target, client=None, backend=BuildahBackend())
+
+        mock_stage.assert_not_called()
+        assert not (tmp_path / "image.tar").exists()
+
+    @pytest.mark.asyncio
+    async def test_cache_hit_skips_the_buildah_preflight(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        artifact_path = tmp_path / "image.tar"
+        artifact_path.write_bytes(OCI_ARCHIVE_BYTES)
+        hash_16 = spec.content_hash(client=None)[:16]
+        write_artifact_sidecar(
+            tmp_path / "image.tar.containerspec.json",
+            artifact_path=artifact_path,
+            hash_16=hash_16,
+            spec_json=spec._canonical_json(client=None),
+        )
+
+        with patch("containerspec.rootfs.shutil.which", return_value=None):
+            result = await spec.build(
+                OciTarget(path=str(artifact_path)), client=None, backend=BuildahBackend()
+            )
+
+        assert isinstance(result, OciArtifact)
+        assert result.hash == hash_16
+
+
+class TestTagValidation:
+    def test_tag_rejects_a_repository_name_with_a_tag_suffix(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        with pytest.raises(ValueError, match="Invalid tag name"):
+            spec.tag("warden/test:latest")
+
+    def test_tag_rejects_an_uppercase_path_component(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        with pytest.raises(ValueError, match="Invalid tag name"):
+            spec.tag("warden/Test")
+
+    def test_tag_accepts_a_valid_repository_name(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        tag = spec.tag("localhost:5000/team/app")
+
+        assert tag.startswith("localhost:5000/team/app:sha-")
 
 
 class TestBuildStartLog:
@@ -1345,10 +1891,15 @@ class TestBuildSecretRedaction:
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
         client = FakeDockerClient()
         backend = FakeBackend(error=BuildError("buildx failed"))
-        debug_tmp = tmp_path / secret / ("present" if save_succeeds else "missing")
-        if save_succeeds:
-            debug_tmp.mkdir(parents=True)
+        debug_tmp = tmp_path / secret / "present"
+        debug_tmp.mkdir(parents=True)
         monkeypatch.setattr(tempfile, "tempdir", str(debug_tmp))
+        if not save_succeeds:
+
+            def _deny_temp_file(*args: object, **kwargs: object) -> object:
+                raise OSError(28, "No space left on device", str(debug_tmp / "Dockerfile"))
+
+            monkeypatch.setattr(tempfile, "NamedTemporaryFile", _deny_temp_file)
 
         with (
             caplog.at_level(logging.ERROR, logger="containerspec"),

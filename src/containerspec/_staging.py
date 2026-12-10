@@ -12,7 +12,7 @@ import shutil
 import stat
 import struct
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -1067,15 +1067,72 @@ def bind_staging_handoff(handoff: StagingHandoff) -> Generator[None]:
         _current_handoff.reset(token)
 
 
-async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) -> T:
-    """Run ``func`` on a worker thread while holding a lease on ``context_path``.
+class Lease(Protocol):
+    """A resource leased to an in-flight worker so its cleanup follows the last user."""
 
-    If ``build()`` is cancelled while ``func`` is running, cancellation propagates
-    immediately while the worker holds the lease until it exits and deletes the
-    staged context directory itself.
+    def acquire(self) -> bool:
+        """Register a worker; ``False`` runs the worker without this lease."""
+        ...
+
+    def release(self) -> None:
+        """Unregister a worker and run deferred cleanup if it was the last one."""
+        ...
+
+
+class _ContextLease:
+    """Lease on the staged build context managed by the bound :class:`StagingHandoff`."""
+
+    def __init__(self, handoff: StagingHandoff, context_path: str) -> None:
+        self._handoff = handoff
+        self._context_path = context_path
+
+    def acquire(self) -> bool:
+        return self._handoff.borrow(self._context_path)
+
+    def release(self) -> None:
+        self._handoff.unborrow()
+
+
+async def run_with_lease[T](
+    lease: Lease | None,
+    func: Callable[[], T],
+    *,
+    abandoned_event: str = "containerspec.build.abandoned_worker_failed",
+    abandoned_extra: Mapping[str, Any] | None = None,
+) -> T:
+    """Run ``func`` on a worker thread that holds ``lease`` until it exits.
+
+    Caller cancellation propagates immediately while the worker keeps the lease,
+    so the resource's owner can defer cleanup to that worker instead of tearing
+    the resource down while the worker is still using it. ``lease=None`` runs the
+    function on a plain unleased worker.
     """
-    handoff = _current_handoff.get()
-    if handoff is None or not handoff.borrow(context_path):
+    return await _run_with_leases(
+        () if lease is None else (lease,),
+        func,
+        abandoned_event=abandoned_event,
+        abandoned_extra=abandoned_extra,
+    )
+
+
+async def _run_with_leases[T](
+    leases: Sequence[Lease],
+    func: Callable[[], T],
+    *,
+    abandoned_event: str,
+    abandoned_extra: Mapping[str, Any] | None,
+) -> T:
+    """Run ``func`` on a worker thread holding every lease it successfully acquires."""
+    active: list[Lease] = []
+    try:
+        for lease in leases:
+            if lease.acquire():
+                active.append(lease)
+    except BaseException:
+        for lease in reversed(active):
+            lease.release()
+        raise
+    if not active:
         return await asyncio.to_thread(func)
 
     abort_before_start = threading.Event()
@@ -1086,12 +1143,14 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
                 return _ABORTED
             return func()
         finally:
-            handoff.unborrow()
+            for lease in reversed(active):
+                lease.release()
 
     try:
         worker = asyncio.create_task(asyncio.to_thread(_run))
     except BaseException:
-        handoff.unborrow()
+        for lease in reversed(active):
+            lease.release()
         raise
 
     try:
@@ -1101,8 +1160,8 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
         if not worker.done():
             track_abandoned_task(
                 worker,
-                event="containerspec.build.abandoned_worker_failed",
-                extra={"context_path": context_path},
+                event=abandoned_event,
+                extra=dict(abandoned_extra or {}),
             )
         elif not worker.cancelled():
             worker.exception()
@@ -1112,3 +1171,31 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
     if isinstance(result, _Aborted):
         raise asyncio.CancelledError
     return result
+
+
+async def run_with_context_lease[T](
+    context_path: str,
+    func: Callable[[], T],
+    *,
+    additional_leases: Sequence[Lease] = (),
+) -> T:
+    """Run ``func`` on a worker thread while holding a lease on ``context_path``.
+
+    If ``build()`` is cancelled while ``func`` is running, cancellation propagates
+    immediately while the worker holds the lease until it exits and deletes the
+    staged context directory itself. ``additional_leases`` (such as a Docker
+    client) are held for the same worker lifetime under the same deferral rules.
+    """
+    handoff = _current_handoff.get()
+    leases: list[Lease] = []
+    extra: dict[str, Any] = {}
+    if handoff is not None:
+        leases.append(_ContextLease(handoff, context_path))
+        extra["context_path"] = context_path
+    leases.extend(additional_leases)
+    return await _run_with_leases(
+        leases,
+        func,
+        abandoned_event="containerspec.build.abandoned_worker_failed",
+        abandoned_extra=extra,
+    )

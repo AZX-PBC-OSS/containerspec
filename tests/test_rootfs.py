@@ -126,6 +126,74 @@ class TestCreateExt4:
 
     @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
+    async def test_buildah_unshare_prefixes_mke2fs_and_keeps_label(
+        self, mock_exec: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_exec.return_value = make_proc(returncode=0)
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("containerspec.rootfs.check_mke2fs", autospec=True),
+            patch("containerspec.rootfs.check_buildah", autospec=True) as check_buildah,
+        ):
+            await create_ext4(
+                rootfs_dir="/tmp/rootfs",
+                dest="/tmp/rootfs.ext4",
+                size_mb=512,
+                buildah_unshare=True,
+            )
+        check_buildah.assert_called_once_with()
+        assert list(mock_exec.call_args.args) == [
+            "buildah",
+            "unshare",
+            "--",
+            "mke2fs",
+            "-t",
+            "ext4",
+            "-d",
+            "/tmp/rootfs",
+            "/tmp/rootfs.ext4",
+            "512M",
+        ]
+        assert log_records(caplog, "containerspec.mke2fs.run")
+
+    @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_default_keeps_host_mke2fs_without_buildah_check(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.return_value = make_proc(returncode=0)
+        with (
+            patch("containerspec.rootfs.check_mke2fs", autospec=True),
+            patch("containerspec.rootfs.check_buildah", autospec=True) as check_buildah,
+        ):
+            await create_ext4(rootfs_dir="/tmp/rootfs", dest="/tmp/rootfs.ext4", size_mb=512)
+        check_buildah.assert_not_called()
+        assert next(iter(mock_exec.call_args.args)) == "mke2fs"
+
+    @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_buildah_unshare_requires_buildah_before_running_mke2fs(
+        self, mock_exec: MagicMock
+    ) -> None:
+        with (
+            patch("containerspec.rootfs.check_mke2fs", autospec=True),
+            patch(
+                "containerspec.rootfs.check_buildah",
+                autospec=True,
+                side_effect=MissingToolError("buildah not found"),
+            ),
+            pytest.raises(MissingToolError, match="buildah not found"),
+        ):
+            await create_ext4(
+                rootfs_dir="/tmp/rootfs",
+                dest="/tmp/rootfs.ext4",
+                size_mb=512,
+                buildah_unshare=True,
+            )
+        mock_exec.assert_not_called()
+
+    @patch("containerspec.rootfs.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
     async def test_cancelling_terminates_and_reaps_mke2fs(
         self, mock_exec: MagicMock, running_proc: tuple[MagicMock, asyncio.Event]
     ) -> None:

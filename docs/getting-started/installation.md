@@ -51,6 +51,15 @@ For non-Docker targets, `auto_detect_backend()` prefers `BuildahBackend`, then
 (which will error for non-Docker output types — install `buildah` or
 `docker buildx`).
 
+On rootless Linux, `BuildahBackend` runs filesystem exports, `mke2fs` ext4
+creation, and temporary-tree cleanup inside a Buildah user namespace, so
+container UIDs/GIDs (including container-owned `0600`/`0700` files) are
+preserved in the rootfs image. Rootful Linux and non-Linux hosts keep the
+direct mount/copy path. Direct callers of
+`BuildahBackend.solve_and_export(output_type="local")` on a rootless host must
+remove the destination with `buildah unshare -- rm -rf -- <dest>`;
+`FirecrackerRootfsTarget` performs that cleanup itself.
+
 ### Firecracker rootfs converters
 
 `FirecrackerRootfsTarget` supports two `converter` modes for producing the ext4

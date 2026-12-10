@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -49,6 +49,24 @@ def _buildah_step(cmd: Sequence[str]) -> str:
             return "buildah.push.oci"
         return f"buildah.{cmd[1]}"
     return cmd[0]
+
+
+@pytest.fixture
+def rootful_buildah() -> Iterator[None]:
+    """Force the rootful export path independently of the host running the tests."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=False
+    ):
+        yield
+
+
+@pytest.fixture
+def rootless_buildah() -> Iterator[None]:
+    """Force the rootless export path independently of the host running the tests."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=True
+    ):
+        yield
 
 
 class TestBuildKitBackend:
@@ -654,7 +672,9 @@ class TestBuildahBackend:
         assert list(mock_exec.call_args_list[1].args) == ["buildah", "rmi", "-f", temp_tag]
 
     @pytest.mark.asyncio
-    async def test_export_filesystem_mount_copy_umount_rm_sequence(self) -> None:
+    async def test_export_filesystem_mount_copy_umount_rm_sequence(
+        self, rootful_buildah: None
+    ) -> None:
         backend = BuildahBackend()
         cmds: list[list[str]] = []
 
@@ -681,6 +701,7 @@ class TestBuildahBackend:
         assert cmds[4] == ["buildah", "rm", container_name]
 
 
+@pytest.mark.usefixtures("rootful_buildah")
 class TestBuildahExportTeardown:
     """``BuildahBackend._export_filesystem`` teardown driven via subprocess doubles."""
 
@@ -1156,6 +1177,115 @@ class TestBuildahExportTeardown:
 
         (warning,) = log_records(caplog, "containerspec.buildah.cleanup_failed")
         assert getattr(warning, "label", None) == "buildah.umount"
+
+
+class TestBuildahRootlessExport:
+    """Rootless Linux export runs in a Buildah user namespace instead of host mounting."""
+
+    @pytest.mark.parametrize(
+        ("platform", "euid", "expected"),
+        [
+            pytest.param("linux", 1000, True, id="rootless-linux"),
+            pytest.param("linux", 0, False, id="rootful-linux"),
+            pytest.param("darwin", 1000, False, id="non-linux"),
+        ],
+    )
+    def test_requires_unshare_matches_host_privileges(
+        self, platform: str, euid: int, expected: bool
+    ) -> None:
+        with (
+            patch("containerspec.backends.sys.platform", platform),
+            patch("containerspec.backends.os.geteuid", return_value=euid, create=True),
+        ):
+            assert BuildahBackend().requires_unshare is expected
+
+    @pytest.mark.asyncio
+    async def test_exports_inside_buildah_unshare_and_tears_down_plainly(
+        self, rootless_buildah: None
+    ) -> None:
+        cmds: list[list[str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            cmds.append(list(cmd))
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            return make_proc(returncode=0)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+
+        container_name = cmds[0][3]
+        assert container_name.startswith("containerspec-export-")
+        assert cmds == [
+            ["buildah", "from", "--name", container_name, "x:sha-abc"],
+            [
+                "buildah",
+                "unshare",
+                "--mount",
+                f"root={container_name}",
+                "--",
+                "/bin/sh",
+                "-c",
+                'exec cp -a -- "$root/." "$1/"',
+                "--",
+                "/tmp/rootfs",
+            ],
+            ["buildah", "umount", container_name],
+            ["buildah", "rm", container_name],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_not_mounted_teardown_is_benign_after_rootless_export(
+        self, rootless_buildah: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            if cmd[1] == "umount":
+                return make_proc(
+                    returncode=125,
+                    stderr=b"Error unmounting container: container is not mounted",
+                )
+            return make_proc(returncode=0)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        ):
+            await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+
+        assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_rootless_export_unmounts_and_removes(
+        self,
+        rootless_buildah: None,
+        running_proc: tuple[MagicMock, asyncio.Event],
+    ) -> None:
+        unshare_proc, unshare_started = running_proc
+        recorded: list[list[str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            recorded.append(list(cmd))
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            if cmd[1] == "unshare":
+                return unshare_proc
+            return make_proc(returncode=0)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            task = asyncio.create_task(
+                BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+            )
+            await asyncio.wait_for(unshare_started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        container_name = recorded[0][3]
+        assert [cmd[1] for cmd in recorded] == ["from", "unshare", "umount", "rm"]
+        assert recorded[2] == ["buildah", "umount", container_name]
+        assert recorded[3] == ["buildah", "rm", container_name]
 
 
 class TestBuildahImageReclamation:

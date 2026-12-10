@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -30,7 +31,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.conftest import assert_no_secret_in_logs, log_records
+from tests.conftest import assert_no_secret_in_logs, export_staging_dirs, log_records
 
 if TYPE_CHECKING:
     from containerspec import BuildBackend, BuiltImage
@@ -170,6 +171,25 @@ def _buildah_cleanup_container(name: str) -> None:
     )
 
 
+def _buildah_mount_entries() -> set[str]:
+    """Return Buildah's mounted-container entries, entering a user namespace when rootless."""
+    cmd = ["buildah", "mount"]
+    if os.geteuid() != 0:
+        cmd = ["buildah", "unshare", "--", *cmd]
+    result = subprocess.run(  # noqa: S603
+        cmd,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(f"`buildah mount` exited {result.returncode}: {detail}")
+    return {
+        line.strip() for line in result.stdout.decode(errors="replace").splitlines() if line.strip()
+    }
+
+
 def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(  # noqa: S603
         ["docker", "run", "--rm", tag, *cmd],  # noqa: S607
@@ -210,6 +230,27 @@ def _debugfs_cat(rootfs_path: Path, container_path: str) -> bytes:
     )
     assert cat_result.returncode == 0, cat_result.stderr.decode(errors="replace")
     return cat_result.stdout
+
+
+def _debugfs_stat(rootfs_path: Path, container_path: str) -> tuple[int, int, int]:
+    """Return ``(uid, gid, mode)`` recorded for ``container_path`` inside the ext4 image."""
+    stat_result = subprocess.run(  # noqa: S603
+        [_find_debugfs(), "-R", f"stat {container_path}", str(rootfs_path)],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert stat_result.returncode == 0, stat_result.stderr.decode(errors="replace")
+    text = stat_result.stdout.decode(errors="replace")
+    mode_match = re.search(r"\bMode:\s*([0-7]+)", text)
+    owner_match = re.search(r"\bUser:\s*(\d+)\s+Group:\s*(\d+)", text)
+    assert mode_match is not None, text
+    assert owner_match is not None, text
+    return (
+        int(owner_match.group(1)),
+        int(owner_match.group(2)),
+        int(mode_match.group(1), 8) & 0o7777,
+    )
 
 
 def _unlink_if_present(path: str | None) -> None:
@@ -1761,10 +1802,19 @@ class TestBuildahIntegration:
         marker = tmp_path / "buildah-rootfs-marker.txt"
         marker_bytes = b"containerspec-buildah-rootfs-ok\n"
         marker.write_bytes(marker_bytes)
+        restricted = tmp_path / "buildah-rootfs-restricted.txt"
+        restricted_bytes = b"containerspec-buildah-rootfs-restricted\n"
+        restricted.write_bytes(restricted_bytes)
+        restricted.chmod(0o600)
 
         spec = (
             ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
             .copy(str(marker), "/etc/containerspec-buildah-rootfs-marker.txt")
+            .copy(
+                str(restricted),
+                "/etc/containerspec-buildah-rootfs-restricted.txt",
+                chown="1000:1000",
+            )
             .entrypoint([])
         )
         rootfs_path = tmp_path / "rootfs.ext4"
@@ -1772,6 +1822,7 @@ class TestBuildahIntegration:
         backend = BuildahBackend()
         temp_images_before = _list_buildah_temp_images()
         containers_before = _buildah_container_names()
+        mounts_before = _buildah_mount_entries()
         try:
             result = await spec.build(target, backend=backend)
             assert rootfs_path.exists()
@@ -1781,6 +1832,11 @@ class TestBuildahIntegration:
                 _debugfs_cat(rootfs_path, "/etc/containerspec-buildah-rootfs-marker.txt")
                 == marker_bytes
             )
+            # Rootless exports keep container ownership: a 0600 file owned by
+            # 1000:1000 must round-trip into the ext4 image unchanged.
+            restricted_path = "/etc/containerspec-buildah-rootfs-restricted.txt"
+            assert _debugfs_cat(rootfs_path, restricted_path) == restricted_bytes
+            assert _debugfs_stat(rootfs_path, restricted_path) == (1000, 1000, 0o600)
 
             leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
             assert not leaked_temp_images, (
@@ -1798,7 +1854,69 @@ class TestBuildahIntegration:
                 f"Buildah leaked containerspec-export-* working containers: {leaked_export}"
             )
             assert not leaked_any, f"Buildah leaked working containers: {leaked_any}"
+            assert _buildah_mount_entries() - mounts_before == set()
+            assert export_staging_dirs(tmp_path) == []
         finally:
+            for name in sorted(_buildah_container_names() - containers_before):
+                _buildah_cleanup_container(name)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_rootfs_failure_cleans_subordinate_tree_and_export_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from containerspec import BuildahBackend, BuildError, FirecrackerRootfsTarget, ImageSpec
+
+        marker = tmp_path / "buildah-rootfs-failure-marker.txt"
+        marker.write_bytes(b"containerspec-buildah-rootfs-failure\n")
+
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        failing_mke2fs = bindir / "mke2fs"
+        failing_mke2fs.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        failing_mke2fs.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .copy(str(marker), "/etc/containerspec-buildah-rootfs-failure-marker.txt")
+            .run_commands(
+                "mkdir -p /etc/containerspec-buildah-private && "
+                "printf 'restricted\\n' > /etc/containerspec-buildah-private/secret && "
+                "chown -R 1000:1000 /etc/containerspec-buildah-private && "
+                "chmod 0700 /etc/containerspec-buildah-private && "
+                "chmod 0600 /etc/containerspec-buildah-private/secret"
+            )
+            .entrypoint([])
+        )
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        temp_images_before = _list_buildah_temp_images()
+        containers_before = _buildah_container_names()
+        mounts_before = _buildah_mount_entries()
+        saved_path: str | None = None
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+                pytest.raises(BuildError, match="mke2fs") as exc_info,
+            ):
+                await spec.build(target, backend=BuildahBackend())
+
+            saved_path = exc_info.value.dockerfile_path
+            assert not rootfs_path.exists()
+            assert not (tmp_path / "rootfs.ext4.containerspec.json").exists()
+            assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
+            assert not log_records(caplog, "containerspec.export.cleanup_failed")
+            assert export_staging_dirs(tmp_path) == []
+            assert _buildah_mount_entries() - mounts_before == set()
+            assert not sorted(_buildah_container_names() - containers_before)
+            assert not sorted(_list_buildah_temp_images() - temp_images_before)
+        finally:
+            _unlink_if_present(saved_path)
             for name in sorted(_buildah_container_names() - containers_before):
                 _buildah_cleanup_container(name)
             for img in sorted(_list_buildah_temp_images() - temp_images_before):
@@ -1925,6 +2043,7 @@ class TestBuildahIntegration:
         )
         temp_images_before = _list_buildah_temp_images()
         containers_before = _buildah_container_names()
+        mounts_before = _buildah_mount_entries()
 
         copy_started = asyncio.Event()
 
@@ -1960,6 +2079,7 @@ class TestBuildahIntegration:
                     await asyncio.wait_for(task, timeout=60)
 
             assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
+            assert not log_records(caplog, "containerspec.export.cleanup_failed")
             assert not sorted(_list_buildah_temp_images() - temp_images_before)
             leaked_export = sorted(
                 name
@@ -1967,6 +2087,10 @@ class TestBuildahIntegration:
                 if name.startswith("containerspec-export-")
             )
             assert not leaked_export
+            assert _buildah_mount_entries() - mounts_before == set()
+            assert export_staging_dirs(tmp_path) == []
+            assert not (tmp_path / "rootfs.ext4").exists()
+            assert not (tmp_path / "rootfs.ext4.containerspec.json").exists()
         finally:
             cs_logger.removeHandler(observer)
             for name in sorted(_buildah_container_names() - containers_before):

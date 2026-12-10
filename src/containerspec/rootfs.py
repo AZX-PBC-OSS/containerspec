@@ -43,11 +43,26 @@ def check_buildah() -> None:
     logger.debug("containerspec.tool_check.buildah", extra={"path": path})
 
 
-async def create_ext4(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
-    """Create an ext4 image at dest, populated from rootfs_dir. No root needed."""
+async def create_ext4(
+    *,
+    rootfs_dir: str,
+    dest: str,
+    size_mb: int,
+    buildah_unshare: bool = False,
+) -> None:
+    """Create an ext4 image at dest, populated from rootfs_dir. No root needed.
+
+    ``buildah_unshare=True`` runs ``mke2fs`` inside a Buildah user namespace so
+    a tree exported from a rootless Buildah build is read with container
+    UIDs/GIDs (including container-owned ``0600``/``0700`` files) instead of
+    failing on their host subordinate IDs.
+    """
     check_mke2fs()
     size_arg = f"{size_mb}M"
     cmd = ["mke2fs", "-t", "ext4", "-d", rootfs_dir, dest, size_arg]
+    if buildah_unshare:
+        check_buildah()
+        cmd = ["buildah", "unshare", "--", *cmd]
     await run_command(cmd, label="mke2fs")
 
 

@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -493,6 +494,11 @@ class BuildahBackend:
     def supports_buildkit(self) -> bool:
         return True
 
+    @property
+    def requires_unshare(self) -> bool:
+        """Whether Buildah needs an explicit user namespace (rootless Linux)."""
+        return sys.platform == "linux" and os.geteuid() != 0
+
     def preflight(self) -> None:
         """Fail before staging when the ``buildah`` CLI is not on PATH."""
         from containerspec.rootfs import check_buildah
@@ -510,6 +516,16 @@ class BuildahBackend:
         pull: bool,
         context_path: str = ".",
     ) -> None:
+        """Build ``dockerfile`` and export it through ``buildah``.
+
+        On rootless Linux, ``output_type="local"`` exports inside a Buildah
+        user namespace, so container UIDs/GIDs are preserved as subordinate
+        host IDs and ``0600``/``0700`` files stay container-owned. Direct
+        callers of a rootless local export must remove the destination with
+        ``buildah unshare -- rm -rf -- <dest>``; host-side removal can fail on
+        subordinate-UID files and directories. ``FirecrackerRootfsTarget``
+        performs that cleanup itself.
+        """
         from containerspec.rootfs import check_buildah
 
         check_buildah()
@@ -575,8 +591,15 @@ class BuildahBackend:
                     raise rmi_err
 
     async def _export_filesystem(self, *, tag: str, dest: str) -> None:
-        """Export the working container's filesystem to dest using buildah mount."""
+        """Export the working container's filesystem to ``dest``.
+
+        Rootless Linux mounts and copies inside one ``buildah unshare``
+        invocation, because a host-side ``buildah mount`` cannot read the
+        subordinate-UID files of a rootless container. Rootful Linux and
+        non-Linux hosts keep the direct ``buildah mount`` + ``cp -a`` path.
+        """
         container_name = f"containerspec-export-{uuid.uuid4().hex[:12]}"
+        use_unshare = self.requires_unshare
         from_attempted = False
         from_completed = False
         mount_attempted = False
@@ -592,16 +615,33 @@ class BuildahBackend:
             _parse_single_line_output(stdout, label="buildah.from")
             from_completed = True
 
-            # Record mount intent before awaiting so cancellation after buildah
-            # mounts in its store still unmounts during teardown.
-            mount_attempted = True
-            mount_cmd = ["buildah", "mount", container_name]
-            _, stdout, _ = await run_command(mount_cmd, label="buildah.mount")
-            mount_completed = True
-            mountpoint = _parse_single_line_output(stdout, label="buildah.mount")
+            if use_unshare:
+                # ``dest`` is positional ``$1`` (never shell-interpolated) and
+                # ``exec`` gives cancellation signals a direct path to ``cp``.
+                unshare_cmd = [
+                    "buildah",
+                    "unshare",
+                    "--mount",
+                    f"root={container_name}",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    'exec cp -a -- "$root/." "$1/"',
+                    "--",
+                    dest,
+                ]
+                await run_command(unshare_cmd, label="buildah.copy")
+            else:
+                # Record mount intent before awaiting so cancellation after buildah
+                # mounts in its store still unmounts during teardown.
+                mount_attempted = True
+                mount_cmd = ["buildah", "mount", container_name]
+                _, stdout, _ = await run_command(mount_cmd, label="buildah.mount")
+                mount_completed = True
+                mountpoint = _parse_single_line_output(stdout, label="buildah.mount")
 
-            copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
-            await run_command(copy_cmd, label="buildah.copy")
+                copy_cmd = ["cp", "-a", f"{mountpoint}/.", dest + "/"]
+                await run_command(copy_cmd, label="buildah.copy")
         except BaseException:
             primary_failed = True
             raise
@@ -609,7 +649,10 @@ class BuildahBackend:
             umount_err: Exception | None = None
             rm_err: Exception | None = None
             cancelled_during_cleanup = False
-            if mount_attempted:
+            # Rootless export mounts through ``buildah unshare`` rather than a
+            # host ``buildah mount``, but the container may still be mounted, so
+            # tear it down once the container exists.
+            if mount_attempted or (use_unshare and from_completed):
                 _, umount_cancelled, umount_err = await run_cleanup_command(
                     ["buildah", "umount", container_name],
                     label="buildah.umount",

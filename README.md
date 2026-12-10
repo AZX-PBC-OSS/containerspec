@@ -271,6 +271,16 @@ when `docker` or `buildx` is unavailable:
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`; `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 
+`BuildahBackend` supports rootless Linux. Filesystem exports, `mke2fs` ext4
+creation, and temporary-tree cleanup run inside a Buildah user namespace, so
+container UIDs/GIDs (including container-owned `0600`/`0700` files) are
+preserved in the rootfs image instead of failing on host subordinate IDs.
+Rootful Linux and non-Linux hosts keep the direct mount/copy path. Direct
+callers of `BuildahBackend.solve_and_export(output_type="local")` on a rootless
+host must remove the destination with
+`buildah unshare -- rm -rf -- <dest>`; host-side removal can fail on
+subordinate-UID files and directories. `FirecrackerRootfsTarget` performs that cleanup itself.
+
 `build()` selects `buildkit` rendering and content-hash identity from the
 backend's `supports_buildkit` setting (`True` by default for third-party
 `BuildBackend` implementations). For non-Docker targets, `auto_detect_backend()`

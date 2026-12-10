@@ -93,7 +93,9 @@ class TestExportPublicationFailures:
     ) -> None:
         rootfs_path, sidecar_before = _publish_existing_rootfs(tmp_path, converter="mke2fs")
 
-        async def produce_invalid(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
+        async def produce_invalid(
+            *, rootfs_dir: str, dest: str, size_mb: int, buildah_unshare: bool = False
+        ) -> None:
             _materialize_fault(fault, dest)
 
         with (

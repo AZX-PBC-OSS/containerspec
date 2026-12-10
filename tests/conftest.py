@@ -391,7 +391,9 @@ def export_staging_dirs(parent: Path) -> list[Path]:
     return sorted(parent.glob(".containerspec-export-*"))
 
 
-async def write_ext4_image(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
+async def write_ext4_image(
+    *, rootfs_dir: str, dest: str, size_mb: int, buildah_unshare: bool = False
+) -> None:
     """Write a stub ext4 image to a fresh staging destination."""
     write_fresh_bytes(dest, EXT4_IMAGE_BYTES)
 

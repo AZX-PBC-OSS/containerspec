@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - Windows
 from containerspec._process import (
     current_clock,
     redact_text,
+    run_cleanup_command,
     track_abandoned_task,
     wait_absorbing_cancel,
 )
@@ -44,6 +45,7 @@ logger = logging.getLogger("containerspec")
 
 ARTIFACT_FINALIZATION_TIMEOUT_SECONDS: float = 60.0
 _SLOW_VERIFY_SECONDS: float = 5.0
+_BUILDAH_ROOTFS_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 _PUBLISH_LOCK_UNAVAILABLE_MSG: Final[str] = (
     "File-target publication locking requires POSIX fcntl.flock"
 )
@@ -661,23 +663,60 @@ class FirecrackerRootfsTarget:
                     converter_image=self.converter_image,
                 )
             else:
+                from containerspec.backends import BuildahBackend
+
                 check_mke2fs()
                 # The filesystem tree needs its own directory so the ext4 image is
                 # not packed into the image it is producing.
                 rootfs_dir = staged.parent / "rootfs"
                 rootfs_dir.mkdir()
-                await backend.solve_and_export(
-                    dockerfile=dockerfile,
-                    tag=tag,
-                    output_type="local",
-                    output_path=str(rootfs_dir),
-                    labels=labels,
-                    pull=pull,
-                    context_path=context_path,
+                use_buildah_unshare = (
+                    isinstance(backend, BuildahBackend) and backend.requires_unshare
                 )
-                await create_ext4(
-                    rootfs_dir=str(rootfs_dir), dest=str(staged), size_mb=self.size_mb
-                )
+                primary_failed = False
+                try:
+                    await backend.solve_and_export(
+                        dockerfile=dockerfile,
+                        tag=tag,
+                        output_type="local",
+                        output_path=str(rootfs_dir),
+                        labels=labels,
+                        pull=pull,
+                        context_path=context_path,
+                    )
+                    await create_ext4(
+                        rootfs_dir=str(rootfs_dir),
+                        dest=str(staged),
+                        size_mb=self.size_mb,
+                        buildah_unshare=use_buildah_unshare,
+                    )
+                except BaseException:
+                    primary_failed = True
+                    raise
+                finally:
+                    if use_buildah_unshare:
+                        # The exported tree is owned by subordinate host IDs, so only
+                        # a removal inside the Buildah user namespace can unlink it.
+                        # This runs before _export_and_publish removes the staging
+                        # directory from the host.
+                        _, was_cancelled, cleanup_err = await run_cleanup_command(
+                            [
+                                "buildah",
+                                "unshare",
+                                "--",
+                                "rm",
+                                "-rf",
+                                "--",
+                                str(rootfs_dir),
+                            ],
+                            label="buildah.rootfs_cleanup",
+                            timeout=_BUILDAH_ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+                        )
+                        if not primary_failed:
+                            if was_cancelled:
+                                raise asyncio.CancelledError
+                            if cleanup_err is not None:
+                                raise cleanup_err
 
         await _export_and_publish(
             Path(self.path),

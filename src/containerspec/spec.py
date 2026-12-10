@@ -140,6 +140,12 @@ _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 # scrubbed from build diagnostics.
 _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
 
+# BuildKit Dockerfile frontend directive emitted by ``to_dockerfile()`` unless
+# the caller overrides it (or omits the directive entirely) via ``syntax=``.
+# ``content_hash()``, ``tag()``, and ``build()`` always hash and build against
+# this default so rendered-output hashes stay stable across ``syntax=`` overrides.
+_DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
+
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
 # hash once.
@@ -1357,15 +1363,30 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
-        With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``,
-        BuildKit ``--mount=type=cache`` flags, and, for ``add_python()`` without a
-        custom ``uv_version``, digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
+        With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``
+        (overridable via ``syntax=``), BuildKit ``--mount=type=cache`` flags, and,
+        for ``add_python()`` without a custom ``uv_version``, digest-pinned
+        ``COPY --from=ghcr.io/astral-sh/uv:...``.
 
-        With ``buildkit=False``, omits ``# syntax=docker/dockerfile:1.7``, omits
+        The ``syntax=`` argument controls the ``# syntax=`` header for callers that
+        pin a custom or digest-pinned frontend image (for example
+        ``syntax="docker/dockerfile:1.10"`` or
+        ``syntax="docker/dockerfile:1.7@sha256:..."``) and accepts ``None`` to omit
+        the directive entirely (for air-gapped environments where BuildKit's
+        built-in frontend already supports the emitted features). Non-``None``
+        values are validated as image references in both ``buildkit`` modes and
+        reject injection or malformed digests with ``ValueError``. The directive is
+        emitted only when ``buildkit=True`` and ``syntax`` is not ``None``, so
+        ``buildkit=False`` stays the master portable switch regardless of
+        ``syntax``. ``content_hash()``, ``tag()``, and ``build()`` are unaffected:
+        they always use the default BuildKit syntax directive.
+
+        With ``buildkit=False``, omits the ``# syntax=`` directive, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a
         SHA-256-verified tarball download (avoiding implicit BuildKit directives
         and implicit external-image ``COPY --from``). Explicit
@@ -1385,12 +1406,14 @@ class ImageSpec:
         raises ``ValueError`` otherwise: portable rendering can only verify the
         built-in uv tarball against its baked-in checksums.
         """
+        if syntax is not None:
+            validate_image_ref(syntax, field="syntax")
         digests = (
             self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
             if resolved_digests is not None
             else None
         )
-        return self._render_dockerfile(buildkit=buildkit, resolved_digests=digests)
+        return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
 
     def _render_stage_body(
         self,
@@ -1400,13 +1423,14 @@ class ImageSpec:
         include_header: bool,
         stage_as: str | None,
         resolved_digests: Mapping[str, str],
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         canonical_copy_sources: bool = False,
         staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
     ) -> list[str]:
         """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
         lines: list[str] = []
-        if include_header and buildkit:
-            lines.append("# syntax=docker/dockerfile:1.7")
+        if include_header and buildkit and syntax is not None:
+            lines.append(f"# syntax={syntax}")
 
         validated_from = validate_image_ref(from_ref, field="base image")
         if stage_as is not None:
@@ -1436,6 +1460,7 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
+        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
@@ -1453,14 +1478,12 @@ class ImageSpec:
                 include_header=True,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                syntax=syntax,
                 staged_copy_sources=final_staged,
             )
             return "\n".join(lines) + "\n"
 
         lines: list[str] = []
-        if buildkit:
-            lines.append("# syntax=docker/dockerfile:1.7")
-
         prior_stage_names: set[str] = set()
         for stage_idx, stage in enumerate(collected_stages):
             stage_from = stage.spec._pinned_from_ref(digests, stage_names=prior_stage_names)
@@ -1471,9 +1494,12 @@ class ImageSpec:
                 stage.spec._render_stage_body(
                     from_ref=stage_from,
                     buildkit=buildkit,
-                    include_header=False,
+                    # The first stage carries the (single) syntax header so the
+                    # directive is emitted through the same path as single-stage specs.
+                    include_header=stage_idx == 0,
                     stage_as=stage.name,
                     resolved_digests=digests,
+                    syntax=syntax,
                     staged_copy_sources=stage_staged,
                 )
             )
@@ -1490,6 +1516,7 @@ class ImageSpec:
                 include_header=False,
                 stage_as=self.stage_name,
                 resolved_digests=digests,
+                syntax=syntax,
                 staged_copy_sources=final_staged,
             )
         )

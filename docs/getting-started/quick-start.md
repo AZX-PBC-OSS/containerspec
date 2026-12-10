@@ -390,6 +390,39 @@ Key portable rendering and user-switching behaviors:
   `auto_detect_backend()` checks `docker buildx version` and falls back to
   `DockerBackend` when `docker` or `buildx` is unavailable.
 
+### Customizing or omitting the `# syntax=` directive
+
+`syntax=` controls the `# syntax=` parser directive emitted in BuildKit mode.
+Pass a custom frontend image (`syntax="docker/dockerfile:1.10"`), a
+digest-pinned one (`syntax="docker/dockerfile:1.7@sha256:..."`), or
+`syntax=None` to omit the directive entirely — useful for air-gapped
+environments where BuildKit's built-in frontend already supports the emitted
+`--mount=type=cache` flags and `COPY --from` lines, so no external frontend
+image is fetched. Non-`None` values are validated as image references (in both
+`buildkit` modes) and reject injection or malformed digests with a
+`ValueError`. `buildkit=False` always omits the directive regardless of
+`syntax`, so callers forwarding both flags never break when they toggle the
+portable switch. `content_hash()`, `tag()`, and `build()` are unaffected: they
+always use the default BuildKit syntax directive.
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .apt_install("curl", "git")
+    .add_python("3.12")
+    .uv_pip_install("httpx")
+)
+
+# Omits the `# syntax=` parser directive so BuildKit uses its built-in frontend
+# instead of fetching one. Images the spec references itself (add_python()'s
+# `COPY --from=ghcr.io/astral-sh/uv:...`) still need a registry or local mirror.
+airgapped_dockerfile = spec.to_dockerfile(syntax=None)
+# Or select a specific frontend version (a `@sha256:...` digest pins it exactly):
+pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
+```
+
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`

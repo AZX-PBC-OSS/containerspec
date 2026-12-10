@@ -22,7 +22,11 @@ content-hashed so the same configuration never rebuilds from scratch.
   and cache mounts by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
   `add_python()` to a SHA-256-verified tarball download (avoiding implicit
-  BuildKit directives and implicit external-image `COPY --from`). Explicit
+  BuildKit directives and implicit external-image `COPY --from`). Air-gapped
+  builds can instead keep BuildKit and drop or replace the parser directive via
+  `syntax=None` or `syntax="docker/dockerfile:1.10"`. This override affects only
+  direct `to_dockerfile()` rendering; `content_hash()`, `tag()`, and `build()`
+  continue using the default BuildKit syntax directive. Explicit
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).

@@ -1708,3 +1708,99 @@ class TestLabelRendering:
         workdir_idx = df.index("WORKDIR /app")
         second_idx = df.index('LABEL org.opencontainers.image.version="2.0.0"')
         assert first_idx < workdir_idx < second_idx
+
+
+class TestSyntaxDirective:
+    """``to_dockerfile(syntax=...)`` controls the ``# syntax=`` parser directive."""
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_default_syntax_directive_is_emitted_once_in_buildkit_and_omitted_in_portable_mode(
+        self, buildkit: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+        df = spec.to_dockerfile(buildkit=buildkit)
+
+        if buildkit:
+            assert df.startswith("# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n")
+            assert df.count("# syntax=") == 1
+        else:
+            assert df.startswith("FROM alpine:3.20\n")
+            assert "# syntax=" not in df
+
+    def test_syntax_none_omits_header_while_retaining_buildkit_features(self) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile(syntax=None)
+
+        assert df.startswith("FROM python:3.12-slim\n")
+        assert "# syntax=" not in df
+        # Dropping the parser directive must not silently drop BuildKit features
+        # that BuildKit's built-in frontend already supports without it.
+        assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked" in df
+        assert "COPY --from=ghcr.io/astral-sh/uv:" in df
+
+    @pytest.mark.parametrize(
+        "syntax",
+        [
+            "docker/dockerfile:1.10",
+            f"docker/dockerfile:1.7@{_sha256_digest('ab')}",
+        ],
+        ids=["custom-version", "digest-pinned"],
+    )
+    def test_custom_syntax_emitted_exactly_once_at_the_top(self, syntax: str) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+        df = spec.to_dockerfile(syntax=syntax)
+
+        assert df.startswith(f"# syntax={syntax}\nFROM alpine:3.20\n")
+        assert df.count("# syntax=") == 1
+
+    @pytest.mark.parametrize("syntax", [None, "docker/dockerfile:1.10"], ids=["none", "custom"])
+    def test_buildkit_false_is_the_master_portable_switch_and_omits_the_header(
+        self, syntax: str | None
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile(buildkit=False, syntax=syntax)
+
+        assert df.startswith("FROM python:3.12-slim\n")
+        assert "# syntax=" not in df
+        assert "--mount=type=cache" not in df
+
+    @pytest.mark.parametrize(
+        "syntax",
+        [
+            7,
+            "",
+            "   ",
+            "docker/dockerfile:1.7\nUSER root",
+            "# syntax=docker/dockerfile:1.7",
+            "docker/dockerfile:1.7;rm -rf /",
+            "docker/dockerfile:1.7@sha256:ab",
+        ],
+        ids=[
+            "non-str",
+            "empty",
+            "whitespace",
+            "newline-injection",
+            "directive-prefix",
+            "shell-metacharacters",
+            "malformed-digest",
+        ],
+    )
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_invalid_syntax_is_rejected_in_both_buildkit_modes(
+        self, syntax: object, buildkit: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        with pytest.raises(ValueError, match="syntax"):
+            spec.to_dockerfile(
+                buildkit=buildkit,
+                syntax=syntax,  # type: ignore[arg-type]  # runtime type boundary
+            )

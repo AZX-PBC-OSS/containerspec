@@ -62,6 +62,7 @@ from containerspec.layers import (
 )
 from containerspec.validation import (
     MAX_UID_GID,
+    SpecValidationError,
     escape_copy_literal,
     is_root_user_part,
     normalize_abs_path,
@@ -304,7 +305,7 @@ def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
             if owner is None:
                 effective_mode = mount.mode or "0400"
                 if (int(effective_mode, 8) & 0o004) == 0:
-                    raise ValueError(
+                    raise SpecValidationError(
                         f"SecretMount({mount.id!r}) cannot be read by active user "
                         f"{ctx.user_directive!r}: its numeric uid is not statically known, "
                         f"so BuildKit would mount the secret as root with mode {effective_mode}. "
@@ -440,7 +441,7 @@ class RenderContext:
         if resolved is not None:
             return resolved
         if self._has_disabled_home:
-            raise ValueError(
+            raise SpecValidationError(
                 "Cannot determine home directory for the active user: it was created with "
                 "create_home=False. Place home-dependent installers before .user(), set "
                 "create_home=True, or provision the account's matching home= (or set "
@@ -448,13 +449,13 @@ class RenderContext:
             )
         if self.env_home_set:
             if self.env_home is None:
-                raise ValueError(
+                raise SpecValidationError(
                     "Cannot determine home directory: active ENV HOME uses variable expansion "
                     "(expand=True) and cannot be statically resolved. Set a literal absolute "
                     'ENV HOME (for example .env({"HOME": "/var/lib/app"})) before home-dependent '
                     "layers."
                 )
-            raise ValueError(
+            raise SpecValidationError(
                 f"Cannot determine home directory: active ENV HOME={self.env_home!r} is not a "
                 "safe absolute filesystem path. Set a literal absolute path such as "
                 '.env({"HOME": "/var/lib/app"}) before home-dependent layers.'
@@ -462,7 +463,7 @@ class RenderContext:
         user_part = (self.switched_user or "").partition(":")[0]
         if user_part and not user_part.isdigit():
             return f"/home/{user_part}"
-        raise ValueError(
+        raise SpecValidationError(
             f"Cannot determine home directory for numeric USER {self.switched_user!r}; "
             "pass home= to switch_user() or create the user with .user() first"
         )
@@ -526,7 +527,7 @@ class RenderContext:
         norm_home = normalize_abs_path(home)
         if self.env_home_set:
             if self.env_home is None:
-                raise ValueError(
+                raise SpecValidationError(
                     f"switch_user({user!r}, home={home!r}) cannot be verified against "
                     "runtime $HOME because an active ENV HOME uses variable expansion "
                     "(expand=True): a bare USER directive does not override ENV HOME. Set a "
@@ -536,7 +537,7 @@ class RenderContext:
                 hint = (
                     f" or pass home={self.env_home!r}." if self._safe_env_home is not None else "."
                 )
-                raise ValueError(
+                raise SpecValidationError(
                     f"switch_user({user!r}, home={home!r}) conflicts with active "
                     f"ENV HOME={self.env_home!r}: a bare USER directive does not "
                     f"override ENV HOME, so runtime $HOME would still be {self.env_home!r}. "
@@ -546,7 +547,7 @@ class RenderContext:
 
         identity = self._lookup_identity(user)
         if identity is not None and norm_home != normalize_abs_path(identity.passwd_home):
-            raise ValueError(
+            raise SpecValidationError(
                 f"switch_user({user!r}, home={home!r}) conflicts with the account's "
                 f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
                 f"not change runtime $HOME from {identity.passwd_home!r}. Create the home "
@@ -767,7 +768,7 @@ def _render_add_python(
 ) -> list[str]:
     version = layer.version
     if _add_python_distro(spec, ctx) == "busybox":
-        raise ValueError(
+        raise SpecValidationError(
             "add_python() is not supported on BusyBox bases: uv-managed Python needs a "
             "glibc or musl loader (BusyBox lacks libdl.so.2). Use an Alpine or "
             "Debian/Ubuntu base instead."
@@ -1114,12 +1115,12 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
         )
     if not ctx.has_selected_user:
         if ctx.known_users:
-            raise ValueError(
+            raise SpecValidationError(
                 f'chown("{layer.path}"): root is still active because the preceding .user() '
                 "call used switch=False. Call .switch_user(<name or uid>) to activate the "
                 "account before .chown(), or pass uid= and gid= explicitly."
             )
-        raise ValueError(
+        raise SpecValidationError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '
             f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
             f"explicitly."
@@ -1131,7 +1132,7 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
             unknown = "uid"
         else:
             unknown = "gid"
-        raise ValueError(
+        raise SpecValidationError(
             f'chown("{layer.path}"): the active user {ctx.user_directive!r} has no '
             f"statically known numeric {unknown}. Pass uid= and gid= to .chown(), "
             f"or switch with a numeric uid:gid."
@@ -1199,7 +1200,7 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             profile.user_add_create_home if layer.create_home else profile.user_add_no_create_home
         )
         if template is None:
-            raise ValueError(
+            raise SpecValidationError(
                 f"distro {distro or 'debian'!r} does not support custom user options "
                 "(create_home, home, shell); define user_add_create_home and "
                 "user_add_no_create_home on its DistroProfile"

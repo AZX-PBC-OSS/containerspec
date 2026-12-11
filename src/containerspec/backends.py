@@ -32,6 +32,13 @@ from containerspec._process import (
 )
 from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
+from containerspec.validation import (
+    SpecValidationError,
+    validate_build_args,
+    validate_buildx_cache_spec,
+    validate_platform,
+    validate_tuple,
+)
 
 if TYPE_CHECKING:
     # Annotation-only: targets.py imports backends.py at module load, so
@@ -159,7 +166,28 @@ class BuildBackend(Protocol):
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
-    ) -> None: ...
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+    ) -> None:
+        """Build ``dockerfile`` and export the requested output.
+
+        ``build_args`` and ``platform`` are optional keyword-only invocation
+        inputs. For runtime compatibility, built-in targets omit both keyword
+        arguments on default builds (when neither is supplied), so custom
+        backends that predate them keep working at runtime; custom implementers
+        using strict static type checking should add
+        ``build_args: Mapping[str, str] | None = None`` and
+        ``platform: str | None = None`` to match the protocol.
+        """
+        ...
+
+
+def _validated_invocation_options(
+    *, build_args: Mapping[str, str] | None, platform: str | None
+) -> tuple[dict[str, str], str | None]:
+    """Revalidate caller build options at the backend's direct-call boundary."""
+    validated_platform = validate_platform(platform) if platform is not None else None
+    return validate_build_args(build_args) or {}, validated_platform
 
 
 def _write_dockerfile_temp(dockerfile: str) -> str:
@@ -418,7 +446,7 @@ def ensure_compatible_docker_clients(held_client: Any, forwarded_client: Any) ->
         and forwarded_client is not None
         and held_client is not forwarded_client
     ):
-        raise ValueError("Conflicting Docker clients passed to DockerBackend and build()")
+        raise SpecValidationError("Conflicting Docker clients passed to DockerBackend and build()")
 
 
 @dataclass(frozen=True)
@@ -431,10 +459,19 @@ class BuildKitBackend:
     To target a remote BuildKit daemon, configure a named ``docker buildx``
     builder and pass ``builder="<name>"``; ``url`` is not implemented and
     raises ``NotImplementedError`` on construction.
+
+    ``cache_from`` and ``cache_to`` accept Buildx cache specifications (a
+    shorthand registry reference or a ``type=...`` CSV record) and are emitted as
+    repeated ``--cache-from`` / ``--cache-to`` flags. They are build transport,
+    not image content, so they never affect the content hash. Exporting caches
+    with ``cache_to`` requires a ``docker-container`` or ``remote`` buildx
+    driver rather than the stock ``docker`` driver.
     """
 
     url: str | None = None
     builder: str | None = None
+    cache_from: tuple[str, ...] = ()
+    cache_to: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.url is not None:
@@ -442,6 +479,12 @@ class BuildKitBackend:
                 "BuildKitBackend(url=...) is not implemented; "
                 "configure a remote docker buildx builder and pass builder=<name> instead."
             )
+        validate_tuple(self.cache_from, field="BuildKitBackend cache_from")
+        validate_tuple(self.cache_to, field="BuildKitBackend cache_to")
+        for entry in self.cache_from:
+            validate_buildx_cache_spec(entry, field="cache_from entry")
+        for entry in self.cache_to:
+            validate_buildx_cache_spec(entry, field="cache_to entry")
 
     @property
     def supports_buildkit(self) -> bool:
@@ -457,19 +500,32 @@ class BuildKitBackend:
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> None:
+        validated_build_args, validated_platform = _validated_invocation_options(
+            build_args=build_args, platform=platform
+        )
         dockerfile_path = _write_dockerfile_temp(dockerfile)
         dockerfile_bytes = len(dockerfile.encode("utf-8"))
         try:
             cmd: list[str] = ["docker", "buildx", "build"]
             if self.builder:
                 cmd.extend(["--builder", self.builder])
+            if validated_platform is not None:
+                cmd.extend(["--platform", validated_platform])
             output_val = _format_buildx_output(output_type, output_path)
             cmd.extend(["--output", output_val, "--tag", tag, "-f", dockerfile_path])
             if pull:
                 cmd.append("--pull")
+            for entry in self.cache_from:
+                cmd.extend(["--cache-from", entry])
+            for entry in self.cache_to:
+                cmd.extend(["--cache-to", entry])
             for k, v in labels.items():
                 cmd.extend(["--label", f"{k}={v}"])
+            for k, v in validated_build_args.items():
+                cmd.extend(["--build-arg", f"{k}={v}"])
             cmd.append(context_path)
             logger.debug(
                 "containerspec.buildx.dockerfile",
@@ -528,6 +584,8 @@ class BuildahBackend:
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> None:
         """Build ``dockerfile`` and export it through ``buildah``.
 
@@ -539,6 +597,9 @@ class BuildahBackend:
         subordinate-UID files and directories. ``FirecrackerRootfsTarget``
         performs that cleanup itself.
         """
+        validated_build_args, validated_platform = _validated_invocation_options(
+            build_args=build_args, platform=platform
+        )
         from containerspec.rootfs import check_buildah
 
         check_buildah()
@@ -569,8 +630,12 @@ class BuildahBackend:
             build_cmd: list[str] = ["buildah", "bud", "-f", dockerfile_path, "-t", temp_tag]
             if pull:
                 build_cmd.append("--pull")
+            if validated_platform is not None:
+                build_cmd.extend(["--platform", validated_platform])
             for k, v in labels.items():
                 build_cmd.extend(["--label", f"{k}={v}"])
+            for k, v in validated_build_args.items():
+                build_cmd.extend(["--build-arg", f"{k}={v}"])
             build_cmd.append(context_path)
             bud_attempted = True
             await run_command(build_cmd, label="buildah.bud")
@@ -720,8 +785,13 @@ class DockerBackend:
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
         client: Any = None,
     ) -> None:
+        validated_build_args, validated_platform = _validated_invocation_options(
+            build_args=build_args, platform=platform
+        )
         if output_type != "docker":
             raise BuildError(
                 f"DockerBackend does not support output_type='{output_type}'. "
@@ -756,6 +826,10 @@ class DockerBackend:
                     "rm": True,
                     "labels": labels,
                 }
+                if validated_build_args:
+                    build_kwargs["buildargs"] = dict(validated_build_args)
+                if validated_platform is not None:
+                    build_kwargs["platform"] = validated_platform
                 if context_path and context_path != "." and not _context_is_empty(context_path):
                     # The staged context is self-contained: _prepare_build_context wrote
                     # the rewritten Dockerfile into it. ``dockerfile`` must stay a

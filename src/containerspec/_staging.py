@@ -25,6 +25,7 @@ from containerspec._process import (
     track_abandoned_task,
     wait_absorbing_cancel,
 )
+from containerspec.validation import SpecValidationError
 
 logger = logging.getLogger("containerspec")
 
@@ -148,11 +149,11 @@ def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool, bool]:
     relative path from the copied root instead of matching basenames at any depth.
     """
     if not pattern or not pattern.strip():
-        raise ValueError("copy() ignore patterns cannot be empty or whitespace-only")
+        raise SpecValidationError("copy() ignore patterns cannot be empty or whitespace-only")
     negated = pattern.startswith("!")
     pat = pattern[1:] if negated else pattern
     if negated and not pat.strip():
-        raise ValueError(f"Invalid ignore pattern {pattern!r}: negation cannot be empty")
+        raise SpecValidationError(f"Invalid ignore pattern {pattern!r}: negation cannot be empty")
     had_anchor = False
     while pat.startswith(("./", "/")):
         had_anchor = True
@@ -160,7 +161,7 @@ def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool, bool]:
     dir_only = pat.endswith("/")
     clean_pat = pat.rstrip("/")
     if not clean_pat:
-        raise ValueError(f"Invalid ignore pattern {pattern!r}: pattern cannot be empty")
+        raise SpecValidationError(f"Invalid ignore pattern {pattern!r}: pattern cannot be empty")
     root_anchored = had_anchor or ("/" in clean_pat)
     return clean_pat, dir_only, root_anchored, negated
 
@@ -199,7 +200,7 @@ def _parse_char_class(pattern: str, start: int, *, strict_docker: bool) -> tuple
     negated = False
     if j < n and pattern[j] == "!":
         if strict_docker:
-            raise ValueError(
+            raise SpecValidationError(
                 "character class starts with '[!'; Docker negates character classes "
                 "with '[^...]' and '[!...' is not supported"
             )
@@ -226,27 +227,27 @@ def _parse_char_class(pattern: str, start: int, *, strict_docker: bool) -> tuple
             break
         if ch == "]":
             if strict_docker:
-                raise ValueError("malformed character class")
+                raise SpecValidationError("malformed character class")
             # POSIX glob allows a leading ']' as a literal member (e.g. `[]]`, `[^]]`).
         elif ch == "-":
-            raise ValueError("malformed character class")
+            raise SpecValidationError("malformed character class")
 
         lo = ch
         j += 1
         if j < n and pattern[j] == "-":
             j += 1
             if j >= n or pattern[j] in "]-":
-                raise ValueError("malformed character class")
+                raise SpecValidationError("malformed character class")
             hi = pattern[j]
             if ord(lo) > ord(hi):
-                raise ValueError(f"bad character range {lo}-{hi}")
+                raise SpecValidationError(f"bad character range {lo}-{hi}")
             regex_items.append(f"{_escape_char_class_char(lo)}-{_escape_char_class_char(hi)}")
             j += 1
         else:
             regex_items.append(_escape_char_class_char(lo))
 
     if not closed:
-        raise ValueError("character class is never closed")
+        raise SpecValidationError("character class is never closed")
 
     inner = "".join(regex_items)
     if negated:
@@ -287,7 +288,7 @@ def _glob_regex(pattern: str, *, strict_docker: bool = False) -> str:
                 i += 1
         parts.append("$")
     except (ValueError, re.error) as exc:
-        raise ValueError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+        raise SpecValidationError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
     return "".join(parts)
 
 
@@ -365,23 +366,25 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
     negated = rule.startswith("!")
     body = rule[1:].strip() if negated else rule
     if negated and not body:
-        raise ValueError(f"{where}: negation rule {rule!r} cannot be empty")
+        raise SpecValidationError(f"{where}: negation rule {rule!r} cannot be empty")
     if "\\" in body:
-        raise ValueError(f"{where}: backslash escapes are not supported: {rule!r}")
+        raise SpecValidationError(f"{where}: backslash escapes are not supported: {rule!r}")
 
     segments = [segment for segment in body.split("/") if segment not in ("", ".")]
     if ".." in segments:
-        raise ValueError(f"{where}: '..' path segments are not supported: {rule!r}")
+        raise SpecValidationError(f"{where}: '..' path segments are not supported: {rule!r}")
     for segment in segments:
         # Docker's ``**`` wildcard spans directories only as a whole segment
         # (``**/foo``, ``foo/**``, ``a/**/b``); embedded in a segment it would
         # compile to a cross-directory run that silently over-excludes.
         if "**" in segment and segment != "**":
-            raise ValueError(
+            raise SpecValidationError(
                 f"{where}: '**' must be a whole path segment, not part of {segment!r}: {rule!r}"
             )
     if not segments:
-        raise ValueError(f"{where}: rule {rule!r} does not name any path after normalization")
+        raise SpecValidationError(
+            f"{where}: rule {rule!r} does not name any path after normalization"
+        )
 
     translated = "/".join(segments)
     # Docker rules without a slash are matched against paths relative to the
@@ -395,7 +398,7 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
     try:
         _compile_ignore_rule(translated, strict_docker=True)
     except ValueError as exc:
-        raise ValueError(f"{where}: {exc}") from exc
+        raise SpecValidationError(f"{where}: {exc}") from exc
     return translated
 
 
@@ -506,18 +509,20 @@ def _parse_dockerignore_subdir(subdir: object) -> tuple[str, ...]:
             f"load_dockerignore() subdir must be a str or None, got {type(subdir).__name__}"
         )
     if not subdir.strip():
-        raise ValueError("load_dockerignore() subdir cannot be empty or whitespace-only")
+        raise SpecValidationError("load_dockerignore() subdir cannot be empty or whitespace-only")
     if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in subdir):
-        raise ValueError(
+        raise SpecValidationError(
             f"load_dockerignore() subdir cannot contain control characters: {subdir!r}"
         )
     if subdir.startswith("/"):
-        raise ValueError(f"load_dockerignore() subdir must be relative, got {subdir!r}")
+        raise SpecValidationError(f"load_dockerignore() subdir must be relative, got {subdir!r}")
     if "\\" in subdir:
-        raise ValueError(f"load_dockerignore() subdir must use '/' path separators, got {subdir!r}")
+        raise SpecValidationError(
+            f"load_dockerignore() subdir must use '/' path separators, got {subdir!r}"
+        )
     segments = tuple(segment for segment in subdir.split("/") if segment not in ("", "."))
     if ".." in segments:
-        raise ValueError(
+        raise SpecValidationError(
             f"load_dockerignore() subdir cannot contain a '..' segment, got {subdir!r}"
         )
     return segments
@@ -594,18 +599,20 @@ def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[s
     return tuple(dict.fromkeys(residuals))
 
 
-def symlinked_source_error(path: str) -> ValueError:
+def symlinked_source_error(path: str) -> SpecValidationError:
     """Build the error for a ``copy()`` source root that is itself a symlink."""
-    return ValueError(
+    return SpecValidationError(
         f"copy() source '{path}' is a symlink. A symlinked source root cannot be staged "
         "into the build context without pointing outside it; pass the resolved target "
         "path (or its parent directory) instead."
     )
 
 
-def ignore_requires_directory_error() -> ValueError:
+def ignore_requires_directory_error() -> SpecValidationError:
     """Build the error for ``copy(..., ignore=...)`` given only non-directory sources."""
-    return ValueError("copy() ignore patterns apply only to directory sources, not regular files")
+    return SpecValidationError(
+        "copy() ignore patterns apply only to directory sources, not regular files"
+    )
 
 
 def require_ignore_directory(stats: Sequence[os.stat_result]) -> None:
@@ -673,7 +680,7 @@ def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
     # the absent leaf.
     resolved = os.path.realpath(candidate)
     if not Path(resolved).is_relative_to(ctx_real):
-        raise ValueError(
+        raise SpecValidationError(
             f"copy() source {src!r} resolves to {resolved!r}, outside copy() "
             f"context_dir {context_dir!r}: a symlinked directory cannot stage host "
             "files from outside the build context."
@@ -686,17 +693,17 @@ def _require_context_dir(context_dir: str) -> str:
     try:
         st = os.stat(context_dir)
     except OSError as exc:
-        raise ValueError(
+        raise SpecValidationError(
             f"copy() context_dir {context_dir!r} is not accessible: {exc.strerror or exc}"
         ) from exc
     if not stat.S_ISDIR(st.st_mode):
-        raise ValueError(f"copy() context_dir {context_dir!r} is not a directory")
+        raise SpecValidationError(f"copy() context_dir {context_dir!r} is not a directory")
     return os.path.realpath(context_dir)
 
 
-def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:
+def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> SpecValidationError:
     """Build the error for a symlink that cannot be staged inside a copied tree."""
-    return ValueError(
+    return SpecValidationError(
         f"copy() symlink {str(link_path)!r} -> {target!r} cannot be staged inside the "
         f"copied tree: {reason}. Symlinks inside a copied directory must use a relative "
         "target that stays inside that directory tree."

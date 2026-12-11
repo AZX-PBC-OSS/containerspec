@@ -20,7 +20,7 @@ from containerspec._graph import (
     unpinned_image_ref,
 )
 from containerspec.layers import require_buildkit_for_layer
-from containerspec.validation import validate_image_ref, validate_oci_digest
+from containerspec.validation import SpecValidationError, validate_image_ref, validate_oci_digest
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
@@ -74,15 +74,16 @@ def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]
     return tuple(ordered)
 
 
-def validate_resolved_digests(
-    spec: ImageSpec,
-    resolved_digests: object,
-    *,
-    buildkit: bool,
-) -> dict[str, str]:
-    """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+def validate_resolved_digest_entries(resolved_digests: object) -> dict[str, str]:
+    """Validate the shape, image refs, and digests of a caller-supplied mapping.
+
+    This is the daemon-free half of digest validation: it never inspects the
+    spec, so ``build()`` can reject a malformed mapping before it opens a Docker
+    client or detects a backend. Completeness depends on the effective rendering
+    mode and is checked separately once that mode is known.
+    """
     if not isinstance(resolved_digests, Mapping):
-        raise ValueError(
+        raise SpecValidationError(
             "resolved_digests must be a mapping of image ref to digest, "
             f"got {type(resolved_digests).__name__}"
         )
@@ -90,7 +91,7 @@ def validate_resolved_digests(
     validated: dict[str, str] = {}
     for ref, digest in mapping.items():
         if not isinstance(ref, str):
-            raise ValueError(
+            raise SpecValidationError(
                 f"resolved_digests keys must be str, got {type(ref).__name__}: {ref!r}"
             )
         validated_ref = validate_image_ref(ref, field="resolved_digests image ref")
@@ -98,14 +99,34 @@ def validate_resolved_digests(
             digest, field=f"resolved_digests digest for {validated_ref!r}"
         )
         validated[validated_ref] = validated_digest
+    return validated
 
+
+def require_complete_resolved_digests(
+    spec: ImageSpec,
+    resolved_digests: Mapping[str, str],
+    *,
+    buildkit: bool,
+) -> None:
+    """Require a validated mapping to cover every eligible unpinned image ref."""
     required_refs = collect_unpinned_refs(spec, buildkit=buildkit)
-    missing = [ref for ref in required_refs if ref not in validated]
+    missing = [ref for ref in required_refs if ref not in resolved_digests]
     if missing:
         missing_str = ", ".join(repr(ref) for ref in missing)
-        raise ValueError(
+        raise SpecValidationError(
             f"resolved_digests is missing digest(s) for unpinned image reference(s): {missing_str}"
         )
+
+
+def validate_resolved_digests(
+    spec: ImageSpec,
+    resolved_digests: object,
+    *,
+    buildkit: bool,
+) -> dict[str, str]:
+    """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+    validated = validate_resolved_digest_entries(resolved_digests)
+    require_complete_resolved_digests(spec, validated, buildkit=buildkit)
     return validated
 
 
@@ -118,7 +139,9 @@ async def resolve_digests(
 ) -> dict[str, str]:
     """Resolve manifest digests for all eligible unpinned image references."""
     if (client is None) == (resolver is None):
-        raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
+        raise SpecValidationError(
+            "resolve_digests() requires exactly one of 'client' or 'resolver'"
+        )
     if resolver is not None and not callable(resolver):
         raise TypeError(
             f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"

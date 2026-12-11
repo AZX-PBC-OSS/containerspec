@@ -17,17 +17,17 @@ from typing import TYPE_CHECKING, Any, Final
 
 from containerspec.layers import AddPython, AnyLayer, CopyFromImage, layer_payload, uv_image_ref
 from containerspec.renderers import build_render_context, render_layer
-from containerspec.validation import validate_image_ref
+from containerspec.validation import SpecValidationError, validate_image_ref
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec, StageSpec
 
 logger = logging.getLogger("containerspec")
 
-# BuildKit Dockerfile frontend directive emitted by ``to_dockerfile()`` unless
-# the caller overrides it (or omits the directive entirely) via ``syntax=``.
-# ``content_hash()``, ``tag()``, and ``build()`` always hash and build against
-# this default so rendered-output hashes stay stable across ``syntax=`` overrides.
+# Default BuildKit Dockerfile frontend directive. ``to_dockerfile()``,
+# ``content_hash()``, ``tag()``, and ``build()`` all accept ``syntax=`` to
+# override it (or omit the directive with ``syntax=None``); this constant only
+# supplies their default, so changing it changes every default identity.
 DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
 
 
@@ -69,7 +69,7 @@ def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[s
     """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
     for layer in spec.layers:
         if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
-            raise ValueError(
+            raise SpecValidationError(
                 f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
                 "use copy_from_stage() to copy from a stage"
             )
@@ -79,7 +79,7 @@ def _validate_final_stage_name(spec: ImageSpec, stage_names: set[str]) -> None:
     if spec.stage_name is None:
         return
     if spec.stage_name.lower() in {name.lower() for name in stage_names}:
-        raise ValueError(
+        raise SpecValidationError(
             f"Final stage name {spec.stage_name!r} conflicts with an earlier stage of the same name"
         )
 
@@ -111,12 +111,12 @@ def _collect_stages_unvalidated(
         if existing is not None:
             existing_name, existing_spec = existing
             if existing_name != stage.name:
-                raise ValueError(
+                raise SpecValidationError(
                     f"Conflicting stage names {existing_name!r} and {stage.name!r} "
                     "differ only in case; BuildKit stage names are case-insensitive"
                 )
             if existing_spec is not stage.spec and existing_spec != stage.spec:
-                raise ValueError(
+                raise SpecValidationError(
                     f"Conflicting duplicate stage name {stage.name!r}: "
                     f"two stages share the name {stage.name!r} with different specs"
                 )
@@ -151,7 +151,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     for stage in stages:
         stage_spec = stage.spec
         if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
-            raise ValueError(
+            raise SpecValidationError(
                 f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
                 "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
             )
@@ -159,7 +159,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
         prior_names.add(stage.name.lower())
 
     if not is_stage_base(spec) and spec.base.lower() in prior_names:
-        raise ValueError(
+        raise SpecValidationError(
             f"FROM {spec.base!r} shadows an earlier build stage of the same name; "
             "use ImageSpec.from_stage() to build on a stage"
         )
@@ -285,6 +285,21 @@ def render_dockerfile(
     return "\n".join(lines) + "\n"
 
 
+def _build_args_fingerprints(build_args: Mapping[str, str] | None) -> dict[str, str] | None:
+    """Fingerprint caller build arguments so identity tracks values without persisting them.
+
+    Build arguments commonly carry credentials, and the canonical JSON is stored
+    verbatim in image labels and artifact sidecars, so only a SHA-256 of each
+    value is recorded. Keys are sorted so mapping order never changes identity.
+    """
+    if not build_args:
+        return None
+    return {
+        key: f"sha256:{hashlib.sha256(build_args[key].encode('utf-8')).hexdigest()}"
+        for key in sorted(build_args)
+    }
+
+
 def _build_canonical_payload(
     spec: ImageSpec,
     *,
@@ -294,6 +309,9 @@ def _build_canonical_payload(
     stages_with_hashes: tuple[tuple[StageSpec, str], ...],
     warned_pin: list[bool],
     include_stage_name: bool = True,
+    build_args: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
 ) -> dict[str, Any]:
     # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
     # never its own ``stage_name``, so that alias is invisible in the emitted
@@ -348,6 +366,7 @@ def _build_canonical_payload(
         include_header=True,
         stage_as=effective_stage_name,
         resolved_digests=resolved_digests,
+        syntax=syntax,
         # Copy sources render canonically so this identity survives a fresh
         # scratch parent per run; every other directive renders verbatim.
         canonical_copy_sources=True,
@@ -362,6 +381,11 @@ def _build_canonical_payload(
     }
     if not buildkit:
         payload["buildkit"] = False
+    build_args_payload = _build_args_fingerprints(build_args)
+    if build_args_payload is not None:
+        payload["build_args"] = build_args_payload
+    if platform is not None:
+        payload["platform"] = platform
     if spec.distro:
         payload["distro"] = spec.distro
     if effective_stage_name:
@@ -413,8 +437,16 @@ def canonical_payload(
     client_present: bool,
     resolved_digests: Mapping[str, str],
     buildkit: bool,
+    build_args: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
 ) -> dict[str, Any]:
-    """Build the canonical hashing payload from already-resolved registry digests."""
+    """Build the canonical hashing payload from already-resolved registry digests.
+
+    ``build_args``, ``platform``, and ``syntax`` describe the build invocation
+    rather than the spec, so they affect only the root payload: nested stage
+    hashes stay invocation-independent and identical across callers.
+    """
     warned_pin = [False]
     stages_with_hashes = _hash_collected_stages(
         spec,
@@ -430,6 +462,9 @@ def canonical_payload(
         buildkit=buildkit,
         stages_with_hashes=stages_with_hashes,
         warned_pin=warned_pin,
+        build_args=build_args,
+        platform=platform,
+        syntax=syntax,
     )
 
 
@@ -439,6 +474,9 @@ def canonical_json(
     client_present: bool,
     resolved_digests: Mapping[str, str] | None,
     buildkit: bool,
+    build_args: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
 ) -> str:
     """Serialize the canonical hashing payload from already-resolved registry digests."""
     return serialize_canonical_payload(
@@ -447,5 +485,8 @@ def canonical_json(
             client_present=client_present,
             resolved_digests=resolved_digests or {},
             buildkit=buildkit,
+            build_args=build_args,
+            platform=platform,
+            syntax=syntax,
         )
     )

@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
@@ -224,6 +225,25 @@ def _docker_inspect(tag: str, *, timeout: int = 30) -> list[dict[str, object]]:
     return json.loads(result.stdout.decode())
 
 
+def _native_docker_platform() -> str:
+    """Return the daemon's own platform in OCI ``os/arch`` spelling."""
+    result = subprocess.run(
+        ["docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],  # noqa: S607
+        capture_output=True,
+        timeout=_DOCKER_CHECK_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    return result.stdout.decode().strip()
+
+
+def _native_buildah_platform() -> str:
+    """Return the host platform in the ``os/arch`` spelling Buildah accepts."""
+    machine = platform.machine().lower()
+    architecture = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm/v7"}.get(machine, machine)
+    return f"linux/{architecture}"
+
+
 def _debugfs_cat(rootfs_path: Path, container_path: str) -> bytes:
     cat_result = subprocess.run(  # noqa: S603
         [_find_debugfs(), "-R", f"cat {container_path}", str(rootfs_path)],
@@ -288,6 +308,39 @@ def _default_buildkit_backend() -> BuildBackend:
     from containerspec import BuildKitBackend
 
     return BuildKitBackend(builder=os.environ.get("BUILDX_BUILDER") or None)
+
+
+@contextlib.contextmanager
+def _temporary_buildx_container_builder() -> Iterator[str]:
+    """Create and bootstrap an isolated ``docker-container`` buildx builder."""
+    name = f"containerspec-e2e-{uuid.uuid4().hex[:8]}"
+    try:
+        created = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker",
+                "buildx",
+                "create",
+                "--driver",
+                "docker-container",
+                "--bootstrap",
+                "--name",
+                name,
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if created.returncode != 0:
+            detail = created.stderr.decode(errors="replace").strip()
+            pytest.fail(f"`docker buildx create` exited {created.returncode}: {detail}")
+        yield name
+    finally:
+        subprocess.run(  # noqa: S603
+            ["docker", "buildx", "rm", "--force", name],  # noqa: S607
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
 
 
 def _make_backend(backend_name: str) -> BuildBackend:
@@ -1030,6 +1083,136 @@ class TestCacheConsistency:
         assert layer_id_2.strip() == layer_id_1
         assert f"relocated-ok-{run_nonce}" in rest
         assert "VALUE = 7" in rest
+
+
+class TestBuildInvocationOptions:
+    """Real-engine proof that invocation inputs reach the builder and its identity."""
+
+    @pytest.mark.asyncio
+    async def test_build_args_reach_the_build_and_change_the_tag(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .arg("GREETING", "world")
+            .run_commands('echo "hello $GREETING" > /etc/greeting')
+            .entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-build-args")
+        default_built = await spec.build(name, backend=_default_buildkit_backend())
+        with_args = await spec.build(
+            name,
+            backend=_default_buildkit_backend(),
+            build_args={"GREETING": "containerspec"},
+        )
+
+        assert with_args.tag != default_built.tag
+        override = _docker_run(with_args.tag, "cat", "/etc/greeting")
+        assert override.returncode == 0, override.stderr.decode()
+        assert override.stdout.strip() == b"hello containerspec"
+        fallback = _docker_run(default_built.tag, "cat", "/etc/greeting")
+        assert fallback.returncode == 0, fallback.stderr.decode()
+        assert fallback.stdout.strip() == b"hello world"
+
+    @pytest.mark.asyncio
+    async def test_runtime_labels_apply_on_export_and_stay_out_of_identity(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import DockerTarget, ImageSpec
+
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).entrypoint([])
+        name = docker_tag_factory("containerspec-test-runtime-labels")
+
+        first = await spec.build(
+            DockerTarget(name, labels={"com.example.ci": "123"}),
+            backend=_default_buildkit_backend(),
+        )
+        assert first.cached is False
+        assert first.tag == spec.tag(name, client=None)
+        (config,) = _docker_inspect(first.tag)
+        labels = config["Config"]["Labels"]  # type: ignore[index]
+        assert labels["com.example.ci"] == "123"
+
+        second = await spec.build(
+            DockerTarget(name, labels={"com.example.ci": "456"}),
+            backend=_FailOnRebuildBackend(),
+        )
+        assert second.cached is True
+        assert second.tag == first.tag
+        (unchanged,) = _docker_inspect(second.tag)
+        assert unchanged["Config"]["Labels"]["com.example.ci"] == "123"  # type: ignore[index]
+
+    @pytest.mark.asyncio
+    async def test_external_local_cache_is_written_and_reused(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BuildKitBackend, ImageSpec
+
+        cache_dir = tmp_path / "buildkit-cache"
+        cache_dir.mkdir()
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
+            )
+            .entrypoint([])
+        )
+
+        configured_builder = os.environ.get("BUILDX_BUILDER") or None
+        with (
+            contextlib.nullcontext(configured_builder)
+            if configured_builder is not None
+            else _temporary_buildx_container_builder()
+        ) as export_builder:
+            cold = await spec.build(
+                docker_tag_factory("containerspec-test-local-cache-out"),
+                backend=BuildKitBackend(
+                    builder=export_builder,
+                    cache_to=(f"type=local,dest={cache_dir},mode=max",),
+                ),
+            )
+        assert any(cache_dir.iterdir()), "BuildKit wrote no external local cache entries"
+        cold_result = _docker_run(cold.tag, "cat", "/etc/cache-marker")
+        assert cold_result.returncode == 0, cold_result.stderr.decode()
+        cold_marker = cold_result.stdout.strip()
+        assert len(cold_marker) == 32
+
+        # Build on a fresh builder with an empty internal cache so only the
+        # exported local cache can reproduce the nondeterministic marker.
+        with _temporary_buildx_container_builder() as import_builder:
+            warm = await spec.build(
+                docker_tag_factory("containerspec-test-local-cache-in"),
+                backend=BuildKitBackend(
+                    builder=import_builder,
+                    cache_from=(f"type=local,src={cache_dir}",),
+                ),
+            )
+        warm_result = _docker_run(warm.tag, "cat", "/etc/cache-marker")
+        assert warm_result.returncode == 0, warm_result.stderr.decode()
+        assert warm_result.stdout.strip() == cold_marker
+
+    @pytest.mark.asyncio
+    async def test_native_platform_changes_the_tag_and_builds(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        native_platform = _native_docker_platform()
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).entrypoint([])
+        name = docker_tag_factory("containerspec-test-native-platform")
+
+        built = await spec.build(
+            name,
+            backend=_default_buildkit_backend(),
+            platform=native_platform,
+        )
+
+        assert built.tag == spec.tag(name, client=None, platform=native_platform)
+        assert built.tag != spec.tag(name, client=None)
+        (config,) = _docker_inspect(built.tag)
+        assert config["Architecture"] == native_platform.split("/")[1]
 
 
 class TestMultiStageBuild:
@@ -2055,6 +2238,46 @@ class TestBuildahIntegration:
             )
             assert cached.hash == result.hash
             assert cached.path == result.path
+        finally:
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_forwards_build_args_and_the_native_platform(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        native_platform = _native_buildah_platform()
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .arg("GREETING", "world")
+            .run_commands('echo "hello $GREETING" > /etc/greeting')
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        target = OciTarget(path=str(oci_path))
+        backend = BuildahBackend()
+        temp_images_before = _list_buildah_temp_images()
+        try:
+            result = await spec.build(
+                target,
+                backend=backend,
+                build_args={"GREETING": "containerspec"},
+                platform=native_platform,
+            )
+
+            assert (
+                result.hash
+                == spec.content_hash(
+                    build_args={"GREETING": "containerspec"}, platform=native_platform
+                )[:16]
+            )
+            assert _read_file_from_oci_tar(oci_path, "/etc/greeting") == b"hello containerspec\n"
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
         finally:
             for img in sorted(_list_buildah_temp_images() - temp_images_before):
                 _buildah_rmi(img)

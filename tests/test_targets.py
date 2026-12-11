@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import errno
 import hashlib
 import json
@@ -11,7 +12,8 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, get_args, get_type_hints
+from types import MappingProxyType
+from typing import Any, cast, get_args, get_type_hints
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
@@ -23,6 +25,7 @@ from containerspec import (
     BuildahBackend,
     BuildBackend,
     BuildError,
+    BuildKitBackend,
     BuildTarget,
     BuiltImage,
     DockerTarget,
@@ -31,6 +34,7 @@ from containerspec import (
     MissingToolError,
     OciArtifact,
     OciTarget,
+    SpecValidationError,
 )
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
@@ -39,6 +43,7 @@ from tests.conftest import (
     OCI_ARCHIVE_BYTES,
     FakeBackend,
     FakeDockerClient,
+    LegacyShapeBackend,
     export_staging_dirs,
     integrity_reasons,
     log_records,
@@ -350,6 +355,7 @@ class TestDockerTarget:
         assert result == BuiltImage(
             tag="warden/test:sha-abc123def4567890",
             digest="sha256:local-image-id",
+            cached=True,
         )
         assert client.images.get_calls == ["warden/test:sha-abc123def4567890"]
 
@@ -450,6 +456,171 @@ class TestDockerTarget:
         assert getattr(records[0], "tag", None) == "warden/test:sha-abc123def4567890"
         assert "image vanished" in getattr(records[0], "error", "")
 
+    def test_result_from_cache_reports_cached(self) -> None:
+        result = DockerTarget(name="warden/test").result_from_cache(hash="abc123", client=None)
+
+        assert result.cached is True
+
+    @pytest.mark.parametrize("labels", [None, {}])
+    def test_absent_runtime_labels_normalize_to_none_and_keep_hashing_stable(
+        self, labels: dict[str, str] | None
+    ) -> None:
+        target = DockerTarget(name="warden/test", labels=labels)
+
+        assert target.labels is None
+        assert target == DockerTarget(name="warden/test")
+        assert hash(target) == hash(DockerTarget(name="warden/test"))
+        # The original one-field frozen dataclass hashed as ``hash((name,))``.
+        assert hash(target) == hash((target.name,))
+
+    def test_runtime_labels_are_validated_frozen_and_sorted(self) -> None:
+        target = DockerTarget(
+            name="warden/test", labels={"z.example": "last", "a.example": "first"}
+        )
+
+        assert isinstance(target.labels, MappingProxyType)
+        assert list(target.labels or {}) == ["a.example", "z.example"]
+        with pytest.raises(TypeError):
+            cast(dict[str, str], target.labels)["new.example"] = "x"
+
+    def test_runtime_labels_freeze_a_copy_of_the_caller_mapping(self) -> None:
+        source = {"com.example.ci": "123"}
+
+        target = DockerTarget(name="warden/test", labels=source)
+        source["com.example.ci"] = "456"
+
+        assert dict(target.labels or {}) == {"com.example.ci": "123"}
+
+    def test_runtime_labels_are_hashable_by_value(self) -> None:
+        first = DockerTarget(name="warden/test", labels={"com.example.ci": "123"})
+        same = DockerTarget(name="warden/test", labels={"com.example.ci": "123"})
+        other = DockerTarget(name="warden/test", labels={"com.example.ci": "456"})
+
+        assert first == same
+        assert hash(first) == hash(same)
+        assert first != other
+        assert len({first, same, other}) == 2
+
+    def test_runtime_labels_reject_the_reserved_containerspec_namespace(self) -> None:
+        with pytest.raises(SpecValidationError, match="reserved"):
+            DockerTarget(name="warden/test", labels={"containerspec.runtime": "x"})
+
+    def test_runtime_labels_reject_a_non_mapping(self) -> None:
+        with pytest.raises(TypeError, match="mapping"):
+            DockerTarget(
+                name="warden/test",
+                labels=["com.example.ci"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_runtime_labels_reject_non_str_values(self) -> None:
+        with pytest.raises(ValueError, match=r"label value for 'com\.example\.ci'"):
+            DockerTarget(
+                name="warden/test",
+                labels={"com.example.ci": 123},  # type: ignore[dict-item]  # runtime type boundary
+            )
+
+    @pytest.mark.asyncio
+    async def test_export_merges_runtime_labels_before_the_spec_label(self) -> None:
+        backend = LegacyShapeBackend()
+        target = DockerTarget(
+            name="warden/test", labels={"z.example": "last", "a.example": "first"}
+        )
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+        )
+
+        # Fixed order: sorted runtime labels first, the canonical spec label last and
+        # therefore unoverridable. ``LegacyShapeBackend`` accepts neither build option,
+        # so a default export must not forward them.
+        assert list(backend.calls[0]["labels"].items()) == [
+            ("a.example", "first"),
+            ("z.example", "last"),
+            ("containerspec.image_spec", '{"base": {}}'),
+        ]
+        assert result.cached is False
+
+    @pytest.mark.asyncio
+    async def test_export_redacts_sensitive_runtime_labels_from_command_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "runtime-label-secret"
+        target = DockerTarget(
+            name="warden/test",
+            labels={"com.example.api_token": secret, "com.example.ci": "123"},
+        )
+
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ) as execute,
+            caplog.at_level(logging.INFO, logger="containerspec"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=BuildKitBackend(),
+                pull=False,
+            )
+
+        assert f"com.example.api_token={secret}" in execute.call_args.args
+        (record,) = log_records(caplog, "containerspec.buildx.run")
+        logged_cmd = getattr(record, "cmd", None)
+        assert isinstance(logged_cmd, list)
+        assert "com.example.api_token=<redacted>" in logged_cmd
+        assert secret not in " ".join(logged_cmd)
+        assert "com.example.ci=123" in logged_cmd
+
+    @pytest.mark.asyncio
+    async def test_export_rejects_an_empty_non_mapping_build_args_value(self) -> None:
+        # Falsey invalid containers are not the same as an empty mapping: they
+        # must still reach validation instead of disappearing from the call.
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ) as execute,
+            pytest.raises(TypeError, match="build_args"),
+        ):
+            await DockerTarget(name="warden/test").export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=BuildKitBackend(),
+                pull=False,
+                build_args=[],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+        execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_export_forwards_build_args_and_platform_when_present(self) -> None:
+        backend = FakeBackend()
+
+        await DockerTarget(name="warden/test").export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+            build_args={"APP_VERSION": "1.2.3"},
+            platform="linux/arm64",
+        )
+
+        call = backend.calls[0]
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
+
 
 class TestFirecrackerRootfsTarget:
     def test_defaults(self) -> None:
@@ -493,6 +664,7 @@ class TestFirecrackerRootfsTarget:
         assert result.path == str(rootfs_path)
         assert result.hash == "abc123def4567890"
         assert result.size_mb == 2048
+        assert result.cached is True
 
     def test_lookup_cache_conforms_to_atomic_cache_target(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
@@ -508,7 +680,7 @@ class TestFirecrackerRootfsTarget:
             target_params={"size_mb": 512, "converter": "mke2fs"},
         )
         assert target.lookup_cache(hash="abc123def4567890", client=None) == FirecrackerRootfs(
-            path=str(rootfs_path), hash="abc123def4567890", size_mb=512
+            path=str(rootfs_path), hash="abc123def4567890", size_mb=512, cached=True
         )
 
     @pytest.mark.parametrize("replace_phase", ["before_read", "after_read"])
@@ -522,7 +694,7 @@ class TestFirecrackerRootfsTarget:
             artifact_path=rootfs_path,
             target_params={"size_mb": 512, "converter": "mke2fs"},
             expected_hit_b=FirecrackerRootfs(
-                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512
+                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512, cached=True
             ),
             replace_phase=replace_phase,
             caplog=caplog,
@@ -538,7 +710,7 @@ class TestFirecrackerRootfsTarget:
             artifact_path=rootfs_path,
             target_params={"size_mb": 512, "converter": "mke2fs"},
             expected_hit_b=FirecrackerRootfs(
-                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512
+                path=str(rootfs_path), hash="bbbbbbbbbbbbbbbb", size_mb=512, cached=True
             ),
             caplog=caplog,
         )
@@ -554,6 +726,59 @@ class TestFirecrackerRootfsTarget:
             target_params={"size_mb": 512, "converter": "mke2fs"},
             caplog=caplog,
         )
+
+    @pytest.mark.asyncio
+    async def test_export_omits_build_options_for_a_backend_that_predates_them(
+        self, tmp_path: Path
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        backend = LegacyShapeBackend()
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=cast(BuildBackend, backend),
+                pull=False,
+            )
+
+        # The backend accepts neither build option, so forwarding them would have
+        # raised TypeError exactly as a real backend predating them would.
+        assert "build_args" not in backend.calls[0]
+        assert "platform" not in backend.calls[0]
+
+    @pytest.mark.asyncio
+    async def test_export_forwards_build_args_and_platform_to_the_backend(
+        self, tmp_path: Path
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        backend = FakeBackend()
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+                build_args={"APP_VERSION": "1.2.3"},
+                platform="linux/arm64",
+            )
+
+        call = backend.calls[0]
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
 
 
 class TestFirecrackerRootfsConverter:
@@ -719,6 +944,7 @@ class TestFirecrackerRootfsExport:
         assert sidecar["artifact_sha256"] == hashlib.sha256(EXT4_IMAGE_BYTES).hexdigest()
         assert sidecar["target_params"] == {"size_mb": 64, "converter": "mke2fs"}
         assert target.exists(hash="abc123def4567890", client=None) is True
+        assert result.cached is False
         assert export_staging_dirs(tmp_path) == []
         # Result carries the bare hash, consistent with result_from_cache.
         assert isinstance(result, FirecrackerRootfs)
@@ -1090,6 +1316,32 @@ class TestFirecrackerRootfsExport:
         assert result.size_mb == 128
 
     @pytest.mark.asyncio
+    async def test_oci2rootfs_export_forwards_build_args_and_platform(self, tmp_path: Path) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64, converter="oci2rootfs")
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        with patch(
+            "containerspec.targets.convert_oci_to_rootfs",
+            autospec=True,
+            side_effect=_write_oci2rootfs_image,
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+                build_args={"APP_VERSION": "1.2.3"},
+                platform="linux/arm64",
+            )
+
+        call = backend.calls[0]
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
+
+    @pytest.mark.asyncio
     async def test_oci2rootfs_export_forwards_custom_context_path(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
         context_dir = tmp_path / "staged-context"
@@ -1193,6 +1445,7 @@ class TestOciTarget:
         assert isinstance(result, OciArtifact)
         assert result.path == str(oci_path)
         assert result.hash == "abc123def4567890"
+        assert result.cached is True
 
     def test_lookup_cache_conforms_to_atomic_cache_target(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "tar.tar"
@@ -1207,7 +1460,7 @@ class TestOciTarget:
             hash_16="abc123def4567890",
         )
         assert target.lookup_cache(hash="abc123def4567890", client=None) == OciArtifact(
-            path=str(oci_path), hash="abc123def4567890"
+            path=str(oci_path), hash="abc123def4567890", cached=True
         )
 
     @pytest.mark.parametrize("replace_phase", ["before_read", "after_read"])
@@ -1220,7 +1473,7 @@ class TestOciTarget:
             target=target,
             artifact_path=oci_path,
             target_params=None,
-            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb"),
+            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb", cached=True),
             replace_phase=replace_phase,
             caplog=caplog,
         )
@@ -1234,7 +1487,7 @@ class TestOciTarget:
             target=target,
             artifact_path=oci_path,
             target_params=None,
-            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb"),
+            expected_hit_b=OciArtifact(path=str(oci_path), hash="bbbbbbbbbbbbbbbb", cached=True),
             caplog=caplog,
         )
 
@@ -1286,6 +1539,7 @@ class TestOciExport:
         assert isinstance(result, OciArtifact)
         assert result.hash == "abc123def4567890"
         assert result.path == str(oci_path)
+        assert result.cached is False
 
     @pytest.mark.asyncio
     async def test_export_creates_missing_parent_directories(self, tmp_path: Path) -> None:
@@ -1328,6 +1582,51 @@ class TestOciExport:
         assert len(sidecar_threads) == 1
         assert sidecar_threads[0] != loop_thread
         assert (tmp_path / "tar.tar.containerspec.json").is_file()
+
+    @pytest.mark.asyncio
+    async def test_export_forwards_build_args_and_platform_to_the_backend(
+        self, tmp_path: Path
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        await OciTarget(path=str(oci_path)).export(
+            dockerfile="FROM base\n",
+            tag="containerspec-oci:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+            build_args={"APP_VERSION": "1.2.3"},
+            platform="linux/arm64",
+        )
+
+        call = backend.calls[0]
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
+
+    @pytest.mark.asyncio
+    async def test_export_omits_empty_build_options_for_a_backend_that_predates_them(
+        self, tmp_path: Path
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        backend = LegacyShapeBackend(on_export=write_oci_archive)
+
+        # The double accepts neither build option, so forwarding even an empty
+        # mapping or explicit None would break an existing custom backend.
+        await OciTarget(path=str(oci_path)).export(
+            dockerfile="FROM base\n",
+            tag="containerspec-oci:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+            build_args={},
+            platform=None,
+        )
+
+        assert "build_args" not in backend.calls[0]
+        assert "platform" not in backend.calls[0]
 
 
 def _miss_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -1957,12 +2256,30 @@ class TestSidecarCacheIntegrity:
 
 
 class TestResultTypes:
+    @pytest.mark.parametrize(
+        ("result", "field"),
+        [
+            pytest.param(BuiltImage(tag="x:sha-abc"), "tag", id="built-image"),
+            pytest.param(
+                FirecrackerRootfs(path="/tmp/rootfs.ext4", hash="abc", size_mb=1),
+                "hash",
+                id="firecracker-rootfs",
+            ),
+            pytest.param(OciArtifact(path="/tmp/tar.tar", hash="abc"), "hash", id="oci-artifact"),
+            pytest.param(DockerTarget(name="warden/test"), "name", id="docker-target"),
+        ],
+    )
+    def test_targets_and_results_are_immutable(self, result: object, field: str) -> None:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(result, field, "changed")
+
     def test_built_image_fields(self) -> None:
         r = BuiltImage(tag="x:sha-abc")
         assert r.tag == "x:sha-abc"
         assert r.digest is None
         assert r.hf_home is None
         assert r.uid is None
+        assert r.cached is False
 
         r2 = BuiltImage(tag="x:sha-abc", digest="sha256:xyz")
         assert r2.digest == "sha256:xyz"
@@ -1981,8 +2298,10 @@ class TestResultTypes:
         assert r.path == "/tmp/rootfs.ext4"
         assert r.hash == "abc"
         assert r.size_mb == 2048
+        assert r.cached is False
 
     def test_oci_artifact_fields(self) -> None:
         r = OciArtifact(path="/tmp/tar.tar", hash="abc")
         assert r.path == "/tmp/tar.tar"
         assert r.hash == "abc"
+        assert r.cached is False

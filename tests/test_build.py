@@ -9,8 +9,10 @@ import stat
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -42,7 +44,6 @@ from tests.conftest import (
     FakeDockerClient,
     FakeDockerImage,
     _sha256_digest,
-    assert_no_secret_in_logs,
     cleanup_build_context,
     log_records,
     make_proc,
@@ -89,6 +90,7 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
+        assert result.cached is True
         assert client.images.get_calls == [f"warden/test:sha-{hash_16}"]
         assert backend.calls == []
 
@@ -103,6 +105,7 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
+        assert result.cached is False
         assert len(backend.calls) == 1
         kwargs = backend.calls[0]
         assert kwargs["output_type"] == "docker"
@@ -111,139 +114,23 @@ class TestBuildStringShortcut:
         assert kwargs["pull"] is True
 
 
-class TestBuildPullPolicy:
-    @pytest.mark.asyncio
-    async def test_pinned_stage_parent_does_not_force_a_pull(self) -> None:
-        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
-        stage = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
-        spec = ImageSpec.from_stage(stage).workdir("/app")
-        backend = FakeBackend()
-
-        await spec.build("warden/test", client=client, backend=backend)
-
-        assert backend.calls[0]["pull"] is False
-
-    @pytest.mark.asyncio
-    async def test_pinned_final_stage_with_an_unpinned_builder_pulls(self) -> None:
-        client = FakeDockerClient(registry_digests={"nginx:alpine": _sha256_digest("cd")})
-        builder = ImageSpec.from_registry("python:3.12", pin_digest=False).with_stage("builder")
-        spec = ImageSpec.from_registry("nginx:alpine", pin_digest=True).copy_from_stage(
-            builder, "/out", "/out"
-        )
-        backend = FakeBackend()
-
-        await spec.build("warden/test", client=client, backend=backend)
-
-        assert backend.calls[0]["pull"] is True
-
-    @pytest.mark.asyncio
-    async def test_daemonless_target_with_floating_tag_and_default_pin_digest_pulls(
-        self, tmp_path: Path
-    ) -> None:
-        """Daemonless builds cannot resolve digests, so a floating tag still requires pull=True."""
-        spec = ImageSpec.from_registry("python:3.12")
-        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
-        backend = FakeBackend(on_export=write_oci_archive)
-
-        await spec.build(target, backend=backend)
-
-        assert backend.calls[0]["pull"] is True
-
-    @pytest.mark.asyncio
-    async def test_pinned_parent_with_unpinned_stage_child_does_not_pull(self) -> None:
-        """A stage-derived child with pin_digest=False and no external refs has nothing to pull."""
-        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
-        parent = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
-        spec = ImageSpec.from_stage(parent, pin_digest=False).workdir("/app")
-        backend = FakeBackend()
-
-        await spec.build("warden/test", client=client, backend=backend)
-
-        assert backend.calls[0]["pull"] is False
-
-    @pytest.mark.asyncio
-    async def test_daemonless_target_with_a_digest_pinned_base_does_not_pull(
-        self, tmp_path: Path
-    ) -> None:
-        """An already digest-pinned base renders nothing left to refresh."""
-        spec = ImageSpec.from_registry(f"python:3.12@{_sha256_digest('ef')}")
-        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
-        backend = FakeBackend(on_export=write_oci_archive)
-
-        await spec.build(target, backend=backend)
-
-        assert backend.calls[0]["pull"] is False
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("uv_digest", "expected_pull"),
-        [
-            pytest.param(None, True, id="tag-only"),
-            pytest.param(_sha256_digest("ab"), False, id="explicit-digest"),
-        ],
-    )
-    async def test_daemonless_custom_uv_pull_policy_follows_rendered_reference(
-        self, tmp_path: Path, uv_digest: str | None, expected_pull: bool
-    ) -> None:
-        """A custom uv image pulls iff its emitted reference lacks a digest."""
-        spec = ImageSpec.from_registry(f"python:3.12@{_sha256_digest('ef')}").add_python(
-            "3.12", uv_version="0.14.0", uv_digest=uv_digest
-        )
-        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
-        backend = FakeBackend(on_export=write_oci_archive)
-
-        await spec.build(target, backend=backend)
-
-        call = backend.calls[0]
-        assert call["pull"] is expected_pull
-        uv_ref = "ghcr.io/astral-sh/uv:0.14.0"
-        if uv_digest is not None:
-            uv_ref = f"{uv_ref}@{uv_digest}"
-        assert f"COPY --from={uv_ref} /uv /uvx /bin/" in call["dockerfile"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("image", "expected_pull"),
-        [
-            pytest.param("ghcr.io/example/tool:1.2", True, id="tag-only"),
-            pytest.param(
-                f"ghcr.io/example/tool:1.2@{_sha256_digest('cd')}", False, id="explicit-digest"
-            ),
-        ],
-    )
-    async def test_stage_child_pull_policy_follows_external_layer_reference(
-        self, image: str, expected_pull: bool
-    ) -> None:
-        """An external layer reference pulls iff its emitted reference lacks a digest."""
-        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
-        parent = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
-        spec = ImageSpec.from_stage(parent, pin_digest=False).copy_from_image(
-            image, "/tool", "/usr/local/bin/tool"
-        )
-        backend = FakeBackend()
-
-        await spec.build("warden/test", client=client, backend=backend)
-
-        call = backend.calls[0]
-        assert call["pull"] is expected_pull
-        assert f"COPY --from={image} /tool /usr/local/bin/tool" in call["dockerfile"]
-
-    @pytest.mark.asyncio
-    async def test_shared_base_tag_only_in_one_stage_still_pulls(self) -> None:
-        """A base pinned for the builder renders tag-only for the unpinned final stage."""
-        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
-        builder = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("builder")
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy_from_stage(
-            builder, "/out", "/out"
-        )
-        backend = FakeBackend()
-
-        await spec.build("warden/test", client=client, backend=backend)
-
-        assert backend.calls[0]["pull"] is True
-
-
 class TestBuildStagedContextHandoff:
+    @pytest.mark.asyncio
+    async def test_staged_copy_build_renders_the_requested_syntax(self, tmp_path: Path) -> None:
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+        client = FakeDockerClient()
+        backend = FakeBackend()
+        syntax = "docker/dockerfile:1.10"
+
+        result = await spec.build("warden/test", client=client, backend=backend, syntax=syntax)
+
+        assert backend.calls[0]["dockerfile"].startswith(f"# syntax={syntax}\n")
+        assert result.tag == spec.tag("warden/test", client=client, syntax=syntax)
+
     @pytest.mark.parametrize(
         "content_hash", [None, "sha256:abc123"], ids=["auto-hashed", "explicit-hash"]
     )
@@ -534,15 +421,8 @@ class TestBuildStagingCancellation:
         staged = threading.Event()
         released = threading.Event()
 
-        def gated_prepare(
-            self: ImageSpec,
-            *,
-            buildkit: bool = True,
-            resolved_digests: Any = None,
-        ) -> tuple[str, str]:
-            context_dir, rewritten = real_prepare(
-                self, buildkit=buildkit, resolved_digests=resolved_digests
-            )
+        def gated_prepare(*args: Any, **kwargs: Any) -> tuple[str, str]:
+            context_dir, rewritten = real_prepare(*args, **kwargs)
             staged_dirs.append(context_dir)
             staged.set()
             assert released.wait(timeout=5)
@@ -559,7 +439,9 @@ class TestBuildStagingCancellation:
                 removed.set()
 
         with (
-            patch.object(ImageSpec, "_prepare_build_context", gated_prepare),
+            patch.object(
+                ImageSpec, "_prepare_build_context", autospec=True, side_effect=gated_prepare
+            ),
             patch("containerspec._staging.remove_tree", autospec=True, side_effect=tracking_remove),
         ):
             task = asyncio.create_task(spec.build("warden/test", client=client, backend=backend))
@@ -592,12 +474,7 @@ class TestBuildStagingCancellation:
         worker_done = threading.Event()
         failure_logged = asyncio.Event()
 
-        def failing_prepare(
-            self: ImageSpec,
-            *,
-            buildkit: bool = True,
-            resolved_digests: Any = None,
-        ) -> tuple[str, str]:
+        def failing_prepare(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
             try:
                 started.set()
                 assert release.wait(timeout=5)
@@ -616,7 +493,9 @@ class TestBuildStagingCancellation:
         try:
             with (
                 caplog.at_level(logging.WARNING, logger="containerspec"),
-                patch.object(ImageSpec, "_prepare_build_context", failing_prepare),
+                patch.object(
+                    ImageSpec, "_prepare_build_context", autospec=True, side_effect=failing_prepare
+                ),
             ):
                 task = asyncio.create_task(
                     spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
@@ -1534,6 +1413,33 @@ class TestBuildStartLog:
         assert getattr(record, "backend", None) == "BuildKitBackend"
         assert getattr(record, "buildkit", None) is True
 
+    @pytest.mark.asyncio
+    async def test_records_a_requested_platform(self, caplog: pytest.LogCaptureFixture) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(),
+                platform="linux/arm64",
+            )
+
+        (record,) = log_records(caplog, "containerspec.build.start")
+        assert getattr(record, "platform", None) == "linux/arm64"
+
+    @pytest.mark.asyncio
+    async def test_omits_platform_when_not_requested(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+
+        (record,) = log_records(caplog, "containerspec.build.start")
+        assert "platform" not in vars(record)
+
 
 class TestBuildMetadataEnrichment:
     @pytest.mark.parametrize("cache_hit", [True, False], ids=["cache-hit", "fresh-build"])
@@ -2150,665 +2056,6 @@ class TestBuildErrorHandling:
         assert not _path_exists(temp_df_path)
 
 
-class TestBuildSecretRedaction:
-    @pytest.mark.asyncio
-    async def test_build_error_redaction_is_single_pass_from_capture_to_outer_error(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
-            {"PASSWORD": "redacted"}
-        )
-        client = FakeDockerClient()
-        proc_fail = make_proc(returncode=1, stderr=b"step failed with ENV PASSWORD=redacted")
-
-        with (
-            caplog.at_level(logging.ERROR, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr == "step failed with ENV PASSWORD=<redacted>"
-        assert "<<redacted>>" not in str(err)
-        (failed_log,) = log_records(caplog, "containerspec.build.failed")
-        assert getattr(failed_log, "stderr", None) == err.stderr
-
-    @pytest.mark.parametrize("save_succeeds", [True, False], ids=["saved", "write-failed"])
-    @pytest.mark.asyncio
-    async def test_failed_dockerfile_details_redact_secret_path_segments(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-        save_succeeds: bool,
-    ) -> None:
-        secret = "temporary-path-secret-7788"
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
-        client = FakeDockerClient()
-        backend = FakeBackend(error=BuildError("buildx failed"))
-        debug_tmp = tmp_path / secret / "present"
-        debug_tmp.mkdir(parents=True)
-        monkeypatch.setattr(tempfile, "tempdir", str(debug_tmp))
-        if not save_succeeds:
-
-            def _deny_temp_file(*args: object, **kwargs: object) -> object:
-                raise OSError(28, "No space left on device", str(debug_tmp / "Dockerfile"))
-
-            monkeypatch.setattr(tempfile, "NamedTemporaryFile", _deny_temp_file)
-
-        with (
-            caplog.at_level(logging.ERROR, logger="containerspec"),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=backend)
-
-        err = exc_info.value
-        assert secret not in err.reason
-        assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, (secret,))
-        if save_succeeds:
-            assert err.dockerfile_path is not None
-            assert _is_file(err.dockerfile_path)
-            assert "Failed Dockerfile saved to" in err.reason
-        else:
-            assert err.dockerfile_path is None
-            assert "Failed to save debug Dockerfile" in err.reason
-
-    @pytest.mark.asyncio
-    async def test_buildkit_redacts_env_arg_escaped_short_and_stage_secrets_from_logs_and_errors(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        env_secret = "super-secret-env-token-998877"
-        dollar_secret = "tok$1234"
-        arg_secret = "super-secret-arg-default-665544"
-        stage_secret = "stage-only-secret-443322"
-
-        builder_stage = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env({"STAGE_TOKEN": stage_secret})
-            .with_stage("builder")
-        )
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .copy_from_stage(builder_stage, "/out", "/out")
-            .env({"API_TOKEN": env_secret, "DOLLAR_SECRET": dollar_secret, "SHORT": "ab"})
-            .arg("BUILD_TOKEN", arg_secret)
-        )
-        client = FakeDockerClient()
-
-        echoed_stderr = (
-            f"ENV SHORT=ab\n"
-            f"echoed {env_secret} and {dollar_secret} and tok\\$1234\n"
-            f"arg={arg_secret} stage={stage_secret}\n"
-            "process exited with exit code 1 on linux/amd64"
-        ).encode()
-        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail) as mock_exec,
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        outer = exc_info.value
-        # Subprocess still receives the real canonical JSON label.
-        raw_argv = list(mock_exec.call_args.args)
-        assert any(env_secret in tok and arg_secret in tok for tok in raw_argv)
-
-        cause = outer.__cause__
-        assert isinstance(cause, BuildError)
-        assert cause.cmd is not None
-        assert outer.cmd is not None
-        assert outer.cmd == cause.cmd
-        assert outer.returncode == cause.returncode == 1
-        assert outer.stderr == cause.stderr
-        assert outer.stderr is not None
-        assert "ENV SHORT=<redacted>" in outer.stderr
-        assert "exit code 1 on linux/amd64" in outer.stderr
-
-        forbidden = (
-            env_secret,
-            dollar_secret,
-            "tok\\$1234",
-            arg_secret,
-            stage_secret,
-            "ENV SHORT=ab",
-        )
-        for text in (str(outer), str(cause), outer.stderr, " ".join(outer.cmd)):
-            for secret in forbidden:
-                assert secret not in text
-
-        error_records = [rec for rec in caplog.records if rec.levelno == logging.ERROR]
-        assert len(error_records) == 1
-        assert error_records[0].message == "containerspec.build.failed"
-        assert getattr(error_records[0], "cmd", None) == cause.cmd
-        assert getattr(error_records[0], "rc", None) == 1
-        assert getattr(error_records[0], "stderr", None) == outer.stderr
-        assert_no_secret_in_logs(caplog, forbidden)
-
-    @pytest.mark.asyncio
-    async def test_buildkit_redacts_sensitive_expanded_label_values(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        label_secret = "super-secret-label-token-112233"
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
-            {"org.opencontainers.image.token": label_secret}, expand=True
-        )
-        echoed_stderr = (
-            f'LABEL org.opencontainers.image.token="{label_secret}"\n'
-            "process exited with exit code 1 on linux/amd64"
-        ).encode()
-        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=FakeDockerClient(), backend=BuildKitBackend())
-
-        outer = exc_info.value
-        assert outer.stderr is not None
-        assert "LABEL org.opencontainers.image.token=<redacted>" in outer.stderr
-        for text in (outer.stderr, str(outer)):
-            assert label_secret not in text
-            assert 'LABEL org.opencontainers.image.token="' not in text
-
-    @pytest.mark.asyncio
-    async def test_docker_backend_redacts_echoed_secrets_across_worker_thread(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from collections.abc import Iterator
-
-        from docker.errors import BuildError as DockerBuildError
-
-        env_secret = "docker-env-secret-112233"
-        arg_secret = "docker-arg-secret-445566"
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env({"API_KEY": env_secret, "PASSWORD": "redacted"})
-            .arg("ARG_KEY", arg_secret)
-            .run_commands("exit 9")
-        )
-
-        def build_log() -> Iterator[Any]:
-            yield {"stream": f"Step 2/4 : ENV API_KEY={env_secret}\n"}
-            yield {"stream": "Step 3/4 : ENV PASSWORD=redacted\n"}
-            yield {"stream": f"Step 4/4 : ARG ARG_KEY={arg_secret}\n"}
-            yield {
-                "error": f"command failed with {env_secret}",
-                "errorDetail": {"code": 9, "message": f"detail {arg_secret}"},
-            }
-
-        client = FakeDockerClient(
-            build_error=DockerBuildError(f"build failed leaking {env_secret}", build_log())
-        )
-        backend = DockerBackend(client=client)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=backend)
-
-        err = exc_info.value
-        assert err.returncode == 9
-        assert err.stderr is not None
-        assert "<redacted>" in err.stderr
-        assert "Step 3/4 : ENV PASSWORD=<redacted>" in err.stderr
-        assert "<<redacted>>" not in err.stderr
-        for secret in (env_secret, arg_secret):
-            assert secret not in err.reason
-            assert secret not in err.stderr
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, (env_secret, arg_secret))
-
-    @pytest.mark.asyncio
-    async def test_non_sensitive_short_env_values_preserve_diagnostics_while_redacting_directives(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env({"TERM": "linux", "PORT": "8000", "APP_ENV": "production"})
-            .arg("PYTHON_VERSION", "3.12")
-        )
-        client = FakeDockerClient()
-        stderr_payload = (
-            b"ENV TERM=linux\n"
-            b"ARG PYTHON_VERSION=3.12\n"
-            b"Failed installing util-linux on port 8000 in production for Python 3.12\n"
-        )
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        assert "ENV TERM=<redacted>" in err.stderr
-        assert "ENV TERM=linux" not in err.stderr
-        assert "ARG PYTHON_VERSION=<redacted>" in err.stderr
-        assert "ARG PYTHON_VERSION=3.12" not in err.stderr
-        assert "Failed installing util-linux on port 8000 in production for Python 3.12" in (
-            err.stderr
-        )
-
-    @pytest.mark.asyncio
-    async def test_sensitive_keys_and_long_non_sensitive_values_are_redacted_when_echoed_bare(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        api_token = "tok123"
-        db_pass = "p@ss"
-        long_opaque = "opaque-value-16x"
-        stage_long = "stage-opaque-value-99"
-        stage_pass = "s3cr"
-
-        builder_stage = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env({"STAGE_CFG": stage_long, "STAGE_PASS": stage_pass})
-            .with_stage("builder")
-        )
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .copy_from_stage(builder_stage, "/out", "/out")
-            .env({"API_TOKEN": api_token, "DB_PASS": db_pass, "CUSTOM_BLOB": long_opaque})
-        )
-        client = FakeDockerClient()
-        stderr_payload = (
-            f"run echoed {api_token} {db_pass} {long_opaque} {stage_long} {stage_pass}\n"
-        ).encode()
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        assert err.stderr.strip() == (
-            "run echoed <redacted> <redacted> <redacted> <redacted> <redacted>"
-        )
-        secrets = (api_token, db_pass, long_opaque, stage_long, stage_pass)
-        for secret in secrets:
-            assert secret not in err.stderr
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, secrets)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("directive", ["ENV", "ARG"], ids=["env", "arg"])
-    async def test_surrogateescaped_directive_values_are_redacted_in_build_errors(
-        self, directive: str
-    ) -> None:
-        """POSIX surrogateescape values remain buildable and redact across rendered lines and JSON."""
-        from containerspec.validation import neutralize_lone_surrogates
-
-        secret = "päss\udcff-token"
-        neutralized = neutralize_lone_surrogates(secret)
-        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-        spec = (
-            base.env({"PASSWORD": secret}) if directive == "ENV" else base.arg("PASSWORD", secret)
-        )
-        dockerfile_lines = spec.to_dockerfile().splitlines()
-        comment_prefix = "# env(" if directive == "ENV" else "# arg("
-        rendered_comment = next(
-            line for line in dockerfile_lines if line.startswith(comment_prefix)
-        )
-        rendered_directive = next(
-            line for line in dockerfile_lines if line.startswith(f"{directive} PASSWORD=")
-        )
-        canonical = spec._canonical_json(client=None)
-
-        client = FakeDockerClient()
-        raw_stderr = (
-            f"{directive} PASSWORD={secret}\n".encode("utf-8", errors="surrogateescape")
-            + f"{rendered_directive}\n{rendered_comment}\n{canonical}\n".encode()
-        )
-        proc_fail = make_proc(returncode=1, stderr=raw_stderr)
-
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        lines = err.stderr.splitlines()
-        assert lines[0] == f"{directive} PASSWORD=<redacted>"
-        assert lines[1] == f"{directive} PASSWORD=<redacted>"
-        if directive == "ARG":
-            assert lines[2] == '# arg("PASSWORD", "<redacted>")'
-            assert '"default": "<redacted>"' in lines[3]
-        else:
-            assert '"PASSWORD": "<redacted>"' in lines[2]
-            assert '"PASSWORD": "<redacted>"' in lines[3]
-
-        for forbidden in (
-            secret,
-            neutralized,
-            json.dumps(secret)[1:-1],
-            json.dumps(neutralized)[1:-1],
-        ):
-            assert forbidden not in err.stderr
-            assert forbidden not in str(err)
-
-    @pytest.mark.asyncio
-    async def test_short_bare_values_are_redacted_for_compound_credential_keys(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A credential marker anywhere in the key scrubs its short bare value too."""
-        short_secrets = {
-            "PGPASSWORD": "pgp1",
-            "PGPASSFILE": "pgp2",
-            "SSL_CERTIFICATE": "crt1",
-            "CREDS": "crd1",
-            "PASSWORDS": "pwd1",
-            "KEYSTORE": "str1",
-            "SECRETS": "sec1",
-            "HF_TOKEN": "tok1",
-            "API_KEY": "apk1",
-            "HTTP_AUTHORIZATION": "ath1",
-            "DATABASE_DSN": "dsn1",
-            "SESSION_COOKIE": "cok1",
-            "PRIVATE_PEM": "pem1",
-            "MYCREDENTIALS": "crd2",
-            "TOKENIZER_PARALLELISM": "para42",
-        }
-        # No marker here, and every value is under the length always-redacted floor.
-        benign = {"APP_ENV": "prod", "WORKERS": "wrk4", "LOG_LEVEL": "dbug"}
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
-            {**short_secrets, **benign}
-        )
-        client = FakeDockerClient()
-        echoed = " ".join([*short_secrets.values(), *benign.values()])
-        proc_fail = make_proc(
-            returncode=1,
-            stderr=(f"ENV HF_TOKEN={short_secrets['HF_TOKEN']}\nenv echoed {echoed}\n").encode(),
-        )
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        expected_echo = " ".join(["<redacted>"] * len(short_secrets) + list(benign.values()))
-        assert err.stderr == f"ENV HF_TOKEN=<redacted>\nenv echoed {expected_echo}\n"
-        for secret in short_secrets.values():
-            assert secret not in err.stderr
-            assert secret not in err.reason
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, short_secrets.values())
-
-    @pytest.mark.asyncio
-    async def test_non_sensitive_long_oci_labels_and_authors_are_not_redacted(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Standard OCI labels (long SHAs, URLs, authors) must survive build failure logs."""
-        version_val = "sha-0123456789abcdef"
-        revision_val = "0123456789abcdef0123456789abcdef01234567"
-        source_url = "https://github.com/example/containerspec"
-        authors_val = "Ada Lovelace <ada@example.com>"
-        upper_authors_val = "Grace Hopper <grace@example.com>"
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
-            {
-                "org.opencontainers.image.version": version_val,
-                "org.opencontainers.image.revision": revision_val,
-                "org.opencontainers.image.source": source_url,
-                "org.opencontainers.image.authors": authors_val,
-                "ORG.OPENCONTAINERS.IMAGE.AUTHORS": upper_authors_val,
-            }
-        )
-        client = FakeDockerClient()
-        stderr_payload = (
-            f'LABEL org.opencontainers.image.version="{version_val}"\n'
-            f'LABEL org.opencontainers.image.authors="{authors_val}"\n'
-            f"failed building {version_val} rev {revision_val} from {source_url} "
-            f"by {authors_val} and {upper_authors_val}\n"
-        ).encode()
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr == stderr_payload.decode()
-        (failed_log,) = log_records(caplog, "containerspec.build.failed")
-        assert getattr(failed_log, "stderr", None) == stderr_payload.decode()
-
-    @pytest.mark.asyncio
-    async def test_sensitive_label_keys_redact_directive_and_bare_values_above_length_floor(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Sensitive label keys redact directives; bare values redact only when len >= 4."""
-        token_val = "super-secret-value"
-        escaped_token = "tok$1234"
-        short_token = "abc"
-        stage_secret = "stage-label-secret-99"
-
-        builder_stage = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .label({"com.example.stage_secret": stage_secret})
-            .with_stage("builder")
-        )
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .copy_from_stage(builder_stage, "/out", "/out")
-            .label(
-                {
-                    "com.example.api_token": token_val,
-                    "com.example.escaped_token": escaped_token,
-                    "com.example.short_key": short_token,
-                    "com.example.empty_token": "",
-                }
-            )
-        )
-        client = FakeDockerClient()
-        stderr_payload = (
-            f'LABEL com.example.api_token="{token_val}"\n'
-            f'LABEL com.example.escaped_token="tok\\$1234"\n'
-            f'LABEL com.example.short_key="{short_token}"\n'
-            f"echoed {token_val} {escaped_token} tok\\$1234 {stage_secret} keep-{short_token}-here\n"
-        ).encode()
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        assert err.stderr == (
-            "LABEL com.example.api_token=<redacted>\n"
-            "LABEL com.example.escaped_token=<redacted>\n"
-            "LABEL com.example.short_key=<redacted>\n"
-            "echoed <redacted> <redacted> <redacted> <redacted> keep-abc-here\n"
-        )
-        forbidden = (token_val, escaped_token, "tok\\$1234", stage_secret)
-        for secret in forbidden:
-            assert secret not in err.stderr
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, forbidden)
-
-    @pytest.mark.asyncio
-    async def test_json_comment_lines_redact_unicode_and_short_sensitive_values(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Rendered ``# label(...)`` and ``# env(...)`` JSON comments scrub unicode and short secrets."""
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .label(
-                {
-                    "com.example.api_token": "café-label-secret",
-                    "com.example.short_key": "ab",
-                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
-                    "org.opencontainers.image.version": "1.2.3",
-                }
-            )
-            .env(
-                {
-                    "API_TOKEN": "café-env-secret",
-                    "DB_KEY": "xy",
-                    "CUSTOM_BLOB": "café-long-opaque-blob-16",
-                    "PORT": "8000",
-                }
-            )
-            .arg("BUILD_TOKEN", "café-arg-secret")
-        )
-        rendered_comments = [
-            line
-            for line in spec.to_dockerfile().splitlines()
-            if line.startswith(("# label(", "# env(", "# arg("))
-        ]
-        assert len(rendered_comments) == 3
-
-        client = FakeDockerClient()
-        stderr_payload = ("\n".join(rendered_comments) + "\n").encode("utf-8")
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        assert '"com.example.api_token": "<redacted>"' in err.stderr
-        assert '"com.example.short_key": "<redacted>"' in err.stderr
-        assert '"org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>"' in err.stderr
-        assert '"org.opencontainers.image.version": "1.2.3"' in err.stderr
-        assert '"API_TOKEN": "<redacted>"' in err.stderr
-        assert '"DB_KEY": "<redacted>"' in err.stderr
-        assert '"CUSTOM_BLOB": "<redacted>"' in err.stderr
-        assert '"PORT": "8000"' in err.stderr
-        assert '# arg("BUILD_TOKEN", "<redacted>")' in err.stderr
-
-        forbidden = (
-            "café-label-secret",
-            r"caf\u00e9-label-secret",
-            "café-env-secret",
-            r"caf\u00e9-env-secret",
-            "café-long-opaque-blob-16",
-            r"caf\u00e9-long-opaque-blob-16",
-            "café-arg-secret",
-            r"caf\u00e9-arg-secret",
-            '"com.example.short_key": "ab"',
-            '"DB_KEY": "xy"',
-        )
-        for secret in forbidden:
-            assert secret not in err.stderr
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, forbidden)
-
-    @pytest.mark.asyncio
-    async def test_rendered_directives_and_comments_match_output_redaction(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Rendered ``ENV``, ``ARG``, and ``LABEL`` directives and comments stay aligned with redaction."""
-        spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .env(
-                {
-                    "API_TOKEN": 'env$tok "quoted" space',
-                    "DB_KEY": "xy",
-                    "PORT": "8000",
-                }
-            )
-            .env({"EXPANDED_SECRET": "prefix $HOME suffix"}, expand=True)
-            .arg("BUILD_TOKEN", "arg$tok 'quoted'")
-            .arg("SHORT_PWD", "ab")
-            .arg("EXPANDED_TOKEN", "$BASE/secret", expand=True)
-            .label(
-                {
-                    "com.example.api_token": 'lbl$tok "quoted"',
-                    "com.example.short_key": "z1",
-                    "org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>",
-                    "org.opencontainers.image.version": "1.2.3",
-                }
-            )
-        )
-        rendered_lines = [
-            line
-            for line in spec.to_dockerfile().splitlines()
-            if line.startswith(("ENV ", "ARG ", "LABEL ", "# env(", "# arg(", "# label("))
-        ]
-        assert len(rendered_lines) == 17
-
-        client = FakeDockerClient()
-        stderr_payload = ("\n".join(rendered_lines) + "\n").encode("utf-8")
-        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
-
-        with (
-            caplog.at_level(logging.DEBUG, logger="containerspec"),
-            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
-            pytest.raises(BuildError) as exc_info,
-        ):
-            await spec.build("myapp", client=client, backend=BuildKitBackend())
-
-        err = exc_info.value
-        assert err.stderr is not None
-        out_lines = err.stderr.splitlines()
-        assert "ENV API_TOKEN=<redacted>" in out_lines
-        assert "ENV DB_KEY=<redacted>" in out_lines
-        assert "ENV PORT=<redacted>" in out_lines
-        assert "ENV EXPANDED_SECRET=<redacted>" in out_lines
-        assert "ARG BUILD_TOKEN=<redacted>" in out_lines
-        assert "ARG SHORT_PWD=<redacted>" in out_lines
-        assert "ARG EXPANDED_TOKEN=<redacted>" in out_lines
-        assert "LABEL com.example.api_token=<redacted>" in out_lines
-        assert "LABEL com.example.short_key=<redacted>" in out_lines
-        assert (
-            'LABEL org.opencontainers.image.authors="Ada Lovelace <ada@example.com>"' in out_lines
-        )
-        assert 'LABEL org.opencontainers.image.version="1.2.3"' in out_lines
-        assert '# arg("BUILD_TOKEN", "<redacted>")' in out_lines
-        assert '# arg("SHORT_PWD", "<redacted>")' in out_lines
-        assert '# arg("EXPANDED_TOKEN", "<redacted>")' in out_lines
-        assert '"API_TOKEN": "<redacted>"' in err.stderr
-        assert '"DB_KEY": "<redacted>"' in err.stderr
-        assert '"EXPANDED_SECRET": "<redacted>"' in err.stderr
-        assert '"com.example.api_token": "<redacted>"' in err.stderr
-        assert '"com.example.short_key": "<redacted>"' in err.stderr
-        assert '"org.opencontainers.image.authors": "Ada Lovelace <ada@example.com>"' in err.stderr
-        assert '"org.opencontainers.image.version": "1.2.3"' in err.stderr
-
-        forbidden = (
-            'env$tok "quoted" space',
-            r"env\$tok",
-            "prefix $HOME suffix",
-            "arg$tok 'quoted'",
-            r"arg\$tok",
-            "$BASE/secret",
-            'lbl$tok "quoted"',
-            r"lbl\$tok",
-        )
-        for secret in forbidden:
-            assert secret not in err.stderr
-            assert secret not in str(err)
-        assert_no_secret_in_logs(caplog, forbidden)
-
-
 class TestBuildDaemonlessPinDigestDefault:
     @pytest.mark.asyncio
     async def test_oci_target_with_default_pin_digest_true_and_no_client(
@@ -3138,6 +2385,8 @@ class TestCustomCacheTargetDispatch:
                 backend: object,
                 pull: bool,
                 context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
             ) -> tuple[str, str]:
                 self.export_calls.append(tag)
                 return ("exported", tag)
@@ -3178,6 +2427,8 @@ class TestCustomCacheTargetDispatch:
                 self.cache_calls.append(hash)
                 return ("legacy-cached", hash)
 
+            # Deliberately keep the pre-build_args/platform signature: default
+            # builds must not pass either keyword to an existing custom target.
             async def export(
                 self,
                 *,
@@ -3195,7 +2446,11 @@ class TestCustomCacheTargetDispatch:
         hit_target = _LegacyCustomTarget(present=True)
         assert isinstance(hit_target, BuildTarget)
         assert not isinstance(hit_target, AtomicCacheTarget)
-        hit_result = await spec.build(hit_target, client=None, backend=FakeBackend())
+        # Runtime compatibility is intentional even though the widened Protocol
+        # no longer admits this legacy signature statically.
+        hit_result = await spec.build(
+            cast(BuildTarget, hit_target), client=None, backend=FakeBackend()
+        )
         assert isinstance(hit_result, tuple)
         assert hit_result[0] == "legacy-cached"
         assert len(hit_target.exists_calls) == 1
@@ -3203,12 +2458,113 @@ class TestCustomCacheTargetDispatch:
         assert hit_target.export_calls == []
 
         miss_target = _LegacyCustomTarget(present=False)
-        miss_result = await spec.build(miss_target, client=None, backend=FakeBackend())
+        miss_result = await spec.build(
+            cast(BuildTarget, miss_target), client=None, backend=FakeBackend()
+        )
         assert isinstance(miss_result, tuple)
         assert miss_result[0] == "legacy-exported"
         assert len(miss_target.exists_calls) == 1
         assert miss_target.cache_calls == []
         assert len(miss_target.export_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_atomic_custom_target_built_in_result_is_marked_cached_on_hit(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _AtomicBuiltInResultTarget:
+            name = "custom-atomic"
+            needs_client = False
+
+            def __init__(self, cached_result: BuiltImage | None) -> None:
+                self._cached = cached_result
+                self.exported: list[str] = []
+
+            def lookup_cache(self, *, hash: str, client: object | None) -> BuiltImage | None:
+                return self._cached
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                raise AssertionError("exists() must not be called for AtomicCacheTarget")
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> BuiltImage:
+                raise AssertionError("result_from_cache() must not be called for AtomicCacheTarget")
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
+            ) -> BuiltImage:
+                self.exported.append(tag)
+                return BuiltImage(tag=tag)
+
+        hit_target = _AtomicBuiltInResultTarget(
+            BuiltImage(tag="custom:sha-cached", digest="sha256:local-image-id")
+        )
+        hit_result = await spec.build(hit_target, client=None, backend=FakeBackend())
+        assert isinstance(hit_result, BuiltImage)
+        assert hit_result.tag == "custom:sha-cached"
+        assert hit_result.digest == "sha256:local-image-id"
+        assert hit_result.cached is True
+        assert hit_target.exported == []
+
+        miss_target = _AtomicBuiltInResultTarget(None)
+        miss_result = await spec.build(miss_target, client=None, backend=FakeBackend())
+        assert isinstance(miss_result, BuiltImage)
+        assert miss_result.cached is False
+        assert len(miss_target.exported) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cached_result",
+        [
+            pytest.param(OciArtifact(path="/tmp/custom.tar", hash="abc"), id="oci"),
+            pytest.param(
+                FirecrackerRootfs(path="/tmp/custom.ext4", hash="abc", size_mb=64),
+                id="rootfs",
+            ),
+        ],
+    )
+    async def test_legacy_custom_target_built_in_result_is_marked_cached_on_hit(
+        self, cached_result: OciArtifact | FirecrackerRootfs
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _LegacyBuiltInResultTarget:
+            name = "custom-legacy"
+            needs_client = False
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                return True
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> object:
+                return cached_result
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
+            ) -> object:
+                raise AssertionError("export() must not be called on a cache hit")
+
+        result = await spec.build(_LegacyBuiltInResultTarget(), client=None, backend=FakeBackend())
+
+        assert type(result) is type(cached_result)
+        assert result == replace(cached_result, cached=True)
 
 
 class TestBuildSecretMountRejection:

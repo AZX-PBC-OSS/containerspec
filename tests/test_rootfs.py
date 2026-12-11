@@ -22,6 +22,7 @@ from containerspec.rootfs import (
     create_ext4,
     write_sidecar,
 )
+from containerspec.validation import SpecValidationError
 from tests.conftest import FakeClock, log_records, make_proc
 
 
@@ -272,13 +273,16 @@ class TestWriteSidecar:
     def test_rejects_incomplete_or_invalid_precomputed_integrity_fields(
         self, tmp_path: Path, fields: dict[str, object], match: str
     ) -> None:
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(ValueError, match=match) as exc_info:
             write_sidecar(
                 str(tmp_path / "rootfs.ext4.containerspec.json"),
                 hash_16="0123456789abcdef",
                 spec_json="{}",
                 **fields,  # type: ignore[arg-type]
             )
+
+        # Sidecar integrity is a host-side invariant, not caller spec validation.
+        assert not isinstance(exc_info.value, SpecValidationError)
 
     def test_cleans_up_temp_file_on_replace_failure(self, tmp_path: Path) -> None:
         sidecar_path = tmp_path / "rootfs.ext4.containerspec.json"

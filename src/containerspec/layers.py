@@ -10,12 +10,13 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
-from types import MappingProxyType
 from typing import Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
     MAX_UID_GID,
+    SpecValidationError,
+    frozen_mapping,
     is_root_user_part,
     require_buildkit_for_uv_version,
     validate_abs_fs_path,
@@ -81,7 +82,7 @@ class _PackageInstall(Layer):
     def __post_init__(self) -> None:
         validate_tuple(self.packages, field=f"{self._LABEL} packages")
         if not self.packages:
-            raise ValueError(f"{self._LABEL} requires at least one package")
+            raise SpecValidationError(f"{self._LABEL} requires at least one package")
         for package in cast(tuple[object, ...], self.packages):
             validate_package(package)
 
@@ -109,7 +110,7 @@ class _PythonPackageInstall(Layer):
     def __post_init__(self) -> None:
         validate_tuple(self.packages, field=f"{self._LABEL} packages")
         if not self.packages:
-            raise ValueError(f"{self._LABEL} requires at least one package")
+            raise SpecValidationError(f"{self._LABEL} requires at least one package")
         for package in cast(tuple[object, ...], self.packages):
             validate_python_requirement(package, field=f"{self._LABEL} package")
         if self.index_url is not None:
@@ -130,7 +131,9 @@ def _validate_command_sequence(commands: object, *, field: str) -> None:
     validate_tuple(commands, field=field)
     for index, command in enumerate(cast(tuple[object, ...], commands)):
         if not isinstance(command, str):
-            raise ValueError(f"{field}[{index}] must be a str, got {type(command).__name__}")
+            raise SpecValidationError(
+                f"{field}[{index}] must be a str, got {type(command).__name__}"
+            )
 
 
 def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
@@ -140,7 +143,7 @@ def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
         raw_paths = (src,)
     elif isinstance(src, tuple):
         if not src:
-            raise ValueError(f"{prefix} src requires at least one source")
+            raise SpecValidationError(f"{prefix} src requires at least one source")
         raw_paths = cast(tuple[object, ...], src)
     else:
         raise TypeError(f"{prefix} src must be a str or tuple of str, got {type(src).__name__}")
@@ -228,7 +231,9 @@ class SystemUpdate(Layer):
     def __post_init__(self) -> None:
         if self.manager not in PACKAGE_MANAGERS:
             valid = ", ".join(repr(name) for name in PACKAGE_MANAGERS)
-            raise ValueError(f"system_update manager must be one of {valid} — got {self.manager!r}")
+            raise SpecValidationError(
+                f"system_update manager must be one of {valid} — got {self.manager!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -276,10 +281,10 @@ class Label(Layer):
     so values survive build-time substitution as literals. ``expand=True``
     leaves ``$VAR`` / ``${VAR}`` references intact for ``ARG``-backed metadata
     such as ``GIT_SHA`` or ``BUILD_VERSION``; ``\\`` and ``"`` are still
-    escaped and the value stays double-quoted either way. ``build()`` does not
-    forward ``--build-arg``, so ``expand=True`` references resolve from an
-    ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
-    external builder via ``to_dockerfile()``.
+    escaped and the value stays double-quoted either way. Those references
+    resolve from an ``ARG`` default, a preceding ``ENV``, a value passed to
+    ``build(build_args=...)``, or ``--build-arg`` passed to an external builder
+    via ``to_dockerfile()``.
     """
 
     labels: Mapping[str, str]
@@ -334,7 +339,9 @@ class CacheMount:
         )
         if self.sharing not in _CACHE_SHARING_MODES:
             valid = ", ".join(repr(option) for option in _CACHE_SHARING_MODES)
-            raise ValueError(f"cache mount sharing must be one of {valid} — got {self.sharing!r}")
+            raise SpecValidationError(
+                f"cache mount sharing must be one of {valid} — got {self.sharing!r}"
+            )
         if self.id is not None:
             validate_cache_mount_id(self.id, field="cache mount id")
         _validate_mount_ownership(self.uid, self.gid, kind="cache mount")
@@ -401,12 +408,12 @@ class RunCommands(Layer):
     def __post_init__(self) -> None:
         validate_tuple(self.commands, field="run_commands commands")
         if not self.commands:
-            raise ValueError("run_commands requires at least one command")
+            raise SpecValidationError("run_commands requires at least one command")
         validated: list[str] = []
         for index, raw_command in enumerate(cast(tuple[object, ...], self.commands)):
             command = validate_directive_value(raw_command, field=f"run_commands command {index}")
             if not command.strip():
-                raise ValueError(f"run_commands command {index} cannot be blank")
+                raise SpecValidationError(f"run_commands command {index} cannot be blank")
             validated.append(command)
         object.__setattr__(self, "commands", tuple(validated))
         validate_tuple(self.mounts, field="run_commands mounts")
@@ -435,7 +442,7 @@ class Chown(Layer):
     def __post_init__(self) -> None:
         validate_fs_path(self.path, field="chown path")
         if (self.uid is None) != (self.gid is None):
-            raise ValueError(
+            raise SpecValidationError(
                 f'chown("{self.path}"): uid and gid must both be specified or both omitted'
             )
         if self.uid is not None:
@@ -475,7 +482,7 @@ class User(Layer):
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
-                raise ValueError(
+                raise SpecValidationError(
                     f"Invalid user home: {self.home!r} cannot be used with create_home=True. "
                     "Pass create_home=False or a subdirectory path such as '/var/lib/app'."
                 )
@@ -498,7 +505,7 @@ class SwitchUser(Layer):
         if self.home is not None:
             validate_abs_fs_path(self.home, field="switch_user home")
             if is_root_user_part(self.user):
-                raise ValueError(
+                raise SpecValidationError(
                     f"switch_user({self.user!r}, home={self.home!r}): a home directory is "
                     "meaningless for root, whose runtime $HOME is /root"
                 )
@@ -520,7 +527,7 @@ class Expose(Layer):
     def __post_init__(self) -> None:
         validate_tuple(self.ports, field="expose ports")
         if not self.ports:
-            raise ValueError("expose requires at least one port")
+            raise SpecValidationError("expose requires at least one port")
         for port in cast(tuple[object, ...], self.ports):
             validate_int(port, field="expose port", min_value=1, max_value=65535)
 
@@ -541,7 +548,7 @@ class Volume(Layer):
     def __post_init__(self) -> None:
         validate_tuple(self.paths, field="volume paths")
         if not self.paths:
-            raise ValueError("volume requires at least one path")
+            raise SpecValidationError("volume requires at least one path")
         for path in cast(tuple[object, ...], self.paths):
             validate_volume_path(path, field="volume path")
 
@@ -567,18 +574,18 @@ class Healthcheck(Layer):
                     self.retries,
                 )
             ):
-                raise ValueError("healthcheck(None) does not accept timing/retry options")
+                raise SpecValidationError("healthcheck(None) does not accept timing/retry options")
             return
         if isinstance(self.cmd, str):
             if not self.cmd.strip():
-                raise ValueError("healthcheck command cannot be empty")
+                raise SpecValidationError("healthcheck command cannot be empty")
             object.__setattr__(
                 self, "cmd", validate_directive_value(self.cmd, field="healthcheck cmd")
             )
         else:
             _validate_command_sequence(self.cmd, field="healthcheck command")
             if not self.cmd:
-                raise ValueError("healthcheck command sequence cannot be empty")
+                raise SpecValidationError("healthcheck command sequence cannot be empty")
         for kw_name, duration in (
             ("interval", self.interval),
             ("timeout", self.timeout),
@@ -643,7 +650,7 @@ class Copy(Layer):
         for index, is_dir in enumerate(self.src_is_dir):
             validate_bool(is_dir, field=f"copy src_is_dir[{index}]")
         if self.src_is_dir and len(self.src_is_dir) != len(self.src_paths):
-            raise ValueError(
+            raise SpecValidationError(
                 f"copy src_is_dir must be empty or carry one entry per source "
                 f"({len(self.src_paths)}), got {len(self.src_is_dir)}"
             )
@@ -727,7 +734,7 @@ class YarnInstall(_PackageInstall):
         if self.yarn_version is not None:
             validate_npm_version(self.yarn_version, field=f"{self._LABEL} yarn_version")
             if not self.yarn_version.startswith("1."):
-                raise ValueError(
+                raise SpecValidationError(
                     f"Invalid {self._LABEL} yarn_version: {self.yarn_version!r}. "
                     "yarn_install() renders 'yarn global add', which only Yarn Classic 1.x "
                     "supports (Yarn 2+ removed 'yarn global')."
@@ -828,11 +835,6 @@ type AnyLayer = (
 )
 
 
-def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
-    """Wrap a dict in MappingProxyType for immutability."""
-    return MappingProxyType(dict(vars))
-
-
 def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
     """Reject a layer that portable rendering cannot express.
 
@@ -849,7 +851,7 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
             require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
         case RunCommands():
             if any(isinstance(mount, SecretMount) for mount in layer.mounts):
-                raise ValueError(
+                raise SpecValidationError(
                     "run_commands(mounts=[SecretMount(...)]) requires BuildKit: portable "
                     "(buildkit=False) rendering has no way to pass the secret. Render with "
                     "buildkit=True and build externally with docker buildx build --secret or "
@@ -857,7 +859,7 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
                 )
         case Copy() | CopyFromStage() | CopyFromImage():
             if layer.chmod is not None:
-                raise ValueError(
+                raise SpecValidationError(
                     f"COPY chmod={layer.chmod!r} requires BuildKit: portable (buildkit=False) "
                     "rendering uses the classic builder, which does not support COPY --chmod. "
                     "Build with a BuildKit-capable backend (BuildKit or Buildah), or omit chmod=."

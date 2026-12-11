@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import Final, Literal
 
+from containerspec.validation import SpecValidationError
+
 
 @dataclass(frozen=True)
 class DistroProfile:
@@ -178,10 +180,10 @@ def validate_distro(distro: object) -> None:
     if distro is None:
         return
     if not isinstance(distro, str):
-        raise ValueError(f"distro must be a str, got {type(distro).__name__}: {distro!r}")
+        raise SpecValidationError(f"distro must be a str, got {type(distro).__name__}: {distro!r}")
     if distro not in DISTRO_PROFILES:
         valid = ", ".join(repr(name) for name in DISTRO_PROFILES)
-        raise ValueError(f"distro must be one of {valid} — got {distro!r}")
+        raise SpecValidationError(f"distro must be one of {valid} — got {distro!r}")
 
 
 def get_profile(distro: str | None) -> DistroProfile:

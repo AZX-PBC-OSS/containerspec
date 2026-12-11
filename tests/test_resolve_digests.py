@@ -12,12 +12,19 @@ from typing import Any
 
 import pytest
 
-from containerspec import CopyFromImage, ImageSpec, OciTarget, SecretMount
+from containerspec import (
+    CopyFromImage,
+    FirecrackerRootfsTarget,
+    ImageSpec,
+    OciTarget,
+    SecretMount,
+)
 from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
     _sha256_digest,
     log_records,
+    write_ext4_image,
     write_oci_archive,
 )
 
@@ -605,3 +612,60 @@ class TestResolvedDigestsRenderingAndHashing:
         assert artifact.path == str(oci_path)
         assert backend.calls[0]["dockerfile"] == spec.to_dockerfile()
         assert len(log_records(caplog, "containerspec.hash.pin_digest_skipped")) == 1
+
+    @pytest.mark.asyncio
+    async def test_daemonless_build_with_resolved_digests_pins_refs_without_warnings(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        digests = {
+            "python:3.12-slim": _sha256_digest("11"),
+            "ghcr.io/acme/tools:1.0": _sha256_digest("33"),
+        }
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy_from_image(
+            "ghcr.io/acme/tools:1.0", "/bin/tool", "/usr/local/bin/tool"
+        )
+        backend = FakeBackend(on_export=write_oci_archive)
+        oci_path = tmp_path / "app.tar"
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            artifact = await spec.build(
+                OciTarget(path=str(oci_path)), backend=backend, resolved_digests=digests
+            )
+
+        assert artifact.path == str(oci_path)
+        assert artifact.hash == spec.content_hash(resolved_digests=digests)[:16]
+        dockerfile = backend.calls[0]["dockerfile"]
+        assert dockerfile == spec.to_dockerfile(resolved_digests=digests)
+        assert f"FROM python:3.12-slim@{digests['python:3.12-slim']}\n" in dockerfile
+        assert (
+            f"COPY --from=ghcr.io/acme/tools:1.0@{digests['ghcr.io/acme/tools:1.0']} "
+            "/bin/tool /usr/local/bin/tool"
+        ) in dockerfile
+        assert log_records(caplog, "containerspec.hash.pin_digest_skipped") == []
+
+    @pytest.mark.asyncio
+    async def test_daemonless_rootfs_build_with_resolved_digests_pins_base_without_warnings(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        digest = _sha256_digest("44")
+        resolved = {"python:3.12-slim": digest}
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+        rootfs_path = tmp_path / "app.ext4"
+        backend = FakeBackend()
+        monkeypatch.setattr("containerspec.targets.check_mke2fs", lambda: None)
+        monkeypatch.setattr("containerspec.targets.create_ext4", write_ext4_image)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            artifact = await spec.build(
+                FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64),
+                backend=backend,
+                resolved_digests=resolved,
+            )
+
+        assert artifact.path == str(rootfs_path)
+        assert artifact.hash == spec.content_hash(resolved_digests=resolved)[:16]
+        assert f"FROM python:3.12-slim@{digest}\n" in backend.calls[0]["dockerfile"]
+        assert log_records(caplog, "containerspec.hash.pin_digest_skipped") == []

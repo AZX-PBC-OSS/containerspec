@@ -1105,11 +1105,19 @@ class TestTargetStageIdentity:
 
         # ``content_hash()``/``tag()`` deliberately expose no cache-control
         # parameters, so a caller passing one must fail loudly instead of being
-        # silently ignored.
+        # silently ignored. Pyright flags the unknown keywords, so each argument
+        # carries a narrow ignore: the ``TypeError`` is the assertion.
         with pytest.raises(TypeError):
-            spec.content_hash(client=None, no_cache=True)  # type: ignore[call-arg]
+            spec.content_hash(
+                client=None,
+                no_cache=True,  # pyright: ignore[reportCallIssue]
+            )
         with pytest.raises(TypeError):
-            spec.tag("app", client=None, no_cache_filter=("builder",))  # type: ignore[call-arg]
+            spec.tag(
+                "app",
+                client=None,
+                no_cache_filter=("builder",),  # pyright: ignore[reportCallIssue]
+            )
 
 
 class TestGoldenHash:

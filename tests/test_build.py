@@ -2431,8 +2431,8 @@ class TestCustomCacheTargetDispatch:
                 self.cache_calls.append(hash)
                 return ("legacy-cached", hash)
 
-            # Deliberately keep the pre-build_args/platform signature: default
-            # builds must not pass either keyword to an existing custom target.
+            # Deliberately keep the original signature: default builds must not
+            # pass any later invocation option to an existing custom target.
             async def export(
                 self,
                 *,

@@ -596,7 +596,7 @@ async def execute_build(
         else None
     )
     # Absent options are omitted so custom targets and backends that predate
-    # build_args/platform/target_stage/no_cache keep working on default builds.
+    # any of these invocation options keep working on default builds.
     invocation_options: dict[str, Any] = {}
     if validated_build_args is not None:
         invocation_options["build_args"] = validated_build_args

@@ -504,6 +504,32 @@ class TestTargetStageBuild:
         assert filtered.tag == expected_tag
 
     @pytest.mark.asyncio
+    async def test_docker_backend_targeting_and_cache_bypass_use_portable_identity(self) -> None:
+        spec = _multi_stage_spec()
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+        expected_tag = spec.tag(
+            "warden/test", client=client, buildkit=False, target_stage="builder"
+        )
+
+        result = await spec.build(
+            "warden/test",
+            client=client,
+            backend=backend,
+            target_stage="BUILDER",
+            no_cache=True,
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        assert result.cached is False
+        assert (result.uid, result.hf_home) == (1000, "/home/app/.cache/huggingface")
+        (build_call,) = client.images.build_calls
+        assert build_call["target"] == "builder"
+        assert build_call["nocache"] is True
+        assert b"# syntax=" not in build_call["fileobj"].getvalue()
+
+    @pytest.mark.asyncio
     async def test_targeted_build_enriches_from_the_selected_stage(self) -> None:
         spec = _multi_stage_spec()
 

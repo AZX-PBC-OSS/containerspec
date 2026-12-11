@@ -123,27 +123,26 @@ files from an external registry image without registering a build stage, use
 
 ```python
 import asyncio
-from containerspec import ImageSpec
+from containerspec import BuildKitBackend, ImageSpec
 
 builder = (
     ImageSpec.from_registry("alpine:3.20", pin_digest=False)
     .run_commands("mkdir -p /out && printf 'compiled\\n' > /out/app")
     .with_stage("builder")
 )
-runtime = (
-    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-    .copy_from_stage(builder, "/out/app", "/usr/local/bin/app")
+runtime = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+    builder, "/out/app", "/usr/local/bin/app"
 )
 
 # Build only the builder stage. The tag matches tag(..., target_stage=...) and
 # differs from the untargeted build's tag.
-builder_image = asyncio.run(runtime.build("myapp-builder", target_stage="BUILDER"))
-assert builder_image.tag == runtime.tag(
-    "myapp-builder", client=None, target_stage="builder"
+builder_image = asyncio.run(
+    runtime.build("myapp-builder", backend=BuildKitBackend(), target_stage="BUILDER")
 )
+assert builder_image.tag == runtime.tag("myapp-builder", client=None, target_stage="builder")
 
 # Force a fresh export while keeping the same tag.
-rebuilt = asyncio.run(runtime.build("myapp", no_cache=True))
+rebuilt = asyncio.run(runtime.build("myapp", backend=BuildKitBackend(), no_cache=True))
 assert rebuilt.cached is False
 ```
 

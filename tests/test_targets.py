@@ -539,8 +539,8 @@ class TestDockerTarget:
         )
 
         # Fixed order: sorted runtime labels first, the canonical spec label last and
-        # therefore unoverridable. ``LegacyShapeBackend`` accepts neither build option,
-        # so a default export must not forward them.
+        # therefore unoverridable. ``LegacyShapeBackend`` accepts none of the optional
+        # invocation inputs, so a default export must not forward them.
         assert list(backend.calls[0]["labels"].items()) == [
             ("a.example", "first"),
             ("z.example", "last"),
@@ -790,8 +790,8 @@ class TestFirecrackerRootfsTarget:
                 pull=False,
             )
 
-        # The backend accepts neither build option, so forwarding them would have
-        # raised TypeError exactly as a real backend predating them would.
+        # The backend accepts none of these invocation options, so forwarding any
+        # would raise TypeError exactly as a real backend predating them would.
         assert "build_args" not in backend.calls[0]
         assert "platform" not in backend.calls[0]
         assert "target_stage" not in backend.calls[0]
@@ -1687,8 +1687,8 @@ class TestOciExport:
         oci_path = tmp_path / "tar.tar"
         backend = LegacyShapeBackend(on_export=write_oci_archive)
 
-        # The double accepts neither build option, so forwarding even an empty
-        # mapping or explicit None would break an existing custom backend.
+        # The double accepts none of these invocation options, so forwarding even
+        # an empty mapping or explicit None would break an existing custom backend.
         await OciTarget(path=str(oci_path)).export(
             dockerfile="FROM base\n",
             tag="containerspec-oci:sha-abc123def4567890",

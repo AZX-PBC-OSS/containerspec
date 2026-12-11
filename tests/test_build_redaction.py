@@ -17,6 +17,7 @@ from containerspec import (
     DockerBackend,
     DockerTarget,
     ImageSpec,
+    RegistryTarget,
 )
 from tests.conftest import (
     FakeBackend,
@@ -796,6 +797,37 @@ class TestBuildSecretRedaction:
             "echoed <redacted>\n"
         )
         assert_no_secret_in_logs(caplog, (label_secret,))
+
+    @pytest.mark.asyncio
+    async def test_sensitive_registry_target_labels_and_tag_are_redacted(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        label_secret = "registry-label-secret"
+        target = RegistryTarget(
+            "registry.example.com/app",
+            tag=label_secret,
+            labels={"com.example.api_token": label_secret, "com.example.ci": "42"},
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        stderr_payload = (
+            f"--label com.example.api_token={label_secret}\n--label com.example.ci=42\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(target, backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr == (
+            "--label com.example.api_token=<redacted>\n--label com.example.ci=42\n"
+        )
+        assert_no_secret_in_logs(caplog, (label_secret,))
+        (backend_failure,) = log_records(caplog, "containerspec.buildx.dockerfile_failed")
+        assert label_secret not in str(getattr(backend_failure, "tag", ""))
 
     @pytest.mark.parametrize(
         ("cache_from", "cache_secret", "masked_entry"),

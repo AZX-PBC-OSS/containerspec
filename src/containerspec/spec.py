@@ -90,6 +90,8 @@ if TYPE_CHECKING:
         FirecrackerRootfsTarget,
         OciArtifact,
         OciTarget,
+        PushedImage,
+        RegistryTarget,
     )
 
 
@@ -1625,13 +1627,14 @@ class ImageSpec:
     def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
         """Attach the built image's metadata, resolved from the stage this build targeted.
 
-        ``target_stage`` is the caller's spelling of an already-validated
+        Applies to both local (``BuiltImage``) and registry (``PushedImage``)
+        results. ``target_stage`` is the caller's spelling of an already-validated
         selectable stage; a targeted build reports the metadata of the stage it
         built rather than the final runtime stage's.
         """
-        from containerspec.targets import BuiltImage
+        from containerspec.targets import BuiltImage, PushedImage
 
-        if not isinstance(result, BuiltImage):
+        if not isinstance(result, BuiltImage | PushedImage):
             return result
         source = (
             self
@@ -1673,6 +1676,23 @@ class ImageSpec:
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage: ...
+
+    @overload
+    async def build(
+        self,
+        target: RegistryTarget,
+        *,
+        client: Any = None,
+        backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
+    ) -> PushedImage: ...
 
     @overload
     async def build(
@@ -1791,6 +1811,14 @@ class ImageSpec:
         requested: ``BuildahBackend`` does not enable ``--layers`` and
         ``DockerBackend``'s classic builder has no per-stage equivalent, so both
         fail closed; ``BuildKitBackend`` supports it.
+
+        A ``RegistryTarget`` pushes one image to an OCI registry instead of
+        loading it locally and returns a ``PushedImage`` whose ``digest`` was
+        verified from the builder's metadata file. Stage-aware enrichment applies
+        to it exactly as for ``BuiltImage``. A built-in backend that cannot push
+        (``BuildahBackend`` or ``DockerBackend``) and an
+        ``oci_mediatypes=False`` single-manifest request without disabled
+        attestations fail closed before staging.
 
         Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
         unchanged on default builds: ``target_stage``, ``no_cache``, and

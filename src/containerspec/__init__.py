@@ -77,6 +77,8 @@ from containerspec.targets import (
     FirecrackerRootfsTarget,
     OciArtifact,
     OciTarget,
+    PushedImage,
+    RegistryTarget,
 )
 from containerspec.validation import SPEC_LABEL, SpecValidationError
 
@@ -124,6 +126,8 @@ __all__ = [
     "PacmanInstall",
     "PipInstall",
     "PnpmInstall",
+    "PushedImage",
+    "RegistryTarget",
     "RunCommands",
     "RunScript",
     "RustInstall",

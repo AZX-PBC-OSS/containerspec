@@ -24,6 +24,7 @@ from containerspec import (
     DockerTarget,
     FirecrackerRootfsTarget,
     MissingToolError,
+    RegistryTarget,
     SpecValidationError,
 )
 from containerspec._process import bind_output_redaction
@@ -3385,3 +3386,80 @@ class TestAutoDetect:
 
         backend = auto_detect_backend()
         assert isinstance(backend, BuildKitBackend)
+
+    @patch("containerspec.backends.subprocess.run")
+    @patch("containerspec.backends.shutil.which")
+    def test_registry_target_uses_buildkit_when_buildx_is_available(
+        self, mock_which: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_which.return_value = "/usr/bin/docker"
+        mock_run.return_value = _completed_proc(0)
+        from containerspec.backends import auto_detect_backend
+
+        backend = auto_detect_backend(target=RegistryTarget(name="registry.example.com/app"))
+
+        assert isinstance(backend, BuildKitBackend)
+        mock_which.assert_called_once_with("docker")
+        mock_run.assert_called_once_with(
+            ["docker", "buildx", "version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30.0,
+            check=False,
+        )
+
+    def test_registry_target_buildx_timeout_does_not_recommend_a_docker_fallback(self) -> None:
+        from containerspec.backends import auto_detect_backend
+
+        timeout_error = subprocess.TimeoutExpired(cmd=["docker", "buildx", "version"], timeout=30.0)
+        with (
+            patch("containerspec.backends.shutil.which", return_value="/usr/bin/docker"),
+            patch("containerspec.backends.subprocess.run", side_effect=timeout_error),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            auto_detect_backend(target=RegistryTarget(name="registry.example.com/app"))
+
+        message = str(exc_info.value)
+        assert "RegistryTarget requires docker buildx" in message
+        assert "timed out after 30s" in message
+        assert "backend=DockerBackend()" not in message
+        assert exc_info.value.__cause__ is timeout_error
+
+    @pytest.mark.parametrize(
+        ("docker_path", "buildx_returncode", "reason"),
+        [
+            pytest.param(None, 0, "docker_not_on_path", id="docker-missing"),
+            pytest.param("/usr/bin/docker", 1, "nonzero_exit", id="buildx-unavailable"),
+        ],
+    )
+    def test_registry_target_without_buildx_raises_without_falling_back(
+        self,
+        docker_path: str | None,
+        buildx_returncode: int,
+        reason: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from containerspec.backends import auto_detect_backend
+
+        def which(cmd: str) -> str | None:
+            # Buildah being installed must not turn a registry push into a Buildah build.
+            if cmd == "buildah":
+                return "/usr/bin/buildah"
+            return docker_path
+
+        with (
+            patch("containerspec.backends.shutil.which", side_effect=which),
+            patch(
+                "containerspec.backends.subprocess.run",
+                return_value=_completed_proc(buildx_returncode),
+            ),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            pytest.raises(BuildError, match="requires docker buildx") as exc_info,
+        ):
+            auto_detect_backend(target=RegistryTarget(name="registry.example.com/app"))
+
+        assert reason in str(exc_info.value)
+        (record,) = log_records(caplog, "containerspec.backend.buildx_unavailable")
+        assert getattr(record, "reason", None) == reason
+        assert getattr(record, "fallback_backend", None) == "none"
+        assert getattr(record, "target", None) == "RegistryTarget"

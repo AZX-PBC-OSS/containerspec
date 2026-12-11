@@ -68,6 +68,8 @@ from containerspec.backends import (
     close_docker_client,
     ensure_compatible_docker_clients,
     ensure_no_cache_filter_supported,
+    ensure_registry_push_backend,
+    ensure_single_manifest_compatibility,
     open_docker_client,
 )
 from containerspec.layers import Arg, Copy, Env, Label, RunCommands, RunScript, SecretMount
@@ -81,6 +83,8 @@ from containerspec.targets import (
     FirecrackerRootfs,
     OciArtifact,
     PreflightTarget,
+    PushedImage,
+    RegistryTarget,
 )
 from containerspec.validation import (
     SpecValidationError,
@@ -141,10 +145,10 @@ def collect_output_redactions(
     """Collect build-scoped output redaction rules from the spec and its invocation.
 
     Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
-    its transitive stages, every ``build_args`` value, sensitive runtime
-    ``DockerTarget.labels``, and credential-shaped values in the Buildx CSV
-    values this build passes: external cache specifications and string
-    ``provenance`` / ``sbom`` attestation attributes.
+    its transitive stages, every ``build_args`` value, sensitive runtime target
+    ``labels`` (``DockerTarget`` and ``RegistryTarget``), and credential-shaped
+    values in the Buildx CSV values this build passes: external cache
+    specifications and string ``provenance`` / ``sbom`` attestation attributes.
 
     Diagnostics are redacted through both recognized directive/flag forms and
     the bare value where the key is credential-shaped or the value is long
@@ -326,9 +330,17 @@ def _mark_cache_hit(result: object) -> object:
     custom target that constructs a built-in result from its own cache entry
     leaves the default and is normalized here.
     """
-    if isinstance(result, BuiltImage | FirecrackerRootfs | OciArtifact):
+    if isinstance(result, BuiltImage | PushedImage | FirecrackerRootfs | OciArtifact):
         return replace(result, cached=True)
     return result
+
+
+def _ensure_registry_push_supported(target: BuildTarget, backend: BuildBackend) -> None:
+    """Fail closed before staging when a registry push cannot be honoured."""
+    if not isinstance(target, RegistryTarget):
+        return
+    ensure_registry_push_backend(backend)
+    ensure_single_manifest_compatibility(backend, oci_mediatypes=target.oci_mediatypes)
 
 
 def prepare_build_context(
@@ -558,6 +570,11 @@ async def execute_build(
     artifact, although the content hash and tag still describe only image
     content.
 
+    A ``RegistryTarget`` build resolves its tag through ``resolve_tag()`` so an
+    explicit registry tag wins, and rejects a built-in backend that cannot push
+    before staging. The single-manifest rule (``oci_mediatypes=False`` requires
+    disabled attestations) is checked in the same pre-staging window.
+
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
     builds do not block the event loop, and a worker that fails after the
@@ -592,8 +609,9 @@ async def execute_build(
         cache_bypass_reasons.append("no_cache_filter")
     if backend is not None:
         # Fail before any Docker I/O when the caller named a backend that cannot
-        # honour per-stage cache bypass.
+        # honour per-stage cache bypass or a registry push.
         ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
+        _ensure_registry_push_supported(resolved_target, backend)
     prevalidated_digests = (
         _digests.validate_resolved_digest_entries(resolved_digests)
         if resolved_digests is not None
@@ -612,7 +630,11 @@ async def execute_build(
         invocation_options["no_cache"] = True
     if validated_no_cache_filter:
         invocation_options["no_cache_filter"] = validated_no_cache_filter
-    runtime_labels = resolved_target.labels if isinstance(resolved_target, DockerTarget) else None
+    runtime_labels = (
+        resolved_target.labels
+        if isinstance(resolved_target, DockerTarget | RegistryTarget)
+        else None
+    )
     buildx_csv_values: tuple[str, ...] = ()
     if isinstance(backend, BuildKitBackend):
         buildx_csv_values = (
@@ -650,9 +672,11 @@ async def execute_build(
             if isinstance(backend, DockerBackend):
                 ensure_compatible_docker_clients(backend.client, client)
             # Auto-detection may have selected a backend without per-stage cache
-            # support; reject before digest resolution or staging. The self-created
-            # client is closed by the outer finally on this exit path.
+            # support or registry push support; reject before digest resolution or
+            # staging. The self-created client is closed by the outer finally on
+            # this exit path.
             ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
+            _ensure_registry_push_supported(resolved_target, backend)
 
             if isinstance(backend, BuildKitBackend) and (
                 backend.provenance is not None or backend.sbom is not None
@@ -692,7 +716,11 @@ async def execute_build(
             )
             hash_str = _graph.hash_canonical_json(canonical)
             hash_16 = hash_str[:16]
-            tag = f"{resolved_target.name}:sha-{hash_16}"
+            tag = (
+                resolved_target.resolve_tag(hash_16)
+                if isinstance(resolved_target, RegistryTarget)
+                else f"{resolved_target.name}:sha-{hash_16}"
+            )
             target_name = type(resolved_target).__name__
 
             logger.info(
@@ -781,8 +809,7 @@ async def execute_build(
                 # Redact each not-yet-safe dynamic part before marking the composition.
                 # The summary is already marked, so redacting the whole message would
                 # transform it twice; leaving these parts unprocessed could leak paths.
-                safe_target_name = redact_text(resolved_target.name)
-                message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
+                message = f"Build failed for {redact_text(tag)}: {cause_summary}"
                 if dockerfile_write_error is not None:
                     safe_write_error = redact_text(str(dockerfile_write_error))
                     message += f". Failed to save debug Dockerfile ({safe_write_error})"
@@ -940,5 +967,5 @@ async def execute_build(
                 if deferred_client is not None:
                     await close_docker_client(deferred_client, primary_failed=primary_failed)
 
-    logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
+    logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": redact_text(tag)})
     return result

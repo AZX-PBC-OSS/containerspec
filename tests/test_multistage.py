@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,12 +15,14 @@ from containerspec import (
     Copy,
     CopyFromStage,
     ImageSpec,
+    PushedImage,
+    RegistryTarget,
     SecretMount,
     SpecValidationError,
     StageSpec,
 )
 from containerspec._graph import selectable_stages
-from tests.conftest import _sha256_digest
+from tests.conftest import FakeBackend, _sha256_digest
 
 
 def _uv_pipeline_spec() -> ImageSpec:
@@ -1038,3 +1043,37 @@ class TestStageInheritedShell:
         df = child.to_dockerfile(buildkit=False)
 
         assert '# run_script()\nRUN ["/bin/bash", "-ec", "echo $0\\n"]' in df
+
+
+class TestRegistryPushStageTargeting:
+    @pytest.mark.asyncio
+    async def test_targeted_push_enriches_from_the_selected_stage_spec(self) -> None:
+        digest = _sha256_digest("ef")
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        async def write_metadata(**call: Any) -> None:
+            await asyncio.to_thread(
+                Path(call["metadata_file"]).write_text,
+                json.dumps({"containerimage.digest": digest}),
+                encoding="utf-8",
+            )
+
+        result = await spec.build(
+            RegistryTarget(name="registry.example.com/team/app"),
+            backend=FakeBackend(on_export=write_metadata),
+            target_stage="BUILDER",
+        )
+
+        targeted_hash = spec.content_hash(client=None, target_stage="builder")[:16]
+        assert isinstance(result, PushedImage)
+        assert (result.uid, result.hf_home) == (1000, "/home/app/.cache/huggingface")
+        assert result.digest == digest
+        assert result.spec_hash == targeted_hash
+        assert result.tag == f"registry.example.com/team/app:sha-{targeted_hash}"

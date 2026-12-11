@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+import traceback
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +22,7 @@ from docker.errors import APIError, ImageNotFound
 
 import containerspec.targets as targets_mod
 from containerspec import (
+    SPEC_LABEL,
     AtomicCacheTarget,
     BuildahBackend,
     BuildBackend,
@@ -34,6 +36,8 @@ from containerspec import (
     MissingToolError,
     OciArtifact,
     OciTarget,
+    PushedImage,
+    RegistryTarget,
     SpecValidationError,
 )
 from containerspec._staging import validate_and_hash_artifact
@@ -44,6 +48,7 @@ from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
     LegacyShapeBackend,
+    _sha256_digest,
     export_staging_dirs,
     integrity_reasons,
     log_records,
@@ -61,6 +66,25 @@ OPERATIONAL_OSERROR_CODES = [
 ]
 
 ROOTFS_CLEANUP_LABEL = "buildah.rootfs_cleanup"
+
+
+_DIGEST = _sha256_digest("ab")
+
+
+async def _write_metadata(**call: Any) -> None:
+    """Write a Buildx metadata record carrying a valid manifest digest."""
+    await asyncio.to_thread(
+        Path(call["metadata_file"]).write_text,
+        json.dumps({"containerimage.digest": _DIGEST}),
+        encoding="utf-8",
+    )
+
+
+def _metadata_payload_writer(payload: bytes) -> Any:
+    async def write(**call: Any) -> None:
+        await asyncio.to_thread(Path(call["metadata_file"]).write_bytes, payload)
+
+    return write
 
 
 @pytest.fixture
@@ -662,6 +686,516 @@ class TestDockerTarget:
 
         assert backend.calls[0]["tag"] == "warden/test:sha-abc123def4567890"
         assert result == BuiltImage(tag="warden/test:sha-abc123def4567890", digest=None)
+
+
+class TestPushedImage:
+    def test_validates_and_preserves_the_manifest_digest(self) -> None:
+        pushed = PushedImage(
+            tag="registry.example.com/app:v1",
+            digest=_DIGEST,
+            digest_ref=f"registry.example.com/app@{_DIGEST}",
+            spec_hash="abc123def4567890",
+        )
+
+        assert pushed.digest == _DIGEST
+        assert pushed.cached is False
+        assert pushed.hf_home is None
+        assert pushed.uid is None
+
+    def test_rejects_a_malformed_digest(self) -> None:
+        with pytest.raises(SpecValidationError, match="PushedImage digest"):
+            PushedImage(
+                tag="registry.example.com/app:v1",
+                digest="not-a-digest",
+                digest_ref="registry.example.com/app@not-a-digest",
+                spec_hash="abc123def4567890",
+            )
+
+
+class TestRegistryTarget:
+    def test_zero_config_push_target_resolves_the_content_hashed_tag(self) -> None:
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        assert target.tag is None
+        assert target.oci_mediatypes is None
+        assert target.labels is None
+        assert target.attach_spec_label is True
+        assert target.needs_client is False
+        assert target.resolve_tag("abc123def4567890") == (
+            "registry.example.com/team/app:sha-abc123def4567890"
+        )
+
+    def test_explicit_tag_wins_over_the_content_hashed_tag(self) -> None:
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1.2.3")
+
+        assert target.resolve_tag("abc123def4567890") == "registry.example.com/team/app:v1.2.3"
+
+    def test_exists_is_always_false(self) -> None:
+        assert (
+            RegistryTarget(name="registry.example.com/team/app").exists(hash="abc123", client=None)
+            is False
+        )
+
+    def test_local_cache_lookup_is_unsupported(self) -> None:
+        with pytest.raises(RuntimeError, match="does not support local cache lookup"):
+            RegistryTarget(name="registry.example.com/team/app").result_from_cache(
+                hash="abc123", client=None
+            )
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("Registry/App", id="uppercase-path"),
+            pytest.param("registry.example.com/app:latest", id="tagged"),
+            pytest.param("registry.example.com/app@sha256:abc", id="digested"),
+            pytest.param("   ", id="whitespace"),
+        ],
+    )
+    def test_rejects_invalid_repository_names(self, name: str) -> None:
+        with pytest.raises(SpecValidationError, match="RegistryTarget name"):
+            RegistryTarget(name=name)
+
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("has space", id="space"),
+            pytest.param("a" * 129, id="too-long"),
+            pytest.param("-leading", id="leading-dash"),
+            pytest.param("a/b", id="slash"),
+        ],
+    )
+    def test_rejects_invalid_tags(self, tag: str) -> None:
+        with pytest.raises(SpecValidationError, match="RegistryTarget tag"):
+            RegistryTarget(name="registry.example.com/team/app", tag=tag)
+
+    @pytest.mark.parametrize(
+        "oci_mediatypes",
+        [
+            pytest.param(1, id="int-one"),
+            pytest.param(0, id="int-zero"),
+            pytest.param("true", id="string"),
+        ],
+    )
+    def test_rejects_non_bool_oci_mediatypes(self, oci_mediatypes: object) -> None:
+        with pytest.raises(SpecValidationError, match="RegistryTarget oci_mediatypes"):
+            RegistryTarget(
+                name="registry.example.com/team/app",
+                oci_mediatypes=oci_mediatypes,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    @pytest.mark.parametrize(
+        "attach_spec_label",
+        [
+            pytest.param(1, id="int"),
+            pytest.param("false", id="string"),
+        ],
+    )
+    def test_rejects_non_bool_attach_spec_label(self, attach_spec_label: object) -> None:
+        with pytest.raises(SpecValidationError, match="RegistryTarget attach_spec_label"):
+            RegistryTarget(
+                name="registry.example.com/team/app",
+                attach_spec_label=attach_spec_label,  # type: ignore[arg-type]  # runtime boundary
+            )
+
+    @pytest.mark.parametrize("labels", [None, {}])
+    def test_absent_runtime_labels_normalize_to_none(self, labels: dict[str, str] | None) -> None:
+        target = RegistryTarget(name="registry.example.com/team/app", labels=labels)
+
+        assert target.labels is None
+        assert target == RegistryTarget(name="registry.example.com/team/app")
+
+    def test_runtime_labels_are_validated_frozen_and_hashable_by_value(self) -> None:
+        first = RegistryTarget(
+            name="registry.example.com/team/app",
+            labels={"z.example": "last", "a.example": "first"},
+        )
+        same = RegistryTarget(
+            name="registry.example.com/team/app",
+            labels={"a.example": "first", "z.example": "last"},
+        )
+        other = RegistryTarget(name="registry.example.com/team/app", labels={"a.example": "other"})
+
+        assert isinstance(first.labels, MappingProxyType)
+        assert list(first.labels or {}) == ["a.example", "z.example"]
+        with pytest.raises(TypeError):
+            cast(dict[str, str], first.labels)["new.example"] = "x"
+        assert first == same
+        assert hash(first) == hash(same)
+        assert first != other
+        assert len({first, same, other}) == 2
+
+    def test_runtime_labels_reject_the_reserved_containerspec_namespace(self) -> None:
+        with pytest.raises(SpecValidationError, match="reserved"):
+            RegistryTarget(
+                name="registry.example.com/team/app", labels={"containerspec.runtime": "x"}
+            )
+
+    def test_runtime_labels_reject_a_non_mapping(self) -> None:
+        with pytest.raises(TypeError, match="mapping"):
+            RegistryTarget(
+                name="registry.example.com/team/app",
+                labels=["com.example.ci"],  # type: ignore[arg-type]  # runtime boundary
+            )
+
+    @pytest.mark.asyncio
+    async def test_export_pushes_one_image_and_verifies_the_metadata_digest(self) -> None:
+        initial_metadata_states: list[tuple[int, bool]] = []
+
+        async def write_metadata(**call: Any) -> None:
+            metadata_path = Path(call["metadata_file"])
+            initial_metadata_states.append(
+                await asyncio.to_thread(
+                    lambda: (metadata_path.parent.stat().st_mode & 0o777, metadata_path.exists())
+                )
+            )
+            await _write_metadata(**call)
+
+        backend = FakeBackend(on_export=write_metadata)
+        target = RegistryTarget(
+            name="registry.example.com/team/app",
+            labels={"z.example": "last", "a.example": "first"},
+        )
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        call = backend.calls[0]
+        assert call["output_type"] == "image"
+        assert call["output_path"] is None
+        assert call["push"] is True
+        assert "oci_mediatypes" not in call
+        assert Path(call["metadata_file"]).name == "metadata.json"
+        assert list(call["labels"].items()) == [
+            ("a.example", "first"),
+            ("z.example", "last"),
+            (SPEC_LABEL, '{"base": {}}'),
+        ]
+        assert result == PushedImage(
+            tag="registry.example.com/team/app:sha-abc123def4567890",
+            digest=_DIGEST,
+            digest_ref=f"registry.example.com/team/app@{_DIGEST}",
+            spec_hash=hashlib.sha256(b'{"base": {}}').hexdigest()[:16],
+        )
+        # The builder alone creates metadata inside a private directory, which is
+        # removed after verification.
+        assert initial_metadata_states == [(0o700, False)]
+        assert not Path(call["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    async def test_export_omits_the_canonical_label_when_not_attached(self) -> None:
+        backend = FakeBackend(on_export=_write_metadata)
+        target = RegistryTarget(
+            name="registry.example.com/team/app",
+            labels={"com.example.ci": "42"},
+            attach_spec_label=False,
+        )
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert backend.calls[0]["labels"] == {"com.example.ci": "42"}
+
+    @pytest.mark.asyncio
+    async def test_export_forwards_oci_mediatypes_and_invocation_options(self) -> None:
+        backend = FakeBackend(on_export=_write_metadata)
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=True)
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=True,
+            build_args={"APP_VERSION": "1.2.3"},
+            platform="linux/arm64",
+            target_stage="builder",
+            no_cache_filter=("builder",),
+        )
+
+        call = backend.calls[0]
+        assert call["oci_mediatypes"] is True
+        assert call["pull"] is True
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
+        assert call["target_stage"] == "builder"
+        assert call["no_cache_filter"] == ("builder",)
+
+    @pytest.mark.asyncio
+    async def test_export_cleans_up_metadata_when_the_export_fails(self) -> None:
+        backend = FakeBackend(error=RuntimeError("registry rejected the push"))
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with pytest.raises(RuntimeError, match="registry rejected the push"):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    async def test_export_reports_a_missing_metadata_file_after_a_possible_push(self) -> None:
+        backend = FakeBackend()
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with pytest.raises(BuildError, match="may have been pushed") as exc_info:
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.parametrize(
+        ("payload", "reason"),
+        [
+            pytest.param(b"not json", "not valid JSON", id="malformed-json"),
+            pytest.param(b"[]", "does not contain a JSON object", id="not-an-object"),
+            pytest.param(
+                json.dumps({"containerimage.config.digest": _DIGEST}).encode(),
+                "no string 'containerimage.digest'",
+                id="config-digest-is-not-a-fallback",
+            ),
+            pytest.param(
+                json.dumps({"containerimage.digest": "not-a-digest"}).encode(),
+                "not a valid OCI digest",
+                id="invalid-digest",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_export_rejects_unusable_metadata_without_echoing_it(
+        self, payload: bytes, reason: str
+    ) -> None:
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with pytest.raises(BuildError) as exc_info:
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        message = str(exc_info.value)
+        assert reason in message
+        assert "may have been pushed" in message
+        assert payload.decode(errors="replace") not in message
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    async def test_invalid_metadata_digest_is_not_echoed_through_the_exception_chain(
+        self,
+    ) -> None:
+        invalid_digest = "metadata-secret-that-is-not-an-oci-digest"
+        payload = json.dumps({"containerimage.digest": invalid_digest}).encode()
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+
+        with pytest.raises(BuildError) as exc_info:
+            await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        assert isinstance(exc_info.value.__cause__, SpecValidationError)
+        assert invalid_digest not in "".join(traceback.format_exception(exc_info.value))
+
+    @pytest.mark.asyncio
+    async def test_export_bounds_the_metadata_read(self) -> None:
+        cap = 64
+        backend = FakeBackend(
+            on_export=_metadata_payload_writer(
+                json.dumps({"containerimage.digest": _DIGEST, "padding": "x" * cap}).encode()
+            )
+        )
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with (
+            patch.object(targets_mod, "_MAX_METADATA_FILE_BYTES", cap),
+            pytest.raises(BuildError, match=f"exceeds the {cap} byte limit"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_export_reads_the_metadata_off_the_event_loop_thread(self) -> None:
+        loop_thread = threading.get_ident()
+        read_threads: list[int] = []
+        real_read = targets_mod._read_pushed_image_digest
+
+        def record_thread(meta_path: Path) -> str:
+            read_threads.append(threading.get_ident())
+            return real_read(meta_path)
+
+        with patch.object(targets_mod, "_read_pushed_image_digest", side_effect=record_thread):
+            result = await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=FakeBackend(on_export=_write_metadata),
+                pull=False,
+            )
+
+        assert result.digest == _DIGEST
+        assert read_threads != []
+        assert read_threads[0] != loop_thread
+
+    @pytest.mark.asyncio
+    async def test_export_cleans_up_metadata_when_the_export_is_cancelled(self) -> None:
+        export_started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def block(**call: Any) -> None:
+            export_started.set()
+            await never.wait()
+
+        backend = FakeBackend(on_export=block)
+        target = RegistryTarget(name="registry.example.com/team/app")
+        task = asyncio.create_task(
+            target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+        )
+        await export_started.wait()
+        meta_dir = Path(backend.calls[0]["metadata_file"]).parent
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not meta_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_cancellation_after_success_is_raised(self) -> None:
+        async def cancel_cleanup(*args: Any, **kwargs: Any) -> None:
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(targets_mod, "remove_tree_async", side_effect=cancel_cleanup),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=FakeBackend(on_export=_write_metadata),
+                pull=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_cleanup_cancellation_does_not_mask_a_primary_failure(self) -> None:
+        async def cancel_cleanup(*args: Any, **kwargs: Any) -> None:
+            raise asyncio.CancelledError
+
+        backend = FakeBackend(error=RuntimeError("registry rejected the push"))
+
+        with (
+            patch.object(targets_mod, "remove_tree_async", side_effect=cancel_cleanup),
+            pytest.raises(RuntimeError, match="registry rejected the push"),
+        ):
+            await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_requires_disabled_attestations_before_staging(self) -> None:
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        with (
+            patch.object(
+                targets_mod.tempfile,
+                "mkdtemp",
+                side_effect=AssertionError("metadata directory must not be created"),
+            ) as mkdtemp,
+            patch("containerspec.backends.asyncio.create_subprocess_exec") as execute,
+            pytest.raises(SpecValidationError, match="oci_mediatypes=False"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=BuildKitBackend(),
+                pull=False,
+            )
+
+        mkdtemp.assert_not_called()
+        execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_is_accepted_with_disabled_attestations(self) -> None:
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ) as execute,
+            patch.object(targets_mod, "_read_pushed_image_digest", return_value=_DIGEST),
+        ):
+            result = await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=BuildKitBackend(provenance=False, sbom=False),
+                pull=False,
+            )
+
+        cmd = list(execute.call_args.args)
+        output = cmd[cmd.index("--output") + 1]
+        assert "oci-mediatypes=false" in output
+        assert "--provenance=false" in cmd
+        assert result.digest == _DIGEST
 
 
 class TestFirecrackerRootfsTarget:
@@ -2347,7 +2881,20 @@ class TestResultTypes:
                 id="firecracker-rootfs",
             ),
             pytest.param(OciArtifact(path="/tmp/tar.tar", hash="abc"), "hash", id="oci-artifact"),
+            pytest.param(
+                PushedImage(
+                    tag="registry.example.com/app:v1",
+                    digest=_DIGEST,
+                    digest_ref=f"registry.example.com/app@{_DIGEST}",
+                    spec_hash="abc123def4567890",
+                ),
+                "tag",
+                id="pushed-image",
+            ),
             pytest.param(DockerTarget(name="warden/test"), "name", id="docker-target"),
+            pytest.param(
+                RegistryTarget(name="registry.example.com/app"), "name", id="registry-target"
+            ),
         ],
     )
     def test_targets_and_results_are_immutable(self, result: object, field: str) -> None:

@@ -322,6 +322,40 @@ def ensure_export_options_supported(
     )
 
 
+def ensure_registry_push_backend(backend: BuildBackend) -> None:
+    """Reject a built-in backend that cannot push an image reference to a registry.
+
+    Custom backends validate their own capabilities; only the built-ins are
+    rejected here, by type rather than through ``supports_buildkit``, so a
+    third-party BuildKit backend keeps working.
+    """
+    if isinstance(backend, BuildahBackend | DockerBackend):
+        raise SpecValidationError(
+            f"{type(backend).__name__} cannot push a RegistryTarget; a registry push "
+            "requires BuildKitBackend (docker buildx). Pass backend=BuildKitBackend() "
+            "or omit backend to auto-detect one."
+        )
+
+
+def ensure_single_manifest_compatibility(
+    backend: BuildBackend, *, oci_mediatypes: bool | None
+) -> None:
+    """Enforce the single-manifest attestation rule for the backend's own policy.
+
+    Only ``BuildKitBackend`` declares an attestation policy. A custom backend
+    that pushes through its own machinery owns that policy, so the target cannot
+    judge a combination it cannot observe.
+    """
+    if oci_mediatypes is not False:
+        return
+    if isinstance(backend, BuildKitBackend):
+        require_single_manifest_attestations(
+            oci_mediatypes=oci_mediatypes,
+            provenance=backend.provenance,
+            sbom=backend.sbom,
+        )
+
+
 def _write_dockerfile_temp(dockerfile: str) -> str:
     """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
     path: str | None = None
@@ -774,7 +808,7 @@ class BuildKitBackend:
                     extra={
                         "dockerfile_path": dockerfile_path,
                         "dockerfile_bytes": dockerfile_bytes,
-                        "tag": tag,
+                        "tag": redact_text(tag),
                     },
                 )
                 raise
@@ -1170,8 +1204,11 @@ class DockerBackend:
                     await close_docker_client(deferred_client, primary_failed=primary_failed)
 
 
-def _probe_docker_buildx() -> tuple[bool, str | None]:
+def _probe_docker_buildx(*, allow_docker_fallback: bool = True) -> tuple[bool, str | None]:
     """Return whether the ``docker`` CLI can build with buildx, and why not.
+
+    ``allow_docker_fallback`` controls whether probe failures recommend the
+    classic builder; registry pushes set it to false because they cannot fall back.
 
     Capability absences (``docker`` missing from PATH, or ``docker buildx version``
     exiting non-zero) return ``(False, reason)`` as a low-cardinality token for
@@ -1181,6 +1218,13 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
     if shutil.which("docker") is None:
         return False, "docker_not_on_path"
     probe_cmd = ["docker", "buildx", "version"]
+    fallback_advice = (
+        "pass backend=DockerBackend() to opt into the classic builder explicitly"
+        if allow_docker_fallback
+        else "RegistryTarget requires docker buildx; install the Buildx plugin or run "
+        "`docker buildx version` to diagnose it. Registry pushes never fall back to "
+        "Buildah or the classic Docker builder"
+    )
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed docker CLI probe verified on PATH above
             probe_cmd,
@@ -1192,13 +1236,12 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
     except subprocess.TimeoutExpired as exc:
         raise BuildError(
             f"docker buildx version probe timed out after {_DOCKER_BUILDX_PROBE_TIMEOUT_SECONDS:g}s; "
-            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            f"{fallback_advice}",
             cmd=probe_cmd,
         ) from exc
     except OSError as exc:
         raise BuildError(
-            f"docker buildx version probe failed ({exc}); "
-            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            f"docker buildx version probe failed ({exc}); {fallback_advice}",
             cmd=probe_cmd,
         ) from exc
     if proc.returncode != 0:
@@ -1213,12 +1256,34 @@ def auto_detect_backend(*, target: BuildTarget | None = None, client: Any = None
     ``DockerBackend`` so a fallback build reuses that connection instead of
     negotiating a second one.
 
+    - RegistryTarget: BuildKitBackend when buildx is available, else an
+      actionable ``BuildError``. A registry push has no Buildah or classic
+      Docker equivalent, so it never falls back.
     - DockerTarget: BuildKitBackend if buildx is available, else DockerBackend.
     - FirecrackerRootfsTarget / OciTarget: BuildahBackend if available (daemonless),
       else BuildKitBackend if buildx is available, else DockerBackend (will error
       for non-Docker output types).
     """
-    from containerspec.targets import DockerTarget
+    from containerspec.targets import DockerTarget, RegistryTarget
+
+    if isinstance(target, RegistryTarget):
+        has_buildx, reason = _probe_docker_buildx(allow_docker_fallback=False)
+        if has_buildx:
+            return BuildKitBackend()
+        logger.warning(
+            "containerspec.backend.buildx_unavailable",
+            extra={
+                "reason": reason,
+                "fallback_backend": "none",
+                "target": type(target).__name__,
+            },
+        )
+        raise BuildError(
+            "RegistryTarget requires docker buildx to push an image, but it is "
+            f"unavailable ({reason}). Install the Buildx plugin or run "
+            "`docker buildx version` to diagnose it; registry pushes never fall "
+            "back to Buildah or the classic Docker builder."
+        )
 
     is_docker_target = isinstance(target, DockerTarget) if target else True
 

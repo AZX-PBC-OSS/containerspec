@@ -445,6 +445,10 @@ assert built.tag == spec.tag(
   `content_hash()`/`tag()`. See [Stage targeting and cache
   bypass](#stage-targeting-and-cache-bypass).
 
+Runtime `DockerTarget.labels` are non-hashing: a labels-only change returns the
+cached image unchanged, because the tag is unchanged and the image is not
+relabeled.
+
 ### Stage targeting and cache bypass
 
 `build()` can stop at a named stage and can force layers to rebuild:
@@ -505,10 +509,6 @@ again at a direct `solve_and_export()` call. Custom `BuildTarget` and
 arguments and ContainerSpec omits them at their defaults, so existing
 implementations keep working on default builds (see [Build
 targets](#build-targets) and [Build backends](#build-backends)).
-
-Runtime `DockerTarget.labels` are non-hashing: a labels-only change returns the
-cached image unchanged, because the tag is unchanged and the image is not
-relabeled.
 
 ## Multi-stage builds
 

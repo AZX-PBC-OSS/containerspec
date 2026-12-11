@@ -24,15 +24,18 @@ from containerspec import (
     Healthcheck,
     ImageSpec,
     Label,
+    Layer,
     NpmInstall,
     NvmInstall,
     PipInstall,
+    PnpmInstall,
     RunCommands,
     SwitchUser,
     User,
     UvPipInstall,
     Volume,
     Workdir,
+    YarnInstall,
 )
 from containerspec.validation import MAX_UID_GID
 
@@ -310,6 +313,40 @@ class TestImageSpecFluentApi:
         spec = ImageSpec.from_registry("base").npm_install("typescript", "prettier")
         assert isinstance(spec.layers[0], NpmInstall)
         assert spec.layers[0].packages == ("prettier", "typescript")
+
+    @pytest.mark.parametrize(
+        ("method", "layer_cls", "version_field", "version"),
+        [
+            pytest.param("pnpm_install", PnpmInstall, "pnpm_version", "9.12.3", id="pnpm"),
+            pytest.param("yarn_install", YarnInstall, "yarn_version", "1.22.22", id="yarn"),
+        ],
+    )
+    def test_package_manager_install_forwards_the_optional_version_pin(
+        self, method: str, layer_cls: type[Layer], version_field: str, version: str
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), method)
+
+        pinned = install("typescript", **{version_field: version})
+        unpinned = install("typescript")
+
+        assert isinstance(pinned.layers[0], layer_cls)
+        assert getattr(pinned.layers[0], version_field) == version
+        assert getattr(unpinned.layers[0], version_field) is None
+
+    @pytest.mark.parametrize(
+        ("method", "version_field", "range"),
+        [
+            pytest.param("pnpm_install", "pnpm_version", "^9.12.0", id="pnpm"),
+            pytest.param("yarn_install", "yarn_version", "^1.22.22", id="yarn"),
+        ],
+    )
+    def test_package_manager_install_rejects_a_floating_version_pin(
+        self, method: str, version_field: str, range: str
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), method)
+
+        with pytest.raises(ValueError, match=version_field):
+            install("typescript", **{version_field: range})
 
     def test_dnf_install_sorted(self) -> None:
         spec = ImageSpec.from_registry("base").dnf_install("git", "curl")

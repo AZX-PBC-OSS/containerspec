@@ -18,6 +18,7 @@ from containerspec.validation import (
     validate_image_ref,
     validate_mount_target,
     validate_name,
+    validate_npm_version,
     validate_oci_digest,
     validate_octal_mode,
     validate_package,
@@ -494,6 +495,74 @@ def test_rejects_invalid_package_name(name: Any, match: str) -> None:
         validate_package(name)
 
 
+_VALID_NPM_VERSIONS = [
+    pytest.param("9.12.0", id="release"),
+    pytest.param("0.0.0", id="zero"),
+    pytest.param("1.22.22", id="yarn-release"),
+    pytest.param("0.1.0-alpha", id="prerelease"),
+    pytest.param("10.0.0-rc.1", id="prerelease-dotted"),
+    pytest.param("1.0.0-alpha.1", id="prerelease-alphanumeric"),
+    pytest.param("1.0.0-0.3.7", id="prerelease-numeric"),
+    pytest.param("1.0.0-0a", id="prerelease-leading-zero-alphanumeric"),
+    pytest.param("1.0.0-alpha-1", id="prerelease-hyphen"),
+    pytest.param("1.0.0+20130313144700", id="build-numeric"),
+    pytest.param("1.0.0+build.01", id="build-leading-zero"),
+    pytest.param("1.0.0-beta+exp.sha.5114f85", id="prerelease-and-build"),
+]
+
+_INVALID_NPM_VERSIONS = [
+    pytest.param(None, "must be a str", id="none"),
+    pytest.param(9.12, "must be a str", id="float"),
+    pytest.param(b"9.12.0", "must be a str", id="bytes"),
+    pytest.param("", "Must be an exact SemVer", id="empty"),
+    pytest.param(" 9.12.0", "Must be an exact SemVer", id="leading-space"),
+    pytest.param("9.12.0 ", "Must be an exact SemVer", id="trailing-space"),
+    pytest.param("9.12.0\n", "Must be an exact SemVer", id="trailing-newline"),
+    pytest.param("9.12.0\x00", "Must be an exact SemVer", id="nul"),
+    pytest.param("9.12.0\nRUN evil", "Must be an exact SemVer", id="directive-injection"),
+    pytest.param("latest", "Must be an exact SemVer", id="dist-tag-latest"),
+    pytest.param("next", "Must be an exact SemVer", id="dist-tag-next"),
+    pytest.param("^9.12.0", "Must be an exact SemVer", id="caret-range"),
+    pytest.param("~1.22.22", "Must be an exact SemVer", id="tilde-range"),
+    pytest.param(">=9.12.0", "Must be an exact SemVer", id="comparator-range"),
+    pytest.param("9.12.0 - 9.13.0", "Must be an exact SemVer", id="hyphen-range"),
+    pytest.param("9", "Must be an exact SemVer", id="major-only"),
+    pytest.param("9.12", "Must be an exact SemVer", id="major-minor"),
+    pytest.param("v9.12.0", "Must be an exact SemVer", id="v-prefix"),
+    pytest.param("=9.12.0", "Must be an exact SemVer", id="equals-prefix"),
+    pytest.param("npm:pnpm@9.12.0", "Must be an exact SemVer", id="npm-alias"),
+    pytest.param(
+        "https://example.test/pnpm-9.12.0.tgz", "Must be an exact SemVer", id="tarball-url"
+    ),
+    pytest.param("user/repo", "Must be an exact SemVer", id="github-shorthand"),
+    pytest.param("09.12.0", "Must be an exact SemVer", id="leading-zero-major"),
+    pytest.param("9.012.0", "Must be an exact SemVer", id="leading-zero-minor"),
+    pytest.param("9.12.00", "Must be an exact SemVer", id="leading-zero-patch"),
+    pytest.param("1.0.0-01", "Must be an exact SemVer", id="leading-zero-prerelease"),
+    pytest.param("1.0.0-", "Must be an exact SemVer", id="empty-prerelease"),
+    pytest.param("1.0.0+", "Must be an exact SemVer", id="empty-build"),
+    pytest.param("1.0.0-rc..1", "Must be an exact SemVer", id="empty-prerelease-identifier"),
+    pytest.param("1.0.0-à", "Must be an exact SemVer", id="non-ascii-prerelease"),
+    pytest.param("\u0661.0.0", "Must be an exact SemVer", id="non-ascii-digit"),
+]
+
+
+@pytest.mark.parametrize("version", _VALID_NPM_VERSIONS)
+def test_accepts_an_exact_semver_pin_verbatim(version: str) -> None:
+    assert validate_npm_version(version, field="pnpm_version") == version
+
+
+@pytest.mark.parametrize(("version", "match"), _INVALID_NPM_VERSIONS)
+def test_rejects_a_floating_or_malformed_semver_pin(version: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_npm_version(version, field="pnpm_version")
+
+
+def test_semver_pin_errors_name_the_field() -> None:
+    with pytest.raises(ValueError, match=r"^Invalid yarn_version: "):
+        validate_npm_version("latest", field="yarn_version")
+
+
 _VALID_PYTHON_REQUIREMENTS = [
     pytest.param("httpx", id="bare-name"),
     pytest.param("httpx==0.27.0", id="pinned"),
@@ -615,6 +684,7 @@ _INVALID_PYTHON_INDEX_URLS = [
     pytest.param("ftp://pypi.internal/simple", "not index URLs", id="ftp-scheme"),
     pytest.param("git+ssh://git@pypi.internal/repo", "not index URLs", id="vcs-scheme"),
     pytest.param("https://", "must include a host", id="missing-host"),
+    pytest.param("https://pypi.internal /simple", "valid host", id="whitespace-in-host"),
     pytest.param("https://pypi.internal:not-a-port/simple", "not a valid URL", id="bad-port"),
     pytest.param("https://pypi.internal/simple?token=s3cr3t", "query strings", id="query"),
     pytest.param("https://pypi.internal/simple#frag", "query strings", id="fragment"),
@@ -662,6 +732,7 @@ _INVALID_PYTHON_FIND_LINKS = [
     pytest.param("ftp://example.test/wheels", "not index URLs", id="ftp-scheme"),
     pytest.param("git+ssh://git@example.test/repo", "not index URLs", id="vcs-scheme"),
     pytest.param("https://token@example.test/wheels", "embed credentials", id="credentials"),
+    pytest.param("https://example.test /wheels", "valid host", id="whitespace-in-host"),
     pytest.param("https://example.test/wheels?", "query strings", id="empty-query"),
     pytest.param("https://example.test/wheels#", "query strings", id="empty-fragment"),
 ]

@@ -606,6 +606,37 @@ with an error that never repeats the value, rather than baked into the spec. A
 passwordless SSH username such as `git+ssh://git@host/repo` is allowed because
 it selects the remote account, not a secret.
 
+## Node package-manager pins
+
+`pnpm_install()` and `yarn_install()` bootstrap the package manager itself with
+`npm install -g`, so an unpinned call installs whatever release is current when
+the image is built. Pass `pnpm_version` or `yarn_version` to pin the
+bootstrapped manager to an exact release:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .apt_install("curl", "ca-certificates")
+    .nvm_install("22")
+    .pnpm_install("typescript", pnpm_version="9.12.3")
+    .yarn_install("prettier", yarn_version="1.22.22")
+    .entrypoint([])
+)
+
+print(spec.to_dockerfile())
+# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN ["npm", "install", "-g", "yarn@1.22.22"]
+```
+
+Only an exact SemVer 2.0.0 release is accepted. Dist-tags (`latest`), ranges
+(`^9.12.0`), partial versions (`9.12`), leading zeros, and `v`/`=` prefixes are
+rejected when the layer is constructed because they would float the build away
+from the pin. The pin participates in `layer_payload()` and `content_hash()`, so
+a different pin rebuilds the layer, while omitting it keeps the existing unpinned
+Dockerfile and hash unchanged.
+
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`

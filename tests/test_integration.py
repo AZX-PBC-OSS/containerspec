@@ -799,14 +799,16 @@ class TestRootlessToolInstalls:
     ) -> None:
         """pnpm_install() used to fail the build outright: `pnpm add -g` errors
         with "configured global bin directory ... is not in PATH" unless
-        PNPM_HOME is set and exported to PATH first."""
+        PNPM_HOME is set and exported to PATH first. A pinned bootstrap must
+        install exactly the requested pnpm release."""
         from containerspec import ImageSpec
 
+        pinned_pnpm = "9.12.3"
         spec = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
-            .pnpm_install("cowsay")
+            .pnpm_install("cowsay", pnpm_version=pinned_pnpm)
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
@@ -814,6 +816,9 @@ class TestRootlessToolInstalls:
         result = _docker_run(built.tag, "/opt/pnpm/bin/cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
+        version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode()
+        assert version.stdout.decode().strip() == pinned_pnpm
 
     @pytest.mark.asyncio
     async def test_yarn_install_builds_and_runs(
@@ -822,20 +827,24 @@ class TestRootlessToolInstalls:
         """yarn_install() assumed yarn was already on PATH, but nvm-installed
         node doesn't bundle yarn (only official node Docker images do via
         corepack) — `yarn global add` failed with "executable file not
-        found". Must bootstrap yarn via npm first."""
+        found". Must bootstrap yarn via npm first, at the requested version."""
         from containerspec import ImageSpec
 
+        pinned_yarn = "1.22.22"
         spec = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
-            .yarn_install("cowsay")
+            .yarn_install("cowsay", yarn_version=pinned_yarn)
             .entrypoint([])
         )
         built = await spec.build(docker_tag_factory("containerspec-test-yarn"))
         result = _docker_run(built.tag, "cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
+        version = _docker_run(built.tag, "yarn", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode()
+        assert version.stdout.decode().strip() == pinned_yarn
 
 
 class TestAlpineBuild:

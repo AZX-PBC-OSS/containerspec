@@ -102,6 +102,29 @@ class TestImageSpecHash:
         b = ImageSpec.from_registry("base-b", pin_digest=False)
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
+    @pytest.mark.parametrize(
+        ("method", "version_field", "pins"),
+        [
+            pytest.param("pnpm_install", "pnpm_version", ("9.12.3", "9.12.2"), id="pnpm"),
+            pytest.param("yarn_install", "yarn_version", ("1.22.22", "1.22.21"), id="yarn"),
+        ],
+    )
+    def test_package_manager_version_pin_changes_hash(
+        self, method: str, version_field: str, pins: tuple[str, str]
+    ) -> None:
+        def spec(version: str | None) -> ImageSpec:
+            options = {} if version is None else {version_field: version}
+            return getattr(ImageSpec.from_registry("base", pin_digest=False), method)(
+                "cowsay", **options
+            )
+
+        first_pin, second_pin = pins
+        unpinned = spec(None).content_hash(client=None)
+        first_pin_hash = spec(first_pin).content_hash(client=None)
+
+        assert first_pin_hash != unpinned
+        assert spec(second_pin).content_hash(client=None) != first_pin_hash
+
     def test_pin_digest_false_no_client_needed(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False)
         h = spec.content_hash(client=None)

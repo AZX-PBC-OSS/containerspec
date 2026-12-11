@@ -1039,6 +1039,75 @@ class TestPythonPackageInstall:
         }
 
 
+_VERSION_PINNED_PACKAGE_MANAGER_LAYERS: list[tuple[type[Layer], str, str, str]] = [
+    (PnpmInstall, "pnpm_install", "pnpm_version", "9.12.3"),
+    (YarnInstall, "yarn_install", "yarn_version", "1.22.22"),
+]
+_VERSION_PINNED_PACKAGE_MANAGER_IDS = [
+    label for _, label, _, _ in _VERSION_PINNED_PACKAGE_MANAGER_LAYERS
+]
+
+
+class TestPackageManagerVersionPin:
+    """Exact SemVer pinning of the npm-bootstrapped JS package managers."""
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    def test_payload_carries_the_pin_only_when_set(
+        self, layer_cls: Callable[..., AnyLayer], label: str, version_field: str, pin: str
+    ) -> None:
+        unpinned = layer_cls(("cowsay",))
+        pinned = layer_cls(("cowsay",), **{version_field: pin})
+
+        assert getattr(unpinned, version_field) is None
+        assert layer_payload(unpinned) == {"type": label, "packages": ["cowsay"]}
+        assert getattr(pinned, version_field) == pin
+        assert layer_payload(pinned) == {
+            "type": label,
+            "packages": ["cowsay"],
+            version_field: pin,
+        }
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    @pytest.mark.parametrize(
+        "version",
+        [
+            pytest.param("latest", id="dist-tag"),
+            pytest.param("^9.12.0", id="caret-range"),
+            pytest.param("9.12", id="partial-version"),
+            pytest.param("v9.12.0", id="v-prefix"),
+        ],
+    )
+    def test_rejects_a_floating_version(
+        self,
+        layer_cls: Callable[..., AnyLayer],
+        label: str,
+        version_field: str,
+        pin: str,
+        version: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} {version_field}"):
+            layer_cls(("cowsay",), **{version_field: version})
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    def test_rejects_a_non_str_version(
+        self, layer_cls: Callable[..., AnyLayer], label: str, version_field: str, pin: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} {version_field} must be a str"):
+            layer_cls(("cowsay",), **{version_field: 9})
+
+
 class TestEnvLayerValidation:
     def test_rejects_non_mapping_vars(self) -> None:
         with pytest.raises(TypeError, match="env vars must be a mapping"):

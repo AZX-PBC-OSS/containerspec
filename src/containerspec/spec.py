@@ -410,9 +410,18 @@ class ImageSpec:
         """Bring the openSUSE base's packages up to date with zypper update."""
         return self._with(SystemUpdate(manager="zypper"))
 
-    def yarn_install(self, *packages: str) -> ImageSpec:
-        """Install npm packages globally via yarn. Requires nvm_install or base with node."""
-        return self._with_packages(YarnInstall, packages)
+    def yarn_install(self, *packages: str, yarn_version: str | None = None) -> ImageSpec:
+        """Install npm packages globally via yarn. Requires nvm_install or base with node.
+
+        ``yarn_version`` pins the yarn release bootstrapped with ``npm`` to an exact
+        SemVer 2.0.0 version such as ``"1.22.22"``; omitting it installs the latest
+        release. Dist-tags, ranges, and partial versions are rejected because they
+        would float the build away from the pin.
+        """
+        return self._with_packages(
+            lambda layer_packages: YarnInstall(layer_packages, yarn_version=yarn_version),
+            packages,
+        )
 
     def gem_install(self, *packages: str) -> ImageSpec:
         """Install Ruby gems. Requires Ruby in base image or installed via run_commands."""
@@ -1008,8 +1017,18 @@ class ImageSpec:
     def npm_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(NpmInstall, packages)
 
-    def pnpm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PnpmInstall, packages)
+    def pnpm_install(self, *packages: str, pnpm_version: str | None = None) -> ImageSpec:
+        """Install pnpm packages globally. Requires nvm_install or base with node.
+
+        ``pnpm_version`` pins the pnpm release bootstrapped with ``npm`` to an exact
+        SemVer 2.0.0 version such as ``"9.12.0"``; omitting it installs the latest
+        release. Dist-tags, ranges, and partial versions are rejected because they
+        would float the build away from the pin.
+        """
+        return self._with_packages(
+            lambda layer_packages: PnpmInstall(layer_packages, pnpm_version=pnpm_version),
+            packages,
+        )
 
     def brew_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(BrewInstall, packages)

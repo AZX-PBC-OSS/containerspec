@@ -34,6 +34,19 @@ MAX_UID_GID: Final[int] = 2_147_483_647
 # literal exec-form argument, including as positional argv to an explicit shell.
 _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 
+# Exact SemVer 2.0.0 (https://semver.org) for pinning an npm-distributed package
+# manager. Numeric core and prerelease identifiers may not carry leading zeros;
+# build metadata may. The pin renders as ``npm install -g <name>@<version>``, so a
+# dist-tag, range, partial version, or ``v``/``=`` prefix would silently float the
+# build. ``re.ASCII`` keeps Unicode digits from matching the numeric alternatives.
+_NPM_VERSION_PATTERN = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+    re.ASCII,
+)
+
 # The remaining fields render into shell-form RUN lines and COPY/WORKDIR/FROM/ENV
 # directives, so they must never carry shell metacharacters, whitespace, or
 # newlines (which would break out of a command or inject a new directive).
@@ -160,6 +173,26 @@ def validate_package(name: object) -> str:
     return name
 
 
+def validate_npm_version(value: object, *, field: str = "version") -> str:
+    """Validate an exact SemVer 2.0.0 pin for a globally installed JS package manager.
+
+    The pin renders into an exec-form ``npm install -g <name>@<version>`` argument,
+    so npm stays the authority on what the version resolves to. Only an exact
+    ``X.Y.Z`` release with optional prerelease and build metadata is allowed: a
+    dist-tag (``latest``), a range (``^9.12.0``), a partial version (``9.12``), or a
+    ``v``/``=`` prefix would float the build away from the pin the caller asked for.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not _NPM_VERSION_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be an exact SemVer 2.0.0 version such as "
+            "'9.12.0' — dist-tags, ranges, partial versions, and 'v'/'=' prefixes are "
+            "not allowed"
+        )
+    return value
+
+
 def _validate_python_install_value(value: object, *, field: str) -> str:
     """Require a non-blank, single-line string and never echo the value.
 
@@ -270,6 +303,8 @@ def _validate_python_index_url_text(value: str, *, field: str) -> str:
             )
     elif hostname is None:
         raise ValueError(f"Invalid {field}: the URL must include a host")
+    elif any(character.isspace() for character in hostname):
+        raise ValueError(f"Invalid {field}: the URL must include a valid host")
     return value
 
 

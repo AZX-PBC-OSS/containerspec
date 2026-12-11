@@ -166,13 +166,35 @@ rejected at construction rather than baked into the spec.
 |--------|---------|-------|
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
-| `pnpm_install(*packages)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. |
-| `yarn_install(*packages)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. |
+| `pnpm_install(*packages, *, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
+| `yarn_install(*packages, *, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. `yarn_version` pins the bootstrapped yarn release to an exact SemVer 2.0.0 version such as `"1.22.22"`; without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
 | `gem_install(*packages)` | `ImageSpec` | RubyGems (`gem install`). Packages sorted. Requires Ruby on PATH. |
 | `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
 | `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
+
+Node package-manager pins. `pnpm_install()` and `yarn_install()` bootstrap the
+manager itself with `npm install -g`, so pin it to make rebuilds reproducible:
+
+```python
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .apt_install("curl", "ca-certificates")
+    .nvm_install("22")
+    .pnpm_install("typescript", pnpm_version="9.12.3")
+    .yarn_install("prettier", yarn_version="1.22.22")
+)
+```
+
+Only an exact SemVer 2.0.0 release is accepted — dist-tags (`latest`), ranges
+(`^9.12.0`), partial versions (`9.12`), and `v`/`=` prefixes are rejected at
+construction because they would float the build away from the pin. The pin is
+part of `layer_payload()` and therefore of `content_hash()`, so changing it
+rebuilds the layer; omitting it renders the same unpinned bootstrap as before. A
+pinned pnpm install also passes `--config.global-bin-dir=PNPM_HOME/bin`, because
+pnpm releases before 11 install global binaries into `PNPM_HOME` itself; the
+override is scoped to that one `pnpm add` command.
 
 #### Filesystem / metadata
 

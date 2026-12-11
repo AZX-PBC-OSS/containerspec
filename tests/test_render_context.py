@@ -437,6 +437,20 @@ class TestRenderContextToolPaths:
             "sharing=locked,uid=1000,gid=1000"
         ) in df
 
+    def test_pinned_pnpm_install_non_root_uses_user_home_bin_dir(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .pnpm_install("react", pnpm_version="9.12.3")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            '"pnpm", "add", "-g", "--config.global-bin-dir=/home/warden/.local/share/pnpm/bin"'
+            in df
+        )
+        assert "ENV PATH=/home/warden/.local/share/pnpm/bin:$PATH" in df
+        assert "/opt/pnpm" not in df
+
     def test_brew_writes_shellenv_to_user_home(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)

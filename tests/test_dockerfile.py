@@ -811,6 +811,20 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert '["npm", "install", "-g", "pnpm"]' in df
         assert '["pnpm", "add", "-g", "react"]' in df
+        assert "--config.global-bin-dir" not in df
+
+    def test_pnpm_install_pins_the_bootstrap_version_in_both_modes(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install(
+            "react", pnpm_version="9.12.3"
+        )
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df_bk
+        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df_plain
+        assert '["npm", "install", "-g", "pnpm"]' not in df_bk
+        assert "--config.global-bin-dir=/opt/pnpm/bin" in df_bk
+        assert "--config.global-bin-dir=/opt/pnpm/bin" in df_plain
+        assert '"pnpm", "add", "-g", "--config.global-bin-dir=/opt/pnpm/bin", "react"' in df_bk
 
     def test_brew_install_setup_shell_then_exec_packages(self) -> None:
         """brew keeps its setup script in shell form; packages use exec form."""
@@ -868,6 +882,51 @@ class TestDockerfile:
         assert 'RUN ["npm", "install", "-g", "yarn"]' in df_plain
         assert 'RUN ["yarn", "global", "add", "eslint", "prettier"]' in df_plain
         assert "--mount=" not in df_plain
+
+    def test_yarn_install_pins_the_bootstrap_version_in_both_modes(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).yarn_install(
+            "eslint", yarn_version="1.22.22"
+        )
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert 'RUN ["npm", "install", "-g", "yarn@1.22.22"]' in df_bk
+        assert 'RUN ["npm", "install", "-g", "yarn@1.22.22"]' in df_plain
+        assert '["npm", "install", "-g", "yarn"]' not in df_bk
+        assert 'RUN ["yarn", "global", "add", "eslint"]' in df_plain
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    @pytest.mark.parametrize("manager", ["pnpm", "yarn"])
+    def test_unpinned_js_manager_dockerfile_is_byte_identical(
+        self, manager: str, buildkit: bool
+    ) -> None:
+        package = "react" if manager == "pnpm" else "eslint"
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), f"{manager}_install")(
+            package
+        )
+
+        header = "# syntax=docker/dockerfile:1.7\n" if buildkit else ""
+        mount = (
+            "--mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked "
+            if manager == "pnpm" and buildkit
+            else (
+                "--mount=type=cache,target=/root/.cache/yarn,sharing=locked "
+                if manager == "yarn" and buildkit
+                else ""
+            )
+        )
+        setup = (
+            "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:$PATH\n" if manager == "pnpm" else ""
+        )
+        add = (
+            f'["pnpm", "add", "-g", "{package}"]'
+            if manager == "pnpm"
+            else f'["yarn", "global", "add", "{package}"]'
+        )
+        assert spec.to_dockerfile(buildkit=buildkit) == (
+            f'{header}FROM base\n\n# {manager}_install("{package}")\n'
+            f'RUN ["npm", "install", "-g", "{manager}"]\n'
+            f"{setup}RUN {mount}{add}\n"
+        )
 
     def test_cargo_install_renders_sorted_exec_form_and_cache_mounts(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).cargo_install("ripgrep", "fd-find")

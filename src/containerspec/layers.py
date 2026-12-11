@@ -34,6 +34,7 @@ from containerspec.validation import (
     validate_label_mapping,
     validate_mount_target,
     validate_name,
+    validate_npm_version,
     validate_octal_mode,
     validate_package,
     validate_path,
@@ -686,6 +687,13 @@ class NpmInstall(_PackageInstall):
 @dataclass(frozen=True)
 class PnpmInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "pnpm_install"
+    _: KW_ONLY
+    pnpm_version: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.pnpm_version is not None:
+            validate_npm_version(self.pnpm_version, field=f"{self._LABEL} pnpm_version")
 
 
 @dataclass(frozen=True)
@@ -711,6 +719,13 @@ class UvxInstall(_PackageInstall):
 @dataclass(frozen=True)
 class YarnInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "yarn_install"
+    _: KW_ONLY
+    yarn_version: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.yarn_version is not None:
+            validate_npm_version(self.yarn_version, field=f"{self._LABEL} yarn_version")
 
 
 @dataclass(frozen=True)
@@ -1034,7 +1049,13 @@ def layer_payload(
         case NpmInstall():
             return {"type": "npm_install", "packages": list(layer.packages)}
         case PnpmInstall():
-            return {"type": "pnpm_install", "packages": list(layer.packages)}
+            pnpm_payload: dict[str, Any] = {
+                "type": "pnpm_install",
+                "packages": list(layer.packages),
+            }
+            if layer.pnpm_version is not None:
+                pnpm_payload["pnpm_version"] = layer.pnpm_version
+            return pnpm_payload
         case BrewInstall():
             return {"type": "brew_install", "packages": list(layer.packages)}
         case RustInstall():
@@ -1044,7 +1065,13 @@ def layer_payload(
         case UvxInstall():
             return {"type": "uvx_install", "packages": list(layer.packages)}
         case YarnInstall():
-            return {"type": "yarn_install", "packages": list(layer.packages)}
+            yarn_payload: dict[str, Any] = {
+                "type": "yarn_install",
+                "packages": list(layer.packages),
+            }
+            if layer.yarn_version is not None:
+                yarn_payload["yarn_version"] = layer.yarn_version
+            return yarn_payload
         case GemInstall():
             return {"type": "gem_install", "packages": list(layer.packages)}
         case GoInstall():

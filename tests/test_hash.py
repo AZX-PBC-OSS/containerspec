@@ -210,6 +210,28 @@ class TestImageSpecHash:
         assert named._canonical_payload(client=None)["stage_name"] == "runtime"
         assert unnamed.content_hash(client=None) != named.content_hash(client=None)
 
+    def test_collected_stage_name_does_not_affect_multistage_hash(self) -> None:
+        """A collected stage renders under StageSpec.name, so its own stage_name is invisible."""
+        unnamed_builder = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .workdir("/src")
+            .with_stage("builder")
+        )
+        named_builder = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, stage_name="ignored")
+            .workdir("/src")
+            .with_stage("builder")
+        )
+        spec_a = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            unnamed_builder, "/src", "/app"
+        )
+        spec_b = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            named_builder, "/src", "/app"
+        )
+
+        assert spec_a.to_dockerfile() == spec_b.to_dockerfile()
+        assert spec_a.content_hash(client=None) == spec_b.content_hash(client=None)
+
     def test_multistage_content_hash_resolves_shared_base_once(self) -> None:
         client = MagicMock()
         client.images.get_registry_data.return_value = MagicMock(id=_sha256_digest("ab"))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -125,6 +126,112 @@ class TestBuildPullPolicy:
         client = FakeDockerClient(registry_digests={"nginx:alpine": _sha256_digest("cd")})
         builder = ImageSpec.from_registry("python:3.12", pin_digest=False).with_stage("builder")
         spec = ImageSpec.from_registry("nginx:alpine", pin_digest=True).copy_from_stage(
+            builder, "/out", "/out"
+        )
+        backend = FakeBackend()
+
+        await spec.build("warden/test", client=client, backend=backend)
+
+        assert backend.calls[0]["pull"] is True
+
+    @pytest.mark.asyncio
+    async def test_daemonless_target_with_floating_tag_and_default_pin_digest_pulls(
+        self, tmp_path: Path
+    ) -> None:
+        """Daemonless builds cannot resolve digests, so a floating tag still requires pull=True."""
+        spec = ImageSpec.from_registry("python:3.12")
+        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        await spec.build(target, backend=backend)
+
+        assert backend.calls[0]["pull"] is True
+
+    @pytest.mark.asyncio
+    async def test_pinned_parent_with_unpinned_stage_child_does_not_pull(self) -> None:
+        """A stage-derived child with pin_digest=False and no external refs has nothing to pull."""
+        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
+        parent = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
+        spec = ImageSpec.from_stage(parent, pin_digest=False).workdir("/app")
+        backend = FakeBackend()
+
+        await spec.build("warden/test", client=client, backend=backend)
+
+        assert backend.calls[0]["pull"] is False
+
+    @pytest.mark.asyncio
+    async def test_daemonless_target_with_a_digest_pinned_base_does_not_pull(
+        self, tmp_path: Path
+    ) -> None:
+        """An already digest-pinned base renders nothing left to refresh."""
+        spec = ImageSpec.from_registry(f"python:3.12@{_sha256_digest('ef')}")
+        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        await spec.build(target, backend=backend)
+
+        assert backend.calls[0]["pull"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("uv_digest", "expected_pull"),
+        [
+            pytest.param(None, True, id="tag-only"),
+            pytest.param(_sha256_digest("ab"), False, id="explicit-digest"),
+        ],
+    )
+    async def test_daemonless_custom_uv_pull_policy_follows_rendered_reference(
+        self, tmp_path: Path, uv_digest: str | None, expected_pull: bool
+    ) -> None:
+        """A custom uv image pulls iff its emitted reference lacks a digest."""
+        spec = ImageSpec.from_registry(f"python:3.12@{_sha256_digest('ef')}").add_python(
+            "3.12", uv_version="0.14.0", uv_digest=uv_digest
+        )
+        target = OciTarget(path=str(tmp_path / "app.oci.tar"))
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        await spec.build(target, backend=backend)
+
+        call = backend.calls[0]
+        assert call["pull"] is expected_pull
+        uv_ref = "ghcr.io/astral-sh/uv:0.14.0"
+        if uv_digest is not None:
+            uv_ref = f"{uv_ref}@{uv_digest}"
+        assert f"COPY --from={uv_ref} /uv /uvx /bin/" in call["dockerfile"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("image", "expected_pull"),
+        [
+            pytest.param("ghcr.io/example/tool:1.2", True, id="tag-only"),
+            pytest.param(
+                f"ghcr.io/example/tool:1.2@{_sha256_digest('cd')}", False, id="explicit-digest"
+            ),
+        ],
+    )
+    async def test_stage_child_pull_policy_follows_external_layer_reference(
+        self, image: str, expected_pull: bool
+    ) -> None:
+        """An external layer reference pulls iff its emitted reference lacks a digest."""
+        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
+        parent = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("base")
+        spec = ImageSpec.from_stage(parent, pin_digest=False).copy_from_image(
+            image, "/tool", "/usr/local/bin/tool"
+        )
+        backend = FakeBackend()
+
+        await spec.build("warden/test", client=client, backend=backend)
+
+        call = backend.calls[0]
+        assert call["pull"] is expected_pull
+        assert f"COPY --from={image} /tool /usr/local/bin/tool" in call["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_shared_base_tag_only_in_one_stage_still_pulls(self) -> None:
+        """A base pinned for the builder renders tag-only for the unpinned final stage."""
+        client = FakeDockerClient(registry_digests={"python:3.12": _sha256_digest("ab")})
+        builder = ImageSpec.from_registry("python:3.12", pin_digest=True).with_stage("builder")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy_from_stage(
             builder, "/out", "/out"
         )
         backend = FakeBackend()
@@ -467,6 +574,68 @@ class TestBuildStagingCancellation:
         assert backend.calls == []
 
     @pytest.mark.asyncio
+    async def test_staging_failure_after_cancellation_is_logged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A staging worker that raises after caller cancellation must log its failure."""
+        src = tmp_path / "app.py"
+        src.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(src), "/app/app.py"
+        )
+
+        loop = asyncio.get_running_loop()
+        started = threading.Event()
+        release = threading.Event()
+        worker_done = threading.Event()
+        failure_logged = asyncio.Event()
+
+        def failing_prepare(
+            self: ImageSpec,
+            *,
+            buildkit: bool = True,
+            resolved_digests: Any = None,
+        ) -> tuple[str, str]:
+            try:
+                started.set()
+                assert release.wait(timeout=5)
+                raise ValueError("copy() source '/tmp/app.py' changed after spec construction")
+            finally:
+                worker_done.set()
+
+        class _FailureObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    loop.call_soon_threadsafe(failure_logged.set)
+
+        observer = _FailureObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+                patch.object(ImageSpec, "_prepare_build_context", failing_prepare),
+            ):
+                task = asyncio.create_task(
+                    spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                release.set()
+                assert await asyncio.to_thread(worker_done.wait, 5)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(failure_logged.wait(), timeout=1.0)
+        finally:
+            release.set()
+            cs_logger.removeHandler(observer)
+
+        (failure,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(failure, "operation", None) == "stage_build_context"
+        assert "changed after spec construction" in getattr(failure, "error", "")
+
+    @pytest.mark.asyncio
     async def test_cancelling_export_removes_the_handed_off_context(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -804,6 +973,66 @@ class TestBuildClientAndBackendResolution:
         # negotiating a second daemon connection.
         assert detect.call_args.kwargs["client"] is fake_client
         assert isinstance(detect.call_args.kwargs["target"], DockerTarget)
+
+    @pytest.mark.asyncio
+    async def test_backend_detection_failure_after_cancellation_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A backend-detection failure settling after cancellation must not be dropped."""
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        loop = asyncio.get_running_loop()
+        started = threading.Event()
+        release = threading.Event()
+        worker_done = threading.Event()
+        failure_logged = asyncio.Event()
+
+        def failing_detect(*, target: Any = None, client: Any = None) -> Any:
+            try:
+                started.set()
+                assert release.wait(timeout=5)
+                raise BuildError(
+                    "docker buildx version probe timed out after 5s; "
+                    "pass backend=DockerBackend() to opt into the classic builder explicitly"
+                )
+            finally:
+                worker_done.set()
+
+        class _FailureObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    loop.call_soon_threadsafe(failure_logged.set)
+
+        observer = _FailureObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+                patch(
+                    "containerspec.backends.auto_detect_backend",
+                    autospec=True,
+                    side_effect=failing_detect,
+                ),
+            ):
+                task = asyncio.create_task(
+                    spec.build("warden/test", client=FakeDockerClient(), backend=None)
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                release.set()
+                assert await asyncio.to_thread(worker_done.wait, 5)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(failure_logged.wait(), timeout=1.0)
+        finally:
+            release.set()
+            cs_logger.removeHandler(observer)
+
+        (failure,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(failure, "operation", None) == "detect_backend"
+        assert "docker buildx version probe timed out" in getattr(failure, "error", "")
 
 
 class TestBuildClientLifetime:
@@ -2644,6 +2873,7 @@ class TestBuildMultiStageDigestPinning:
             f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
             in kwargs["dockerfile"]
         )
+        assert kwargs["pull"] is False
         canonical = json.loads(kwargs["labels"]["containerspec.image_spec"])
         add_python = next(layer for layer in canonical["layers"] if layer["type"] == "add_python")
         assert add_python["uv_digest"] == uv_digest

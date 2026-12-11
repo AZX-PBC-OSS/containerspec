@@ -20,6 +20,7 @@ from typing import Any, Final, Protocol
 
 from containerspec._process import (
     current_clock,
+    observe_abandoned_task,
     redact_text,
     track_abandoned_task,
     wait_absorbing_cancel,
@@ -1097,7 +1098,6 @@ async def run_with_lease[T](
     lease: Lease | None,
     func: Callable[[], T],
     *,
-    abandoned_event: str = "containerspec.build.abandoned_worker_failed",
     abandoned_extra: Mapping[str, Any] | None = None,
 ) -> T:
     """Run ``func`` on a worker thread that holds ``lease`` until it exits.
@@ -1110,7 +1110,6 @@ async def run_with_lease[T](
     return await _run_with_leases(
         () if lease is None else (lease,),
         func,
-        abandoned_event=abandoned_event,
         abandoned_extra=abandoned_extra,
     )
 
@@ -1119,7 +1118,6 @@ async def _run_with_leases[T](
     leases: Sequence[Lease],
     func: Callable[[], T],
     *,
-    abandoned_event: str,
     abandoned_extra: Mapping[str, Any] | None,
 ) -> T:
     """Run ``func`` on a worker thread holding every lease it successfully acquires."""
@@ -1154,19 +1152,12 @@ async def _run_with_leases[T](
         await asyncio.shield(worker)
     except BaseException as exc:
         abort_before_start.set()
-        # A worker that finished in the cancellation turn still needs an
-        # observer; retrieving its exception here would discard the only
-        # diagnostic left after the caller sees CancelledError.
-        if not worker.cancelled() and (
-            not worker.done() or isinstance(exc, asyncio.CancelledError)
-        ):
-            track_abandoned_task(
-                worker,
-                event=abandoned_event,
-                extra=dict(abandoned_extra or {}),
-            )
-        elif not worker.cancelled():
-            worker.exception()
+        observe_abandoned_task(
+            worker,
+            exc,
+            event="containerspec.build.abandoned_worker_failed",
+            extra=abandoned_extra or {},
+        )
         raise
 
     result = worker.result()
@@ -1179,6 +1170,7 @@ async def run_with_context_lease[T](
     context_path: str,
     func: Callable[[], T],
     *,
+    operation: str,
     additional_leases: Sequence[Lease] = (),
 ) -> T:
     """Run ``func`` on a worker thread while holding a lease on ``context_path``.
@@ -1187,10 +1179,12 @@ async def run_with_context_lease[T](
     immediately while the worker holds the lease until it exits and deletes the
     staged context directory itself. ``additional_leases`` (such as a Docker
     client) are held for the same worker lifetime under the same deferral rules.
+    ``operation`` labels an abandoned-worker failure so it names the work that
+    failed rather than only the path it was reading.
     """
     handoff = _current_handoff.get()
     leases: list[Lease] = []
-    extra: dict[str, Any] = {}
+    extra: dict[str, Any] = {"operation": operation}
     if handoff is not None:
         leases.append(_ContextLease(handoff, context_path))
         extra["context_path"] = context_path
@@ -1198,6 +1192,5 @@ async def run_with_context_lease[T](
     return await _run_with_leases(
         leases,
         func,
-        abandoned_event="containerspec.build.abandoned_worker_failed",
         abandoned_extra=extra,
     )

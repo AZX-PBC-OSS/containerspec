@@ -1880,6 +1880,32 @@ class TestDockerBackend:
         assert kwargs["fileobj"].read() == b"FROM base\n"
 
     @pytest.mark.asyncio
+    async def test_client_acquisition_failure_propagates_without_an_abandoned_worker_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An ordinary acquisition error reaches the caller once, not as a background failure."""
+        failure = RuntimeError("docker config failed")
+        fake_docker = MagicMock()
+        fake_docker.from_env.side_effect = failure
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            pytest.raises(RuntimeError, match="docker config failed") as exc_info,
+        ):
+            await DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+
+        assert exc_info.value is failure
+        assert not log_records(caplog, "containerspec.build.abandoned_worker_failed")
+
+    @pytest.mark.asyncio
     async def test_cancellation_during_client_acquisition_closes_late_client_once(self) -> None:
         started = threading.Event()
         release = threading.Event()

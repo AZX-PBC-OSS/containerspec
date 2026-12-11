@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - Windows
 
 from containerspec._process import (
     current_clock,
+    observe_abandoned_task,
     redact_text,
     run_cleanup_command,
     track_abandoned_task,
@@ -255,20 +256,14 @@ async def _export_and_publish(
         try:
             artifact_size, artifact_sha256 = await asyncio.shield(hash_task)
         except BaseException as exc:
-            if not hash_task.done():
-                hashing_abandoned = True
-            if not hash_task.cancelled() and (
-                not hash_task.done() or isinstance(exc, asyncio.CancelledError)
-            ):
-                # Unfinished workers also transfer cleanup to their own finally;
-                # settled ones leave it with the outer finally.
-                track_abandoned_task(
-                    hash_task,
-                    event="containerspec.export.hashing_failed",
-                    extra={"path": str(final_path), "export_dir": str(export_dir)},
-                )
-            elif not hash_task.cancelled():
-                hash_task.exception()
+            # An unfinished worker transfers ``export_dir`` cleanup to its own
+            # finally; a settled one leaves it with the outer finally.
+            hashing_abandoned = observe_abandoned_task(
+                hash_task,
+                exc,
+                event="containerspec.export.hashing_failed",
+                extra={"path": str(final_path), "export_dir": str(export_dir)},
+            )
             raise
 
         clock = current_clock()
@@ -278,16 +273,13 @@ async def _export_and_publish(
             completed, was_cancelled = await wait_absorbing_cancel(
                 finalization, timeout=ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
             )
-        except BaseException:
-            if not finalization.done():
-                finalization_abandoned = True
-                track_abandoned_task(
-                    finalization,
-                    event="containerspec.export.finalization_failed",
-                    extra={"path": str(final_path), "export_dir": str(export_dir)},
-                )
-            elif not finalization.cancelled():
-                finalization.exception()
+        except BaseException as exc:
+            finalization_abandoned = observe_abandoned_task(
+                finalization,
+                exc,
+                event="containerspec.export.finalization_failed",
+                extra={"path": str(final_path), "export_dir": str(export_dir)},
+            )
             raise
         if completed:
             finalization.result()

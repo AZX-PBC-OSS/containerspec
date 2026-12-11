@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -10,7 +11,7 @@ import pytest
 
 from containerspec import ImageSpec
 from containerspec.distros import build_user_exists_check
-from containerspec.layers import Chown, Copy, CopyFromStage, Healthcheck
+from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
@@ -69,7 +70,7 @@ _NATIVE_PACKAGE_MANAGERS = [
     _NativeManagerCase(
         manager="pacman",
         cache_targets=("/var/cache/pacman/pkg",),
-        install_command='pacman -Sy --noconfirm "$@"',
+        install_command='pacman -Syu --needed --noconfirm "$@"',
         update_command="pacman -Syu --noconfirm",
         prelude="rm -f /usr/share/libalpm/hooks/package-cleanup.hook",
         cleanup="pacman -Scc --noconfirm",
@@ -1145,6 +1146,51 @@ class TestNativePackageManagerRendering:
         assert "ENV DEBIAN_FRONTEND" not in df
         assert "DEBIAN_FRONTEND=noninteractive" in _single_run(df)[2]
 
+    def test_pacman_install_and_arch_bootstrap_use_full_upgrade_with_needed(self) -> None:
+        """Arch package installs must run full upgrades (-Syu --needed) rather than partial -Sy."""
+        install_spec = ImageSpec.from_registry("archlinux:latest", pin_digest=False).pacman_install(
+            "git", "curl"
+        )
+        mounted_script = _single_run(install_spec.to_dockerfile())[2]
+        unmounted_script = _single_run(install_spec.to_dockerfile(buildkit=False))[2]
+
+        assert (
+            mounted_script
+            == 'rm -f /usr/share/libalpm/hooks/package-cleanup.hook && pacman -Syu --needed --noconfirm "$@"'
+        )
+        assert (
+            unmounted_script == 'pacman -Syu --needed --noconfirm "$@" && pacman -Scc --noconfirm'
+        )
+
+        portable_python = (
+            ImageSpec.from_registry("archlinux:latest", pin_digest=False)
+            .add_python("3.12")
+            .to_dockerfile(buildkit=False)
+        )
+        assert (
+            "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm"
+            in portable_python
+        )
+
+    def test_native_install_subclass_renders_and_infers_distro(self) -> None:
+        """Public install-layer subclasses must render and infer distro like their base class."""
+
+        @dataclass(frozen=True)
+        class CustomAptInstall(AptInstall):
+            pass
+
+        base_spec = ImageSpec.from_registry("custom-base:latest", pin_digest=False)
+        spec = replace(base_spec, layers=(CustomAptInstall(packages=("git",)),)).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+
+        install_line = next(line for line in df.splitlines() if line.startswith("RUN ["))
+        argv = _exec_run_argv(install_line)
+        assert "apt-get install -y --no-install-recommends" in argv[2]
+        assert argv[4:] == ["git"]
+        # The subclass also has to reach distro inference, which is what makes the
+        # portable add_python() fallback pick the Debian curl bootstrap.
+        assert "apt-get install -y --no-install-recommends curl ca-certificates" in df
+
 
 _CACHED_INSTALLERS = [
     pytest.param("pip_install", "--no-cache-dir", id="pip"),
@@ -1243,7 +1289,7 @@ class TestNonBuildKitRendering:
             ("fedora", "dnf install -y curl ca-certificates && dnf clean all"),
             (
                 "arch",
-                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+                "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
             ),
             ("opensuse", "zypper install -y curl ca-certificates && zypper clean -a"),
         ],
@@ -1276,7 +1322,7 @@ class TestNonBuildKitRendering:
             ("rockylinux:9", "dnf install -y curl ca-certificates && dnf clean all"),
             (
                 "archlinux:latest",
-                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+                "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
             ),
             ("opensuse/leap:15.6", "zypper install -y curl ca-certificates && zypper clean -a"),
         ],

@@ -161,6 +161,10 @@ class TestBuildahAvailabilityGate:
                 "--fail-on-skip",
                 "-q",
                 "--no-header",
+                # Skip the project's parallel addopts: a nested xdist session inside
+                # this one can lose its terminal summary, which is what this test reads.
+                "-o",
+                "addopts=",
             ],
             env=env,
             capture_output=True,

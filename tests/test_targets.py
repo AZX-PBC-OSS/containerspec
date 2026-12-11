@@ -551,6 +551,8 @@ class TestFirecrackerRootfsConverter:
             pytest.param("/", id="root"),
             pytest.param(".", id="dot"),
             pytest.param("..", id="dot-dot"),
+            pytest.param("out/rootfs.ext4/", id="trailing-slash"),
+            pytest.param("out/rootfs.ext4/.", id="trailing-dot"),
             pytest.param("a\nb", id="newline"),
         ],
     )
@@ -1129,6 +1131,8 @@ class TestOciTarget:
             pytest.param("/", id="root"),
             pytest.param(".", id="dot"),
             pytest.param("..", id="dot-dot"),
+            pytest.param("out/app.oci.tar/", id="trailing-slash"),
+            pytest.param("out/app.oci.tar/.", id="trailing-dot"),
             pytest.param("a\x00b", id="nul"),
         ],
     )

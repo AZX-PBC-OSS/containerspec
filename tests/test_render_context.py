@@ -75,7 +75,7 @@ class TestSystemUpdateDistroInference:
             pytest.param("dnf", "dnf install -y curl ca-certificates", id="dnf-rhel"),
             pytest.param(
                 "pacman",
-                "pacman -S --noconfirm --needed curl ca-certificates",
+                "pacman -Syu --needed --noconfirm curl ca-certificates",
                 id="pacman-arch",
             ),
             pytest.param("zypper", "zypper install -y curl ca-certificates", id="zypper-opensuse"),

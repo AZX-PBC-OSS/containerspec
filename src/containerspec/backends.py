@@ -24,11 +24,11 @@ from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
     BoundedRedactingTail,
     RedactedText,
+    observe_abandoned_task,
     redact_text,
     run_bounded_cleanup,
     run_cleanup_command,
     run_command,
-    track_abandoned_task,
 )
 from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
@@ -274,16 +274,12 @@ async def open_docker_client() -> Any:
     except BaseException as exc:
         # Observe acquisition failures whether the worker is still running or
         # finished in the same turn in which cancellation won delivery.
-        if not worker.cancelled() and (
-            not worker.done() or isinstance(exc, asyncio.CancelledError)
-        ):
-            track_abandoned_task(
-                worker,
-                event="containerspec.build.abandoned_worker_failed",
-                extra={"operation": "docker.from_env"},
-            )
-        elif not worker.cancelled():
-            worker.exception()
+        observe_abandoned_task(
+            worker,
+            exc,
+            event="containerspec.build.abandoned_worker_failed",
+            extra={"operation": "docker.from_env"},
+        )
         late_client = handoff.abandon()
         if late_client is not None:
             await close_docker_client(late_client, primary_failed=True)
@@ -625,7 +621,9 @@ class BuildahBackend:
 
             if use_unshare:
                 # ``dest`` is positional ``$1`` (never shell-interpolated) and
-                # ``exec`` gives cancellation signals a direct path to ``cp``.
+                # ``exec`` avoids an extra shell process, so cancellation reaches
+                # ``cp`` itself across ``buildah unshare`` via process-group
+                # termination rather than a wrapper that outlives the signal.
                 unshare_cmd = [
                     "buildah",
                     "unshare",
@@ -778,6 +776,7 @@ class DockerBackend:
             await run_with_context_lease(
                 context_path,
                 _run_docker_build,
+                operation="docker_build",
                 additional_leases=() if client_owner is None else (client_owner,),
             )
             logger.info("containerspec.docker.complete", extra={"tag": tag})

@@ -37,7 +37,6 @@ from containerspec.layers import (
     GoInstall,
     Healthcheck,
     Label,
-    Layer,
     NpmInstall,
     NvmInstall,
     PackageManager,
@@ -515,9 +514,7 @@ class RenderContext:
         elif isinstance(layer, SystemUpdate):
             self.inferred_distro = _PACKAGE_MANAGER_RENDERS[layer.manager].distro
         elif isinstance(layer, AptInstall | DnfInstall | PacmanInstall | ZypperInstall):
-            self.inferred_distro = _PACKAGE_MANAGER_RENDERS[
-                _NATIVE_INSTALL_MANAGERS[type(layer)]
-            ].distro
+            self.inferred_distro = _PACKAGE_MANAGER_RENDERS[_native_install_manager(layer)].distro
         elif isinstance(layer, ApkInstall):
             self.inferred_distro = "alpine"
         elif isinstance(layer, AurInstall):
@@ -800,7 +797,7 @@ _PACKAGE_MANAGER_RENDERS: Mapping[PackageManager, _PackageManagerRender] = {
         # Arch's post-transaction hook clears the package cache, which would wipe
         # the mounted cache on every build.
         prelude="rm -f /usr/share/libalpm/hooks/package-cleanup.hook",
-        install='pacman -Sy --noconfirm "$@"',
+        install='pacman -Syu --needed --noconfirm "$@"',
         update="pacman -Syu --noconfirm",
         cleanup="pacman -Scc --noconfirm",
     ),
@@ -817,12 +814,26 @@ _PACKAGE_MANAGER_RENDERS: Mapping[PackageManager, _PackageManagerRender] = {
     ),
 }
 
-_NATIVE_INSTALL_MANAGERS: Mapping[type[Layer], PackageManager] = {
-    AptInstall: "apt",
-    DnfInstall: "dnf",
-    PacmanInstall: "pacman",
-    ZypperInstall: "zypper",
-}
+
+def _native_install_manager(
+    layer: AptInstall | DnfInstall | PacmanInstall | ZypperInstall,
+) -> PackageManager:
+    """Return the package manager a native install layer uses, matching subclasses.
+
+    Exact-type dict lookup would raise ``KeyError`` for a subclass of a public
+    install layer, which pattern matching (and payload serialization) accept.
+    """
+    match layer:
+        case AptInstall():
+            return "apt"
+        case DnfInstall():
+            return "dnf"
+        case PacmanInstall():
+            return "pacman"
+        case ZypperInstall():
+            return "zypper"
+        case _:
+            assert_never(layer)
 
 
 def _render_package_manager(
@@ -861,9 +872,7 @@ def _render_package_manager(
 def _render_native_install(
     layer: AptInstall | DnfInstall | PacmanInstall | ZypperInstall, ctx: RenderContext
 ) -> list[str]:
-    return _render_package_manager(
-        _NATIVE_INSTALL_MANAGERS[type(layer)], ctx, packages=layer.packages
-    )
+    return _render_package_manager(_native_install_manager(layer), ctx, packages=layer.packages)
 
 
 def _render_system_update(layer: SystemUpdate, ctx: RenderContext) -> list[str]:

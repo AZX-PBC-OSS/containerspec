@@ -140,7 +140,7 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
     "arch": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
         user_add=_SHADOW_USER_ADD,
-        ensure_curl="pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+        ensure_curl="pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
     ),

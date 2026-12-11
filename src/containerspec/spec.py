@@ -979,9 +979,15 @@ class ImageSpec:
         buildkit: bool,
         stages_with_hashes: tuple[tuple[StageSpec, str], ...],
         warned_pin: list[bool],
+        include_stage_name: bool = True,
     ) -> dict[str, Any]:
+        # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
+        # never its own ``stage_name``, so that alias is invisible in the emitted
+        # Dockerfile and must not reach validation, rendering, or the payload.
+        effective_stage_name = self.stage_name if include_stage_name else None
         stage_names = {s.name for s, _ in stages_with_hashes}
-        self._validate_final_stage_name(stage_names)
+        if include_stage_name:
+            self._validate_final_stage_name(stage_names)
 
         base_is_unpinned = self.pin_digest and not self._base_is_stage and "@" not in self.base
         if base_is_unpinned and self.base in resolved_digests:
@@ -1025,7 +1031,7 @@ class ImageSpec:
             from_ref=from_ref,
             buildkit=buildkit,
             include_header=True,
-            stage_as=self.stage_name,
+            stage_as=effective_stage_name,
             resolved_digests=resolved_digests,
             # Copy sources render canonically so this identity survives a fresh
             # scratch parent per run; every other directive renders verbatim.
@@ -1045,8 +1051,8 @@ class ImageSpec:
             payload["buildkit"] = False
         if self.distro:
             payload["distro"] = self.distro
-        if self.stage_name:
-            payload["stage_name"] = self.stage_name
+        if effective_stage_name:
+            payload["stage_name"] = effective_stage_name
         if stages_with_hashes:
             payload["stages"] = [
                 {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
@@ -1159,11 +1165,35 @@ class ImageSpec:
                 buildkit=buildkit,
                 stages_with_hashes=dep_entries,
                 warned_pin=warned_pin,
+                include_stage_name=False,
             )
             stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
             hashes_by_name[stage.name] = stage_hash
             result.append((stage, stage_hash))
         return tuple(result)
+
+    def _has_unpinned_external_refs(
+        self,
+        *,
+        resolved_digests: Mapping[str, str] | None,
+        buildkit: bool,
+    ) -> bool:
+        """Whether the rendered Dockerfile carries a tag-only external image reference.
+
+        Derived from the references rendering actually emits rather than from the
+        caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
+        a daemonless build resolves no digests, leaving a floating tag tag-only,
+        while an already-pinned parent stage leaves nothing to refresh.
+        """
+        digests = resolved_digests or {}
+        for spec in (*(stage.spec for stage in self._collect_stages()), self):
+            if not spec._base_is_stage and "@" not in spec._pinned_from_ref(digests):
+                return True
+            for layer in spec.layers:
+                ref = _unpinned_image_ref(layer, buildkit=buildkit)
+                if ref is not None and not (spec.pin_digest and ref in digests):
+                    return True
+        return False
 
     def _collect_unpinned_refs(self, *, buildkit: bool) -> tuple[str, ...]:
         """Collect deduplicated unpinned image refs eligible for digest pinning.
@@ -1948,8 +1978,9 @@ class ImageSpec:
         ``content_hash()``).
 
         Blocking Docker client, digest lookup, cache check, and build-context
-        staging operations are offloaded to worker threads via
-        ``asyncio.to_thread`` so concurrent builds do not block the event loop.
+        staging operations are offloaded to leased worker threads so concurrent
+        builds do not block the event loop, and a worker that fails after the
+        caller stopped waiting still logs its failure instead of dropping it.
         Cancelling mid-build still removes a staged context: whichever of the caller
         and the staging worker finishes second owns that removal.
 
@@ -1990,8 +2021,12 @@ class ImageSpec:
                         client = await open_docker_client()
                         client_owner = DockerClientOwner(client)
                 if backend is None:
-                    backend = await asyncio.to_thread(
-                        auto_detect_backend, target=resolved_target, client=client
+                    backend = await run_with_lease(
+                        None,
+                        functools.partial(
+                            auto_detect_backend, target=resolved_target, client=client
+                        ),
+                        abandoned_extra={"operation": "detect_backend"},
                     )
                 if isinstance(backend, DockerBackend):
                     ensure_compatible_docker_clients(backend.client, client)
@@ -2157,20 +2192,23 @@ class ImageSpec:
                             _emit_build_failed(e)
                             raise
 
-                    pull = any(
-                        not spec.pin_digest
-                        for spec in (*(stage.spec for stage in self._collect_stages()), self)
+                    pull = self._has_unpinned_external_refs(
+                        resolved_digests=resolved_digests, buildkit=use_buildkit
                     )
 
                     staging = StagingHandoff()
                     try:
-                        context_path, dockerfile = await asyncio.to_thread(
-                            staging.stage,
+                        context_path, dockerfile = await run_with_lease(
+                            None,
                             functools.partial(
-                                self._prepare_build_context,
-                                buildkit=use_buildkit,
-                                resolved_digests=resolved_digests,
+                                staging.stage,
+                                functools.partial(
+                                    self._prepare_build_context,
+                                    buildkit=use_buildkit,
+                                    resolved_digests=resolved_digests,
+                                ),
                             ),
+                            abandoned_extra={"operation": "stage_build_context"},
                         )
                         try:
                             with (

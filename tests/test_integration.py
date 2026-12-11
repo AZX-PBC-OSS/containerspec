@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import uuid
@@ -2030,8 +2031,18 @@ class TestBuildahIntegration:
 
         bindir = tmp_path / "bin"
         bindir.mkdir()
+        cp_pidfile = tmp_path / "cp.pid"
+        cp_pidfile_tmp = tmp_path / "cp.pid.tmp"
         cp_wrapper = bindir / "cp"
-        cp_wrapper.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+        # The wrapper records its own PID and then becomes the long-running copy, so
+        # the test can prove cancellation stopped the copy itself rather than only
+        # the shell that launched it. Atomic publication keeps file existence and
+        # readability in sync for the waiter below.
+        cp_wrapper.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$$\" > {cp_pidfile_tmp} && "
+            f"mv {cp_pidfile_tmp} {cp_pidfile}\nexec sleep 60\n",
+            encoding="utf-8",
+        )
         cp_wrapper.chmod(0o755)
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
 
@@ -2068,6 +2079,12 @@ class TestBuildahIntegration:
                     if waiter not in done:
                         task.cancel()
                         pytest.fail("buildah.copy did not start within 60s")
+                    copy_deadline = asyncio.get_running_loop().time() + 60.0
+                    while not cp_pidfile.exists():
+                        if asyncio.get_running_loop().time() >= copy_deadline:
+                            task.cancel()
+                            pytest.fail("the cp wrapper did not record its PID within 60s")
+                        await asyncio.sleep(0.02)
                 finally:
                     if not waiter.done():
                         waiter.cancel()
@@ -2077,6 +2094,17 @@ class TestBuildahIntegration:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=60)
+
+            cp_pid = int(cp_pidfile.read_text(encoding="utf-8").strip())
+            settle_deadline = asyncio.get_running_loop().time() + 5.0
+            while True:
+                try:
+                    os.kill(cp_pid, 0)
+                except ProcessLookupError:
+                    break
+                if asyncio.get_running_loop().time() >= settle_deadline:
+                    pytest.fail(f"the cancelled build left the copy process (pid {cp_pid}) running")
+                await asyncio.sleep(0.05)
 
             assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
             assert not log_records(caplog, "containerspec.export.cleanup_failed")
@@ -2093,6 +2121,8 @@ class TestBuildahIntegration:
             assert not (tmp_path / "rootfs.ext4.containerspec.json").exists()
         finally:
             cs_logger.removeHandler(observer)
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(cp_pidfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
             for name in sorted(_buildah_container_names() - containers_before):
                 _buildah_cleanup_container(name)
             for img in sorted(_list_buildah_temp_images() - temp_images_before):

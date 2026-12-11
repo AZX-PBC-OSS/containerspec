@@ -61,6 +61,29 @@ class TestFileSha256:
 
 
 class TestRemoveTreeAndContextLease:
+    @pytest.mark.asyncio
+    async def test_unavailable_lease_runs_the_worker_without_releasing_the_lease(self) -> None:
+        """A lease that declines acquisition must not be released by the worker."""
+
+        class UnavailableLease:
+            acquired = False
+            released = False
+
+            def acquire(self) -> bool:
+                self.acquired = True
+                return False
+
+            def release(self) -> None:
+                self.released = True
+
+        lease = UnavailableLease()
+
+        result = await _staging.run_with_lease(lease, lambda: "done")
+
+        assert result == "done"
+        assert lease.acquired is True
+        assert lease.released is False
+
     @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
     def test_remove_tree_repairs_nested_000_and_111_directories(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -186,7 +209,9 @@ class TestRemoveTreeAndContextLease:
 
         async def run_export() -> str:
             with _staging.bind_staging_handoff(handoff):
-                return await _staging.run_with_context_lease(str(staged), blocking_export)
+                return await _staging.run_with_context_lease(
+                    str(staged), blocking_export, operation="docker_build"
+                )
 
         task = asyncio.create_task(run_export())
         assert await asyncio.to_thread(worker_entered.wait, 5)
@@ -295,7 +320,9 @@ class TestRemoveTreeAndContextLease:
 
         async def run_export() -> str:
             with _staging.bind_staging_handoff(handoff):
-                return await _staging.run_with_context_lease(str(staged), failing_export)
+                return await _staging.run_with_context_lease(
+                    str(staged), failing_export, operation="docker_build"
+                )
 
         observer = _FailureObserver()
         cs_logger = logging.getLogger("containerspec")
@@ -320,6 +347,7 @@ class TestRemoveTreeAndContextLease:
 
         assert not staged.exists()
         (failure,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(failure, "operation", None) == "docker_build"
         assert getattr(failure, "context_path", None) == str(staged)
         assert "daemon stream broke" in getattr(failure, "error", "")
 
@@ -348,7 +376,9 @@ class TestRemoveTreeAndContextLease:
             _staging.bind_staging_handoff(handoff),
             pytest.raises(RuntimeError, match="event loop refusing new tasks"),
         ):
-            await _staging.run_with_context_lease(str(staged), lambda: "never")
+            await _staging.run_with_context_lease(
+                str(staged), lambda: "never", operation="docker_build"
+            )
 
         # Borrow count returned to zero, so caller release reclaims ownership.
         assert handoff.release() == str(staged)
@@ -388,7 +418,9 @@ class TestRemoveTreeAndContextLease:
 
         async def run_export() -> str:
             with _staging.bind_staging_handoff(handoff):
-                return await _staging.run_with_context_lease(str(staged), should_not_run)
+                return await _staging.run_with_context_lease(
+                    str(staged), should_not_run, operation="docker_build"
+                )
 
         task = asyncio.create_task(run_export())
         await asyncio.wait_for(queued.wait(), timeout=5)

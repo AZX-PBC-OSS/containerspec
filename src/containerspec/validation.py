@@ -16,9 +16,9 @@ A ``COPY`` source that names a real file is escaped by
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Final, cast
 
 # Keep numeric user/group identifiers within the signed 32-bit range accepted
@@ -317,8 +317,14 @@ def validate_artifact_path(value: object, *, field: str = "output path") -> str:
 
     Artifact paths are written by the file targets and appear in sidecar and
     publication diagnostics, so non-string or blank values, embedded NUL/CR/LF
-    characters, and directory-only values such as filesystem roots, ``.``, and
-    ``..`` are rejected at construction instead of after staging.
+    characters, and directory spellings such as filesystem roots, ``.``, ``..``,
+    a trailing separator, and a trailing ``/.`` are rejected at construction
+    instead of after staging.
+
+    ``os.path.basename`` rather than ``Path(value).name`` because ``Path``
+    normalizes both of those trailing forms away (``Path("out/f.ext/").name ==
+    "f.ext"``), while sidecar lookup uses the path exactly as written and would
+    otherwise read a different file than publication wrote.
     """
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
@@ -326,7 +332,7 @@ def validate_artifact_path(value: object, *, field: str = "output path") -> str:
         raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
     if any(character in value for character in "\x00\r\n"):
         raise ValueError(f"Invalid {field}: {value!r}. NUL, CR, and LF are not allowed")
-    if Path(value).name in ("", ".", ".."):
+    if os.path.basename(value) in ("", ".", ".."):
         raise ValueError(f"Invalid {field}: {value!r}. Must name an artifact file, not a directory")
     return value
 

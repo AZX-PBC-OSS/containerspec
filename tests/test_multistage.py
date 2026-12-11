@@ -279,6 +279,17 @@ class TestMultiStageBuild:
         assert child._resolve_uid() == 1000
         assert child._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
 
+    def test_inherited_stage_rejects_switching_to_a_reused_alias(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage).switch_user("app")
+
+        with pytest.raises(ValueError, match=r'\.switch_user\("1000:1000"\)'):
+            child.to_dockerfile()
+
     def test_transitive_stages_emitted_in_dependency_order_and_deduplicated(self) -> None:
         base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
         deps = ImageSpec.from_stage(base).run_commands("echo deps").with_stage("deps")

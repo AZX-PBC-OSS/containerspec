@@ -1217,11 +1217,16 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
         )
     if not ctx.has_selected_user:
         if ctx.known_users or ctx.known_uids:
+            reuse_hint = (
+                ' An account created with on_conflict="reuse" must use its numeric uid:gid.'
+                if ctx.reuse_aliases
+                else ""
+            )
             raise SpecValidationError(
                 f'chown("{layer.path}"): root is still active because the preceding .user() '
                 "call used switch=False. Call .switch_user(<name or numeric uid:gid>) to "
-                "activate the account before .chown(), or pass uid= and gid= explicitly. "
-                'An account created with on_conflict="reuse" must use its numeric uid:gid.'
+                "activate the account before .chown(), or pass uid= and gid= explicitly."
+                f"{reuse_hint}"
             )
         raise SpecValidationError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '

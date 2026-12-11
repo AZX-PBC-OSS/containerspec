@@ -1125,6 +1125,15 @@ def _run_group_check(
     )
 
 
+def _localize_account_files(command: str, *, group_path: Path, passwd_path: Path) -> str:
+    """Redirect ``/etc/group`` and ``/etc/passwd`` reads to test fixtures, failing loudly if absent."""
+    assert "/etc/group" in command
+    assert "/etc/passwd" in command
+    return command.replace("/etc/group", shlex.quote(str(group_path))).replace(
+        "/etc/passwd", shlex.quote(str(passwd_path))
+    )
+
+
 class TestHardenedUserRendering:
     def test_passwd_check_accepts_exact_final_record_without_newline(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
@@ -1554,11 +1563,10 @@ class TestSystemUserRendering:
             )
             .to_dockerfile()
         )
-        command = (
-            _user_creation_line(dockerfile)
-            .removeprefix("RUN ")
-            .replace("/etc/group", shlex.quote(str(group_path)))
-            .replace("/etc/passwd", shlex.quote(str(passwd_path)))
+        command = _localize_account_files(
+            _user_creation_line(dockerfile).removeprefix("RUN "),
+            group_path=group_path,
+            passwd_path=passwd_path,
         )
         env = {
             "PATH": str(bin_dir),
@@ -1688,10 +1696,10 @@ class _ReuseHarness:
         else:
             group_path.write_text(group)
         self.calls_path.unlink(missing_ok=True)
-        command = (
-            self.script.removeprefix("RUN ")
-            .replace("/etc/group", shlex.quote(str(self.workdir / "group")))
-            .replace("/etc/passwd", shlex.quote(str(self.workdir / "passwd")))
+        command = _localize_account_files(
+            self.script.removeprefix("RUN "),
+            group_path=group_path,
+            passwd_path=passwd_path,
         )
         completed = subprocess.run(  # noqa: S603  # fixed executable; the rendered script is under test
             (*runner, command),
@@ -1903,9 +1911,7 @@ class TestReusableUserRendering:
 
     def test_reuse_home_side_effect_is_a_non_recursive_chown(self, tmp_path: Path) -> None:
         harness = _reuse_harness(tmp_path)
-        nested = harness.account_home / "cache" / "model.bin"
-        nested.parent.mkdir(parents=True)
-        nested.write_text("weights")
+        (harness.account_home / "cache").mkdir(parents=True)
 
         result = harness.run(
             passwd=f"{_ROOT_PASSWD}app:x:1000:1000::{harness.account_home}:/bin/sh\n",
@@ -1914,8 +1920,6 @@ class TestReusableUserRendering:
 
         assert result.returncode == 0, result.stderr
         assert list(result.calls) == [f"chown 1000:1000 {harness.account_home}"]
-        assert "-R" not in result.calls[0]
-        assert nested.read_text() == "weights"
 
     def test_existing_shell_is_preserved_when_none_is_requested(self, tmp_path: Path) -> None:
         harness = _reuse_harness(tmp_path, create_home=False)

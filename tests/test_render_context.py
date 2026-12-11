@@ -573,8 +573,9 @@ class TestDeferredUserCreation:
         with pytest.raises(
             ValueError,
             match=r'chown\("/data"\): root is still active.*switch=False.*\.switch_user\(',
-        ):
+        ) as excinfo:
             spec.chown("/data")
+        assert 'on_conflict="reuse"' not in str(excinfo.value)
 
     def test_switch_user_activates_the_registered_deferred_account(self) -> None:
         spec = (
@@ -1326,8 +1327,9 @@ class TestReusedUserContext:
             uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False
         )
 
-        with pytest.raises(ValueError, match="switch=False"):
+        with pytest.raises(ValueError, match="switch=False") as excinfo:
             deferred.chown("/data")
+        assert 'on_conflict="reuse"' in str(excinfo.value)
 
         df = deferred.switch_user("1000:1000").chown("/data").to_dockerfile()
 

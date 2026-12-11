@@ -677,7 +677,10 @@ class ImageSpec:
             create_home: Create the home directory (default True). Pass False for
                 hardened accounts that must not own a home directory. When creating
                 an account, ``home`` is still recorded in ``/etc/passwd`` (driving
-                runtime ``$HOME``); reuse leaves an existing entry untouched. In either
+                runtime ``$HOME``); reuse leaves an existing entry untouched, though
+                direct reuse (``switch=True``) still emits ``ENV HOME`` pointing at
+                the requested effective home without creating it unless an
+                ``ENV HOME`` is already active. In either
                 case, render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
                 stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
@@ -702,7 +705,8 @@ class ImageSpec:
             switch: Switch to the account (default True). Pass ``switch=False`` to
                 create and register the account without leaving the active user:
                 the ``RUN`` line emits group/user creation only, and a later
-                ``.switch_user(name)`` (or numeric UID) activates the account for
+                ``.switch_user(name)`` (or numeric ``"uid:gid"``, which is required
+                for ``on_conflict="reuse"``) activates the account for
                 ownership resolution, cache mounts, and ``BuiltImage.uid`` /
                 ``BuiltImage.hf_home``. After initial root with no user selected, bare
                 ``.chown()`` fails eagerly and names ``switch=False``; an earlier active
@@ -725,7 +729,9 @@ class ImageSpec:
                 requested ``shell=`` must match an existing account's shell, while
                 ``shell=None`` preserves it. With ``switch=True`` the layer also
                 emits ``ENV HOME`` for the account's effective home unless an
-                ``ENV HOME`` is already active. With ``switch=False`` neither
+                ``ENV HOME`` is already active (even with ``create_home=False``,
+                without creating that directory, while caches and
+                ``BuiltImage.hf_home`` stay disabled). With ``switch=False`` neither
                 ``USER`` nor ``ENV HOME`` is emitted, and activating the account
                 later requires its numeric id (``.switch_user("{uid}:{gid}")``)
                 because the reused account's name is not known at render time.

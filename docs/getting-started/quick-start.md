@@ -543,7 +543,7 @@ Key portable rendering and user-switching behaviors:
   `/usr/sbin/nologin`. Pass `system=True` to create a system account
   (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` once the spec knows
   the base is Alpine via `alpine=True`, `from_registry(..., distro="alpine")`, or
-  a preceding `.apk_install()` — a first-layer `.user(system=True)` without one of
+  a preceding `.apk_install()`; a first-layer `.user(system=True)` without one of
   those renders `groupadd -r` and fails mid-build); `uid`/`gid` are used verbatim
   rather than clamped, and a custom distro profile without the pure creation
   templates raises `SpecValidationError` naming the missing fields. Pass
@@ -556,7 +556,9 @@ Key portable rendering and user-switching behaviors:
   mismatched `shell=` fail closed before any creation command runs, while
   `shell=None` preserves the existing shell and `system=True` only affects
   creation. Direct reuse emits `ENV HOME` for the account's effective home
-  unless an `ENV HOME` is already active; with `switch=False` neither `USER`
+  unless an `ENV HOME` is already active (even with `create_home=False`,
+  without creating that directory, while caches and `BuiltImage.hf_home` remain
+  disabled); with `switch=False` neither `USER`
   nor `ENV HOME` is emitted and the account is activated by numeric id. Custom
   options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
@@ -580,7 +582,8 @@ Key portable rendering and user-switching behaviors:
   Pass `switch=False` to create and register the account without leaving the
   active user: root (or whoever is active) stays active so root-privileged
   install steps continue, the `RUN` line emits account creation only, and a
-  later `.switch_user(name)` (or numeric UID) activates the registered account
+  later `.switch_user(name)` (or numeric `"uid:gid"`, which is required for
+  `on_conflict="reuse"`) activates the registered account
   for ownership resolution, cache mounts, and `BuiltImage.uid` /
   `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()`
   fails eagerly with an error naming `switch=False`; an earlier active user

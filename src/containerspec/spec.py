@@ -41,6 +41,7 @@ from containerspec.layers import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunMount,
     RustInstall,
     SwitchUser,
     SystemUpdate,
@@ -421,8 +422,32 @@ class ImageSpec:
         """
         return self._with(Label(labels=labels, expand=expand))
 
-    def run_commands(self, *commands: str) -> ImageSpec:
-        return self._with(RunCommands(commands=commands))
+    def run_commands(self, *commands: str, mounts: Sequence[RunMount] = ()) -> ImageSpec:
+        """Chain commands into one ``RUN`` layer, optionally with BuildKit mounts.
+
+        Multiple commands render as a single ``RUN cmd1 && cmd2`` (preserving
+        order); call ``.run_commands(...)`` again for a separate ``RUN`` layer.
+
+        Args:
+            mounts: BuildKit mounts to attach to the ``RUN``, rendered in the order
+                given before the commands. A :class:`CacheMount` persists a
+                directory across builds and is omitted from portable
+                (``buildkit=False``) output; a :class:`SecretMount` makes a
+                caller-supplied build secret available at ``/run/secrets/<id>``
+                and makes portable rendering raise ``ValueError`` (pass the
+                secret with ``docker buildx build --secret id=<id>,src=<file>``
+                or ``buildah build --secret id=<id>,src=<file>``). Both inherit
+                the active non-root user's ownership when its numeric identity is
+                known, unless ``uid``/``gid`` is set explicitly. Without explicit
+                ownership, an unknown non-root user omits a cache mount while a
+                secret mount keeps BuildKit's default ownership.
+
+        Raises:
+            ValueError: If called with no commands, or with an invalid mount field.
+            TypeError: If a mount is not a :class:`CacheMount` or :class:`SecretMount`,
+                or ``mounts`` is not a sequence.
+        """
+        return self._with(RunCommands(commands=commands, mounts=tuple(mounts)))
 
     def workdir(self, path: str) -> ImageSpec:
         """Set the working directory (WORKDIR).
@@ -597,6 +622,7 @@ class ImageSpec:
         *,
         content_hash: str | None = None,
         chown: str | None = None,
+        chmod: str | None = None,
         ignore: Sequence[str] | None = None,
     ) -> ImageSpec:
         """Copy one or more files or directories into the image (COPY).
@@ -661,10 +687,14 @@ class ImageSpec:
         a symlink source.
 
         Invalid arguments fail before any disk access: a non-``str``
-        ``content_hash``, an invalid ``src``/``dest``/``chown``, or a malformed
-        ``ignore`` pattern raises ``ValueError`` (a wrong container shape raises
-        ``TypeError``) even for sources that do not exist yet. ``content_hash``
-        itself stays opaque — it is never parsed as an OCI digest.
+        ``content_hash``, an invalid ``src``/``dest``/``chown``/``chmod``, or a
+        malformed ``ignore`` pattern raises ``ValueError`` (a wrong container
+        shape raises ``TypeError``) even for sources that do not exist yet.
+        ``content_hash`` itself stays opaque — it is never parsed as an OCI
+        digest. ``chmod`` takes three or four octal digits (``"755"``,
+        ``"0755"``), is canonicalized to the four-digit form, and renders
+        ``COPY --chmod=0755``; it requires BuildKit, so ``buildkit=False``
+        rendering raises ``ValueError``.
 
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
@@ -697,6 +727,7 @@ class ImageSpec:
             chown=chown,
             ignore=ignore_patterns,
             auto_hashed=auto_hashed,
+            chmod=chmod,
         )
         if not auto_hashed:
             return self._with(layer)
@@ -727,13 +758,16 @@ class ImageSpec:
         dest: str,
         *,
         chown: str | None = None,
+        chmod: str | None = None,
     ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The stage name and copy fields are validated when the layer is
-        constructed, before the stage graph is collected.
+        constructed, before the stage graph is collected. ``chmod`` takes three
+        or four octal digits and renders ``COPY --chmod=0755``; it requires
+        BuildKit, so ``buildkit=False`` rendering raises ``ValueError``.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -746,6 +780,7 @@ class ImageSpec:
             src=normalized_src,
             dest=dest,
             chown=chown,
+            chmod=chmod,
         )
         with_layer = self._with(layer)
         updated = with_layer._with_stage(stage)
@@ -764,6 +799,7 @@ class ImageSpec:
         dest: str,
         *,
         chown: str | None = None,
+        chmod: str | None = None,
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
@@ -778,12 +814,17 @@ class ImageSpec:
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
-        constructed, so an invalid reference or destination fails immediately.
+        constructed, so an invalid reference, destination, or ``chmod`` fails
+        immediately. ``chmod`` takes three or four octal digits and renders
+        ``COPY --chmod=0755``; it requires BuildKit, so ``buildkit=False``
+        rendering raises ``ValueError``.
         An ``image`` matching a defined stage name is rejected to prevent
         stage/registry ambiguity; use ``copy_from_stage()``.
         """
         normalized_src = _normalize_copy_src(src)
-        updated = self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        updated = self._with(
+            CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown, chmod=chmod)
+        )
         # A bare copy_from_image() image that matches a stage name is ambiguous,
         # so reject it as soon as the graph is known.
         updated._collect_stages()
@@ -863,8 +904,10 @@ class ImageSpec:
                 callables are offloaded via ``asyncio.to_thread``. Mutually exclusive
                 with ``client``.
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
-                rendering (``False``). Custom ``add_python(uv_version=...)`` layers
-                require ``buildkit=True`` and raise ``ValueError`` before any I/O.
+                rendering (``False``). Layers portable rendering cannot express — an
+                explicit ``add_python(uv_version=...)``, a ``SecretMount`` on
+                ``run_commands()``, or ``COPY --chmod`` — require ``buildkit=True``
+                and raise ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -872,7 +915,7 @@ class ImageSpec:
 
         Raises:
             ValueError: If neither or both of ``client`` and ``resolver`` are given,
-                or if ``buildkit=False`` is incompatible with custom ``uv_version``.
+                or if ``buildkit=False`` is incompatible with a layer in the spec.
             TypeError: If ``resolver`` is not callable.
             RuntimeError: If the client or resolver returns ``None``, an empty string,
                 a non-string, or a malformed OCI digest (``sha256``, ``sha512``, and
@@ -963,8 +1006,10 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
            to ``buildkit=True``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise.
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
@@ -1010,8 +1055,10 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``tag()`` defaults to
            ``buildkit=True``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise. ``name`` must be an untagged repository
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise. ``name`` must be an untagged repository
         name (``distribution/reference`` grammar), so a tag or digest suffix
         raises ``ValueError``.
 
@@ -1071,8 +1118,10 @@ class ImageSpec:
         must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise: portable rendering can only verify the
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise: portable rendering can only verify the
         built-in uv tarball against its baked-in checksums.
         """
         if syntax is not None:
@@ -1194,9 +1243,10 @@ class ImageSpec:
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
 
-        A spec with an explicit ``add_python(uv_version=...)`` requires a
-        BuildKit-capable backend and raises ``ValueError`` before staging or
-        backend execution otherwise.
+        A spec with an explicit ``add_python(uv_version=...)``, a ``SecretMount``
+        on ``run_commands()``, or ``COPY --chmod`` requires a BuildKit-capable
+        backend and raises ``ValueError`` before staging or backend execution
+        otherwise.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /

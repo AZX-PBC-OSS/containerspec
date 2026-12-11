@@ -23,6 +23,7 @@ from containerspec import (
     BuildKitBackend,
     BuildTarget,
     BuiltImage,
+    CacheMount,
     DockerBackend,
     DockerTarget,
     FirecrackerRootfs,
@@ -31,6 +32,7 @@ from containerspec import (
     MissingToolError,
     OciArtifact,
     OciTarget,
+    SecretMount,
 )
 from tests.conftest import (
     EXT4_IMAGE_BYTES,
@@ -2885,6 +2887,49 @@ class TestBuildDockerBackendNonBuildKit:
 
         assert client.images.registry_calls == []
         assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_rejects_a_secret_mount_before_staging(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04").run_commands(
+            "make", mounts=[SecretMount("build_token")]
+        )
+        client = FakeDockerClient(registry_error=RuntimeError("registry unavailable"))
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.registry_calls == []
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_rejects_copy_chmod_before_staging(self) -> None:
+        """A missing source proves the build was rejected before staging ran."""
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).copy(
+            "/nonexistent/run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="755"
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_degrades_a_cache_mount_by_omission(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).run_commands(
+            "make", mounts=[CacheMount("/var/cache/app")]
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        df = client.images.build_calls[0]["fileobj"].read().decode()
+        assert "RUN make" in df
+        assert "--mount" not in df
 
     @pytest.mark.asyncio
     async def test_docker_backend_produces_distinct_tag_from_buildkit_backend(self) -> None:

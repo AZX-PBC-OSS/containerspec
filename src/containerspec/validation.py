@@ -17,6 +17,7 @@ A ``COPY`` source that names a real file is escaped by
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from collections.abc import Mapping
 from typing import Final, cast
@@ -104,6 +105,15 @@ _UV_VERSION_PATTERN = re.compile(
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
 _LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
+# File modes (``COPY --chmod``, BuildKit ``mode=``): three or four octal digits,
+# canonicalized to the four-digit form so ``755`` and ``0755`` are one value.
+# ``fullmatch`` (never a trailing-``$``) and ``re.ASCII`` keep a trailing newline
+# and non-ASCII digit lookalikes out of the directive.
+_OCTAL_MODE_PATTERN = re.compile(r"[0-7]{3,4}", re.ASCII)
+# BuildKit mount identifiers. A cache id is path-shaped because BuildKit keys its
+# persistent volume on it; a secret id names a caller-supplied ``--secret id=``
+# and uses the same allowlist as a user name (``_NAME_PATTERN``).
+_CACHE_MOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9/][A-Za-z0-9._/-]*", re.ASCII)
 
 
 def neutralize_lone_surrogates(text: str) -> str:
@@ -234,6 +244,71 @@ def validate_abs_fs_path(value: object, *, field: str) -> str:
             f"Invalid {field}: {validated!r}. Must be an absolute path starting with '/'"
         )
     return validated
+
+
+def normalize_abs_path(path: str) -> str:
+    """Normalize a POSIX path, collapsing POSIX-preserved leading ``//`` to ``/``."""
+    norm = posixpath.normpath(path)
+    return f"/{norm.lstrip('/')}" if norm.startswith("//") else norm
+
+
+def validate_octal_mode(value: object, *, field: str = "mode") -> str:
+    """Validate a file mode and canonicalize it to four octal digits.
+
+    Accepts the three- and four-digit spellings Docker accepts (``755``,
+    ``0755``) and returns the four-digit form, so equal modes always render and
+    hash identically. One- and two-digit values (``75``) are rejected as
+    truncation typos, as are symbolic modes (``u+x``), signs, whitespace,
+    ``8``/``9``, and non-ASCII digits.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not _OCTAL_MODE_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be three or four octal digits ([0-7]), "
+            "for example '755' or '0755'"
+        )
+    return f"{int(value, 8):04o}"
+
+
+def validate_mount_target(value: object, *, field: str = "mount target") -> str:
+    """Validate a BuildKit mount target: an absolute container path.
+
+    Redundant ``/`` and ``.`` segments are normalized away so equal targets
+    render and hash identically. Parent ``..`` segments (which BuildKit would
+    fold, hiding where the cache actually lands) and the filesystem root are
+    rejected at construction.
+    """
+    validated = validate_abs_fs_path(value, field=field)
+    if ".." in validated.split("/"):
+        raise ValueError(f"Invalid {field}: {validated!r}. Must not contain a '..' segment")
+    normalized = normalize_abs_path(validated)
+    if normalized == "/":
+        raise ValueError(f"Invalid {field}: {validated!r}. Must name a directory below '/'")
+    return normalized
+
+
+def validate_cache_mount_id(value: object, *, field: str = "cache mount id") -> str:
+    """Validate a BuildKit cache id, which never leaves the build.
+
+    A cache id is emitted verbatim as ``id=<id>`` and is never path-normalized:
+    BuildKit keys the persistent volume on the exact string, so ``a/b`` and
+    ``a//b`` are distinct caches. A value that is only slashes, ends with ``/``,
+    or contains a ``..`` segment is rejected as ambiguous.
+    """
+    validated = _validate(value, field=field, pattern=_CACHE_MOUNT_ID_PATTERN)
+    if not validated.strip("/"):
+        raise ValueError(f"Invalid {field}: {validated!r}. Must contain a name, not only '/'")
+    if validated.endswith("/"):
+        raise ValueError(f"Invalid {field}: {validated!r}. Must not end with '/'")
+    if ".." in validated.split("/"):
+        raise ValueError(f"Invalid {field}: {validated!r}. Must not contain a '..' segment")
+    return validated
+
+
+def validate_secret_mount_id(value: object, *, field: str = "secret mount id") -> str:
+    """Validate a BuildKit secret id, which matches a caller's ``--secret id=<id>``."""
+    return _validate(value, field=field, pattern=_NAME_PATTERN)
 
 
 def validate_env_key(value: object, *, field: str) -> str:

@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import CacheMount, ImageSpec, SecretMount
 
 
 class TestRenderContextCacheMounts:
@@ -61,6 +61,114 @@ class TestRenderContextCacheMounts:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("httpx")
         df = spec.to_dockerfile()
         assert "/root/.cache/uv" in df
+
+
+class TestRunCommandsMountOwnership:
+    """``run_commands()`` mounts inherit the active user's ownership at render time."""
+
+    def test_cache_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 make"
+            in spec.to_dockerfile()
+        )
+
+    def test_secret_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="warden")
+            .run_commands("make", mounts=[SecretMount("build_token")])
+        )
+
+        assert "RUN --mount=type=secret,id=build_token,uid=1000,gid=1001 make" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_omits_ownership_for_root(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "make", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        assert "RUN --mount=type=cache,target=/var/cache/app,sharing=locked make" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_is_omitted_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "RUN make" in df
+        assert "type=cache" not in df
+
+    def test_secret_mount_still_renders_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[SecretMount("build_token")])
+        )
+
+        assert "RUN --mount=type=secret,id=build_token make" in spec.to_dockerfile()
+
+    def test_explicit_cache_ownership_survives_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app", uid=1000, gid=1001)])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1001 make"
+            in spec.to_dockerfile()
+        )
+
+    def test_deferred_user_creation_leaves_mount_ownership_root_until_switch(self) -> None:
+        deferred = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        while_root = deferred.run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        after_switch = while_root.switch_user("warden").run_commands(
+            "make again", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        assert "RUN --mount=type=cache,target=/var/cache/app,sharing=locked make" in (
+            while_root.to_dockerfile()
+        )
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 "
+            "make again"
+        ) in after_switch.to_dockerfile()
+
+    def test_explicit_mount_ownership_wins_over_the_active_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_commands(
+                "make",
+                mounts=[
+                    CacheMount("/var/cache/app", uid=0),
+                    SecretMount("build_token", gid=0),
+                ],
+            )
+        )
+
+        run_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("RUN --mount=")
+        ]
+
+        assert run_lines == [
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=0 "
+            "--mount=type=secret,id=build_token,gid=0 make"
+        ]
 
 
 class TestSystemUpdateDistroInference:

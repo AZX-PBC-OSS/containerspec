@@ -19,12 +19,8 @@ from containerspec._graph import (
     pinned_from_ref,
     unpinned_image_ref,
 )
-from containerspec.layers import AddPython
-from containerspec.validation import (
-    require_buildkit_for_uv_version,
-    validate_image_ref,
-    validate_oci_digest,
-)
+from containerspec.layers import require_buildkit_for_layer
+from containerspec.validation import validate_image_ref, validate_oci_digest
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
@@ -41,18 +37,19 @@ def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
 def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]:
     """Collect deduplicated unpinned image refs eligible for digest pinning.
 
-    Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
-    layers across all collected stages and ``spec`` before returning.
+    Validates ``buildkit=False`` compatibility for every layer across all
+    collected stages and ``spec`` before returning, so a spec that portable
+    rendering cannot express fails before any registry work.
     """
     stages = collect_stages(spec)
     specs = (*(s.spec for s in stages), spec)
     if not buildkit:
-        # A portable custom uv pin is known to be invalid. Reject it before
-        # registry work so a registry failure cannot mask the actionable error.
+        # A layer that portable rendering cannot express is already known to be
+        # invalid. Reject it before registry work so a registry failure cannot
+        # mask the actionable error.
         for candidate in specs:
             for layer in candidate.layers:
-                if isinstance(layer, AddPython):
-                    require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
+                require_buildkit_for_layer(layer, buildkit=False)
 
     seen: set[str] = set()
     ordered: list[str] = []

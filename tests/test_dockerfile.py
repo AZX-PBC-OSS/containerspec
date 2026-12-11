@@ -9,7 +9,7 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import CacheMount, ImageSpec, SecretMount
 from containerspec.distros import DistroName, build_user_exists_check
 from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
 from tests.conftest import _sha256_digest
@@ -246,6 +246,35 @@ class TestDockerfile:
             )
             assert f"COPY {src} /app/" in spec.to_dockerfile()
 
+    def test_copy_renders_canonical_chmod_after_chown(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "init.sh",
+            "/app/init.sh",
+            content_hash="sha256:abc",
+            chown="1000:1000",
+            chmod="755",
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "COPY --chown=1000:1000 --chmod=0755 init.sh /app/init.sh" in df
+        assert '# copy("init.sh", "/app/init.sh", chown="1000:1000", chmod="0755")' in df
+
+    def test_copy_chmod_renders_without_chown(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="0700"
+        )
+
+        assert "COPY --chmod=0700 run.sh /usr/local/bin/run.sh" in spec.to_dockerfile()
+
+    def test_copy_chmod_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="555"
+        )
+
+        with pytest.raises(ValueError, match="COPY chmod='0555' requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
+
     def test_copy_from_stage(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False).workdir("/app")
         stage = builder.with_stage("builder")
@@ -258,6 +287,33 @@ class TestDockerfile:
         assert "COPY --from=builder /app/dist /usr/share/nginx/html" in df
         assert "FROM node:22 AS builder" in df
         assert "FROM nginx:alpine" in df
+
+    def test_copy_from_stage_renders_chmod(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/run.sh", "/usr/local/bin/run.sh", chown="root:root", chmod="755"
+        )
+
+        assert (
+            "COPY --from=builder --chown=root:root --chmod=0755 /app/run.sh /usr/local/bin/run.sh"
+        ) in runtime.to_dockerfile()
+
+    def test_copy_from_image_renders_chmod(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/tool", "/usr/local/bin/tool", chmod="4755"
+        )
+
+        assert (
+            "COPY --from=ghcr.io/acme/tools:1.2 --chmod=4755 /tool /usr/local/bin/tool"
+        ) in spec.to_dockerfile()
+
+    def test_copy_from_image_chmod_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/tool", "/usr/local/bin/tool", chmod="755"
+        )
+
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
 
     def test_cmd_none_renders_comment_only(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).cmd(None)
@@ -667,6 +723,45 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert '# run_commands("echo \\"a\\\\\\\\\\"")\n' in df
         assert 'RUN echo "a\\\\"\n' in df
+
+    def test_run_commands_renders_mounts_in_caller_order_before_the_chained_commands(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "pip install .",
+            "pip check",
+            mounts=[
+                CacheMount("/var/cache/app", id="team/app", mode="0770"),
+                SecretMount("build_token", target="/run/secrets/token", required=True),
+            ],
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,id=team/app,mode=0770 "
+            "--mount=type=secret,id=build_token,target=/run/secrets/token,required=true "
+            "pip install . && pip check"
+        ) in df
+        assert '# run_commands("pip install .", "pip check")' in df
+
+    def test_run_commands_omits_cache_mounts_from_portable_output(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        df = spec.to_dockerfile(buildkit=False)
+
+        assert "RUN echo hi" in df
+        assert "--mount" not in df
+
+    def test_run_commands_secret_mount_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi", mounts=[SecretMount("build_token")]
+        )
+
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
 
     def test_pip_install_renders_exec_form(self) -> None:
         """pip_install emits exec-form RUN with a JSON array (no shell)."""

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
+from containerspec import Copy, CopyFromStage, ImageSpec, SecretMount, StageSpec
 from tests.conftest import _sha256_digest
 
 
@@ -381,6 +381,36 @@ class TestMultiStageBuild:
         )
 
         with pytest.raises(ValueError, match="requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+
+    def test_copy_from_stage_chmod_renders_and_requires_buildkit(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app/run.sh", "/usr/local/bin/run.sh", chmod="755"
+        )
+
+        assert (
+            "COPY --from=builder --chmod=0755 /app/run.sh /usr/local/bin/run.sh"
+            in runtime.to_dockerfile()
+        )
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            runtime.tag("app", client=None, buildkit=False)
+
+    def test_buildkit_only_layer_in_a_transitive_stage_fails_closed(self) -> None:
+        builder = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .run_commands("make", mounts=[SecretMount("build_token")])
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        with pytest.raises(ValueError, match="SecretMount"):
+            runtime.to_dockerfile(buildkit=False)
+        with pytest.raises(ValueError, match="SecretMount"):
             runtime.content_hash(client=None, buildkit=False)
 
     @pytest.mark.asyncio

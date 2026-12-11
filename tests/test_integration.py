@@ -1738,6 +1738,111 @@ class TestPortableAndExpressiveBuilds:
         assert b"jq-" in run_result.stdout
 
 
+class TestBuildkitCopyChmodAndMounts:
+    """Real BuildKit builds for ``COPY --chmod``, cache mounts, and secret mounts.
+
+    Secrets have no ``build(secrets=...)`` forwarding by design: a ``SecretMount``
+    is rendered into the Dockerfile and the caller passes the secret to the
+    builder on the command line, which is what these tests exercise.
+    """
+
+    @pytest.mark.asyncio
+    async def test_copy_chmod_sets_the_mode_and_keeps_the_file_executable(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        source = tmp_path / "run.sh"
+        source.write_text("#!/bin/sh\necho chmod-ok\n")
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy(str(source), "/usr/local/bin/run.sh", chmod="755")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-chmod"),
+            backend=_default_buildkit_backend(),
+        )
+
+        mode = _docker_run(built.tag, "stat", "-c", "%a", "/usr/local/bin/run.sh", timeout=30)
+        assert mode.returncode == 0, mode.stderr.decode()
+        assert mode.stdout.decode().strip() == "755"
+
+        executed = _docker_run(built.tag, "/usr/local/bin/run.sh", timeout=30)
+        assert executed.returncode == 0, executed.stderr.decode()
+        assert executed.stdout.decode().strip() == "chmod-ok"
+
+    @pytest.mark.asyncio
+    async def test_cache_mount_is_writable_by_the_non_root_build_user(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import CacheMount, ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .run_commands(
+                "echo cached > /var/cache/app/marker",
+                "test -s /var/cache/app/marker",
+                mounts=[CacheMount("/var/cache/app")],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-cache-mount"),
+            backend=_default_buildkit_backend(),
+        )
+
+        # The RUN succeeded as uid 1000, so the mount was owned by that user; a
+        # root-owned mount would have failed the build with EACCES.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /var/cache/app/marker")
+        assert leftover.returncode == 0, leftover.stderr.decode()
+
+    def test_secret_mount_is_available_to_the_run_and_absent_from_the_image(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec, SecretMount
+
+        context = tmp_path / "context"
+        context.mkdir()
+        secret_file = tmp_path / "build_token.txt"
+        secret_file.write_text("containerspec-e2e-secret")
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands(
+                'test "$(cat /run/secrets/build_token)" = "containerspec-e2e-secret"',
+                mounts=[SecretMount("build_token", required=True)],
+            )
+            .entrypoint([])
+        )
+        dockerfile_path = tmp_path / "Dockerfile"
+        dockerfile_path.write_text(spec.to_dockerfile())
+        tag = docker_tag_factory("containerspec-test-secret-mount")
+        cmd = ["docker", "buildx", "build"]
+        builder = os.environ.get("BUILDX_BUILDER")
+        if builder:
+            cmd.extend(["--builder", builder])
+        cmd.extend(
+            [
+                "--output",
+                "type=docker",
+                "--tag",
+                tag,
+                "--secret",
+                f"id=build_token,src={secret_file}",
+                "-f",
+                str(dockerfile_path),
+                str(context),
+            ]
+        )
+
+        build = subprocess.run(cmd, capture_output=True, timeout=300, check=False)  # noqa: S603
+        assert build.returncode == 0, build.stderr.decode(errors="replace")
+
+        leaked = _docker_run(tag, "sh", "-c", "test ! -e /run/secrets/build_token")
+        assert leaked.returncode == 0, leaked.stderr.decode()
+
+
 @pytest.mark.buildah_e2e
 class TestBuildahIntegration:
     """Real daemonless Buildah builds gated behind CONTAINERSPEC_BUILDAH_E2E=1."""

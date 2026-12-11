@@ -113,6 +113,48 @@ files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
 
+## BuildKit cache and secret mounts
+
+`run_commands()` takes typed mounts for tooling ContainerSpec has no helper for.
+`CacheMount` persists a directory across builds, and `SecretMount` exposes a
+caller-supplied build secret for one `RUN` without putting its value in the spec:
+
+```python
+from containerspec import CacheMount, ImageSpec, SecretMount
+
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).run_commands(
+    "make -C /src install",
+    mounts=[
+        CacheMount("/var/cache/ccache"),
+        SecretMount("build_token", required=True),
+    ],
+)
+```
+
+Mounts render in the order given, before the commands, on the single chained
+`RUN`, and inherit the active non-root user's `uid`/`gid` so the cache is
+writable by that user. Under `buildkit=False` a cache mount is omitted (without
+cross-build persistence); a secret mount instead raises `ValueError`, because the
+classic builder has no way to pass it. Pass secrets to the builder itself:
+
+```bash
+docker buildx build --secret id=build_token,src=./build_token.txt -f Dockerfile .
+```
+
+`copy()`, `copy_from_stage()`, and `copy_from_image()` also accept `chmod=`
+(three or four octal digits) to set the mode as the file lands instead of
+adding a `RUN chmod` layer:
+
+```python
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+    "./run.sh", "/usr/local/bin/run.sh", chmod="755"
+)
+print(spec.to_dockerfile())  # COPY --chmod=0755 ./run.sh /usr/local/bin/run.sh
+```
+
+`COPY --chmod` requires BuildKit, so portable `buildkit=False` rendering raises
+`ValueError` rather than emitting a directive the classic builder rejects.
+
 ## copy() with content hashing
 
 `copy()` hashes local sources at spec construction time and includes the hash

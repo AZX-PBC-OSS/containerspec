@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import CacheMount, ImageSpec, SecretMount
 from containerspec.layers import Chown
 from tests.conftest import _sha256_digest
 
@@ -590,6 +590,48 @@ class TestCopyCanonicalRenderSha256:
         }
         assert len(render_hashes) == 3
         assert len({spec.content_hash(client=None) for spec in (plain, other_dest, chowned)}) == 3
+
+    def test_chmod_spellings_share_one_hash_and_track_the_mode(self, tmp_path: Path) -> None:
+        """``755`` and ``0755`` are one mode; a different mode is a different image."""
+        src = tmp_path / "app.py"
+        src.write_text("print(1)\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        three_digit = base.copy(str(src), "/app/app.py", chmod="755")
+        four_digit = base.copy(str(src), "/app/app.py", chmod="0755")
+        private = base.copy(str(src), "/app/app.py", chmod="700")
+
+        assert three_digit.content_hash(client=None) == four_digit.content_hash(client=None)
+        assert three_digit.tag("app", client=None) == four_digit.tag("app", client=None)
+        assert three_digit.content_hash(client=None) != private.content_hash(client=None)
+
+
+class TestRunCommandsMountHash:
+    def test_mount_order_is_semantic(self) -> None:
+        cache = CacheMount("/var/cache/app")
+        secret = SecretMount("build_token")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        cache_first = base.run_commands("make", mounts=[cache, secret])
+        secret_first = base.run_commands("make", mounts=[secret, cache])
+        repeated = base.run_commands("make", mounts=[cache, secret])
+        single_cache = base.run_commands("make", mounts=[cache])
+        duplicated = base.run_commands("make", mounts=[cache, cache])
+        unmounted = base.run_commands("make")
+
+        assert cache_first.content_hash(client=None) == repeated.content_hash(client=None)
+        assert cache_first.content_hash(client=None) != secret_first.content_hash(client=None)
+        assert cache_first.content_hash(client=None) != unmounted.content_hash(client=None)
+        # Duplicates are the caller's to make; the layer keeps every mount given.
+        assert single_cache.content_hash(client=None) != duplicated.content_hash(client=None)
+
+    def test_portable_hash_degrades_a_cache_mount_instead_of_failing(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "make", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        portable = spec.content_hash(client=None, buildkit=False)
+
+        assert len(portable) == 64
+        assert "--mount" not in spec.to_dockerfile(buildkit=False)
 
 
 class TestAddPythonUvPinHash:

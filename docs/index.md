@@ -42,6 +42,12 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Context-aware rendering** — cache mounts follow the active `USER`, including
   a custom `user(home=...)` service directory; `chown` gets a `USER root`
   sandwich under non-root users.
+- **`COPY --chmod` and typed `RUN` mounts** — `copy()`, `copy_from_stage()`, and
+  `copy_from_image()` take a validated `chmod=` (three or four octal digits,
+  canonicalized to four), and `run_commands(mounts=[...])` attaches typed
+  BuildKit `CacheMount`/`SecretMount` flags that inherit the active user's
+  ownership. Secrets stay out of the spec: the caller passes them with
+  `docker buildx build --secret id=...,src=...` (or `buildah build --secret`).
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit

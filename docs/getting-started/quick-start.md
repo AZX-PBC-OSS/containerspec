@@ -541,10 +541,13 @@ Key portable rendering and user-switching behaviors:
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
   `/usr/sbin/nologin`. Pass `system=True` to create a system account
-  (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on Alpine/BusyBox);
-  `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile
-  without the pure creation templates raises `SpecValidationError` naming the
-  missing fields. Pass `on_conflict="reuse"` when the base image already owns
+  (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` once the spec knows
+  the base is Alpine via `alpine=True`, `from_registry(..., distro="alpine")`, or
+  a preceding `.apk_install()` — a first-layer `.user(system=True)` without one of
+  those renders `groupadd -r` and fails mid-build); `uid`/`gid` are used verbatim
+  rather than clamped, and a custom distro profile without the pure creation
+  templates raises `SpecValidationError` naming the missing fields. Pass
+  `on_conflict="reuse"` when the base image already owns
   `uid`/`gid` (for example `ubuntu:24.04` and `node:22-slim`, which both ship
   `1000:1000`): a pure-POSIX preflight scans `/etc/group` and `/etc/passwd`
   completely before mutating anything, reuses the group and account that own

@@ -466,8 +466,8 @@ class User(Layer):
     no home directory, a service directory (``/var/lib/app``), or a login shell
     that cannot start an interactive session. The default ``create_home=True,
     home=None, shell=None`` keeps the distro's conventional account creation.
-    With ``switch=False`` the account is created and registered for later
-    ``switch_user()`` lookups while the previously active user stays active.
+    With ``switch=False`` the account is registered for later ``switch_user()``
+    lookups (by numeric ``uid:gid`` for reuse) while the previous user stays active.
     ``system=True`` creates a system account (``useradd -r``/``adduser -S``) with
     the caller's numeric ids used verbatim. ``on_conflict="reuse"`` accepts a
     uid/gid the base image already occupies and reuses that account instead of

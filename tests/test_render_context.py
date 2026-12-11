@@ -1463,6 +1463,52 @@ class TestReusedUserContext:
         assert "--mount=type=cache,target=/var/lib/app/.cache/uv" in df
         assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
 
+    def test_deferred_reuse_reenables_home_for_an_account_created_without_one(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, switch=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .switch_user("1000:1000")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "--mount=type=cache,target=/home/app/.cache/uv" in df
+        assert spec._resolve_hf_home() == "/home/app/.cache/huggingface"
+
+    def test_deferred_reuse_creating_a_different_home_leaves_passwd_home_disabled(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/srv/original",
+                create_home=False,
+                switch=False,
+            )
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/srv/replacement",
+                on_conflict="reuse",
+                switch=False,
+            )
+            .switch_user("1000:1000")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        # Reuse creates /srv/replacement but leaves the original passwd home untouched.
+        assert "mkdir -p /srv/replacement" in df
+        assert "ENV HOME" not in df
+        assert "--mount=type=cache" not in df
+        assert '"uv", "pip", "install", "--no-cache", "httpx"' in df
+        assert spec._resolve_hf_home() is None
+
     def test_reuse_create_home_false_disables_a_previously_created_home(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)

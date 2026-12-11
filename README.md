@@ -934,18 +934,20 @@ time because a bare `USER` directive does not change runtime `$HOME`.
 
 **System accounts.** Pass `system=True` to create a service account with
 `groupadd -r`/`useradd -r` on shadow-utils distros (`debian`, `rhel`, `fedora`,
-`arch`, `opensuse`) or `addgroup -S`/`adduser -S` on Alpine/BusyBox. Your
-numeric `uid`/`gid` are used exactly as given — they are never clamped or
-rewritten — so pass conventional system-range values yourself, and combine with
-`create_home=False` when the service must not own a home directory:
+`arch`, `opensuse`) or `addgroup -S`/`adduser -S` on Alpine/BusyBox. The BusyBox
+pair is only selected once the spec knows the base is Alpine — via `alpine=True`,
+`from_registry(..., distro="alpine")`, or a preceding `.apk_install()` — so a
+first-layer `.user(system=True)` on an Alpine base needs one of those, or it
+renders `groupadd -r` and fails mid-build. Your numeric `uid`/`gid` are used
+exactly as given — they are never clamped or rewritten — so pass conventional
+system-range values yourself, and combine with `create_home=False` when the
+service must not own a home directory:
 
 ```python
-spec = (
-    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
-    .user(uid=999, gid=999, name="app", system=True, create_home=False,
-          shell="/usr/sbin/nologin")
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+    uid=999, gid=999, name="app", system=True, create_home=False, shell="/usr/sbin/nologin"
 )
-# RUN ... groupadd -r -g 999 app ... useradd -r -u 999 -g 999 -M -d /home/app ...
+# RUN ... groupadd -r -g 999 app ... useradd -r -u 999 -g 999 -M -d /home/app -s /usr/sbin/nologin app ...
 ```
 
 System accounts use the same pure-POSIX `/etc/group` and `/etc/passwd` checks as

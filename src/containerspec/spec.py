@@ -709,7 +709,9 @@ class ImageSpec:
                 user remains valid for ownership resolution.
             system: Create a system account (default False). Renders
                 ``groupadd -r``/``useradd -r`` on shadow-utils distros and
-                ``addgroup -S``/``adduser -S`` on Alpine/BusyBox. ``uid`` and ``gid``
+                ``addgroup -S``/``adduser -S`` once the spec knows the base is Alpine
+                (``alpine=True``, ``from_registry(..., distro="alpine")``, or a
+                preceding ``.apk_install()``). ``uid`` and ``gid``
                 are used verbatim, so pass conventional system-range values such as
                 ``999`` yourself; they are never rewritten. Requires a distro profile
                 that defines the pure creation templates (all built-in profiles do);

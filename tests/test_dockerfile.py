@@ -1416,6 +1416,19 @@ class TestSystemUserRendering:
             assert "adduser -S -u 999 -G app -D -h /home/app app" in creation_line
             assert "groupadd" not in creation_line
 
+    def test_alpine_base_without_alpine_selection_renders_shadow_utils(self) -> None:
+        """The BusyBox spelling needs an explicit or inferred Alpine profile, not the image name."""
+        dockerfile = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        creation_line = _user_creation_line(dockerfile)
+        assert "groupadd -r -g 999 app" in creation_line
+        assert "useradd -r -u 999 -g 999 -m -d /home/app app" in creation_line
+        assert "addgroup" not in creation_line
+
     @pytest.mark.parametrize(
         ("profile_kwargs", "create_home", "missing_fields"),
         [
@@ -1569,6 +1582,30 @@ class TestSystemUserRendering:
             "groupadd -r -g 999 app",
             "useradd -r -u 999 -g 999 -M -d /nonexistent app",
         ]
+
+    def test_system_account_creation_failure_aborts_before_home_chown(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(tmp_path)
+        spec = ImageSpec.from_registry("base", pin_digest=False, distro="debian").user(
+            uid=1000, gid=1000, name="app", home=str(harness.account_home), system=True
+        )
+        harness = replace(harness, script=_user_creation_line(spec.to_dockerfile()))
+        tool = harness.workdir / "bin" / "useradd"
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' "${0##*/} $*" >> "$ACCOUNT_CALLS"\n'
+            "printf 'account tool failed\\n' >&2\nexit 23\n"
+        )
+        tool.chmod(0o755)
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        assert result.returncode == 23
+        assert "account tool failed" in result.stderr
+        assert result.calls == (
+            "groupadd -r -g 1000 app",
+            f"useradd -r -u 1000 -g 1000 -m -d {harness.account_home} app",
+        )
+        assert not harness.account_home.exists()
 
 
 _REUSE_USERADD_SHIM = """
@@ -1801,6 +1838,29 @@ class TestReusableUserRendering:
         assert result.returncode == 0, result.stderr
         assert len(result.calls) == 2
         assert " -s /usr/sbin/nologin " in result.calls[1]
+
+    @pytest.mark.parametrize("failing_tool", ["groupadd", "useradd"])
+    def test_account_creation_tool_failure_aborts_the_setup(
+        self, tmp_path: Path, failing_tool: str
+    ) -> None:
+        harness = _reuse_harness(tmp_path)
+        tool = harness.workdir / "bin" / failing_tool
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' "${0##*/} $*" >> "$ACCOUNT_CALLS"\n'
+            "printf 'account tool failed\\n' >&2\nexit 23\n"
+        )
+        tool.chmod(0o755)
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        expected_calls = ("groupadd -g 1000 app",)
+        if failing_tool == "useradd":
+            expected_calls += (f"useradd -u 1000 -g 1000 -m -d {harness.account_home} app",)
+        assert result.returncode == 23
+        assert "account tool failed" in result.stderr
+        assert result.calls == expected_calls
+        assert not harness.account_home.exists()
 
     @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
     def test_reuses_a_group_by_id_and_captures_its_actual_name(

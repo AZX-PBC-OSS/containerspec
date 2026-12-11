@@ -416,8 +416,8 @@ class RenderContext:
         back in via ``switch_user(..., home=...)``. Returns ``None`` when the
         active account has ``create_home=False`` without opt-in, when an active
         ``ENV HOME`` cannot be resolved safely, when ``switch_user()`` targets an
-        unknown user without ``home=``, or when the active account was reused via
-        ``on_conflict="reuse"`` and no ``ENV HOME`` pins its home.
+        unknown user without ``home=``, or when a reused account's home is
+        otherwise unknown and no ``ENV HOME`` pins it.
         """
         if self._has_disabled_home:
             return None
@@ -636,7 +636,20 @@ class RenderContext:
                 if existing is None or existing.passwd_home is None:
                     self.known_uids[layer.uid] = identity
                 else:
-                    merged = existing._replace(create_home=layer.create_home)
+                    # Reuse leaves passwd unchanged. Its create_home=True only makes
+                    # the known passwd home usable when that path was already enabled
+                    # or is the path this layer creates.
+                    same_home = normalize_abs_path(layer.effective_home) == normalize_abs_path(
+                        existing.passwd_home
+                    )
+                    merged = existing._replace(
+                        home=(
+                            existing.passwd_home
+                            if layer.create_home and (existing.home is not None or same_home)
+                            else None
+                        ),
+                        create_home=layer.create_home,
+                    )
                     self.known_uids[layer.uid] = merged
                     for name, known in self.known_users.items():
                         if known is existing:

@@ -1831,7 +1831,7 @@ class TestBuildStartLog:
             await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
 
         (record,) = log_records(caplog, "containerspec.build.start")
-        assert getattr(record, "platform", None) is None
+        assert "platform" not in vars(record)
 
 
 class TestBuildMetadataEnrichment:
@@ -3114,6 +3114,8 @@ class TestBuildSecretRedaction:
         sensitive_value = "build-arg-secret-value-1234"
         short_value = "abc"
         short_secret = "xy"
+        unicode_secret = "é"
+        html_secret = "<>&"
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
         stderr_payload = (
             f"--build-arg TOKEN={sensitive_value}\n"
@@ -3123,6 +3125,9 @@ class TestBuildSecretRedaction:
             f'{{"TOKEN": "{sensitive_value}"}}\n'
             f'{{"API_KEY": "{short_secret}"}}\n'
             f'{{"API_KEY":"{short_secret}"}}\n'
+            f'{{"SHORT": "{short_value}"}}\n'
+            f'{{"UNICODE_KEY": "{unicode_secret}"}}\n'
+            '{"HTML_KEY":"\\u003c\\u003e\\u0026"}\n'
             f"RUN echo {sensitive_value}\n"
         ).encode()
         proc_fail = make_proc(returncode=1, stderr=stderr_payload)
@@ -3140,6 +3145,8 @@ class TestBuildSecretRedaction:
                     "TOKEN": sensitive_value,
                     "SHORT": short_value,
                     "API_KEY": short_secret,
+                    "UNICODE_KEY": unicode_secret,
+                    "HTML_KEY": html_secret,
                 },
             )
 
@@ -3152,12 +3159,19 @@ class TestBuildSecretRedaction:
             '{"TOKEN": "<redacted>"}\n'
             '{"API_KEY": "<redacted>"}\n'
             '{"API_KEY":"<redacted>"}\n'
+            '{"SHORT": "<redacted>"}\n'
+            '{"UNICODE_KEY": "<redacted>"}\n'
+            '{"HTML_KEY":"<redacted>"}\n'
             "RUN echo <redacted>\n"
         )
         for text in (err.stderr, str(err)):
             assert sensitive_value not in text
             assert short_secret not in text
-        assert_no_secret_in_logs(caplog, (sensitive_value, short_secret))
+            assert unicode_secret not in text
+        assert_no_secret_in_logs(
+            caplog,
+            (sensitive_value, short_secret, unicode_secret, html_secret, r"\u003c\u003e\u0026"),
+        )
 
     @pytest.mark.asyncio
     async def test_sensitive_runtime_labels_are_redacted_while_benign_labels_survive(

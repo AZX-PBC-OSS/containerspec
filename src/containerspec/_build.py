@@ -174,9 +174,19 @@ def collect_output_redactions(
 
     def _add_json_pair(key: str, raw: str) -> None:
         key_json = json.dumps(key)
-        raw_json = json.dumps(raw)
-        for separator in (": ", ":"):
-            replacements[f"{key_json}{separator}{raw_json}"] = f'{key_json}{separator}"<redacted>"'
+        # JSON producers may emit raw UTF-8, ASCII escapes, or Go's HTML-safe escapes.
+        for raw_json in dict.fromkeys(
+            escaped
+            for spelling in (json.dumps(raw), json.dumps(raw, ensure_ascii=False))
+            for escaped in (
+                spelling,
+                spelling.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"),
+            )
+        ):
+            for separator in (": ", ":"):
+                replacements[f"{key_json}{separator}{raw_json}"] = (
+                    f'{key_json}{separator}"<redacted>"'
+                )
 
     def _add_build_arg(key: str, raw: str) -> None:
         """Mask a non-empty build-arg value in every form a builder may echo.
@@ -192,8 +202,7 @@ def collect_output_redactions(
         replacements[f"--build-arg {token}"] = f"--build-arg {masked}"
         replacements[f"--build-arg={token}"] = f"--build-arg={masked}"
         replacements[f"ARG {token}"] = f"ARG {masked}"
-        if SENSITIVE_KEY_MATCHER.is_sensitive(key) or _should_redact_bare(key, raw):
-            _add_json_pair(key, raw)
+        _add_json_pair(key, raw)
         if _should_redact_bare(key, raw):
             _add_bare_value(raw)
 

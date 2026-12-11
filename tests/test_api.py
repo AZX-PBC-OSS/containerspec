@@ -207,6 +207,14 @@ class TestImageSpecFluentApi:
         assert isinstance(layer, User)
         assert layer.system is True
 
+    def test_user_reuse_conflict_policy(self) -> None:
+        spec = ImageSpec.from_registry("base").user(
+            uid=1000, gid=1000, name="app", on_conflict="reuse"
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.on_conflict == "reuse"
+
     def test_user(self) -> None:
         spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="warden")
         assert isinstance(spec.layers[0], User)
@@ -563,6 +571,16 @@ class TestInputValidation:
                 lambda base: base.user(uid=999, gid=999, name="app", system="true"),  # type: ignore[arg-type]  # runtime type boundary
                 "user system must be a bool",
                 id="system-str",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", on_conflict="overwrite"),  # type: ignore[arg-type]  # runtime type boundary
+                "user on_conflict must be one of 'error', 'reuse'",
+                id="on-conflict-unknown",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", on_conflict=1),  # type: ignore[arg-type]  # runtime type boundary
+                "user on_conflict must be one of 'error', 'reuse'",
+                id="on-conflict-int",
             ),
             pytest.param(
                 lambda base: base.user(uid=1000, gid=1000, name="app", home="home/app"),

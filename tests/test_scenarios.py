@@ -316,6 +316,90 @@ class TestHardenedImageWorkflow:
         # The earlier uv install ran as root, so its home cache mount survives.
         assert "--mount=type=cache,target=/root/.cache/uv" in df
 
+    @pytest.mark.parametrize(
+        ("base", "distro", "nologin_shell", "group_add", "user_add"),
+        [
+            pytest.param(
+                "ubuntu:24.04",
+                "debian",
+                "/usr/sbin/nologin",
+                "groupadd -r -g 1000 app",
+                "useradd -r -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app",
+                id="ubuntu-shadow",
+            ),
+            pytest.param(
+                "node:22-slim",
+                "debian",
+                "/usr/sbin/nologin",
+                "groupadd -r -g 1000 app",
+                "useradd -r -u 1000 -g 1000 -m -d /var/lib/app -s /usr/sbin/nologin app",
+                id="node-shadow",
+            ),
+            pytest.param(
+                "alpine:3.20",
+                "alpine",
+                "/sbin/nologin",
+                "addgroup -S -g 1000 app",
+                'adduser -S -u 1000 -G "$cs_g" -D -h /var/lib/app -s /sbin/nologin app',
+                id="alpine-busybox",
+            ),
+        ],
+    )
+    def test_reusing_a_preoccupied_uid_composes_with_the_workflow(
+        self,
+        base: str,
+        distro: DistroName,
+        nologin_shell: str,
+        group_add: str,
+        user_add: str,
+    ) -> None:
+        """An opted-in system account at a pre-occupied uid keeps ownership, HOME,
+        the idempotent preflight, and the derived image metadata coherent."""
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/var/lib/app",
+                shell=nologin_shell,
+                system=True,
+                on_conflict="reuse",
+            )
+            .chown("/var/lib/app")
+            .uv_pip_install("httpx")
+            .entrypoint(["python"])
+        )
+
+        df = spec.to_dockerfile(syntax=None)
+
+        assert "USER 1000:1000" in df
+        assert "ENV HOME=/var/lib/app" in df
+        assert group_add in df
+        assert user_add in df
+        assert "RUN mkdir -p /var/lib/app && chown -R 1000:1000 /var/lib/app" in df
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert len(spec.content_hash(client=None)) == 64
+        assert spec._resolve_uid() == 1000
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    @pytest.mark.asyncio
+    async def test_reused_account_build_reports_uid_and_hf_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .uv_pip_install("httpx")
+        )
+
+        built = await spec.build("reuse/app", client=FakeDockerClient(), backend=FakeBackend())
+
+        assert isinstance(built, BuiltImage)
+        assert built.uid == 1000
+        assert built.hf_home == "/home/app/.cache/huggingface"
+
     @pytest.mark.asyncio
     async def test_air_gapped_dockerfile_omits_syntax_but_build_keeps_default(
         self, tmp_path: Path

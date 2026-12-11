@@ -357,6 +357,13 @@ class TestLayerPayload:
         system_payload = layer_payload(User(uid=999, gid=999, name="app", system=True))
         assert system_payload["system"] is True
 
+    def test_user_on_conflict_payload_omits_default_and_records_reuse(self) -> None:
+        default_payload = layer_payload(User(uid=1000, gid=1000, name="app"))
+        assert "on_conflict" not in default_payload
+
+        reuse_payload = layer_payload(User(uid=1000, gid=1000, name="app", on_conflict="reuse"))
+        assert reuse_payload["on_conflict"] == "reuse"
+
     def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
         """Directory sources copy their contents (``.``); files keep their basename."""
         tree = tmp_path / "run-1" / "pkg"
@@ -1356,6 +1363,14 @@ class TestPathAndUserLayerValidation:
     def test_user_rejects_a_non_bool_system_flag(self, system: object) -> None:
         with pytest.raises(ValueError, match="user system must be a bool"):
             User(uid=999, gid=999, name="app", system=system)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("on_conflict", ["fail", "", None, 1, True])
+    def test_user_rejects_an_unknown_conflict_policy(self, on_conflict: object) -> None:
+        with pytest.raises(ValueError, match=r"user on_conflict must be one of 'error', 'reuse'"):
+            User(uid=1000, gid=1000, name="app", on_conflict=on_conflict)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_accepts_the_reuse_conflict_policy(self) -> None:
+        assert User(uid=1000, gid=1000, name="app", on_conflict="reuse").on_conflict == "reuse"
 
     def test_user_accepts_legacy_fields_positionally(self) -> None:
         layer = User(1000, 1000, "app", False, True, None, None, True)

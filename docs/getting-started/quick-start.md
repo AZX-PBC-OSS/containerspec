@@ -526,12 +526,17 @@ Key portable rendering and user-switching behaviors:
   without creating an account; `home` must be an absolute path and must agree
   with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches
   raise `ValueError` at render time because bare `USER` does not change runtime
-  `$HOME`). Named users
+  `$HOME`). A deferred account registered by
+  `.user(..., on_conflict="reuse", switch=False)` is activated by numeric id
+  (`.switch_user("1000:1000")`), not by the requested
+  name, because the reused account may carry a different name; a reused
+  account's `/etc/passwd` home is unknown at render time, so pass `home=` only
+  together with a matching `.env({"HOME": ...})`. Named users
   without a known numeric uid omit BuildKit cache mounts (preventing root-owned
   `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
-- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False)`**
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False, on_conflict="error")`**
   creates the account and sets `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
@@ -539,10 +544,22 @@ Key portable rendering and user-switching behaviors:
   (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on Alpine/BusyBox);
   `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile
   without the pure creation templates raises `SpecValidationError` naming the
-  missing fields. Custom options render an idempotent `/etc/passwd` check
+  missing fields. Pass `on_conflict="reuse"` when the base image already owns
+  `uid`/`gid` (for example `ubuntu:24.04` and `node:22-slim`, which both ship
+  `1000:1000`): a pure-POSIX preflight scans `/etc/group` and `/etc/passwd`
+  completely before mutating anything, reuses the group and account that own
+  the ids (even under a different name), and creates only what is missing.
+  Same-named ids that disagree, a `uid` bound to another `gid`, or an explicit
+  mismatched `shell=` fail closed before any creation command runs, while
+  `shell=None` preserves the existing shell and `system=True` only affects
+  creation. Direct reuse emits `ENV HOME` for the account's effective home
+  unless an `ENV HOME` is already active; with `switch=False` neither `USER`
+  nor `ENV HOME` is emitted and the account is activated by numeric id. Custom
+  options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
-  `switch_user()`. With `create_home=False`, `home` is still recorded in
-  `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache
+  `switch_user()`. With `create_home=False`, creation still records `home` in
+  `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry
+  untouched; render-time optional cache
   mounts are omitted and `uv_pip_install()` renders `--no-cache`,
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
   literal value, and the installers that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,

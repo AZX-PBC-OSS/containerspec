@@ -47,6 +47,7 @@ from containerspec.layers import (
     SwitchUser,
     SystemUpdate,
     User,
+    UserConflictPolicy,
     UvPipInstall,
     UvxInstall,
     Volume,
@@ -661,6 +662,7 @@ class ImageSpec:
         shell: str | None = None,
         switch: bool = True,
         system: bool = False,
+        on_conflict: UserConflictPolicy = "error",
     ) -> ImageSpec:
         """Create a non-root user and switch to it (or defer with ``switch=False``).
 
@@ -673,9 +675,10 @@ class ImageSpec:
                 precedes this layer, but set explicitly if .user() comes before any
                 package install on an Alpine base.
             create_home: Create the home directory (default True). Pass False for
-                hardened accounts that must not own a home directory: ``home`` is
-                still recorded in ``/etc/passwd`` (driving runtime ``$HOME``),
-                while render-time optional cache mounts are omitted,
+                hardened accounts that must not own a home directory. When creating
+                an account, ``home`` is still recorded in ``/etc/passwd`` (driving
+                runtime ``$HOME``); reuse leaves an existing entry untouched. In either
+                case, render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
                 stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
                 value), and installers that
@@ -687,9 +690,11 @@ class ImageSpec:
                 and call ``.chown("/var/lib/app").switch_user("app", home="/var/lib/app")``,
                 or set ``.env({"HOME": "/var/lib/app"})`` before
                 ``.switch_user("app", home="/var/lib/app")``.
-            home: Absolute container path recorded as the account's home directory
-                in ``/etc/passwd`` (driving runtime ``$HOME``). Defaults to
-                ``/home/<name>``. When ``create_home=False``, render-time caches
+            home: Absolute container path used as the account's effective home.
+                Defaults to ``/home/<name>``. Creation records it in ``/etc/passwd``;
+                reuse leaves an existing entry unchanged, with direct reuse emitting
+                a matching ``ENV HOME`` unless one is already active. When
+                ``create_home=False``, render-time caches
                 and home-dependent installers ignore this path until it is
                 provisioned and opted into via ``switch_user(..., home=...)``.
             shell: Absolute container path to the account's login shell, for example
@@ -709,6 +714,21 @@ class ImageSpec:
                 ``999`` yourself; they are never rewritten. Requires a distro profile
                 that defines the pure creation templates (all built-in profiles do);
                 a custom profile without them raises ``SpecValidationError``.
+            on_conflict: What to do when the base image already occupies ``uid``/
+                ``gid`` (default ``"error"``, which fails closed). Pass ``"reuse"``
+                to accept the existing account: a pure-POSIX preflight scans
+                ``/etc/group`` and ``/etc/passwd`` completely before any mutation,
+                reuses the group and user that already own ``gid``/``uid`` (which may
+                carry a different name), and creates only what is missing. The
+                requested ``shell=`` must match an existing account's shell, while
+                ``shell=None`` preserves it. With ``switch=True`` the layer also
+                emits ``ENV HOME`` for the account's effective home unless an
+                ``ENV HOME`` is already active. With ``switch=False`` neither
+                ``USER`` nor ``ENV HOME`` is emitted, and activating the account
+                later requires its numeric id (``.switch_user("{uid}:{gid}")``)
+                because the reused account's name is not known at render time.
+                Compose with ``system=True`` to create a missing service account
+                while still reusing an existing one.
 
         ``home`` and ``shell`` are validated as absolute container paths; they are
         never required to exist on the build host.
@@ -724,6 +744,7 @@ class ImageSpec:
                 shell=shell,
                 switch=switch,
                 system=system,
+                on_conflict=on_conflict,
             )
         )
 
@@ -738,6 +759,15 @@ class ImageSpec:
         ``/etc/passwd``, rendering raises ``ValueError`` if ``home`` conflicts
         with an active ``ENV HOME`` (including ``expand=True``) or with the
         ``/etc/passwd`` home recorded by an earlier ``.user()`` layer.
+
+        An account created with ``.user(..., on_conflict="reuse", switch=False)``
+        must be activated by its numeric id (``switch_user("{uid}:{gid}")``): the
+        reused account's name is not known at render time. Switching to the
+        requested name raises ``ValueError`` with that guidance. Because the reused
+        ``/etc/passwd`` entry's home is unknown, pass ``home=`` only together with a
+        matching ``.env({"HOME": ...})`` (or rely on an earlier one); otherwise
+        rendering fails closed instead of assuming the requested path is the
+        runtime ``$HOME``.
 
         Raises:
             ValueError: If ``user`` is not a valid ``USER`` value or ``home`` is not

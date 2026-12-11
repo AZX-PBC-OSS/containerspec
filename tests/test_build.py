@@ -1443,6 +1443,37 @@ class TestBuildStartLog:
 
 
 class TestBuildMetadataEnrichment:
+    @pytest.mark.asyncio
+    async def test_reused_user_metadata_and_home(self) -> None:
+        direct = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", on_conflict="reuse"
+        )
+        direct_custom_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", home="/var/lib/app", on_conflict="reuse"
+        )
+        direct_no_home = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", create_home=False, on_conflict="reuse"
+        )
+        deferred = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False
+        )
+        deferred_activated = deferred.env({"HOME": "/var/lib/app"}).switch_user("1000:1000")
+        client = FakeDockerClient()
+
+        for spec, expected_uid, expected_hf_home in (
+            (direct, 1000, "/home/app/.cache/huggingface"),
+            (direct_custom_home, 1000, "/var/lib/app/.cache/huggingface"),
+            (direct_no_home, 1000, None),
+            (deferred, 0, "/root/.cache/huggingface"),
+            (deferred.switch_user("1000:1000"), 1000, None),
+            (deferred_activated, 1000, "/var/lib/app/.cache/huggingface"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=FakeBackend())
+
+            assert isinstance(result, BuiltImage)
+            assert result.uid == expected_uid
+            assert result.hf_home == expected_hf_home
+
     @pytest.mark.parametrize("cache_hit", [True, False], ids=["cache-hit", "fresh-build"])
     @pytest.mark.asyncio
     async def test_local_daemon_digest_survives_enrichment(self, cache_hit: bool) -> None:

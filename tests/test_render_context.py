@@ -1198,6 +1198,293 @@ class TestCreateHomeDisabledUser:
             spec._resolve_hf_home()
 
 
+class TestReusedUserContext:
+    """Home, cache, chown, and switch semantics for ``on_conflict="reuse"`` accounts."""
+
+    def test_direct_reuse_drives_home_cache_and_hf_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/var/lib/app",
+                on_conflict="reuse",
+            )
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV HOME=/var/lib/app" in df
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+        assert spec._resolve_uid() == 1000
+
+    def test_direct_reuse_keeps_an_active_env_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HOME": "/srv/app"})
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert df.count("ENV HOME=") == 1
+        assert "--mount=type=cache,target=/srv/app/.cache/uv" in df
+        assert spec._resolve_hf_home() == "/srv/app/.cache/huggingface"
+
+    def test_direct_reuse_create_home_false_keeps_home_operations_disabled(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, on_conflict="reuse")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "ENV HOME=/home/app" in df
+        assert "--mount=type=cache" not in df
+        assert '"uv", "pip", "install", "--no-cache", "httpx"' in df
+        assert spec._resolve_hf_home() is None
+        assert spec._resolve_uid() == 1000
+
+    def test_reuse_home_persists_after_switching_to_root(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .switch_user("root")
+        )
+
+        df = spec.to_dockerfile()
+
+        # Standard Dockerfile ENV persistence: no hidden ENV HOME reset is emitted.
+        assert "USER root" in df
+        assert "ENV HOME=/home/app" in df
+        assert spec._resolve_uid() == 0
+        assert spec._resolve_hf_home() == "/home/app/.cache/huggingface"
+
+    def test_direct_reuse_numeric_switch_keeps_create_home_false_state(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, on_conflict="reuse")
+            .switch_user("1000:1000")
+        )
+
+        assert spec._resolve_hf_home() is None
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.add_python("3.12").to_dockerfile()
+
+    def test_deferred_reuse_keeps_root_active_and_rejects_name_switch(self) -> None:
+        deferred = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False
+        )
+
+        df = deferred.to_dockerfile()
+
+        assert "USER 1000:1000" not in df
+        assert "ENV HOME" not in df
+        assert deferred._resolve_uid() == 0
+
+        with pytest.raises(ValueError, match=r'.switch_user\("1000:1000"\)') as excinfo:
+            deferred.switch_user("app").to_dockerfile()
+        assert "switch_user('app') is ambiguous" in str(excinfo.value)
+        with pytest.raises(ValueError, match="is ambiguous"):
+            deferred.switch_user("app:app").to_dockerfile()
+        with pytest.raises(ValueError, match="is ambiguous"):
+            deferred.switch_user("1000:app").to_dockerfile()
+
+    def test_deferred_reuse_preserves_an_active_nonroot_account(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=2000, gid=2000, name="builder", home="/srv/builder")
+            .env({"HOME": "/srv/builder"})
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "USER 1000:1000" not in df
+        assert df.count("ENV HOME=") == 1
+        assert "ENV HOME=/srv/builder" in df
+        assert (
+            "--mount=type=cache,target=/srv/builder/.cache/uv,sharing=locked,uid=2000,gid=2000"
+            in df
+        )
+        assert spec._resolve_uid() == 2000
+        assert spec._resolve_hf_home() == "/srv/builder/.cache/huggingface"
+
+    def test_deferred_reuse_chown_names_switch_false_and_resolves_after_activation(
+        self,
+    ) -> None:
+        deferred = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False
+        )
+
+        with pytest.raises(ValueError, match="switch=False"):
+            deferred.chown("/data")
+
+        df = deferred.switch_user("1000:1000").chown("/data").to_dockerfile()
+
+        assert "RUN mkdir -p /data && chown -R 1000:1000 /data" in df
+
+    @pytest.mark.parametrize(
+        "activation",
+        [
+            pytest.param(lambda spec: spec.switch_user("1000:1000"), id="numeric-switch"),
+            pytest.param(
+                lambda spec: spec.switch_user("1000:1000", home="/var/lib/app"),
+                id="numeric-switch-with-home",
+            ),
+            pytest.param(lambda spec: spec.switch_user("1000"), id="numeric-uid-only"),
+        ],
+    )
+    def test_deferred_reuse_opts_in_to_home_operations_via_env_home(
+        self, activation: Callable[[ImageSpec], ImageSpec]
+    ) -> None:
+        spec = activation(
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .env({"HOME": "/var/lib/app"})
+        ).uv_pip_install("httpx")
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "--mount=type=cache,target=/var/lib/app/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert spec._resolve_uid() == 1000
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    def test_deferred_reuse_home_without_env_home_fails_closed(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .switch_user("1000:1000", home="/var/lib/app")
+        )
+
+        with pytest.raises(ValueError, match="does not know the reused account"):
+            spec.to_dockerfile()
+
+    def test_deferred_reuse_home_dependent_layer_names_the_env_home_opt_in(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .switch_user("1000:1000")
+            .add_python("3.12")
+        )
+
+        with pytest.raises(ValueError, match="does not know its /etc/passwd home"):
+            spec.to_dockerfile()
+
+    def test_deferred_reuse_create_home_false_stays_disabled_after_activation(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                create_home=False,
+                on_conflict="reuse",
+                switch=False,
+            )
+            .switch_user("1000:1000")
+        )
+
+        assert spec._resolve_uid() == 1000
+        assert spec._resolve_hf_home() is None
+        with pytest.raises(ValueError, match="create_home=False"):
+            spec.add_python("3.12").to_dockerfile()
+
+    def test_reuse_keeps_the_identity_of_an_account_the_spec_already_created(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", home="/var/lib/app")
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .switch_user("1000:1000")
+            .uv_pip_install("httpx")
+        )
+
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    def test_later_reuse_updates_an_earlier_reused_identity(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="first",
+                create_home=False,
+                on_conflict="reuse",
+                switch=False,
+            )
+            .user(
+                uid=1000,
+                gid=1000,
+                name="second",
+                home="/var/lib/app",
+                on_conflict="reuse",
+            )
+            .switch_user("root")
+            .switch_user("1000:1000")
+        )
+
+        df = spec.uv_pip_install("httpx").to_dockerfile()
+
+        assert "--mount=type=cache,target=/var/lib/app/.cache/uv" in df
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    @pytest.mark.parametrize("activation", ["1000:1000", "app"], ids=["numeric", "named"])
+    def test_reuse_updates_home_state_for_an_account_the_spec_created(
+        self, activation: str
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", create_home=False, switch=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/var/lib/app",
+                on_conflict="reuse",
+            )
+            .switch_user("root")
+            .switch_user(activation)
+        )
+
+        df = spec.uv_pip_install("httpx").to_dockerfile()
+
+        assert "--mount=type=cache,target=/var/lib/app/.cache/uv" in df
+        assert spec._resolve_hf_home() == "/var/lib/app/.cache/huggingface"
+
+    def test_reuse_create_home_false_disables_a_previously_created_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", switch=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                home="/var/lib/app",
+                create_home=False,
+                on_conflict="reuse",
+            )
+            .switch_user("root")
+            .switch_user("1000:1000")
+        )
+
+        df = spec.uv_pip_install("httpx").to_dockerfile()
+
+        assert "--mount=type=cache" not in df
+        assert spec._resolve_hf_home() is None
+
+
 class TestEnvHomeRenderContext:
     def test_root_env_home_drives_cache_mount_and_hf_home(self) -> None:
         spec = (

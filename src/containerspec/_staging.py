@@ -399,7 +399,9 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
     return translated
 
 
-def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
+def load_dockerignore(
+    path: str | os.PathLike[str], *, subdir: str | None = None
+) -> tuple[str, ...]:
     """Read a ``.dockerignore`` file into patterns for ``copy(..., ignore=...)``.
 
     Example:
@@ -430,8 +432,30 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
       segments only when it is a whole path segment (``**/foo``, ``foo/**``,
       ``a/**/b``), and ``[^...]`` character classes are supported.
 
+    In a monorepo the repository-root file can also be reused for a copy of one
+    subdirectory. ``subdir`` rebases every rule to that directory exactly — the
+    segment-level language derivative, never a string-prefix strip — so a ``web``
+    copy honours ``web/dist``, ``**/web/dist``, ancestor rules, and ``!``
+    re-inclusions with the same inclusion/exclusion outcome as copying the whole
+    tree and selecting ``web`` from it:
+
+        spec.copy(
+            "web", "/app", ignore=load_dockerignore("./.dockerignore", subdir="web")
+        )
+
+    ``subdir`` names a directory relative to the copied root: ``None``, ``"."``,
+    and ``"./"`` keep the root translation unchanged, repeated ``/`` and ``.``
+    segments collapse, and glob metacharacters are ordinary directory-name
+    characters. A rule that matched the subdirectory or one of its ancestors (or
+    whose trailing ``**`` covers every descendant) rebases to the universal
+    ``**`` with its original polarity, a rule that cannot match below it is
+    dropped, and every remaining rule keeps only the suffixes that still match
+    inside the subdirectory. Rule order and polarity are preserved, so
+    last-match-wins ``!`` semantics survive the rebase.
+
     Args:
         path: Path to the ``.dockerignore`` file.
+        subdir: Directory relative to the copied root to rebase every rule onto.
 
     Returns:
         Translated ignore patterns in file order, ready to pass to ``ImageSpec.copy()``.
@@ -442,12 +466,17 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
             embedded in a path segment, degenerate rules (``.``, ``/``, ``!./``,
             or empty after normalization), ``[!...]`` character-class negation,
             and unclosed or malformed character classes. Diagnostics cite
-            ``{path}:{lineno}``.
+            ``{path}:{lineno}``. Every rule is validated even when ``subdir``
+            drops it, so a malformed file never loads partially. An invalid
+            ``subdir`` (empty, whitespace-only, absolute, backslash-separated,
+            containing a control character or a ``..`` segment) is rejected too.
+        TypeError: If ``subdir`` is neither a string nor ``None``.
 
     File read and decode errors (``FileNotFoundError``, ``UnicodeDecodeError``)
     propagate unchanged.
     """
     file_path = os.fspath(path)
+    subdir_segments = _parse_dockerignore_subdir(subdir)
     patterns: list[str] = []
     for lineno, raw in enumerate(Path(file_path).read_text(encoding="utf-8-sig").splitlines(), 1):
         if raw.startswith("#"):
@@ -455,8 +484,111 @@ def load_dockerignore(path: str | os.PathLike[str]) -> tuple[str, ...]:
         rule = raw.strip()
         if not rule:
             continue
-        patterns.append(_translate_dockerignore_rule(rule, f"{file_path}:{lineno}"))
+        translated = _translate_dockerignore_rule(rule, f"{file_path}:{lineno}")
+        if subdir_segments:
+            patterns.extend(_rebase_dockerignore_rule(translated, subdir_segments))
+        else:
+            patterns.append(translated)
     return tuple(patterns)
+
+
+def _parse_dockerignore_subdir(subdir: object) -> tuple[str, ...]:
+    """Validate a ``.dockerignore`` rebasing root and return its literal path segments.
+
+    ``None``, ``"."``, and ``"./"`` name the copied root itself and therefore
+    rebase to nothing. Glob metacharacters are ordinary directory-name characters
+    here: the subdirectory is the path being matched, never a pattern.
+    """
+    if subdir is None:
+        return ()
+    if not isinstance(subdir, str):
+        raise TypeError(
+            f"load_dockerignore() subdir must be a str or None, got {type(subdir).__name__}"
+        )
+    if not subdir.strip():
+        raise ValueError("load_dockerignore() subdir cannot be empty or whitespace-only")
+    if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in subdir):
+        raise ValueError(
+            f"load_dockerignore() subdir cannot contain control characters: {subdir!r}"
+        )
+    if subdir.startswith("/"):
+        raise ValueError(f"load_dockerignore() subdir must be relative, got {subdir!r}")
+    if "\\" in subdir:
+        raise ValueError(f"load_dockerignore() subdir must use '/' path separators, got {subdir!r}")
+    segments = tuple(segment for segment in subdir.split("/") if segment not in ("", "."))
+    if ".." in segments:
+        raise ValueError(
+            f"load_dockerignore() subdir cannot contain a '..' segment, got {subdir!r}"
+        )
+    return segments
+
+
+def _epsilon_closure(states: set[int], segments: Sequence[str]) -> set[int]:
+    """Add every state reachable from ``states`` by matching zero segments through ``**``."""
+    closure = set(states)
+    pending = list(states)
+    while pending:
+        state = pending.pop()
+        if state < len(segments) and segments[state] == "**" and state + 1 not in closure:
+            closure.add(state + 1)
+            pending.append(state + 1)
+    return closure
+
+
+def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[str, ...]:
+    """Left-quotient one translated strict-Docker rule by the copied ``subdir``.
+
+    The rule is a segment-level NFA: state ``i`` means "segments ``i:`` are still
+    unmatched", a literal segment advances by one, and ``**`` both self-loops and
+    matches zero segments through its epsilon edge. Consuming the subdirectory's
+    literal segments therefore leaves exactly the suffixes that can still match
+    paths inside it.
+
+    A rule that already matched the subdirectory or one of its ancestors (or whose
+    trailing ``**`` covers every descendant) applies to the whole subtree, so it
+    becomes the universal ``**`` with the same polarity. A rule with no surviving
+    state is dropped. Residual suffixes are taken from the pre-closure frontier, so
+    a rule that began with ``**`` keeps its compact spelling, and each keeps the
+    caller's rule order for last-match-wins semantics.
+    """
+    negated = translated.startswith("!")
+    body = translated[1:] if negated else translated
+    segments = _split_glob_segments(body.lstrip("/"), strict_docker=True)
+    segment_patterns: dict[str, re.Pattern[str]] = {}
+
+    def _matches(rule_segment: str, part: str) -> bool:
+        pattern = segment_patterns.get(rule_segment)
+        if pattern is None:
+            pattern = segment_patterns[rule_segment] = re.compile(
+                _glob_regex(rule_segment, strict_docker=True)
+            )
+        return pattern.fullmatch(part) is not None
+
+    def _polarized(pattern: str) -> str:
+        return f"!{pattern}" if negated else pattern
+
+    states = _epsilon_closure({0}, segments)
+    if len(segments) in states:
+        return (_polarized("**"),)
+    frontier: set[int] = set()
+    for part in subdir:
+        frontier = {
+            state if segments[state] == "**" else state + 1
+            for state in states
+            if segments[state] == "**" or _matches(segments[state], part)
+        }
+        states = _epsilon_closure(frontier, segments)
+        if len(segments) in states:
+            return (_polarized("**"),)
+        if not frontier:
+            return ()
+    residuals: list[str] = []
+    for state in sorted(frontier):
+        suffix = "/".join(segments[state:])
+        # A suffix without ``/`` would match a basename at any depth in copy();
+        # anchoring it keeps it relative to the copied subdirectory's root.
+        residuals.append(_polarized(suffix if "/" in suffix else f"/{suffix}"))
+    return tuple(dict.fromkeys(residuals))
 
 
 def symlinked_source_error(path: str) -> ValueError:
@@ -484,22 +616,79 @@ def require_ignore_directory(stats: Sequence[os.stat_result]) -> None:
         raise ignore_requires_directory_error()
 
 
-def ensure_ignore_has_directory(paths: Sequence[str]) -> None:
+def ensure_ignore_has_directory(paths: Sequence[str], *, context_dir: str | None = None) -> None:
     """Reject ``ignore=`` at construction time when no source path is a directory.
 
-    Missing and symlinked sources are skipped so hashing reports their own, more
-    specific errors.
+    Missing and symlinked sources do not decide this check on the legacy path:
+    the hashing that runs next reports their own, more specific error. With an
+    explicit ``context_dir`` the shared resolver reports a symlinked source
+    directly, and each source resolves against that root instead of the process
+    working directory.
     """
     stats: list[os.stat_result] = []
     for path in paths:
         try:
-            st = os.lstat(path)
+            st = os.lstat(resolve_copy_host_path(path, context_dir))
         except OSError:
             return
         if stat.S_ISLNK(st.st_mode):
             return
         stats.append(st)
     require_ignore_directory(stats)
+
+
+def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
+    """Resolve a copy() source against an explicit context root, blocking symlink escapes.
+
+    ``context_dir=None`` keeps the legacy behaviour: the source is used verbatim,
+    relative to the process working directory. With an explicit root, ``.``
+    segments (including a whole ``src="."``) are dropped, a symlinked source or a
+    symlinked intermediate directory that resolves outside the root is rejected,
+    and a lexical path can never climb out of the root. The root itself may be a
+    symlink — a macOS ``/var`` -> ``/private/var`` temp directory or a symlinked
+    checkout — because containment is checked against its real path.
+
+    A missing source returns its intended path: the caller's own ``lstat`` reports
+    it with the diagnostic that fits construction-time hashing or build-time
+    staging, naming the source the caller wrote.
+    """
+    if context_dir is None:
+        return Path(src)
+    ctx_real = _require_context_dir(context_dir)
+    segments = [segment for segment in src.split("/") if segment not in ("", ".")]
+    if not segments:
+        return Path(ctx_real)
+    candidate = os.path.join(ctx_real, *segments)
+    try:
+        st = os.lstat(candidate)
+    except (FileNotFoundError, NotADirectoryError):
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise symlinked_source_error(src)
+    # realpath also resolves existing intermediate symlinks when the leaf is
+    # missing, so an escaping directory is rejected before the caller reports
+    # the absent leaf.
+    resolved = os.path.realpath(candidate)
+    if not Path(resolved).is_relative_to(ctx_real):
+        raise ValueError(
+            f"copy() source {src!r} resolves to {resolved!r}, outside copy() "
+            f"context_dir {context_dir!r}: a symlinked directory cannot stage host "
+            "files from outside the build context."
+        )
+    return Path(candidate)
+
+
+def _require_context_dir(context_dir: str) -> str:
+    """Return ``context_dir``'s real path, requiring an existing directory."""
+    try:
+        st = os.stat(context_dir)
+    except OSError as exc:
+        raise ValueError(
+            f"copy() context_dir {context_dir!r} is not accessible: {exc.strerror or exc}"
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"copy() context_dir {context_dir!r} is not a directory")
+    return os.path.realpath(context_dir)
 
 
 def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> ValueError:
@@ -763,10 +952,13 @@ def hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
     return h.hexdigest()
 
 
-def _hash_source(path: str, *, ignore: tuple[str, ...]) -> tuple[bytes, bool]:
+def _hash_source(
+    src: str, *, ignore: tuple[str, ...], context_dir: str | None = None
+) -> tuple[bytes, bool]:
     """Digest one copy source in isolation and report whether it is a directory."""
     h = hashlib.sha256()
-    is_dir = hash_source_into(path, h, ignore=ignore)
+    host_path = resolve_copy_host_path(src, context_dir)
+    is_dir = hash_source_into(str(host_path), h, ignore=ignore)
     return h.digest(), is_dir
 
 
@@ -802,9 +994,21 @@ def _combine_source_digests(
     return h.hexdigest()
 
 
-def hash_copy_sources(paths: Sequence[str], *, ignore: tuple[str, ...] = ()) -> CopySourceHash:
-    """Hash one or more copy() sources, capturing each source's directory kind and digest."""
-    sources = [(path, *_hash_source(path, ignore=ignore)) for path in paths]
+def hash_copy_sources(
+    paths: Sequence[str],
+    *,
+    ignore: tuple[str, ...] = (),
+    context_dir: str | None = None,
+) -> CopySourceHash:
+    """Hash one or more copy() sources, capturing each source's directory kind and digest.
+
+    ``context_dir`` resolves every source against an explicit build-context root;
+    the recorded identity stays the context-relative source, so identical trees
+    under different roots share a content hash.
+    """
+    sources = [
+        (path, *_hash_source(path, ignore=ignore, context_dir=context_dir)) for path in paths
+    ]
     return CopySourceHash(
         digest=_combine_source_digests(sources),
         src_is_dir=tuple(is_dir for _, _, is_dir in sources),

@@ -21,6 +21,8 @@ from containerspec.validation import (
     validate_abs_fs_path,
     validate_bool,
     validate_cache_mount_id,
+    validate_context_copy_src,
+    validate_context_dir,
     validate_copy_dest,
     validate_directive_value,
     validate_duration,
@@ -103,11 +105,22 @@ def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
 
 
 def _validate_copy_fields(
-    layer: Copy | CopyFromStage | CopyFromImage, *, prefix: str
+    layer: Copy | CopyFromStage | CopyFromImage,
+    *,
+    prefix: str,
+    context_dir: str | None = None,
 ) -> str | None:
-    """Validate the fields shared by every copy layer; return the canonical ``chmod``."""
-    source_count = len(_copy_src_paths(layer.src, prefix=prefix))
-    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=source_count)
+    """Validate the fields shared by every copy layer; return the canonical ``chmod``.
+
+    ``context_dir`` is the host root a :class:`Copy` source resolves against; with
+    one set every source must stay inside it. Stage and image copies read build
+    state instead of the host, so they never pass one.
+    """
+    src_paths = _copy_src_paths(layer.src, prefix=prefix)
+    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=len(src_paths))
+    if context_dir is not None:
+        for src in src_paths:
+            validate_context_copy_src(src, field=f"{prefix} src")
     if layer.chown is not None:
         validate_user_spec(layer.chown, field=f"{prefix} chown")
     if layer.chmod is None:
@@ -535,8 +548,8 @@ class Copy(Layer):
     """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
 
     Every field is validated at construction, so an invalid source, destination,
-    chown, chmod, ignore pattern, or boolean flag raises before any filesystem
-    access. ``chmod`` is canonicalized to four octal digits.
+    chown, chmod, ignore pattern, context directory, or boolean flag raises before
+    any filesystem access. ``chmod`` is canonicalized to four octal digits.
     ``content_hash`` stays opaque to this layer: any ``str`` (including ``""``)
     is accepted because a caller-supplied digest need not be an OCI digest.
     """
@@ -558,9 +571,21 @@ class Copy(Layer):
     # explicit-hash layers.
     src_hashes: tuple[str, ...] = field(default=(), repr=False)
     chmod: str | None = None
+    # Host root every ``src`` resolves against, normalized to an absolute path.
+    # Equality keeps stage-conflict detection conservative (two stages copying the
+    # same relative source from different roots are a real conflict), while the
+    # payload, Dockerfile, staged name, and content hash never see it, so identical
+    # trees relocated to another root stay relocation-invariant.
+    context_dir: str | None = field(default=None, repr=False, compare=True)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "chmod", _validate_copy_fields(self, prefix="copy"))
+        context_dir = validate_context_dir(self.context_dir, field="copy context_dir")
+        object.__setattr__(self, "context_dir", context_dir)
+        object.__setattr__(
+            self,
+            "chmod",
+            _validate_copy_fields(self, prefix="copy", context_dir=context_dir),
+        )
         validate_str(self.content_hash, field="copy content_hash")
         validate_tuple(self.ignore, field="copy ignore")
         for index, pattern in enumerate(self.ignore):

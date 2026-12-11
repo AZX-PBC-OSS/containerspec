@@ -34,8 +34,13 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources. Ordered `.dockerignore` rules with
-  `!` re-inclusion are supported through `load_dockerignore()`, and hashing and
+  `!` re-inclusion are supported through `load_dockerignore()`, which also rebases
+  a repository-root file onto a subdirectory copy with `subdir=`; hashing and
   build-context staging select exactly the same entries.
+- **Monorepo-friendly copies** — `context_dir=` resolves `copy()` sources
+  against an explicit host root (inherited by `from_stage()`, overridable per
+  call), so a service directory is copied without `os.chdir()` while hashes,
+  staged names, and Dockerfiles stay independent of where the checkout lives.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).

@@ -250,6 +250,28 @@ a directory
 keeps its basename instead of `"."`, and a glob-like name keeps its full source
 text. Literal explicit-hash paths still discard their host parents.
 
+### Copying a subdirectory with an explicit context root
+
+`context_dir=` resolves copy sources against an explicit host root, so a
+monorepo service directory can be copied without changing the process working
+directory:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("node:22", pin_digest=False, context_dir="./repo").copy(
+    "web", "/app", ignore=load_dockerignore("./repo/.dockerignore", subdir="web")
+)
+```
+
+The root is normalized to an absolute path at construction without disk access,
+inherited by `from_stage()`, and overridable per `copy()` call. Absolute sources
+and `..` segments are rejected, and a symlinked source or escaping symlinked
+directory fails closed; the root itself may be a symlink. The root never reaches
+the Dockerfile, staged names, or content hash, so identical trees from two
+checkouts build and cache identically — while two stages copying the same
+relative source from different roots are a real stage-name conflict.
+
 ### Loading .dockerignore rules
 
 `load_dockerignore()` translates a Docker-style `.dockerignore` file into
@@ -285,6 +307,21 @@ A slash-free pattern passed straight to `copy(ignore=...)` instead matches
 entry basenames at any depth (see [copy() with content
 hashing](#copy-with-content-hashing)), so moving a rule between the two APIs
 can change what is excluded and hashed.
+
+Pass `subdir=` to rebase the root file onto a subdirectory copy:
+
+```python
+spec.copy("web", "/app", ignore=load_dockerignore("./.dockerignore", subdir="web"))
+```
+
+Each rule is rebased exactly (the segment-level derivative, not a prefix
+strip), so ancestor rules, `!` re-inclusions, and rules such as `**/web/dist`
+keep their meaning inside `web/`; a rule that already matched `web` becomes the
+universal `**`, and a rule that cannot match inside is dropped. `None`, `"."`,
+and `"./"` return the unchanged root translation, every rule is still validated
+with `{path}:{lineno}` diagnostics even when dropped, and an empty, absolute,
+backslash-separated, control-character, or `..`-containing `subdir` raises
+`ValueError`.
 
 ## Render a Dockerfile without Docker
 

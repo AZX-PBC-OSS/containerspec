@@ -604,6 +604,24 @@ class TestCopyCanonicalRenderSha256:
         assert three_digit.tag("app", client=None) == four_digit.tag("app", client=None)
         assert three_digit.content_hash(client=None) != private.content_hash(client=None)
 
+    def test_context_dir_is_absent_from_the_canonical_payload(self, tmp_path: Path) -> None:
+        """The root a source resolved from is staging input, never image identity."""
+        specs: list[ImageSpec] = []
+        for root_name in ("checkout-1", "checkout-2"):
+            root = tmp_path / root_name
+            (root / "web").mkdir(parents=True)
+            (root / "web" / "index.html").write_text("<h1>same</h1>\n")
+            specs.append(
+                ImageSpec.from_registry("base", pin_digest=False, context_dir=root).copy(
+                    "web", "/srv/web"
+                )
+            )
+
+        first, second = specs
+        assert first._canonical_payload(client=None) == second._canonical_payload(client=None)
+        assert first.content_hash(client=None) == second.content_hash(client=None)
+        assert first.tag("app", client=None) == second.tag("app", client=None)
+
 
 class TestRunCommandsMountHash:
     def test_mount_order_is_semantic(self) -> None:

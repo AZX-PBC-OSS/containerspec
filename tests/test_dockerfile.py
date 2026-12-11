@@ -267,6 +267,28 @@ class TestDockerfile:
 
         assert "COPY --chmod=0700 run.sh /usr/local/bin/run.sh" in spec.to_dockerfile()
 
+    def test_copy_with_context_dir_renders_the_same_relative_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit root replaces a manual ``chdir`` without changing the Dockerfile."""
+        repo = tmp_path / "repo"
+        (repo / "web").mkdir(parents=True)
+        (repo / "web" / "index.html").write_text("<h1>hi</h1>\n")
+        monkeypatch.chdir(repo)
+        chdir_copy = ImageSpec.from_registry("base", pin_digest=False).copy("web", "/srv/web")
+        monkeypatch.chdir(tmp_path)
+
+        rooted_copy = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo).copy(
+            "web", "/srv/web"
+        )
+
+        copy_lines = [line for line in chdir_copy.to_dockerfile().splitlines() if "COPY" in line]
+        assert copy_lines == [
+            line for line in rooted_copy.to_dockerfile().splitlines() if "COPY" in line
+        ]
+        assert copy_lines == ["COPY web /srv/web"]
+        assert str(repo) not in rooted_copy.to_dockerfile()
+
     def test_copy_chmod_requires_buildkit(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
             "run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="555"

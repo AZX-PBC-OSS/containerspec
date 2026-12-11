@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast, overload
@@ -56,6 +57,7 @@ from containerspec.layers import (
 from containerspec.renderers import build_render_context, resolve_chown_uid_gid
 from containerspec.validation import (
     validate_bool,
+    validate_context_dir,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
@@ -163,11 +165,20 @@ class ImageSpec:
     # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
     # sets it, so a registry base can never be mistaken for a stage by name.
     _base_is_stage: bool = field(default=False, repr=False)
+    # Fluent default host root for subsequent ``copy()`` calls, normalized to an
+    # absolute path. Each copy layer records the root it actually resolves
+    # against, so this stays a construction convenience and never participates in
+    # equality: two stages staging identical files from the same roots must not
+    # conflict only because an unused default differed.
+    context_dir: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
         validate_bool(self.pin_digest, field="pin_digest")
         validate_bool(self._base_is_stage, field="base stage flag")
+        object.__setattr__(
+            self, "context_dir", validate_context_dir(self.context_dir, field="context_dir")
+        )
         validate_distro(self.distro)
         if self.stage_name is not None:
             validate_stage_name(self.stage_name, field="stage name")
@@ -182,6 +193,7 @@ class ImageSpec:
         pin_digest: bool = True,
         distro: DistroName | None = None,
         stage_name: str | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
 
@@ -197,11 +209,16 @@ class ImageSpec:
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
             stage_name: Optional ``AS <name>`` alias for the final stage.
+            context_dir: Default host root that later ``copy()`` sources resolve against, so a
+                monorepo service directory can be copied without changing the process working
+                directory. Inherited by ``from_stage()`` and overridable per ``copy()`` call.
 
         Raises:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
                 valid image reference (including a malformed ``@<digest>`` payload);
-                or if ``distro`` is not a known distro family name.
+                if ``distro`` is not a known distro family name; or if ``context_dir``
+                is empty/whitespace or contains a NUL character.
+            TypeError: If ``context_dir`` is not a text path or is a ``bytes`` path.
         """
         validated_base = validate_str(base, field="base image")
         if not validated_base.strip():
@@ -213,6 +230,7 @@ class ImageSpec:
             stages=(),
             distro=distro,
             stage_name=stage_name,
+            context_dir=validate_context_dir(context_dir, field="from_registry() context_dir"),
         )
 
     @classmethod
@@ -223,17 +241,24 @@ class ImageSpec:
         stage_name: str | None = None,
         distro: DistroName | None = None,
         pin_digest: bool | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
 
         ``pin_digest`` inherits ``stage.spec.pin_digest`` when omitted, so a child
         of a digest-pinned stage stays pinned and a child of an unpinned stage
         still pulls. Pass an explicit boolean to override either way.
+        ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted.
         """
         stage = _require_stage_spec(stage)
         if pin_digest is not None:
             validate_bool(pin_digest, field="pin_digest")
         effective_distro = distro if distro is not None else stage.spec.distro
+        effective_context_dir = (
+            stage.spec.context_dir
+            if context_dir is None
+            else validate_context_dir(context_dir, field="from_stage() context_dir")
+        )
         spec = cls(
             base=stage.name,
             pin_digest=stage.spec.pin_digest if pin_digest is None else pin_digest,
@@ -242,6 +267,7 @@ class ImageSpec:
             distro=effective_distro,
             stage_name=stage_name,
             _base_is_stage=True,
+            context_dir=effective_context_dir,
         )
         spec._collect_stages()
         return spec
@@ -624,6 +650,7 @@ class ImageSpec:
         chown: str | None = None,
         chmod: str | None = None,
         ignore: Sequence[str] | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Copy one or more files or directories into the image (COPY).
 
@@ -632,10 +659,23 @@ class ImageSpec:
         treats any other destination as a single file name and rejects the
         copy. Single-source destinations have no such rule.
 
+        ``context_dir`` resolves every source against an explicit host root, so a
+        monorepo service or per-repository context can be copied without changing
+        the process working directory or rewriting relative paths. It defaults to
+        the spec's ``from_registry()``/``from_stage()`` root and a per-call value
+        overrides it for this layer only. Relative sources — including ``"."`` for
+        the root itself — are joined to that root; absolute sources and lexical
+        ``..`` segments are rejected at construction, before any disk access.
+        Existence, directory-ness, and symlink containment are checked only when
+        sources are read, so an explicit ``content_hash=`` stays fully disk-free.
+        A symlinked source, or a symlinked intermediate directory that resolves
+        outside the root, raises ``ValueError``; the root itself may be a symlink.
+
         For cache busting, the source content is hashed and included in the
         canonical payload. The hash covers source content, kind, and the name
         each file contributes to the image, but never the host parent directory
-        a source happens to live in — so identical inputs staged from a fresh
+        a source happens to live in — nor, with ``context_dir``, the root the
+        source was resolved from — so identical inputs staged from a fresh
         scratch directory per run share a cache key, while distinct file
         basenames still produce distinct ones. Two modes:
 
@@ -687,9 +727,10 @@ class ImageSpec:
         a symlink source.
 
         Invalid arguments fail before any disk access: a non-``str``
-        ``content_hash``, an invalid ``src``/``dest``/``chown``/``chmod``, or a
-        malformed ``ignore`` pattern raises ``ValueError`` (a wrong container
-        shape raises ``TypeError``) even for sources that do not exist yet.
+        ``content_hash``, an invalid ``src``/``dest``/``chown``/``chmod``, an
+        invalid ``context_dir``, or a malformed ``ignore`` pattern raises
+        ``ValueError`` (a wrong container shape raises ``TypeError``) even for
+        sources that do not exist yet.
         ``content_hash`` itself stays opaque — it is never parsed as an OCI
         digest. ``chmod`` takes three or four octal digits (``"755"``,
         ``"0755"``), is canonicalized to the four-digit form, and renders
@@ -728,13 +769,20 @@ class ImageSpec:
             ignore=ignore_patterns,
             auto_hashed=auto_hashed,
             chmod=chmod,
+            context_dir=(
+                self.context_dir
+                if context_dir is None
+                else validate_context_dir(context_dir, field="copy() context_dir")
+            ),
         )
         if not auto_hashed:
             return self._with(layer)
         if ignore_patterns:
-            ensure_ignore_has_directory(layer.src_paths)
+            ensure_ignore_has_directory(layer.src_paths, context_dir=layer.context_dir)
         try:
-            source_hash = hash_copy_sources(layer.src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(
+                layer.src_paths, ignore=ignore_patterns, context_dir=layer.context_dir
+            )
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(

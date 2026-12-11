@@ -187,6 +187,47 @@ def validate_path(value: object, *, field: str) -> str:
     return _validate(value, field=field, pattern=_PATH_PATTERN)
 
 
+def validate_context_dir(value: object, *, field: str = "context_dir") -> str | None:
+    """Normalize an explicit COPY context root without touching the filesystem.
+
+    Accepts ``None`` or any ``str``/``os.PathLike[str]`` and returns an absolute
+    path, so a caller never has to change the process working directory instead.
+    Existence, directory-ness, and symlink containment are I/O-time properties
+    checked when a source is actually read. ``bytes`` paths are rejected because
+    a copy source reaches a Dockerfile as text and would need an implicit decode.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str | os.PathLike):
+        raise TypeError(
+            f"{field} must be a str, os.PathLike[str], or None, got {type(value).__name__}"
+        )
+    raw: str | bytes = os.fspath(value)
+    if isinstance(raw, bytes):
+        raise TypeError(f"{field} must be a str or os.PathLike[str], not bytes")
+    if "\x00" in raw:
+        raise ValueError(f"Invalid {field}: NUL characters are not allowed")
+    if not raw.strip():
+        raise ValueError(f"Invalid {field}: cannot be empty or whitespace-only")
+    return os.path.abspath(raw)
+
+
+def validate_context_copy_src(value: str, *, field: str = "copy src") -> None:
+    """Reject a COPY source that would resolve outside an explicit ``context_dir``.
+
+    With a context root every source is a path inside it, so an absolute path or
+    a lexical ``..`` segment would read host files the caller did not opt into.
+    ``..`` is matched as a whole segment, so a name like ``src/..data`` stays valid.
+    """
+    if value.startswith("/"):
+        raise ValueError(f"Invalid {field}: {value!r} must be relative to copy() context_dir")
+    if ".." in value.split("/"):
+        raise ValueError(
+            f"Invalid {field}: {value!r} must not contain a '..' segment "
+            "when copy() context_dir is set"
+        )
+
+
 def validate_copy_dest(value: object, *, field: str, source_count: int) -> None:
     """Validate a COPY destination, requiring a directory form for multiple sources.
 

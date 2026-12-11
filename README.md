@@ -107,8 +107,8 @@ take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string for daemonless targets). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference — including a malformed `@<digest>` payload — or if `distro` is not a known family. |
-| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. Raises `TypeError` if `stage` is not a `StageSpec`. |
+| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string for daemonless targets). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources resolve against, so a monorepo service directory can be copied without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference — including a malformed `@<digest>` payload — or if `distro` is not a known family. |
+| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. Raises `TypeError` if `stage` is not a `StageSpec`. |
 | `with_stage(name)` | `StageSpec` | Create a named build stage (`StageSpec`) from this spec for use in multi-stage builds. See [Multi-stage builds](#multi-stage-builds). |
 
 #### Package managers / system installs
@@ -161,7 +161,7 @@ take packages raise `ValueError` if called with no arguments.
 | `cmd(commands)` | `ImageSpec` | `CMD`. `None` omits it; `[]` renders `CMD []`. |
 | `volume(*paths)` | `ImageSpec` | `VOLUME`. Paths sorted. |
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
-| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, ignore=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), and `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits (except a copied directory's own root mode, which Docker does not carry into the image) and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing). |
+| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits (except a copied directory's own root mode, which Docker does not carry into the image) and empty dirs, and `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). See [copy() with content hashing](#copy-with-content-hashing) and [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root). |
 | `copy_from_stage(stage, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. Raises `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -511,6 +511,40 @@ A rendered `COPY` escapes glob syntax in an auto-hashed source name —
 that literal name instead of whatever the pattern happens to match. An
 explicit-`content_hash=` source is a pattern and keeps its glob spelling.
 
+### Copying a subdirectory with an explicit context root
+
+In a monorepo or a multi-service build, copying one service directory used to
+need `os.chdir()` into it (or rewriting every relative source). `context_dir=`
+resolves copy sources against an explicit host root instead, so the process
+working directory never changes:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = (
+    ImageSpec.from_registry("node:22", pin_digest=False, context_dir="./repo")
+    .copy("web", "/app", ignore=load_dockerignore("./repo/.dockerignore", subdir="web"))
+    .copy("scripts/entrypoint.sh", "/usr/local/bin/entrypoint.sh", chmod="755")
+)
+```
+
+`context_dir` accepts a `str` or `os.PathLike[str]` and is normalized to an
+absolute path at construction without touching the disk. It is inherited by
+`from_stage()` and overridable per `copy()` call. Sources are joined to it
+lexically: `"."` copies the root's contents, absolute sources and `..` segments
+are rejected, and a symlinked source or a symlinked intermediate directory that
+resolves outside the root fails closed with `ValueError` (the root itself may be
+a symlink, such as a macOS `/var` temp directory or a linked checkout).
+Existence and containment are checked only when sources are read, so an explicit
+`content_hash=` stays disk-free.
+
+The root participates in stage-conflict detection only: it never appears in the
+Dockerfile, canonical payload, staged names, or `content_hash()`, so identical
+trees copied from two checkouts render, stage, and hash identically. Two stages
+that copy the same relative source from different roots are distinct work, so
+two same-named stages whose copies differ only in `Copy.context_dir` raise the
+usual stage-conflict `ValueError`.
+
 ### Loading .dockerignore rules
 
 `load_dockerignore()` translates a Docker-style `.dockerignore` file into
@@ -551,6 +585,28 @@ segments, `**` embedded in a path segment (`a**b.txt`), degenerate rules (`.`,
 `/`, `!./`, or empty after normalization), `[!...]` character-class negation, and
 unclosed or malformed character classes. File read and decode errors
 (`FileNotFoundError`, `UnicodeDecodeError`) propagate unchanged.
+
+**Rebasing onto a subdirectory.** `load_dockerignore(path, subdir="web")`
+rewrites every rule so one root file also applies when only `web/` is copied:
+
+```python
+spec.copy("web", "/app", ignore=load_dockerignore("./.dockerignore", subdir="web"))
+```
+
+The rebase is each rule's exact segment-level derivative, never a string prefix
+strip: `subdir="web"` turns a `**/web/dist` rule into the pair `**/web/dist`
+and `/dist`, keeps ancestor and `!` re-inclusion rules working, and preserves
+file order for last-match-wins semantics. A rule that already matched `web`
+itself (or an ancestor, or ends in a trailing `**`) covers everything below it
+and becomes the universal `**`; a rule that cannot match inside is dropped. The
+result selects exactly the entries that copying the whole tree and looking under
+`web/` would keep, so the same file works for either copy. `subdir` is a literal
+directory path — `None`, `"."`, and `"./"` return the unchanged root
+translation, repeated `/` and `.` segments collapse, and glob metacharacters are
+ordinary directory-name characters. Every rule is still validated even when the
+subdirectory drops it, and an empty, whitespace-only, absolute,
+backslash-separated, control-character, or `..`-containing `subdir` raises
+`ValueError`.
 
 ### Symlinks in copied directories
 

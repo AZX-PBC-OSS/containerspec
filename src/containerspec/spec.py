@@ -62,6 +62,7 @@ from containerspec.validation import (
     validate_env_mapping,
     validate_image_ref,
     validate_int,
+    validate_invocation_identity,
     validate_package,
     validate_python_requirement,
     validate_repo_name,
@@ -543,10 +544,13 @@ class ImageSpec:
         By default (``expand=False``), ``$`` characters in ``default`` are
         escaped so literal values survive Docker build-time substitution intact.
         Pass ``expand=True`` to allow intentional build-time variable expansion
-        such as ``arg("SUB", "$BASE/app", expand=True)``. ``build()`` does not
-        forward ``--build-arg``, so ``expand=True`` references resolve from an
-        ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
-        external builder via :meth:`to_dockerfile`.
+        such as ``arg("SUB", "$BASE/app", expand=True)``; references then
+        resolve from an ``ARG`` default, a preceding ``ENV``, a value passed to
+        ``build(build_args=...)``, or ``--build-arg`` passed to an external
+        builder via :meth:`to_dockerfile`. Build arguments are not a secret
+        channel: Docker records them in image history and provenance, so keep
+        credentials out of ``arg()`` and ``build_args=`` and use a
+        :class:`SecretMount` with an external ``--secret`` instead.
         """
         return self._with(Arg(name=name, default=default, expand=expand))
 
@@ -562,9 +566,9 @@ class ImageSpec:
         escaped so values survive build-time substitution intact; pass
         ``expand=True`` to leave ``$VAR`` / ``${VAR}`` references intact for
         ``ARG``-backed metadata such as ``GIT_SHA`` or ``BUILD_VERSION``.
-        ``build()`` does not forward ``--build-arg``, so ``expand=True``
-        references resolve from an ``ARG`` default, a preceding ``ENV``, or
-        ``--build-arg`` passed to an external builder via :meth:`to_dockerfile`.
+        References then resolve from an ``ARG`` default, a preceding ``ENV``, a
+        value passed to ``build(build_args=...)``, or ``--build-arg`` passed to
+        an external builder via :meth:`to_dockerfile`.
 
         Labels participate in ``content_hash()``. To embed a spec's hash as a
         version label without recursion, compute the hash on the unlabeled spec
@@ -1132,6 +1136,9 @@ class ImageSpec:
         client: Any,
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     ) -> dict[str, Any]:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1139,7 +1146,13 @@ class ImageSpec:
             else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
         return _graph.canonical_payload(
-            self, client_present=client is not None, resolved_digests=digests, buildkit=buildkit
+            self,
+            client_present=client is not None,
+            resolved_digests=digests,
+            buildkit=buildkit,
+            build_args=build_args,
+            platform=platform,
+            syntax=syntax,
         )
 
     def _canonical_json(
@@ -1148,6 +1161,9 @@ class ImageSpec:
         client: Any,
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     ) -> str:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1159,6 +1175,9 @@ class ImageSpec:
             client_present=client is not None,
             resolved_digests=digests,
             buildkit=buildkit,
+            build_args=build_args,
+            platform=platform,
+            syntax=syntax,
         )
 
     def _content_hash(
@@ -1167,10 +1186,18 @@ class ImageSpec:
         client: Any = None,
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     ) -> str:
         return _graph.hash_canonical_json(
             self._canonical_json(
-                client=client, resolved_digests=resolved_digests, buildkit=buildkit
+                client=client,
+                resolved_digests=resolved_digests,
+                buildkit=buildkit,
+                build_args=build_args,
+                platform=platform,
+                syntax=syntax,
             )
         )
 
@@ -1180,11 +1207,15 @@ class ImageSpec:
         client: Any = None,
         buildkit: bool = True,
         resolved_digests: Mapping[str, str] | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     ) -> str:
         """Return the SHA-256 content hash for this spec.
 
-        Two inputs affect the computed hash and must match how ``build()`` runs
-        if you precompute a hash ahead of time:
+        Digest resolution, rendering mode, and the invocation identity inputs
+        below shape the hash, so precompute it with the same inputs the build
+        will use:
 
         1. ``client`` / ``resolved_digests`` and base digest pinning: when
            ``pin_digest=True`` (the default), ``build()`` resolves registry
@@ -1202,15 +1233,24 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
            to ``buildkit=True``.
 
+        ``build_args`` are part of the root identity but never persisted in
+        clear text: the canonical payload records a ``sha256:<hex>`` fingerprint
+        per value, and nested stage hashes stay invocation-independent.
+        ``platform`` joins the root identity verbatim. ``syntax`` shapes the root
+        identity in ``buildkit=True`` mode, where it renders the ``# syntax=``
+        directive; ``buildkit=False`` omits the directive, so portable hashes stay
+        syntax-neutral even though a non-``None`` ``syntax`` is still validated.
+
         A layer portable rendering cannot express — an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
         or ``COPY --chmod`` — requires ``buildkit=True`` and raises
         ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
-        ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
-        consume the hash/tag on the artifact returned by ``build()`` (for example
-        ``BuiltImage.tag``) directly.
+        ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
+        and ``syntax`` that ``build()`` will use, or consume the hash/tag on the
+        artifact returned by ``build()`` (for example ``BuiltImage.tag``)
+        directly.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(
@@ -1221,7 +1261,17 @@ class ImageSpec:
             if resolved_digests is not None
             else None
         )
-        return self._content_hash(client=client, resolved_digests=digests, buildkit=buildkit)
+        validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
+            build_args=build_args, platform=platform, syntax=syntax
+        )
+        return self._content_hash(
+            client=client,
+            resolved_digests=digests,
+            buildkit=buildkit,
+            build_args=validated_build_args,
+            platform=validated_platform,
+            syntax=validated_syntax,
+        )
 
     def tag(
         self,
@@ -1230,47 +1280,34 @@ class ImageSpec:
         client: Any = None,
         buildkit: bool = True,
         resolved_digests: Mapping[str, str] | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     ) -> str:
         """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
 
-        Two inputs affect the computed tag and must match how ``build()`` runs
-        if you precompute a tag ahead of time:
-
-        1. ``client`` / ``resolved_digests`` and base digest pinning: when
-           ``pin_digest=True`` (the default), ``build()`` resolves registry
-           manifest digests through ``client`` for Docker-client targets (such as
-           ``DockerTarget``), whereas daemonless targets or calling ``tag()``
-           with neither ``client`` nor ``resolved_digests`` hash the raw image
-           tag string without pinning. Passing ``resolved_digests=`` (for example
-           from :meth:`resolve_digests`) validates and uses those digests directly
-           without network I/O, producing the exact same tag as passing a
-           ``client`` returning those digests. Passing both ``client`` and
-           ``resolved_digests`` raises ``ValueError``.
-        2. ``buildkit`` mode: ``build()`` derives ``buildkit`` from
-           ``backend.supports_buildkit`` (``True`` for BuildKit and Buildah,
-           ``False`` for ``DockerBackend``), while ``tag()`` defaults to
-           ``buildkit=True``.
-
-        A layer portable rendering cannot express — an explicit
-        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
-        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
-        ``ValueError`` otherwise. ``name`` must be an untagged repository
+        Accepts the same ``client``, ``buildkit``, ``resolved_digests``,
+        ``build_args``, ``platform``, and ``syntax`` inputs as
+        :meth:`content_hash` (``client`` and ``resolved_digests`` are mutually
+        exclusive), so ``tag(name, ...)`` matches ``build(target, ...).tag`` when
+        given the same invocation inputs. ``name`` must be an untagged repository
         name (``distribution/reference`` grammar), so a tag or digest suffix
         raises ``ValueError``.
-
-        To match a build's exact tag, pass the same ``client`` (or
-        ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
-        consume ``BuiltImage.tag`` directly from the result of ``build()``.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(
                 "tag() accepts either 'client' or 'resolved_digests', not both"
             )
         validated_name = validate_repo_name(name, field="tag name")
-        return (
-            f"{validated_name}:sha-"
-            f"{self.content_hash(client=client, buildkit=buildkit, resolved_digests=resolved_digests)[:16]}"
+        content_hash = self.content_hash(
+            client=client,
+            buildkit=buildkit,
+            resolved_digests=resolved_digests,
+            build_args=build_args,
+            platform=platform,
+            syntax=syntax,
         )
+        return f"{validated_name}:sha-{content_hash[:16]}"
 
     def to_dockerfile(
         self,
@@ -1296,9 +1333,10 @@ class ImageSpec:
         reject injection or malformed digests with ``ValueError``. The directive is
         emitted only when ``buildkit=True`` and ``syntax`` is not ``None``, so
         ``buildkit=False`` stays the master portable switch regardless of
-        ``syntax``. ``content_hash()``, ``tag()``, and ``build()`` are unaffected:
-        they use the default BuildKit syntax directive in BuildKit mode (and omit
-        it in portable mode).
+        ``syntax``. The same ``syntax`` value participates in
+        ``content_hash()``, ``tag()``, and ``build()`` identity in BuildKit mode;
+        passing ``syntax=`` here alone never changes a hash you did not ask those
+        methods to compute with it.
 
         With ``buildkit=False``, omits the ``# syntax=`` directive, omits
         ``--mount=type=cache`` flags, and switches ``add_python()`` to a
@@ -1351,6 +1389,7 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> tuple[str, str]:
         """Stage local ``Copy`` sources into a temp context and render the build Dockerfile.
@@ -1358,7 +1397,7 @@ class ImageSpec:
         Returns ``(context_path, effective_dockerfile)``.
         """
         return _build.prepare_build_context(
-            self, buildkit=buildkit, resolved_digests=resolved_digests
+            self, buildkit=buildkit, syntax=syntax, resolved_digests=resolved_digests
         )
 
     def _enrich_result[T](self, result: T) -> T:
@@ -1392,6 +1431,11 @@ class ImageSpec:
         *,
         client: Any = None,
         backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
     ) -> BuiltImage: ...
 
     @overload
@@ -1401,6 +1445,11 @@ class ImageSpec:
         *,
         client: Any = None,
         backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
     ) -> FirecrackerRootfs: ...
 
     @overload
@@ -1410,6 +1459,11 @@ class ImageSpec:
         *,
         client: Any = None,
         backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
     ) -> OciArtifact: ...
 
     @overload
@@ -1419,6 +1473,11 @@ class ImageSpec:
         *,
         client: Any = None,
         backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
     ) -> object: ...
 
     async def build(
@@ -1427,10 +1486,16 @@ class ImageSpec:
         *,
         client: Any = None,
         backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
     ) -> object:
         """Build an artifact for the given target.
 
-        The build's content hash and tag depend on two runtime inputs:
+        The build's content hash and tag depend on several inputs that must match
+        how you precompute a tag ahead of time:
 
         1. ``client`` and base digest pinning: when ``pin_digest=True``, targets
            with ``needs_client=True`` (such as ``DockerTarget``) resolve base and
@@ -1440,6 +1505,31 @@ class ImageSpec:
         2. ``buildkit`` mode: derived from ``backend.supports_buildkit`` (``True``
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
+        3. ``build_args``, ``platform``, and ``syntax``: part of the root
+           identity, exactly as in :meth:`tag` and :meth:`content_hash`.
+
+        ``resolved_digests`` supplies pre-resolved manifest digests (for example
+        from :meth:`resolve_digests`), replacing registry lookups for the hash
+        and the rendered Dockerfile without network I/O. Unlike :meth:`tag` and
+        :meth:`content_hash`, it may be passed alongside ``client``: ``client``
+        still serves cache lookup, image inspection, and ``DockerBackend`` while
+        the digests supersede ``get_registry_data()``. A complete mapping also
+        lets daemonless ``OciTarget`` and ``FirecrackerRootfsTarget`` builds pin
+        digests instead of falling back to tag strings.
+
+        ``pull`` overrides the default pull policy, which pulls only when the
+        rendered Dockerfile still carries a tag-only external image reference.
+        Pass ``True`` to refresh a mutable tag and ``False`` to reuse local
+        layers. ``pull`` never affects the content hash.
+
+        ``build_args`` are forwarded to the builder as ``--build-arg`` values
+        (or docker-py ``buildargs``) and change the root identity by value only:
+        the canonical payload records a ``sha256:<hex>`` fingerprint, never the
+        raw value. Build arguments are **not** a secret channel — Docker records
+        them in image history and provenance — so keep credentials out of
+        ``arg()`` and ``build_args`` and use a :class:`SecretMount` with an
+        external ``--secret`` instead. ``platform`` selects the target platform
+        for builders that accept ``--platform``.
 
         A spec containing a ``SecretMount`` raises ``ValueError`` immediately
         (on any backend, including in transitive stages) because ``build()``
@@ -1448,11 +1538,12 @@ class ImageSpec:
         ``buildah build --secret ...``. A spec with an explicit
         ``add_python(uv_version=...)`` or ``COPY --chmod`` requires a
         BuildKit-capable backend and raises ``ValueError`` before staging or
-        backend execution otherwise.
+        backend execution otherwise. Invalid ``build_args``, ``platform``,
+        ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
+        Docker client is opened or a backend is detected.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
-        (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /
-        ``content_hash()``).
+        (or pass the same invocation inputs to ``tag()`` / ``content_hash()``).
 
         Blocking Docker client, digest lookup, cache check, and build-context
         staging operations are offloaded to leased worker threads so concurrent
@@ -1469,7 +1560,17 @@ class ImageSpec:
         raises ``ValueError``.
         """
         return self._enrich_result(
-            await _build.execute_build(self, target, client=client, backend=backend)
+            await _build.execute_build(
+                self,
+                target,
+                client=client,
+                backend=backend,
+                build_args=build_args,
+                platform=platform,
+                syntax=syntax,
+                resolved_digests=resolved_digests,
+                pull=pull,
+            )
         )
 
     def _resolve_hf_home(self) -> str | None:

@@ -29,8 +29,10 @@ digest via the Docker client (unlike daemonless file targets or a bare
 `spec.tag()` without `client`, which hash the tag string), and `build()`
 derives `buildkit` from the selected backend (`DockerBackend` sets
 `buildkit=False`) whereas `tag()` and `content_hash()` default to
-`buildkit=True`. When you need an exact tag match, pass the same `client` and
-`buildkit` mode as `build()`, or read `BuiltImage.tag` directly.
+`buildkit=True`. `build_args`, `platform`, and `syntax` also shape the root
+identity in all three methods. When you need an exact tag match, pass the same
+`client`, `buildkit` mode, `build_args`, `platform`, and `syntax` as `build()`,
+or read `BuiltImage.tag` directly.
 
 ```python
 import asyncio
@@ -367,9 +369,9 @@ OCI-compatible allowlist (rejecting any key starting with the reserved
 double-quoted values. By default `$` in values is escaped so values survive
 build-time substitution intact; pass `expand=True` to leave `$VAR` / `${VAR}`
 references intact for `ARG`-backed metadata such as a `GIT_SHA` build arg.
-`build()` does not forward `--build-arg`, so `expand=True` references resolve
-from an `ARG` default, a preceding `ENV`, or `--build-arg` passed to an
-external builder via `to_dockerfile()`.
+References then resolve from an `ARG` default, a preceding `ENV`, a value passed
+to `build(build_args=...)`, or `--build-arg` passed to an external builder via
+`to_dockerfile()`.
 Because labels participate in `content_hash()`, compute
 the hash on the unlabeled spec first when stamping a version label:
 
@@ -513,20 +515,22 @@ Key portable rendering and user-switching behaviors:
   without activating it), or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
-- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None)`
-  and `tag(name, *, client=None, buildkit=True, resolved_digests=None)` depend
-  on both digest pinning and `buildkit`. With default `pin_digest=True`,
-  passing a Docker `client` resolves registry digests (matching `DockerTarget`),
-  passing `resolved_digests=` uses pre-resolved digests directly with no
-  network I/O (matching `client=` byte-for-byte; passing both raises
-  `ValueError`), and omitting both hashes the tag string (matching daemonless
-  targets); `buildkit=True` is the default, while `buildkit=False` produces a
-  distinct content hash and tag matching `DockerBackend`
-  (`supports_buildkit=False`). `build()` automatically passes the backend's
+- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
+  and `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
+  depend on digest pinning, `buildkit`, and the build-invocation inputs. With
+  default `pin_digest=True`, passing a Docker `client` resolves registry digests
+  (matching `DockerTarget`), passing `resolved_digests=` uses pre-resolved
+  digests directly with no network I/O (matching `client=` byte-for-byte; passing
+  both raises `ValueError`), and omitting both hashes the tag string (matching
+  daemonless targets); `buildkit=True` is the default, while `buildkit=False`
+  produces a distinct content hash and tag matching `DockerBackend`
+  (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
+  root identity exactly as `build()` forwards them (nested stage hashes stay
+  invocation-independent). `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
-  match should pass the same `client` (or `resolved_digests`) and `buildkit`
-  mode as `build()`, or read `BuiltImage.tag` returned by `build()`.
+  match should pass the same invocation inputs as `build()`, or read
+  `BuiltImage.tag` returned by `build()`.
   `auto_detect_backend()` checks `docker buildx version` and falls back to
   `DockerBackend` when `docker` or `buildx` is unavailable.
 
@@ -542,9 +546,9 @@ image is fetched. Non-`None` values are validated as image references (in both
 `buildkit` modes) and reject injection or malformed digests with a
 `ValueError`. `buildkit=False` always omits the directive regardless of
 `syntax`, so callers forwarding both flags never break when they toggle the
-portable switch. `content_hash()`, `tag()`, and `build()` are unaffected: they
-use the default BuildKit syntax directive in BuildKit mode (and omit it in
-portable mode).
+portable switch. In BuildKit mode the effective `syntax` is part of the root
+`render_sha256`/tag, so `build(syntax=s).tag == tag(..., syntax=s)`; portable
+hashes stay syntax-neutral, and a non-`None` `syntax` is still validated there.
 
 ```python
 from containerspec import ImageSpec
@@ -563,6 +567,56 @@ airgapped_dockerfile = spec.to_dockerfile(syntax=None)
 # Or select a specific frontend version (a `@sha256:...` digest pins it exactly):
 pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
 ```
+
+### Build arguments, platform, pull, and pre-resolved digests
+
+`build()` forwards build-invocation inputs that also shape the root identity:
+
+```python
+import asyncio
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+    .arg("GREETING", "world")
+    .run_commands('echo "hello $GREETING" > /etc/greeting')
+)
+
+built = asyncio.run(
+    spec.build(
+        "myapp",
+        build_args={"GREETING": "containerspec"},
+        platform="linux/amd64",
+        pull=False,
+    )
+)
+# The tag you can compute without building matches the one build() produced:
+# spec.tag("myapp", build_args={"GREETING": "containerspec"}, platform="linux/amd64")
+```
+
+- `build_args` reach the builder as `--build-arg` (or docker-py `buildargs`).
+  Identity records a sorted `sha256:<hex>` fingerprint per value, never the raw
+  value, so tags stay stable and image labels/sidecars contain no argument
+  values. Build arguments are **not** a secret channel — Docker records them in
+  image history and provenance — so use `SecretMount` with an external
+  `--secret` for credentials. Sensitive arguments are still scrubbed from build
+  logs, stderr, and `BuildError` diagnostics.
+- `platform` is validated as lowercase `os/arch[/variant]`, forwarded to
+  `--platform`-capable builders, and recorded in the `containerspec.build.start`
+  log.
+- `pull=True`/`False` overrides the default policy of pulling only when the
+  rendered Dockerfile still carries a tag-only external reference. `pull=None`
+  keeps that policy, and the value never changes the content hash.
+- `resolved_digests=` supplies pre-resolved manifests. On `build()` it may be
+  combined with `client=`; the digests replace `get_registry_data()` while the
+  client still serves cache lookup, inspection, and `DockerBackend`. It also
+  pins daemonless `OciTarget` and `FirecrackerRootfsTarget` builds. Malformed
+  entries fail before any daemon work; completeness is checked once the
+  backend's rendering mode is known.
+
+Runtime `DockerTarget(labels=...)` values are applied on export but never enter
+the content hash, so a labels-only change reuses the cached image without
+relabeling it.
 
 ## Python requirements and indexes
 

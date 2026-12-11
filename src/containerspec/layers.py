@@ -281,10 +281,10 @@ class Label(Layer):
     so values survive build-time substitution as literals. ``expand=True``
     leaves ``$VAR`` / ``${VAR}`` references intact for ``ARG``-backed metadata
     such as ``GIT_SHA`` or ``BUILD_VERSION``; ``\\`` and ``"`` are still
-    escaped and the value stays double-quoted either way. ``build()`` does not
-    forward ``--build-arg``, so ``expand=True`` references resolve from an
-    ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
-    external builder via ``to_dockerfile()``.
+    escaped and the value stays double-quoted either way. Those references
+    resolve from an ``ARG`` default, a preceding ``ENV``, a value passed to
+    ``build(build_args=...)``, or ``--build-arg`` passed to an external builder
+    via ``to_dockerfile()``.
     """
 
     labels: Mapping[str, str]

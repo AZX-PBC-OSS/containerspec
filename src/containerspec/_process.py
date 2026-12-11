@@ -380,7 +380,7 @@ def redact_error(exc: BaseException) -> str:
         return redact_text(str(exc))
     parts = [redact_text(exc.reason)]
     if exc.cmd:
-        parts.append(f"Command: {' '.join(redact_text(arg) for arg in exc.cmd)}")
+        parts.append(f"Command: {' '.join(redact_cmd(exc.cmd))}")
     if exc.stderr:
         parts.append(f"stderr:\n{redact_text(exc.stderr)}")
     composed = "\n".join(parts)
@@ -456,7 +456,7 @@ def _redact_build_arg_value(value: str) -> str:
     return f"{key}=<redacted>"
 
 
-def _redact_cache_spec_value(value: str, *, apply_active: bool) -> str:
+def redact_cache_spec_value(value: str, *, apply_active: bool) -> str:
     """Mask sensitive option values in one Buildx ``--cache-from``/``--cache-to`` value.
 
     Non-sensitive context such as ``type``, ``ref``, ``src``, ``dest``, ``scope``,
@@ -530,8 +530,12 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             continue
         if pending == "cache":
             pending = None
-            masked = _redact_cache_spec_value(arg, apply_active=not isinstance(arg, RedactedText))
-            redacted.append(RedactedText(masked))
+            masked = redact_cache_spec_value(arg, apply_active=not isinstance(arg, RedactedText))
+            redacted.append(
+                RedactedText(masked)
+                if isinstance(arg, RedactedText) or _output_redactor.get() is not None
+                else masked
+            )
             continue
 
         if arg == "--label":
@@ -554,10 +558,14 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             redacted.append(arg)
         elif arg.startswith(_CACHE_FLAG_PREFIXES):
             flag, _, payload = arg.partition("=")
-            masked = _redact_cache_spec_value(
+            masked = redact_cache_spec_value(
                 payload, apply_active=not isinstance(arg, RedactedText)
             )
-            redacted.append(RedactedText(f"{flag}={masked}"))
+            redacted.append(
+                RedactedText(f"{flag}={masked}")
+                if isinstance(arg, RedactedText) or _output_redactor.get() is not None
+                else f"{flag}={masked}"
+            )
         else:
             redacted.append(arg)
     return [redact_text(arg) for arg in redacted]

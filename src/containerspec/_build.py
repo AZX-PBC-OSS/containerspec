@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import functools
 import json
 import logging
@@ -26,7 +27,7 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,7 @@ from containerspec._process import (
     SENSITIVE_KEY_MATCHER,
     RedactedText,
     bind_output_redaction,
+    redact_cache_spec_value,
     redact_cmd,
     redact_text,
 )
@@ -58,6 +60,7 @@ from containerspec.backends import (
     BuildahBackend,
     BuildBackend,
     BuildError,
+    BuildKitBackend,
     DockerBackend,
     DockerClientOwner,
     auto_detect_backend,
@@ -78,7 +81,11 @@ from containerspec.targets import (
     OciArtifact,
     PreflightTarget,
 )
-from containerspec.validation import SpecValidationError
+from containerspec.validation import (
+    SpecValidationError,
+    validate_bool,
+    validate_invocation_identity,
+)
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
@@ -121,18 +128,41 @@ def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | Non
         return None, err
 
 
-def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
-    """Collect build-scoped output redaction rules from ``ENV``, ``ARG``, and sensitive ``LABEL`` directives."""
+def collect_output_redactions(
+    spec: ImageSpec,
+    *,
+    build_args: Mapping[str, str] | None = None,
+    runtime_labels: Mapping[str, str] | None = None,
+    cache_specs: Sequence[str] = (),
+) -> dict[str, str]:
+    """Collect build-scoped output redaction rules from the spec and its invocation.
+
+    Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
+    its transitive stages, every ``build_args`` value, sensitive runtime
+    ``DockerTarget.labels``, and credential-shaped values in the BuildKit
+    ``--cache-from`` / ``--cache-to`` specifications this build passes.
+
+    Diagnostics are redacted through both recognized directive/flag forms and
+    the bare value where the key is credential-shaped or the value is long
+    enough to be an opaque secret. Raw build-argument values are never recorded
+    in the canonical payload, but builders may echo them in failure output.
+    """
     replacements: dict[str, str] = {}
+    whole_cache_entries: list[str] = []
 
     def _should_redact_bare(key: str, raw: str) -> bool:
         if len(raw) >= BARE_REDACTION_MIN_LENGTH:
             return True
         return len(raw) >= 4 and SENSITIVE_KEY_MATCHER.is_sensitive(key)
 
-    def _add_bare_value(raw: str, *, formatted: str) -> None:
+    def _add_bare_value(raw: str, *, formatted: str | None = None) -> None:
         replacements[raw] = "<redacted>"
-        if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
+        if (
+            formatted is not None
+            and len(formatted) >= 2
+            and formatted.startswith('"')
+            and formatted.endswith('"')
+        ):
             unquoted_escaped = formatted[1:-1]
             if unquoted_escaped != raw:
                 replacements[unquoted_escaped] = "<redacted>"
@@ -144,7 +174,62 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
 
     def _add_json_pair(key: str, raw: str) -> None:
         key_json = json.dumps(key)
-        replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
+        raw_json = json.dumps(raw)
+        for separator in (": ", ":"):
+            replacements[f"{key_json}{separator}{raw_json}"] = f'{key_json}{separator}"<redacted>"'
+
+    def _add_build_arg(key: str, raw: str) -> None:
+        """Mask a non-empty build-arg value in every form a builder may echo.
+
+        An empty value stays verbatim: it carries no secret and keeps its
+        diagnostic meaning (it overrides an ``ARG`` default with nothing).
+        """
+        if not raw:
+            return
+        token = f"{key}={raw}"
+        masked = f"{key}=<redacted>"
+        replacements[token] = masked
+        replacements[f"--build-arg {token}"] = f"--build-arg {masked}"
+        replacements[f"--build-arg={token}"] = f"--build-arg={masked}"
+        replacements[f"ARG {token}"] = f"ARG {masked}"
+        if SENSITIVE_KEY_MATCHER.is_sensitive(key) or _should_redact_bare(key, raw):
+            _add_json_pair(key, raw)
+        if _should_redact_bare(key, raw):
+            _add_bare_value(raw)
+
+    def _add_runtime_label(key: str, raw: str) -> None:
+        if not raw or key.lower() in NON_SENSITIVE_LABEL_KEYS:
+            return
+        if not SENSITIVE_KEY_MATCHER.is_sensitive(key):
+            return
+        token = f"{key}={raw}"
+        masked = f"{key}=<redacted>"
+        replacements[f"--label {token}"] = f"--label {masked}"
+        replacements[token] = masked
+        _add_json_pair(key, raw)
+        if len(raw) >= 4:
+            _add_bare_value(raw)
+
+    def _add_cache_spec(entry: str) -> None:
+        # Cache specifications are validated when the backend is constructed, so
+        # a ``=``-bearing entry always parses as one CSV record of key=value fields.
+        if "=" not in entry:
+            return
+        (fields,) = csv.reader([entry], strict=True)
+        has_sensitive_field = False
+        for field in fields:
+            key, separator, raw = field.partition("=")
+            if not separator or not raw or not SENSITIVE_KEY_MATCHER.is_sensitive(key):
+                continue
+            has_sensitive_field = True
+            replacements[field] = f"{key}=<redacted>"
+            _add_json_pair(key, raw)
+            if _should_redact_bare(key, raw):
+                _add_bare_value(raw)
+        if has_sensitive_field:
+            # Defer the whole-entry mask until every rule is known. Retained
+            # non-sensitive fields can contain a secret from another source.
+            whole_cache_entries.append(entry)
 
     for candidate in (*(s.spec for s in _graph.collect_stages(spec)), spec):
         for layer in candidate.layers:
@@ -181,6 +266,24 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                         _add_json_pair(k, v)
                         if len(v) >= 4:
                             _add_bare_value(v, formatted=formatted)
+
+    for key, raw in (build_args or {}).items():
+        _add_build_arg(key, raw)
+    for key, raw in (runtime_labels or {}).items():
+        _add_runtime_label(key, raw)
+    for entry in cache_specs:
+        _add_cache_spec(entry)
+
+    if whole_cache_entries:
+        # Mask each complete entry as BuildKit echoes it, covering quoted CSV
+        # escaping. Apply the other rules to retained fields independently, so
+        # those fields are scrubbed without reprocessing structural placeholders.
+        with bind_output_redaction(replacements):
+            masked_entries = {
+                entry: redact_cache_spec_value(entry, apply_active=True)
+                for entry in whole_cache_entries
+            }
+        replacements.update(masked_entries)
     return replacements
 
 
@@ -200,6 +303,7 @@ def prepare_build_context(
     spec: ImageSpec,
     *,
     buildkit: bool = True,
+    syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Stage local ``Copy`` sources into a temp context and render the build Dockerfile.
@@ -237,6 +341,7 @@ def prepare_build_context(
         dockerfile = _graph.render_dockerfile(
             spec,
             buildkit=buildkit,
+            syntax=syntax,
             resolved_digests=resolved_digests,
         )
         return tempfile.mkdtemp(prefix="containerspec-context-"), dockerfile
@@ -348,6 +453,7 @@ def prepare_build_context(
         dockerfile = _graph.render_dockerfile(
             spec,
             buildkit=buildkit,
+            syntax=syntax,
             resolved_digests=resolved_digests,
             staged_copy_sources=staged_by_spec,
         )
@@ -389,12 +495,22 @@ async def execute_build(
     *,
     client: Any = None,
     backend: BuildBackend | None = None,
+    build_args: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+    resolved_digests: Mapping[str, str] | None = None,
+    pull: bool | None = None,
 ) -> object:
     """Build the target artifact for ``spec`` and return it unenriched.
 
     ``ImageSpec.build()`` owns the public contract, its ``@overload``s, and the
     target-specific enrichment of the returned artifact; this function owns the
     pipeline itself.
+
+    Every invocation option is validated before a Docker client is opened or a
+    backend is detected. ``resolved_digests`` entries are validated up front;
+    their completeness is checked once the backend's rendering mode is known
+    because the required reference set depends on it.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
@@ -411,10 +527,37 @@ async def execute_build(
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
     _reject_secret_mounts_in_build(spec)
+    validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
+        build_args=build_args, platform=platform, syntax=syntax
+    )
+    validated_pull = validate_bool(pull, field="pull") if pull is not None else None
+    prevalidated_digests = (
+        _digests.validate_resolved_digest_entries(resolved_digests)
+        if resolved_digests is not None
+        else None
+    )
+    # Absent options are omitted so custom targets and backends that predate
+    # build_args/platform keep working on default builds.
+    invocation_options: dict[str, Any] = {}
+    if validated_build_args is not None:
+        invocation_options["build_args"] = validated_build_args
+    if validated_platform is not None:
+        invocation_options["platform"] = validated_platform
+    runtime_labels = resolved_target.labels if isinstance(resolved_target, DockerTarget) else None
+    cache_specs: tuple[str, ...] = (
+        (*backend.cache_from, *backend.cache_to) if isinstance(backend, BuildKitBackend) else ()
+    )
 
     # Redaction must be active before the Docker client is created so teardown
     # diagnostics are scrubbed like every other build message.
-    with bind_output_redaction(collect_output_redactions(spec)):
+    with bind_output_redaction(
+        collect_output_redactions(
+            spec,
+            build_args=validated_build_args,
+            runtime_labels=runtime_labels,
+            cache_specs=cache_specs,
+        )
+    ):
         client_owner: DockerClientOwner | None = None
         primary_failed = False
         try:
@@ -435,22 +578,31 @@ async def execute_build(
                 ensure_compatible_docker_clients(backend.client, client)
 
             use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-            resolved_digests: dict[str, str] | None = (
-                await run_with_lease(
-                    client_owner,
-                    functools.partial(
-                        _digests.resolve_all_digests, spec, client=client, buildkit=use_buildkit
-                    ),
-                    abandoned_extra={"operation": "resolve_digests"},
+            if prevalidated_digests is not None:
+                _digests.require_complete_resolved_digests(
+                    spec, prevalidated_digests, buildkit=use_buildkit
                 )
-                if client is not None
-                else None
-            )
+                effective_digests: dict[str, str] | None = prevalidated_digests
+            else:
+                effective_digests = (
+                    await run_with_lease(
+                        client_owner,
+                        functools.partial(
+                            _digests.resolve_all_digests, spec, client=client, buildkit=use_buildkit
+                        ),
+                        abandoned_extra={"operation": "resolve_digests"},
+                    )
+                    if client is not None
+                    else None
+                )
             canonical = _graph.canonical_json(
                 spec,
                 client_present=client is not None,
-                resolved_digests=resolved_digests,
+                resolved_digests=effective_digests,
                 buildkit=use_buildkit,
+                build_args=validated_build_args,
+                platform=validated_platform,
+                syntax=validated_syntax,
             )
             hash_str = _graph.hash_canonical_json(canonical)
             hash_16 = hash_str[:16]
@@ -465,6 +617,7 @@ async def execute_build(
                     "base": spec.base,
                     "backend": type(backend).__name__,
                     "buildkit": use_buildkit,
+                    **({"platform": validated_platform} if validated_platform else {}),
                 },
             )
 
@@ -598,8 +751,12 @@ async def execute_build(
                         _emit_build_failed(e)
                         raise
 
-                pull = _digests.has_unpinned_external_refs(
-                    spec, resolved_digests=resolved_digests, buildkit=use_buildkit
+                effective_pull = (
+                    validated_pull
+                    if validated_pull is not None
+                    else _digests.has_unpinned_external_refs(
+                        spec, resolved_digests=effective_digests, buildkit=use_buildkit
+                    )
                 )
 
                 staging = StagingHandoff()
@@ -614,7 +771,8 @@ async def execute_build(
                                 # patch seam during builds.
                                 spec._prepare_build_context,  # pyright: ignore[reportPrivateUsage]
                                 buildkit=use_buildkit,
-                                resolved_digests=resolved_digests,
+                                syntax=validated_syntax,
+                                resolved_digests=effective_digests,
                             ),
                         ),
                         abandoned_extra={"operation": "stage_build_context"},
@@ -630,8 +788,9 @@ async def execute_build(
                                 canonical_json=canonical,
                                 client=client,
                                 backend=backend,
-                                pull=pull,
+                                pull=effective_pull,
                                 context_path=context_path,
+                                **invocation_options,
                             )
                     except MissingToolError as e:
                         _emit_build_failed(e)

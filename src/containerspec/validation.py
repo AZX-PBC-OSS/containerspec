@@ -783,6 +783,27 @@ def validate_platform(value: object) -> str:
     return value
 
 
+def validate_invocation_identity(
+    *,
+    build_args: object,
+    platform: object,
+    syntax: object,
+) -> tuple[dict[str, str] | None, str | None, str | None]:
+    """Validate and normalize the root build-invocation inputs.
+
+    ``content_hash()``/``tag()`` and ``build()`` must agree byte-for-byte on
+    these inputs for a precomputed tag to match a built one, so both go through
+    this single validator: build arguments are sorted and surrogate-free,
+    platform keeps its validated spelling, and a non-``None`` ``syntax`` is
+    validated in both rendering modes while ``None`` (omit the directive) stays
+    valid.
+    """
+    validated_build_args = validate_build_args(build_args)
+    validated_platform = validate_platform(platform) if platform is not None else None
+    validated_syntax = validate_image_ref(syntax, field="syntax") if syntax is not None else None
+    return validated_build_args, validated_platform, validated_syntax
+
+
 def validate_buildx_cache_spec(value: object, *, field: str) -> str:
     """Validate one ``--cache-from`` / ``--cache-to`` entry and preserve it verbatim.
 

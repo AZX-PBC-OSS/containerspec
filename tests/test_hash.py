@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any, ClassVar
@@ -849,6 +850,132 @@ class TestAddPythonUvPinHash:
         with pytest.raises(ValueError, match="requires BuildKit"):
             spec.tag("warden/test", client=client, buildkit=False)
         client.images.get_registry_data.assert_not_called()
+
+
+class TestRootInvocationIdentity:
+    """Build-invocation inputs (build_args/platform/syntax) shape only the root identity."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("python:3.12-slim", pin_digest=False).pip_install("httpx")
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"build_args": None}, id="build-args-none"),
+            pytest.param({"build_args": {}}, id="build-args-empty"),
+            pytest.param({"platform": None}, id="platform-none"),
+            pytest.param({"syntax": "docker/dockerfile:1.7"}, id="default-syntax"),
+        ],
+    )
+    def test_default_invocation_values_keep_payload_and_hash_byte_identical(
+        self, kwargs: dict[str, Any]
+    ) -> None:
+        spec = self._spec()
+        baseline_payload = spec._canonical_json(client=None)
+        baseline_hash = spec.content_hash(client=None)
+
+        assert spec._canonical_json(client=None, **kwargs) == baseline_payload
+        assert spec.content_hash(client=None, **kwargs) == baseline_hash
+
+    def test_build_args_change_root_identity_through_sorted_sha256_fingerprints(
+        self,
+    ) -> None:
+        spec = self._spec()
+        secret = "s3cr3t-build-value"
+        baseline = spec.content_hash(client=None)
+
+        payload = spec._canonical_payload(client=None, build_args={"ZED": "2", "ALPHA": secret})
+        assert payload["build_args"] == {
+            "ALPHA": f"sha256:{hashlib.sha256(secret.encode()).hexdigest()}",
+            "ZED": f"sha256:{hashlib.sha256(b'2').hexdigest()}",
+        }
+        canonical = spec._canonical_json(client=None, build_args={"ZED": "2", "ALPHA": secret})
+        assert secret not in canonical
+        assert spec.content_hash(client=None, build_args={"ZED": "2", "ALPHA": secret}) != baseline
+        assert spec.content_hash(
+            client=None, build_args={"ALPHA": secret, "ZED": "2"}
+        ) == spec.content_hash(client=None, build_args={"ZED": "2", "ALPHA": secret})
+
+    def test_platform_changes_root_identity_and_is_preserved_verbatim(self) -> None:
+        spec = self._spec()
+        payload = spec._canonical_payload(client=None, platform="linux/arm64/v8")
+
+        assert payload["platform"] == "linux/arm64/v8"
+        assert spec.content_hash(client=None, platform="linux/arm64/v8") != spec.content_hash(
+            client=None
+        )
+
+    @pytest.mark.parametrize("multistage", [False, True], ids=["single-stage", "multi-stage"])
+    def test_syntax_changes_root_render_sha256_and_tag_in_buildkit_mode(
+        self, multistage: bool
+    ) -> None:
+        spec = self._spec()
+        if multistage:
+            builder = (
+                ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+                .run_commands("true")
+                .with_stage("builder")
+            )
+            spec = spec.copy_from_stage(builder, "/out", "/out")
+        baseline_payload = spec._canonical_payload(client=None)
+        baseline_hash = spec.content_hash(client=None)
+        baseline_tag = spec.tag("app", client=None)
+
+        for syntax in (None, "docker/dockerfile:1.10"):
+            payload = spec._canonical_payload(client=None, syntax=syntax)
+            assert payload["render_sha256"] != baseline_payload["render_sha256"]
+            assert spec.content_hash(client=None, syntax=syntax) != baseline_hash
+            assert spec.tag("app", client=None, syntax=syntax) != baseline_tag
+
+    def test_portable_hashes_stay_syntax_neutral(self) -> None:
+        spec = self._spec()
+        baseline_hash = spec.content_hash(client=None, buildkit=False)
+        baseline_tag = spec.tag("app", client=None, buildkit=False)
+
+        for syntax in (None, "docker/dockerfile:1.10"):
+            assert spec.content_hash(client=None, buildkit=False, syntax=syntax) == baseline_hash
+            assert spec.tag("app", client=None, buildkit=False, syntax=syntax) == baseline_tag
+
+    def test_nested_stage_hashes_stay_invocation_independent(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .pip_install("httpx")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_stage(builder).workdir("/app")
+        baseline = spec._canonical_payload(client=None)
+
+        invocation = spec._canonical_payload(
+            client=None,
+            build_args={"BUILD_TOKEN": "fingerprinted-elsewhere"},
+            platform="linux/amd64",
+            syntax=None,
+        )
+
+        assert baseline["stages"]
+        assert invocation["stages"] == baseline["stages"]
+
+    def test_invalid_invocation_inputs_are_rejected_before_hashing(self) -> None:
+        spec = self._spec()
+
+        with pytest.raises(TypeError, match="build_args"):
+            spec.content_hash(client=None, build_args=["A=1"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="build arg 'TOKEN'"):
+            spec.content_hash(client=None, build_args={"TOKEN": "line\nbreak"})
+        with pytest.raises(ValueError, match="platform"):
+            spec.tag("app", client=None, platform="linux")
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_invalid_syntax_is_rejected_in_both_rendering_modes(self, buildkit: bool) -> None:
+        spec = self._spec()
+
+        with pytest.raises(ValueError, match="syntax"):
+            spec.content_hash(
+                client=None, buildkit=buildkit, syntax="docker/dockerfile:1.7\nUSER x"
+            )
+        with pytest.raises(ValueError, match="syntax"):
+            spec.tag("app", client=None, buildkit=buildkit, syntax="  ")
 
 
 class TestGoldenHash:

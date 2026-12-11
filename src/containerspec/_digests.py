@@ -74,13 +74,14 @@ def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]
     return tuple(ordered)
 
 
-def validate_resolved_digests(
-    spec: ImageSpec,
-    resolved_digests: object,
-    *,
-    buildkit: bool,
-) -> dict[str, str]:
-    """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+def validate_resolved_digest_entries(resolved_digests: object) -> dict[str, str]:
+    """Validate the shape, image refs, and digests of a caller-supplied mapping.
+
+    This is the daemon-free half of digest validation: it never inspects the
+    spec, so ``build()`` can reject a malformed mapping before it opens a Docker
+    client or detects a backend. Completeness depends on the effective rendering
+    mode and is checked separately once that mode is known.
+    """
     if not isinstance(resolved_digests, Mapping):
         raise SpecValidationError(
             "resolved_digests must be a mapping of image ref to digest, "
@@ -98,14 +99,34 @@ def validate_resolved_digests(
             digest, field=f"resolved_digests digest for {validated_ref!r}"
         )
         validated[validated_ref] = validated_digest
+    return validated
 
+
+def require_complete_resolved_digests(
+    spec: ImageSpec,
+    resolved_digests: Mapping[str, str],
+    *,
+    buildkit: bool,
+) -> None:
+    """Require a validated mapping to cover every eligible unpinned image ref."""
     required_refs = collect_unpinned_refs(spec, buildkit=buildkit)
-    missing = [ref for ref in required_refs if ref not in validated]
+    missing = [ref for ref in required_refs if ref not in resolved_digests]
     if missing:
         missing_str = ", ".join(repr(ref) for ref in missing)
         raise SpecValidationError(
             f"resolved_digests is missing digest(s) for unpinned image reference(s): {missing_str}"
         )
+
+
+def validate_resolved_digests(
+    spec: ImageSpec,
+    resolved_digests: object,
+    *,
+    buildkit: bool,
+) -> dict[str, str]:
+    """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+    validated = validate_resolved_digest_entries(resolved_digests)
+    require_complete_resolved_digests(spec, validated, buildkit=buildkit)
     return validated
 
 

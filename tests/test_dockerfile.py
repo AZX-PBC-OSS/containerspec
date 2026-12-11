@@ -2265,23 +2265,28 @@ class TestSyntaxDirective:
         assert df.startswith(f"# syntax={syntax}\nFROM alpine:3.20\n")
         assert df.count("# syntax=") == 1
 
-    def test_syntax_override_does_not_change_content_hash_or_tag(self) -> None:
+    def test_syntax_identity_follows_the_syntax_passed_to_hash_and_tag(self) -> None:
+        """A syntax override is part of identity only when hash/tag are asked to use it."""
         spec = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
             .add_python("3.12")
             .uv_pip_install("httpx")
         )
-        expected_hash = spec.content_hash(client=None)
-        expected_tag = spec.tag("app", client=None)
+        default_hash = spec.content_hash(client=None)
+        default_tag = spec.tag("app", client=None)
 
         for syntax in (
             None,
             "docker/dockerfile:1.10",
             f"docker/dockerfile:1.7@{_sha256_digest('ab')}",
         ):
+            assert spec.content_hash(client=None, syntax=syntax) != default_hash
+            assert spec.tag("app", client=None, syntax=syntax) != default_tag
+            # Rendering still defaults to its own syntax argument; a Dockerfile
+            # rendered with an override does not silently change an unrelated hash.
             spec.to_dockerfile(syntax=syntax)
-            assert spec.content_hash(client=None) == expected_hash
-            assert spec.tag("app", client=None) == expected_tag
+            assert spec.content_hash(client=None) == default_hash
+            assert spec.tag("app", client=None) == default_tag
 
     @pytest.mark.parametrize("syntax", [None, "docker/dockerfile:1.10"], ids=["none", "custom"])
     def test_buildkit_false_is_the_master_portable_switch_and_omits_the_header(

@@ -24,6 +24,7 @@ from containerspec._process import (
     communicate_and_check,
     observe_abandoned_task,
     redact_cmd,
+    redact_error,
     redact_text,
     run_bounded_cleanup,
     run_command,
@@ -693,6 +694,23 @@ class TestOutputRedaction:
         assert once == expected
         assert twice == once
         assert url_secret not in " ".join(once)
+
+    @pytest.mark.parametrize("joined", [False, True], ids=["separate", "joined"])
+    def test_late_error_redacts_cache_context_without_double_redacting_credentials(
+        self, joined: bool
+    ) -> None:
+        url_secret = "cache-url-secret-123"
+        cache_value = f'type=gha,"url=https://{url_secret}.example",token=s3cr3t'
+        cmd = [f"--cache-from={cache_value}"] if joined else ["--cache-from", cache_value]
+        failure = BuildError("build failed", cmd=cmd)
+
+        with bind_output_redaction({url_secret: "<redacted>", "redacted": "<redacted>"}):
+            rendered = redact_error(failure)
+
+        assert url_secret not in rendered
+        assert "url=https://<redacted>.example" in rendered
+        assert "token=<redacted>" in rendered
+        assert "<<redacted>>" not in rendered
 
     def test_redact_cmd_masks_a_whole_unparseable_cache_value(self) -> None:
         redacted = redact_cmd(["--cache-from", 'type=local,"dest=/tmp/s3cr3t'])

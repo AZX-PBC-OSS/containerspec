@@ -24,13 +24,24 @@ content-hashed so the same configuration never rebuilds from scratch.
   `add_python()` to a SHA-256-verified tarball download (avoiding implicit
   BuildKit directives and implicit external-image `COPY --from`). Air-gapped
   builds can instead keep BuildKit and drop or replace the parser directive via
-  `syntax=None` or `syntax="docker/dockerfile:1.10"`. This override affects only
-  direct `to_dockerfile()` rendering; `content_hash()`, `tag()`, and `build()`
-  use the default BuildKit syntax directive in BuildKit mode (and omit it in
-  portable mode). Explicit
+  `syntax=None` or `syntax="docker/dockerfile:1.10"`, and the same `syntax`
+  value is part of `content_hash()`/`tag()`/`build()` identity in BuildKit mode
+  (portable hashes stay syntax-neutral). Explicit
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).
+- **Build parity and invocation controls** — `build(build_args=..., platform=...,
+  syntax=..., resolved_digests=..., pull=...)` forwards build arguments and
+  platform to every built-in backend, honours pre-resolved digests (including
+  daemonless targets and alongside a Docker client), and overrides the pull
+  policy. Build-argument values enter identity as SHA-256 fingerprints only, so
+  raw values never land in labels or sidecars; they are not a secret channel —
+  use `SecretMount` with an external `--secret` for credentials.
+- **Runtime-only image labels and external caches** — `DockerTarget(labels=...)`
+  attaches non-hashing labels such as CI metadata, and
+  `BuildKitBackend(cache_from=..., cache_to=...)` wires external Buildx caches;
+  every result reports `cached` so callers can tell a fresh export from a cache
+  hit.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources. Ordered `.dockerignore` rules with

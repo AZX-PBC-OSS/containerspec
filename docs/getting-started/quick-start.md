@@ -577,7 +577,7 @@ spec = (
     .copy("wheels/", "/app/wheels/")
     .copy("app/", "/app/")
     .workdir("/app")
-    .uv_pip_install(
+    .pip_install(
         "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
         ".[dev]",
         'httpx; python_version >= "3.12"',

@@ -11,7 +11,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
@@ -616,6 +616,11 @@ class TestFirecrackerRootfsConverter:
         assert t.converter == "oci2rootfs"
         assert t.converter_image == "oci2rootfs:latest"
 
+    def test_rootfs_converter_alias_covers_exactly_the_supported_modes(self) -> None:
+        from containerspec.targets import RootfsConverter
+
+        assert set(get_args(RootfsConverter.__value__)) == {"mke2fs", "oci2rootfs"}
+
     def test_oci2rootfs_needs_client(self) -> None:
         t = FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter="oci2rootfs")
         assert t.needs_client is True
@@ -639,7 +644,10 @@ class TestFirecrackerRootfsConverter:
     )
     def test_rejects_unknown_converter(self, converter: str) -> None:
         with pytest.raises(ValueError, match="converter"):
-            FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter=converter)
+            FirecrackerRootfsTarget(
+                path="/tmp/rootfs.ext4",
+                converter=converter,  # type: ignore[arg-type]  # rejected at runtime
+            )
 
     @pytest.mark.parametrize(
         "size_mb",

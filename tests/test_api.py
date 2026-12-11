@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from types import MappingProxyType
+from typing import get_args
 
 import pytest
 
@@ -628,7 +629,9 @@ class TestInputValidation:
         monkeypatch.setitem(DISTRO_PROFILES, "customos", custom_profile)
 
         base_spec = ImageSpec.from_registry(
-            "customos:1.0", pin_digest=False, distro="customos"
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
         ).user(uid=1000, gid=1000, name="app")
         assert base_spec.distro == "customos"
         assert (
@@ -636,21 +639,28 @@ class TestInputValidation:
         )
 
         portable_python_spec = ImageSpec.from_registry(
-            "customos:1.0", pin_digest=False, distro="customos"
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
         ).add_python("3.12")
         assert "custom-pm install curl" in portable_python_spec.to_dockerfile(buildkit=False)
 
         parent_stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
             "parent"
         )
-        derived_spec = ImageSpec.from_stage(parent_stage, distro="customos").user(
-            uid=1000, gid=1000, name="app"
-        )
+        derived_spec = ImageSpec.from_stage(
+            parent_stage,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        ).user(uid=1000, gid=1000, name="app")
         assert derived_spec.distro == "customos"
         assert "custom-groupadd 1000 app" in derived_spec.to_dockerfile()
 
         with pytest.raises(ValueError, match="'customos'"):
-            ImageSpec.from_registry("base", pin_digest=False, distro="unknownos")
+            ImageSpec.from_registry(
+                "base",
+                pin_digest=False,
+                distro="unknownos",  # type: ignore[arg-type]  # rejected at runtime
+            )
 
     def test_custom_profile_rejects_custom_user_options_and_names_the_distro(
         self, monkeypatch: pytest.MonkeyPatch
@@ -666,7 +676,11 @@ class TestInputValidation:
                 ensure_curl=None,
             ),
         )
-        base = ImageSpec.from_registry("customos:1.0", pin_digest=False, distro="customos")
+        base = ImageSpec.from_registry(
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        )
 
         # The legacy all-default account still renders through ``user_add``.
         legacy = base.user(uid=1000, gid=1000, name="app")
@@ -675,6 +689,17 @@ class TestInputValidation:
         hardened = base.user(uid=1000, gid=1000, name="app", create_home=False)
         with pytest.raises(ValueError, match=r"'customos'.*does not support custom user options"):
             hardened.to_dockerfile()
+
+    def test_distro_name_alias_mirrors_the_registered_profiles(self) -> None:
+        """A built-in profile must be reachable through the ``DistroName`` annotation.
+
+        The alias is the static form of ``DISTRO_PROFILES``; if a profile is added
+        without the alias, callers declaring it get a type error for a supported distro.
+        """
+        from containerspec.distros import DISTRO_PROFILES, DistroName
+
+        # ``DistroName`` is a PEP 695 alias, so the names it accepts live on ``__value__``.
+        assert set(get_args(DistroName.__value__)) == set(DISTRO_PROFILES)
 
     def test_label_rejects_empty_and_non_mapping_inputs(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

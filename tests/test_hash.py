@@ -201,7 +201,11 @@ class TestImageSpecHash:
 
     def test_distro_invalid_raises(self) -> None:
         with pytest.raises(ValueError, match="distro must be one of"):
-            ImageSpec.from_registry("base", pin_digest=False, distro="solaris")
+            ImageSpec.from_registry(
+                "base",
+                pin_digest=False,
+                distro="solaris",  # type: ignore[arg-type]  # rejected at runtime
+            )
 
     def test_stage_name_omitted_when_none_and_affects_hash_when_set(self) -> None:
         unnamed = ImageSpec.from_registry("base", pin_digest=False)

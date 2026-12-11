@@ -10,7 +10,7 @@ from typing import NamedTuple, cast
 import pytest
 
 from containerspec import ImageSpec
-from containerspec.distros import build_user_exists_check
+from containerspec.distros import DistroName, build_user_exists_check
 from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
@@ -773,8 +773,8 @@ class TestDockerfile:
         assert "SHELL [" not in df
 
 
-_SHADOW_DISTROS = ("debian", "rhel", "fedora", "arch", "opensuse")
-_BUSYBOX_DISTROS = ("alpine", "busybox")
+_SHADOW_DISTROS: tuple[DistroName, ...] = ("debian", "rhel", "fedora", "arch", "opensuse")
+_BUSYBOX_DISTROS: tuple[DistroName, ...] = ("alpine", "busybox")
 
 
 def _passwd_check(comparisons: str) -> str:
@@ -1035,7 +1035,7 @@ class TestHardenedUserRendering:
             assert "USER 1000:1000" in dockerfile, distro
 
     @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
-    def test_default_options_keep_the_legacy_creation_template(self, distro: str) -> None:
+    def test_default_options_keep_the_legacy_creation_template(self, distro: DistroName) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
             uid=1000, gid=1000, name="app"
         )
@@ -1295,7 +1295,7 @@ class TestNonBuildKitRendering:
         ],
     )
     def test_add_python_non_buildkit_installs_curl_only_without_a_downloader(
-        self, distro: str, expected_curl: str
+        self, distro: DistroName, expected_curl: str
     ) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).add_python("3.12")
         df = spec.to_dockerfile(buildkit=False)
@@ -1610,7 +1610,7 @@ class TestDockerfileExpressiveness:
         ],
     )
     def test_user_creation_renders_idempotent_checks_without_swallowing_failures(
-        self, distro: str, expected_group: str, expected_user: str
+        self, distro: DistroName, expected_group: str, expected_user: str
     ) -> None:
         df = (
             ImageSpec.from_registry("base", pin_digest=False, distro=distro)

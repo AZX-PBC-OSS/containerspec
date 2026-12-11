@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
@@ -32,6 +32,11 @@ from containerspec._process import (
 )
 from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
+
+if TYPE_CHECKING:
+    # Annotation-only: targets.py imports this module's backends lazily, so a
+    # runtime import here would close the cycle.
+    from containerspec.targets import BuildTarget
 
 logger = logging.getLogger("containerspec")
 
@@ -826,7 +831,7 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
     return True, None
 
 
-def auto_detect_backend(*, target: Any = None, client: Any = None) -> BuildBackend:
+def auto_detect_backend(*, target: BuildTarget | None = None, client: Any = None) -> BuildBackend:
     """Pick the best backend for the given target.
 
     ``client`` is a Docker client the caller already created; it is handed to a

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,18 @@ def build_user_exists_check(
     )
 
 
+# Closed set of built-in distro names. It types the public ``distro=`` boundaries
+# so a misspelling fails static analysis, while runtime validation keeps reading
+# ``DISTRO_PROFILES`` so a profile registered at runtime is still accepted.
+type DistroName = Literal[
+    "debian",
+    "alpine",
+    "rhel",
+    "fedora",
+    "arch",
+    "opensuse",
+    "busybox",
+]
 DISTRO_PROFILES: dict[str, DistroProfile] = {
     "debian": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
@@ -202,7 +214,7 @@ _ARCH_REPO_NAMES: Final[frozenset[str]] = frozenset({"archlinux", "arch"})
 _SUSE_REPO_NAMES: Final[frozenset[str]] = frozenset({"opensuse", "leap", "tumbleweed"})
 
 
-def infer_distro_from_base(base: str) -> str | None:
+def infer_distro_from_base(base: str) -> DistroName | None:
     """Infer a known distro family from a container base image reference.
 
     Inspects whole tag tokens before the repository basename so variants like

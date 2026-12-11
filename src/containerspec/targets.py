@@ -13,7 +13,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 try:
     import fcntl as _fcntl
@@ -41,6 +41,11 @@ from containerspec.rootfs import (
     write_sidecar,
 )
 from containerspec.validation import validate_artifact_path, validate_image_ref, validate_repo_name
+
+if TYPE_CHECKING:
+    # Annotation-only: backends.py imports this module's targets lazily, so a
+    # runtime import here would close the cycle.
+    from containerspec.backends import BuildBackend
 
 logger = logging.getLogger("containerspec")
 
@@ -109,7 +114,7 @@ class BuildTarget(Protocol):
         tag: str,
         canonical_json: str,
         client: Any | None,
-        backend: Any,
+        backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
     ) -> Any: ...
@@ -536,7 +541,7 @@ class DockerTarget:
         tag: str,
         canonical_json: str,
         client: Any | None,
-        backend: Any,
+        backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
     ) -> BuiltImage:
@@ -572,6 +577,11 @@ class DockerTarget:
         return BuiltImage(tag=tag, digest=_extract_image_id(image))
 
 
+# Closed set of Firecracker rootfs conversion modes; runtime validation in
+# ``FirecrackerRootfsTarget.__post_init__`` still guards the actual value.
+type RootfsConverter = Literal["mke2fs", "oci2rootfs"]
+
+
 @dataclass(frozen=True)
 class FirecrackerRootfsTarget:
     """Build a Firecracker rootfs ext4 image. No Docker daemon needed (mke2fs mode).
@@ -584,7 +594,7 @@ class FirecrackerRootfsTarget:
 
     path: str
     size_mb: int = 1024
-    converter: str = "mke2fs"
+    converter: RootfsConverter = "mke2fs"
     converter_image: str = "oci2rootfs:latest"
 
     def __post_init__(self) -> None:
@@ -634,7 +644,7 @@ class FirecrackerRootfsTarget:
         tag: str,
         canonical_json: str,
         client: Any | None,
-        backend: Any,
+        backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
     ) -> FirecrackerRootfs:
@@ -763,7 +773,7 @@ class OciTarget:
         tag: str,
         canonical_json: str,
         client: Any | None,
-        backend: Any,
+        backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
     ) -> OciArtifact:

@@ -38,7 +38,7 @@ from containerspec._staging import (
     symlinked_source_error,
 )
 from containerspec.backends import BuildError
-from containerspec.distros import validate_distro
+from containerspec.distros import DistroName, validate_distro
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -305,7 +305,7 @@ class ImageSpec:
     pin_digest: bool = True
     layers: tuple[AnyLayer, ...] = ()
     stages: tuple[StageSpec, ...] = ()
-    distro: str | None = None
+    distro: DistroName | None = None
     stage_name: str | None = None
     # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
     # sets it, so a registry base can never be mistaken for a stage by name.
@@ -327,7 +327,7 @@ class ImageSpec:
         base: str,
         *,
         pin_digest: bool = True,
-        distro: str | None = None,
+        distro: DistroName | None = None,
         stage_name: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
@@ -368,7 +368,7 @@ class ImageSpec:
         stage: StageSpec,
         *,
         stage_name: str | None = None,
-        distro: str | None = None,
+        distro: DistroName | None = None,
         pin_digest: bool | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.

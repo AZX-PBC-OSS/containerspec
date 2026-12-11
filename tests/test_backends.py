@@ -19,6 +19,7 @@ from containerspec import (
     BuildBackend,
     BuildError,
     BuildKitBackend,
+    BuildTarget,
     DockerBackend,
     DockerTarget,
     FirecrackerRootfsTarget,
@@ -2447,7 +2448,7 @@ class TestAutoDetect:
         self,
         exc: Exception,
         expected_match: str,
-        target: object,
+        target: BuildTarget,
     ) -> None:
         from containerspec.backends import auto_detect_backend
 

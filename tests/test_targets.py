@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import hashlib
 import json
 import logging
 import os
+import re
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 from docker.errors import APIError, ImageNotFound
@@ -17,10 +20,13 @@ from docker.errors import APIError, ImageNotFound
 import containerspec.targets as targets_mod
 from containerspec import (
     AtomicCacheTarget,
+    BuildahBackend,
+    BuildError,
     BuiltImage,
     DockerTarget,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
+    MissingToolError,
     OciArtifact,
     OciTarget,
 )
@@ -34,6 +40,7 @@ from tests.conftest import (
     export_staging_dirs,
     integrity_reasons,
     log_records,
+    make_proc,
     write_artifact_sidecar,
     write_ext4_image,
     write_fresh_bytes,
@@ -45,6 +52,45 @@ OPERATIONAL_OSERROR_CODES = [
     pytest.param(errno.EIO, id="eio"),
     pytest.param(errno.ESTALE, id="estale"),
 ]
+
+ROOTFS_CLEANUP_LABEL = "buildah.rootfs_cleanup"
+
+
+@pytest.fixture
+def rootless_buildah_backend() -> Iterator[BuildahBackend]:
+    """A real ``BuildahBackend`` forced onto the rootless Linux path."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=True
+    ):
+        yield BuildahBackend()
+
+
+@pytest.fixture
+def rootful_buildah_backend() -> Iterator[BuildahBackend]:
+    """A real ``BuildahBackend`` forced onto the rootful / non-Linux path."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=False
+    ):
+        yield BuildahBackend()
+
+
+def _cleanup_exec(recorded: list[list[str]], *, returncode: int = 0) -> Any:
+    """A subprocess double recording the rootfs cleanup command."""
+
+    def fake_exec(*cmd: str, **_kwargs: object) -> Any:
+        recorded.append(list(cmd))
+        assert Path(cmd[6]).is_dir(), "namespace cleanup must precede host staging teardown"
+        stderr = b"cleanup failed" if returncode else b""
+        return make_proc(returncode=returncode, stderr=stderr)
+
+    return fake_exec
+
+
+def _assert_rootfs_cleanup_command(cmd: list[str], *, rootfs_path: Path) -> None:
+    assert cmd[:6] == ["buildah", "unshare", "--", "rm", "-rf", "--"]
+    rootfs_dir = Path(cmd[6])
+    assert rootfs_dir.name == "rootfs"
+    assert rootfs_dir.parent.parent == rootfs_path.parent
 
 
 async def _write_oci2rootfs_image(
@@ -237,6 +283,21 @@ class TestDockerTarget:
         target = DockerTarget(name="warden/vllm")
         assert target.name == "warden/vllm"
         assert isinstance(target, AtomicCacheTarget)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("--file", id="flag-like"),
+            pytest.param("warden/app:latest", id="tag"),
+            pytest.param("warden/App", id="uppercase-path"),
+            pytest.param("warden app", id="space"),
+            pytest.param("a" * 256, id="over-max-length"),
+        ],
+    )
+    def test_rejects_invalid_repository_names(self, name: str) -> None:
+        with pytest.raises(ValueError, match="DockerTarget name"):
+            DockerTarget(name=name)
 
     def test_needs_client_true(self) -> None:
         assert DockerTarget(name="x").needs_client is True
@@ -482,6 +543,70 @@ class TestFirecrackerRootfsTarget:
 
 
 class TestFirecrackerRootfsConverter:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("   ", id="whitespace"),
+            pytest.param("/", id="root"),
+            pytest.param(".", id="dot"),
+            pytest.param("..", id="dot-dot"),
+            pytest.param("out/rootfs.ext4/", id="trailing-slash"),
+            pytest.param("out/rootfs.ext4/.", id="trailing-dot"),
+            pytest.param("a\nb", id="newline"),
+        ],
+    )
+    def test_rejects_invalid_artifact_paths(self, path: str) -> None:
+        with pytest.raises(ValueError, match="FirecrackerRootfsTarget path"):
+            FirecrackerRootfsTarget(path=path)
+
+    @pytest.mark.parametrize(
+        "converter_image",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("bad image", id="space"),
+            pytest.param("img\nUSER root", id="newline-injection"),
+            pytest.param("img@", id="missing-digest"),
+        ],
+    )
+    def test_rejects_invalid_converter_images(self, converter_image: str) -> None:
+        with pytest.raises(ValueError, match="converter_image"):
+            FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter_image=converter_image)
+
+    def test_preflight_checks_publish_lock_before_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+
+        with (
+            patch("containerspec.targets._fcntl", None),
+            patch("containerspec.targets.check_mke2fs", autospec=True) as check,
+            pytest.raises(RuntimeError, match=r"POSIX fcntl\.flock"),
+        ):
+            target.preflight_export()
+
+        check.assert_not_called()
+
+    def test_preflight_reports_missing_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), size_mb=64)
+
+        with (
+            patch(
+                "containerspec.targets.check_mke2fs",
+                side_effect=MissingToolError("mke2fs not found"),
+            ),
+            pytest.raises(MissingToolError, match="mke2fs not found"),
+        ):
+            target.preflight_export()
+
+    def test_oci2rootfs_preflight_does_not_require_mke2fs(self, tmp_path: Path) -> None:
+        target = FirecrackerRootfsTarget(
+            path=str(tmp_path / "rootfs.ext4"), size_mb=64, converter="oci2rootfs"
+        )
+
+        with patch("containerspec.targets.check_mke2fs", autospec=True) as check:
+            target.preflight_export()
+
+        check.assert_not_called()
+
     def test_default_converter_is_mke2fs(self) -> None:
         t = FirecrackerRootfsTarget(path="/tmp/rootfs.ext4")
         assert t.converter == "mke2fs"
@@ -556,6 +681,7 @@ class TestFirecrackerRootfsExport:
         # Staging happens in a same-parent directory, and the exported tree stays
         # separate from the ext4 image it is packed into.
         create_kwargs = create.call_args.kwargs
+        assert create_kwargs["buildah_unshare"] is False
         assert Path(create_kwargs["dest"]).parent.parent == rootfs_path.parent
         assert Path(create_kwargs["rootfs_dir"]) != Path(create_kwargs["dest"]).parent
         assert rootfs_path.read_bytes() == EXT4_IMAGE_BYTES
@@ -573,6 +699,293 @@ class TestFirecrackerRootfsExport:
         assert result.hash == "abc123def4567890"
         assert result.path == str(rootfs_path)
         assert result.size_mb == 64
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_creates_ext4_in_namespace_and_cleans_rootfs_tree(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock) as solve,
+            patch(
+                "containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image
+            ) as create,
+            patch("asyncio.create_subprocess_exec", side_effect=_cleanup_exec(recorded)),
+        ):
+            result = await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootless_buildah_backend,
+                pull=False,
+            )
+
+        assert solve.await_count == 1
+        assert solve.call_args.kwargs["output_type"] == "local"
+        assert create.call_args.kwargs["buildah_unshare"] is True
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert result.hash == "abc123def4567890"
+        assert rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_cleans_rootfs_tree_when_export_fails(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        async def failing_solve(**_kwargs: object) -> None:
+            raise BuildError("buildah bud exploded")
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(
+                BuildahBackend,
+                "solve_and_export",
+                new_callable=AsyncMock,
+                side_effect=failing_solve,
+            ),
+            patch("asyncio.create_subprocess_exec", side_effect=_cleanup_exec(recorded)),
+            pytest.raises(BuildError, match="buildah bud exploded"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootless_buildah_backend,
+                pull=False,
+            )
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert not rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_cleans_rootfs_tree_when_ext4_creation_fails(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        async def failing_create(**_kwargs: object) -> None:
+            raise BuildError("mke2fs exploded")
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=failing_create),
+            patch("asyncio.create_subprocess_exec", side_effect=_cleanup_exec(recorded)),
+            pytest.raises(BuildError, match="mke2fs exploded"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootless_buildah_backend,
+                pull=False,
+            )
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert not rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_cleanup_failure_preserves_primary_error(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        async def failing_create(**_kwargs: object) -> None:
+            raise BuildError("mke2fs exploded")
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=failing_create),
+            patch(
+                "asyncio.create_subprocess_exec",
+                side_effect=_cleanup_exec(recorded, returncode=1),
+            ),
+            pytest.raises(BuildError, match="mke2fs exploded"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootless_buildah_backend,
+                pull=False,
+            )
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_cleanup_failure_after_success_is_raised(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
+            patch(
+                "asyncio.create_subprocess_exec",
+                side_effect=_cleanup_exec(recorded, returncode=1),
+            ),
+            pytest.raises(BuildError, match=re.escape(ROOTFS_CLEANUP_LABEL)),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootless_buildah_backend,
+                pull=False,
+            )
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert not rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_runs_cleanup_when_cancelled(
+        self, tmp_path: Path, rootless_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+        create_started = asyncio.Event()
+
+        async def slow_create(**_kwargs: object) -> None:
+            create_started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=slow_create),
+            patch("asyncio.create_subprocess_exec", side_effect=_cleanup_exec(recorded)),
+        ):
+            task = asyncio.create_task(
+                target.export(
+                    dockerfile="FROM base\n",
+                    tag="containerspec-rootfs:sha-abc123def4567890",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=rootless_buildah_backend,
+                    pull=False,
+                )
+            )
+            await asyncio.wait_for(create_started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert not rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_rootless_export_cleanup_cancellation_after_success_is_raised(
+        self,
+        tmp_path: Path,
+        rootless_buildah_backend: BuildahBackend,
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cleanup_proc = make_proc(returncode=0)
+
+        async def wait_for_release() -> int:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            return 0
+
+        cleanup_proc.wait = AsyncMock(side_effect=wait_for_release)
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> Any:
+            recorded.append(list(cmd))
+            return cleanup_proc
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch("containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        ):
+            task = asyncio.create_task(
+                target.export(
+                    dockerfile="FROM base\n",
+                    tag="containerspec-rootfs:sha-abc123def4567890",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=rootless_buildah_backend,
+                    pull=False,
+                )
+            )
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release_cleanup.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        (cleanup_cmd,) = recorded
+        _assert_rootfs_cleanup_command(cleanup_cmd, rootfs_path=rootfs_path)
+        assert not rootfs_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_rootful_export_skips_in_namespace_cleanup(
+        self, tmp_path: Path, rootful_buildah_backend: BuildahBackend
+    ) -> None:
+        rootfs_path = tmp_path / "rootfs.ext4"
+        target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
+        recorded: list[list[str]] = []
+
+        with (
+            patch("containerspec.targets.check_mke2fs", autospec=True),
+            patch.object(BuildahBackend, "solve_and_export", new_callable=AsyncMock),
+            patch(
+                "containerspec.targets.create_ext4", autospec=True, side_effect=write_ext4_image
+            ) as create,
+            patch("asyncio.create_subprocess_exec", side_effect=_cleanup_exec(recorded)),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="containerspec-rootfs:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=rootful_buildah_backend,
+                pull=False,
+            )
+
+        assert create.call_args.kwargs["buildah_unshare"] is False
+        assert recorded == []
+        assert rootfs_path.exists()
+        assert export_staging_dirs(tmp_path) == []
 
     @pytest.mark.asyncio
     async def test_mke2fs_export_forwards_custom_context_path(self, tmp_path: Path) -> None:
@@ -710,6 +1123,23 @@ class TestFirecrackerRootfsExport:
 
 
 class TestOciTarget:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("   ", id="whitespace"),
+            pytest.param("/", id="root"),
+            pytest.param(".", id="dot"),
+            pytest.param("..", id="dot-dot"),
+            pytest.param("out/app.oci.tar/", id="trailing-slash"),
+            pytest.param("out/app.oci.tar/.", id="trailing-dot"),
+            pytest.param("a\x00b", id="nul"),
+        ],
+    )
+    def test_rejects_invalid_artifact_paths(self, path: str) -> None:
+        with pytest.raises(ValueError, match="OciTarget path"):
+            OciTarget(path=path)
+
     def test_needs_client_false(self) -> None:
         assert OciTarget(path="/tmp/tar.tar").needs_client is False
 

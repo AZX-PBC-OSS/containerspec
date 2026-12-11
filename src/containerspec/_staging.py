@@ -12,7 +12,7 @@ import shutil
 import stat
 import struct
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,6 +20,7 @@ from typing import Any, Final, Protocol
 
 from containerspec._process import (
     current_clock,
+    observe_abandoned_task,
     redact_text,
     track_abandoned_task,
     wait_absorbing_cancel,
@@ -736,7 +737,14 @@ def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> b
     if not is_dir and not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Unsupported file type for copy() hashing: {path}")
 
-    hash_entry(h, rel_path="", full_path=p, st=st)
+    if is_dir:
+        # Docker's ``COPY dir/ /dest/`` copies the directory's contents, so the
+        # host root directory's own mode never reaches the image. Hashing it
+        # would make identical trees depend on the build host's umask.
+        h.update(b"D")
+        h.update(frame(b""))
+    else:
+        hash_entry(h, rel_path="", full_path=p, st=st)
     if not is_dir:
         return False
 
@@ -1060,17 +1068,68 @@ def bind_staging_handoff(handoff: StagingHandoff) -> Generator[None]:
         _current_handoff.reset(token)
 
 
-async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) -> T:
-    """Run ``func`` on a worker thread while holding a lease on ``context_path``.
+class Lease(Protocol):
+    """A resource leased to an in-flight worker so its cleanup follows the last user."""
 
-    If ``build()`` is cancelled while ``func`` is running, cancellation propagates
-    immediately while the worker holds the lease until it exits and deletes the
-    staged context directory itself.
+    def acquire(self) -> bool:
+        """Register a worker; ``False`` runs the worker without this lease."""
+        ...
+
+    def release(self) -> None:
+        """Unregister a worker and run deferred cleanup if it was the last one."""
+        ...
+
+
+class _ContextLease:
+    """Lease on the staged build context managed by the bound :class:`StagingHandoff`."""
+
+    def __init__(self, handoff: StagingHandoff, context_path: str) -> None:
+        self._handoff = handoff
+        self._context_path = context_path
+
+    def acquire(self) -> bool:
+        return self._handoff.borrow(self._context_path)
+
+    def release(self) -> None:
+        self._handoff.unborrow()
+
+
+async def run_with_lease[T](
+    lease: Lease | None,
+    func: Callable[[], T],
+    *,
+    abandoned_extra: Mapping[str, Any] | None = None,
+) -> T:
+    """Run ``func`` on a worker thread that holds ``lease`` until it exits.
+
+    Caller cancellation propagates immediately while the worker keeps the lease,
+    so the resource's owner can defer cleanup to that worker instead of tearing
+    the resource down while the worker is still using it. ``lease=None`` runs
+    without a resource lease, with the same abandonment observation.
     """
-    handoff = _current_handoff.get()
-    if handoff is None or not handoff.borrow(context_path):
-        return await asyncio.to_thread(func)
+    return await _run_with_leases(
+        () if lease is None else (lease,),
+        func,
+        abandoned_extra=abandoned_extra,
+    )
 
+
+async def _run_with_leases[T](
+    leases: Sequence[Lease],
+    func: Callable[[], T],
+    *,
+    abandoned_extra: Mapping[str, Any] | None,
+) -> T:
+    """Run ``func`` on a worker thread holding every lease it successfully acquires."""
+    active: list[Lease] = []
+    try:
+        for lease in leases:
+            if lease.acquire():
+                active.append(lease)
+    except BaseException:
+        for lease in reversed(active):
+            lease.release()
+        raise
     abort_before_start = threading.Event()
 
     def _run() -> T | _Aborted:
@@ -1079,29 +1138,59 @@ async def run_with_context_lease[T](context_path: str, func: Callable[[], T]) ->
                 return _ABORTED
             return func()
         finally:
-            handoff.unborrow()
+            for lease in reversed(active):
+                lease.release()
 
     try:
         worker = asyncio.create_task(asyncio.to_thread(_run))
     except BaseException:
-        handoff.unborrow()
+        for lease in reversed(active):
+            lease.release()
         raise
 
     try:
         await asyncio.shield(worker)
-    except BaseException:
+    except BaseException as exc:
         abort_before_start.set()
-        if not worker.done():
-            track_abandoned_task(
-                worker,
-                event="containerspec.build.abandoned_worker_failed",
-                extra={"context_path": context_path},
-            )
-        elif not worker.cancelled():
-            worker.exception()
+        observe_abandoned_task(
+            worker,
+            exc,
+            event="containerspec.build.abandoned_worker_failed",
+            extra=abandoned_extra or {},
+        )
         raise
 
     result = worker.result()
     if isinstance(result, _Aborted):
         raise asyncio.CancelledError
     return result
+
+
+async def run_with_context_lease[T](
+    context_path: str,
+    func: Callable[[], T],
+    *,
+    operation: str,
+    additional_leases: Sequence[Lease] = (),
+) -> T:
+    """Run ``func`` on a worker thread while holding a lease on ``context_path``.
+
+    If ``build()`` is cancelled while ``func`` is running, cancellation propagates
+    immediately while the worker holds the lease until it exits and deletes the
+    staged context directory itself. ``additional_leases`` (such as a Docker
+    client) are held for the same worker lifetime under the same deferral rules.
+    ``operation`` labels an abandoned-worker failure so it names the work that
+    failed rather than only the path it was reading.
+    """
+    handoff = _current_handoff.get()
+    leases: list[Lease] = []
+    extra: dict[str, Any] = {"operation": operation}
+    if handoff is not None:
+        leases.append(_ContextLease(handoff, context_path))
+        extra["context_path"] = context_path
+    leases.extend(additional_leases)
+    return await _run_with_leases(
+        leases,
+        func,
+        abandoned_extra=extra,
+    )

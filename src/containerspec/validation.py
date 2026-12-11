@@ -16,15 +16,20 @@ A ``COPY`` source that names a real file is escaped by
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from typing import Final, cast
 
+# Keep numeric user/group identifiers within the signed 32-bit range accepted
+# consistently by the supported Dockerfile and user-management tooling.
+MAX_UID_GID: Final[int] = 2_147_483_647
+
 # Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
 # metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
 # semver characters ([], >=, <, >, !, ~, ,, ^, #) and a leading @ (npm scoped
-# packages) stay allowed because install renderers emit exec-form RUN, which
-# bypasses the shell and passes each argument as a literal JSON-array string.
+# packages) stay allowed because install renderers pass each package as a
+# literal exec-form argument, including as positional argv to an explicit shell.
 _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 
 # The remaining fields render into shell-form RUN lines and COPY/WORKDIR/FROM/ENV
@@ -32,7 +37,7 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 # newlines (which would break out of a command or inject a new directive).
 # fullmatch anchors implicitly and — unlike a trailing ``$`` — does not accept a
 # trailing newline. Allowlists by field kind:
-#   name     — user/stage names: strict, no slash/glob.
+#   name     — user names: strict, no slash/glob.
 #   version  — tool versions: also allow ``/`` and ``@`` (nvm ``lts/hydrogen``,
 #              uv ``pypy@3.10``); glob ``*`` stays out (dangerous in shell RUN).
 #   path     — COPY paths: also allow leading ``.``, ``..``, and glob syntax
@@ -40,6 +45,10 @@ _PKG_PATTERN = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9._+:=@/\[\]<>!~,^#-]*")
 #   fs_path  — chown/workdir paths: NO glob/tilde, since those render into a
 #              shell-form RUN (or a directive) where the shell would expand them.
 _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# BuildKit's ``parseBuildStageName`` grammar: a letter first, then letters,
+# digits, ``.``, ``_``, or ``-``. Stage names are case-insensitive for identity
+# but keep the caller's casing in the emitted Dockerfile.
+_STAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9._-]*", re.ASCII)
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
 _PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
@@ -52,6 +61,23 @@ _LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", 
 # The digest suffix is validated separately by :func:`validate_oci_digest` so the
 # OCI digest grammar has a single source of truth.
 _IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", re.ASCII)
+# Untagged repository names follow upstream ``distribution/reference``'s
+# ``NameRegexp``: an optional registry ``domain/`` prefix followed by lowercase
+# ``pathComponent`` segments. The separator allows ``.``, a single ``_``, ``__``,
+# or a run of ``-`` so ``team__app`` and ``team--app`` stay valid while
+# ``team___app`` and ``team..app`` do not.
+_REPO_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*"
+_REPO_DOMAIN_COMPONENT = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+_REPO_DOMAIN = rf"{_REPO_DOMAIN_COMPONENT}(?:\.{_REPO_DOMAIN_COMPONENT})*"
+_REPO_IPV6_ADDRESS = r"\[[a-fA-F0-9:]+\]"
+_REPO_HOST = rf"(?:{_REPO_DOMAIN}|{_REPO_IPV6_ADDRESS})"
+_REPO_DOMAIN_AND_PORT = rf"{_REPO_HOST}(?::[0-9]+)?"
+_REPO_NAME_PATTERN = re.compile(
+    rf"(?:{_REPO_DOMAIN_AND_PORT}/)?{_REPO_PATH_COMPONENT}(?:/{_REPO_PATH_COMPONENT})*",
+    re.ASCII,
+)
+# Upstream ``reference.NameTotalLengthMax``.
+_REPO_NAME_MAX_LENGTH: Final[int] = 255
 # OCI digest: ``<algorithm>:<encoded>``. Registered algorithms are additionally
 # checked against their exact payload by :func:`validate_oci_digest`.
 _OCI_DIGEST_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -127,8 +153,18 @@ def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
 
 
 def validate_name(value: str, *, field: str) -> str:
-    """Validate a user/stage name against shell/directive injection."""
+    """Validate a user name against shell/directive injection."""
     return _validate(value, field=field, pattern=_NAME_PATTERN)
+
+
+def validate_stage_name(value: object, *, field: str = "stage name") -> str:
+    """Validate a stage name against BuildKit's ``parseBuildStageName`` grammar.
+
+    A stage name reaches ``FROM ... AS`` and ``COPY --from``, so it must not
+    carry shell/directive metacharacters. Caller casing is preserved for
+    rendering; stage identity comparisons are case-insensitive.
+    """
+    return _validate(value, field=field, pattern=_STAGE_NAME_PATTERN)
 
 
 def validate_version(value: str, *, field: str) -> str:
@@ -248,6 +284,59 @@ def validate_env_mapping(value: object) -> dict[str, str]:
     return validated
 
 
+def validate_repo_name(value: object, *, field: str = "repository name") -> str:
+    """Validate an untagged repository name against upstream ``distribution/reference``.
+
+    Accepts an optional registry ``domain/`` prefix (DNS hostname in any case,
+    ``localhost``, IPv4, bracketed IPv6, optionally with ``:port``) followed by
+    one or more lowercase path components. Tags, digests, uppercase path
+    components, and names longer than 255 characters are rejected. A single-label
+    uppercase prefix such as ``MyRegistry/app`` is a valid registry host and is
+    therefore accepted, matching upstream's ambiguity-resolving parse.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value:
+        raise ValueError(f"Invalid {field}: cannot be empty")
+    if len(value) > _REPO_NAME_MAX_LENGTH:
+        raise ValueError(
+            f"Invalid {field}: {value!r} is {len(value)} characters; "
+            f"repository names are limited to {_REPO_NAME_MAX_LENGTH}"
+        )
+    if not _REPO_NAME_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r}. Must be an untagged repository name with "
+            "lowercase path components and an optional registry domain; tags and "
+            "digests are not allowed"
+        )
+    return value
+
+
+def validate_artifact_path(value: object, *, field: str = "output path") -> str:
+    """Validate a filesystem path that names a build artifact.
+
+    Artifact paths are written by the file targets and appear in sidecar and
+    publication diagnostics, so non-string or blank values, embedded NUL/CR/LF
+    characters, and directory spellings such as filesystem roots, ``.``, ``..``,
+    a trailing separator, and a trailing ``/.`` are rejected at construction
+    instead of after staging.
+
+    ``os.path.basename`` rather than ``Path(value).name`` because ``Path``
+    normalizes both of those trailing forms away (``Path("out/f.ext/").name ==
+    "f.ext"``), while sidecar lookup uses the path exactly as written and would
+    otherwise read a different file than publication wrote.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not value.strip():
+        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+    if any(character in value for character in "\x00\r\n"):
+        raise ValueError(f"Invalid {field}: {value!r}. NUL, CR, and LF are not allowed")
+    if os.path.basename(value) in ("", ".", ".."):
+        raise ValueError(f"Invalid {field}: {value!r}. Must name an artifact file, not a directory")
+    return value
+
+
 def validate_image_ref(value: object, *, field: str) -> str:
     """Validate a FROM image reference against directive injection.
 
@@ -290,9 +379,33 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
     return value
 
 
+def _validate_numeric_uid_gid(part: str, *, field: str) -> None:
+    """Reject a numeric uid/gid above ``MAX_UID_GID`` without int-parsing huge strings."""
+    if not part.isdigit():
+        return
+    significant = part.lstrip("0")
+    if len(significant) > len(str(MAX_UID_GID)) or int(significant or "0") > MAX_UID_GID:
+        raise ValueError(f"{field} must be <= {MAX_UID_GID}, got {part!r}")
+
+
 def validate_user_spec(value: str, *, field: str) -> str:
     """Validate a USER / COPY --chown user[:group] or uid[:gid] specification."""
-    return _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+    validated = _validate(value, field=field, pattern=_USER_SPEC_PATTERN)
+    user_part, _, group_part = validated.partition(":")
+    _validate_numeric_uid_gid(user_part, field=f"{field} user" if group_part else field)
+    if group_part:
+        _validate_numeric_uid_gid(group_part, field=f"{field} group")
+    return validated
+
+
+def is_root_user_part(part: str) -> bool:
+    """Whether a USER value or one of its parts names root.
+
+    Recognizes ``root``, every all-zero numeric spelling (``0``, ``00``, ...),
+    and grouped forms such as ``root:1000`` and ``0:1000``.
+    """
+    user_part = part.partition(":")[0]
+    return user_part == "root" or (user_part.isdigit() and not user_part.strip("0"))
 
 
 def validate_volume_path(value: object, *, field: str) -> str:

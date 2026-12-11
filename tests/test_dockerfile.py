@@ -1,17 +1,89 @@
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple, cast
 
 import pytest
 
 from containerspec import ImageSpec
 from containerspec.distros import build_user_exists_check
-from containerspec.layers import Copy, CopyFromStage, Healthcheck
+from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
+
+
+def _exec_run_argv(line: str) -> list[str]:
+    """Parse the exec-form JSON argv from a rendered ``RUN`` line."""
+    assert line.startswith("RUN "), line
+    return cast(list[str], json.loads(line[line.index("[") :]))
+
+
+def _single_run(dockerfile: str) -> list[str]:
+    """Return the argv of a Dockerfile's only ``RUN`` instruction."""
+    run_lines = [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
+    assert len(run_lines) == 1, f"expected exactly one RUN, got {run_lines}"
+    return _exec_run_argv(run_lines[0])
+
+
+# Per-manager cache targets plus the commands a single atomic RUN must carry.
+class _NativeManagerCase(NamedTuple):
+    manager: str
+    cache_targets: tuple[str, ...]
+    install_command: str
+    update_command: str
+    prelude: str
+    cleanup: str
+    install_with_cache: str | None = None
+    update_with_cache: str | None = None
+
+
+_NATIVE_PACKAGE_MANAGERS = [
+    _NativeManagerCase(
+        manager="apt",
+        cache_targets=("/var/cache/apt", "/var/lib/apt"),
+        install_command=(
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+            'apt-get install -y --no-install-recommends "$@"'
+        ),
+        update_command=(
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+            "apt-get dist-upgrade -y --no-install-recommends"
+        ),
+        prelude="rm -f /etc/apt/apt.conf.d/docker-clean",
+        cleanup="apt-get clean && rm -rf /var/lib/apt/lists/*",
+    ),
+    _NativeManagerCase(
+        manager="dnf",
+        cache_targets=("/var/cache/dnf",),
+        install_command='dnf install -y "$@"',
+        update_command="dnf upgrade -y",
+        prelude="",
+        cleanup="dnf clean all",
+        install_with_cache='dnf install -y --setopt=keepcache=True "$@"',
+        update_with_cache="dnf upgrade -y --setopt=keepcache=True",
+    ),
+    _NativeManagerCase(
+        manager="pacman",
+        cache_targets=("/var/cache/pacman/pkg",),
+        install_command='pacman -Syu --needed --noconfirm "$@"',
+        update_command="pacman -Syu --noconfirm",
+        prelude="rm -f /usr/share/libalpm/hooks/package-cleanup.hook",
+        cleanup="pacman -Scc --noconfirm",
+    ),
+    _NativeManagerCase(
+        manager="zypper",
+        cache_targets=("/var/cache/zypp",),
+        install_command='zypper --non-interactive install --no-recommends "$@"',
+        update_command="zypper --non-interactive update",
+        prelude="zypper --non-interactive modifyrepo --all --keep-packages",
+        cleanup="zypper clean -a",
+    ),
+]
 
 
 class TestDockerfile:
@@ -203,7 +275,12 @@ class TestDockerfile:
             ImageSpec.from_registry("base", pin_digest=False).chown("/data", uid=1000)
 
     def test_chown_no_user_layer_raises(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).chown("/data")
+        with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
+            ImageSpec.from_registry("base", pin_digest=False).chown("/data")
+
+    def test_chown_without_user_still_fails_at_render_time_for_a_direct_layer(self) -> None:
+        spec = ImageSpec(base="base", pin_digest=False, layers=(Chown("/data"),))
+
         with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
             spec.to_dockerfile()
 
@@ -522,12 +599,6 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert '["npm", "install", "-g", "typescript"]' in df
 
-    def test_dnf_install(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).dnf_install("git", "curl")
-        df = spec.to_dockerfile()
-        assert '["dnf", "install", "-y", "curl", "git"]' in df
-        assert "--mount=type=cache,target=/var/cache/dnf" in df
-
     def test_env_value_with_spaces_quoted(self) -> None:
         """ENV values containing spaces are quoted to prevent corruption."""
         spec = ImageSpec.from_registry("base", pin_digest=False).env(
@@ -542,10 +613,11 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert 'ENV FOO="say \\"hi\\""' in df
 
-    def test_apt_install_has_debian_frontend_noninteractive(self) -> None:
+    def test_apt_install_scopes_debian_frontend_inside_the_run(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).apt_install("git")
         df = spec.to_dockerfile()
-        assert "DEBIAN_FRONTEND=noninteractive" in df
+        assert "ENV DEBIAN_FRONTEND" not in df
+        assert "DEBIAN_FRONTEND=noninteractive" in _single_run(df)[2]
 
     def test_run_commands_chained_single_run(self) -> None:
         """Multiple run_commands produce a single RUN with && chaining."""
@@ -589,25 +661,15 @@ class TestDockerfile:
         """pip_install emits exec-form RUN with a JSON array (no shell)."""
         spec = ImageSpec.from_registry("base", pin_digest=False).pip_install("httpx")
         df = spec.to_dockerfile()
-        assert '["pip", "install", "--no-cache-dir", "httpx"]' in df
+        assert '["pip", "install", "httpx"]' in df
         # No shell-form "pip install httpx" (space-separated) anywhere.
-        assert "pip install --no-cache-dir httpx" not in df
+        assert "pip install httpx" not in df
 
     def test_pip_install_version_specifier_in_exec_form(self) -> None:
         """A PEP 508 specifier is carried verbatim inside the exec JSON array."""
         spec = ImageSpec.from_registry("base", pin_digest=False).pip_install("httpx>=0.27.0")
         df = spec.to_dockerfile()
-        assert '["pip", "install", "--no-cache-dir", "httpx>=0.27.0"]' in df
-
-    def test_apt_install_splits_into_env_update_install(self) -> None:
-        """apt_install emits ENV + separate exec-form update and install RUN lines."""
-        spec = ImageSpec.from_registry("base", pin_digest=False).apt_install("git", "curl")
-        df = spec.to_dockerfile()
-        assert "ENV DEBIAN_FRONTEND=noninteractive" in df
-        assert '["apt-get", "update"]' in df
-        assert '["apt-get", "install", "-y", "--no-install-recommends", "curl", "git"]' in df
-        # The old shell-form chained command must be gone.
-        assert "apt-get update && apt-get install" not in df
+        assert '["pip", "install", "httpx>=0.27.0"]' in df
 
     def test_uv_pip_install_sets_env_then_exec(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
@@ -615,53 +677,6 @@ class TestDockerfile:
         assert "ENV UV_LINK_MODE=copy" in df
         assert '["uv", "pip", "install", "vllm"]' in df
         assert "UV_LINK_MODE=copy uv pip install" not in df
-
-    def test_pacman_install_splits_install_and_clean(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).pacman_install("ripgrep")
-        df = spec.to_dockerfile()
-        assert '["pacman", "-S", "--noconfirm", "--needed", "ripgrep"]' in df
-        assert '["pacman", "-Scc", "--noconfirm"]' in df
-
-    def test_zypper_install_splits_install_and_clean(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).zypper_install("git")
-        df = spec.to_dockerfile()
-        assert '["zypper", "install", "-y", "git"]' in df
-        assert '["zypper", "clean", "-a"]' in df
-
-    def test_dnf_install_splits_install_and_clean(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).dnf_install("git")
-        df = spec.to_dockerfile()
-        assert '["dnf", "install", "-y", "git"]' in df
-        assert '["dnf", "clean", "all"]' in df
-
-    def test_package_manager_update_helpers_render_expected_commands(self) -> None:
-        apt_df = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
-            .apt_update()
-            .to_dockerfile()
-        )
-        assert (
-            "RUN DEBIAN_FRONTEND=noninteractive apt-get update && "
-            "apt-get dist-upgrade -y --no-install-recommends && "
-            "apt-get clean && rm -rf /var/lib/apt/lists/*"
-        ) in apt_df
-
-        dnf_df = ImageSpec.from_registry("fedora:40", pin_digest=False).dnf_update().to_dockerfile()
-        assert "RUN dnf upgrade -y && dnf clean all" in dnf_df
-
-        pacman_df = (
-            ImageSpec.from_registry("archlinux:latest", pin_digest=False)
-            .pacman_update()
-            .to_dockerfile()
-        )
-        assert "RUN pacman -Syu --noconfirm" in pacman_df
-
-        zypper_df = (
-            ImageSpec.from_registry("opensuse/leap:15.6", pin_digest=False)
-            .zypper_update()
-            .to_dockerfile()
-        )
-        assert "RUN zypper update -y" in zypper_df
 
     def test_pnpm_install_splits_pnpm_bootstrap_and_add(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install("react")
@@ -1047,6 +1062,168 @@ class TestHardenedUserRendering:
         assert creation_line.endswith("then adduser -u 1000 -G app -D -H -h /home/app app; fi")
 
 
+class TestNativePackageManagerRendering:
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_mounted_install_is_one_atomic_run_with_argv_packages(
+        self, case: _NativeManagerCase
+    ) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False), f"{case.manager}_install"
+        )("git", "curl")
+        run_lines = [line for line in spec.to_dockerfile().splitlines() if line.startswith("RUN ")]
+
+        assert len(run_lines) == 1
+        run = run_lines[0]
+        for target in case.cache_targets:
+            assert f"--mount=type=cache,target={target}" in run
+        argv = _exec_run_argv(run)
+        script = argv[2]
+        assert argv[0:2] == ["/bin/sh", "-c"]
+        install_command = case.install_with_cache or case.install_command
+        assert script == " && ".join(filter(None, (case.prelude, install_command)))
+        # Packages travel as positional argv only; the script never names them.
+        assert argv[3] == "--"
+        assert argv[4:] == ["curl", "git"]
+        assert "curl" not in script
+        assert "git" not in script
+
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_unmounted_install_cleans_caches_in_the_same_run(
+        self, case: _NativeManagerCase
+    ) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False), f"{case.manager}_install"
+        )("git", "curl")
+        run_lines = [
+            line
+            for line in spec.to_dockerfile(buildkit=False).splitlines()
+            if line.startswith("RUN ")
+        ]
+
+        assert len(run_lines) == 1
+        assert "--mount" not in run_lines[0]
+        argv = _exec_run_argv(run_lines[0])
+        assert argv[2] == f"{case.install_command} && {case.cleanup}"
+        assert argv[4:] == ["curl", "git"]
+
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_mounted_update_is_one_atomic_run(self, case: _NativeManagerCase) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False), f"{case.manager}_update"
+        )()
+        run_lines = [line for line in spec.to_dockerfile().splitlines() if line.startswith("RUN ")]
+
+        assert len(run_lines) == 1
+        run = run_lines[0]
+        for target in case.cache_targets:
+            assert f"--mount=type=cache,target={target}" in run
+        argv = _exec_run_argv(run)
+        assert argv[0:2] == ["/bin/sh", "-c"]
+        update_command = case.update_with_cache or case.update_command
+        assert argv[2] == " && ".join(filter(None, (case.prelude, update_command)))
+        assert argv[3:] == []
+
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_unmounted_update_cleans_caches_in_the_same_run(self, case: _NativeManagerCase) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False), f"{case.manager}_update"
+        )()
+        run_lines = [
+            line
+            for line in spec.to_dockerfile(buildkit=False).splitlines()
+            if line.startswith("RUN ")
+        ]
+
+        assert len(run_lines) == 1
+        assert "--mount" not in run_lines[0]
+        argv = _exec_run_argv(run_lines[0])
+        assert argv[2] == f"{case.update_command} && {case.cleanup}"
+        assert argv[3:] == []
+
+    def test_apt_update_scopes_debian_frontend_inside_the_run(self) -> None:
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update()
+        df = spec.to_dockerfile()
+        assert "ENV DEBIAN_FRONTEND" not in df
+        assert "DEBIAN_FRONTEND=noninteractive" in _single_run(df)[2]
+
+    def test_pacman_install_and_arch_bootstrap_use_full_upgrade_with_needed(self) -> None:
+        """Arch package installs must run full upgrades (-Syu --needed) rather than partial -Sy."""
+        install_spec = ImageSpec.from_registry("archlinux:latest", pin_digest=False).pacman_install(
+            "git", "curl"
+        )
+        mounted_script = _single_run(install_spec.to_dockerfile())[2]
+        unmounted_script = _single_run(install_spec.to_dockerfile(buildkit=False))[2]
+
+        assert (
+            mounted_script
+            == 'rm -f /usr/share/libalpm/hooks/package-cleanup.hook && pacman -Syu --needed --noconfirm "$@"'
+        )
+        assert (
+            unmounted_script == 'pacman -Syu --needed --noconfirm "$@" && pacman -Scc --noconfirm'
+        )
+
+        portable_python = (
+            ImageSpec.from_registry("archlinux:latest", pin_digest=False)
+            .add_python("3.12")
+            .to_dockerfile(buildkit=False)
+        )
+        assert (
+            "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm"
+            in portable_python
+        )
+
+    def test_native_install_subclass_renders_and_infers_distro(self) -> None:
+        """Public install-layer subclasses must render and infer distro like their base class."""
+
+        @dataclass(frozen=True)
+        class CustomAptInstall(AptInstall):
+            pass
+
+        base_spec = ImageSpec.from_registry("custom-base:latest", pin_digest=False)
+        spec = replace(base_spec, layers=(CustomAptInstall(packages=("git",)),)).add_python("3.12")
+        df = spec.to_dockerfile(buildkit=False)
+
+        install_line = next(line for line in df.splitlines() if line.startswith("RUN ["))
+        argv = _exec_run_argv(install_line)
+        assert "apt-get install -y --no-install-recommends" in argv[2]
+        assert argv[4:] == ["git"]
+        # The subclass also has to reach distro inference, which is what makes the
+        # portable add_python() fallback pick the Debian curl bootstrap.
+        assert "apt-get install -y --no-install-recommends curl ca-certificates" in df
+
+
+_CACHED_INSTALLERS = [
+    pytest.param("pip_install", "--no-cache-dir", id="pip"),
+    pytest.param("uv_pip_install", "--no-cache", id="uv-pip"),
+    pytest.param("uvx_install", "--no-cache", id="uvx"),
+]
+
+
+class TestInstallCacheFlags:
+    @pytest.mark.parametrize(("installer", "cache_flag"), _CACHED_INSTALLERS)
+    def test_omits_no_cache_flag_while_a_cache_mount_is_active(
+        self, installer: str, cache_flag: str
+    ) -> None:
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)("httpx")
+        df = spec.to_dockerfile()
+
+        assert "--mount=type=cache" in df
+        assert cache_flag not in df
+
+    @pytest.mark.parametrize(("installer", "cache_flag"), _CACHED_INSTALLERS)
+    def test_passes_no_cache_flag_for_an_unknown_numeric_uid(
+        self, installer: str, cache_flag: str
+    ) -> None:
+        """A named switch_user with home= but no numeric uid cannot own a mount."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).switch_user(
+            "app", home="/home/app"
+        )
+        df = getattr(spec, installer)("httpx").to_dockerfile()
+
+        assert "--mount=type=cache" not in df
+        assert cache_flag in df
+
+
 class TestNonBuildKitRendering:
     def test_omits_syntax_header_and_leading_blank_lines(self) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).workdir("/app")
@@ -1074,10 +1251,10 @@ class TestNonBuildKitRendering:
         assert "--mount=type=cache" in df_bk
         assert "--mount=type=cache" not in df_plain
         assert "--mount=" not in df_plain
-        assert 'RUN ["apt-get", "update"]' in df_plain
-        assert 'RUN ["uv", "pip", "install", "httpx"]' in df_plain
+        assert "apt-get update" in df_plain
+        assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in df_plain
         assert 'RUN ["pip", "install", "--no-cache-dir", "rich"]' in df_plain
-        assert 'RUN ["uv", "tool", "install", "ruff"]' in df_plain
+        assert 'RUN ["uv", "tool", "install", "--no-cache", "ruff"]' in df_plain
 
     def test_add_python_non_buildkit_root_debian_default(self) -> None:
         from containerspec.renderers import UV_SHA256, UV_VERSION
@@ -1094,7 +1271,10 @@ class TestNonBuildKitRendering:
             assert digest in df
         assert "sha256sum -c -" in df
         assert "mv /tmp/uv-extract/*/uv /tmp/uv-extract/*/uvx /bin/" in df
-        assert "apt-get install -y --no-install-recommends curl ca-certificates" in df
+        assert (
+            "apt-get update && DEBIAN_FRONTEND=noninteractive "
+            "apt-get install -y --no-install-recommends curl ca-certificates"
+        ) in df
         assert "| sh " not in df
         assert "| bash" not in df
         assert "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python" in df
@@ -1109,7 +1289,7 @@ class TestNonBuildKitRendering:
             ("fedora", "dnf install -y curl ca-certificates && dnf clean all"),
             (
                 "arch",
-                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+                "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
             ),
             ("opensuse", "zypper install -y curl ca-certificates && zypper clean -a"),
         ],
@@ -1142,7 +1322,7 @@ class TestNonBuildKitRendering:
             ("rockylinux:9", "dnf install -y curl ca-certificates && dnf clean all"),
             (
                 "archlinux:latest",
-                "pacman -S --noconfirm --needed curl ca-certificates && pacman -Scc --noconfirm",
+                "pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
             ),
             ("opensuse/leap:15.6", "zypper install -y curl ca-certificates && zypper clean -a"),
         ],

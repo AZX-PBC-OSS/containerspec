@@ -8,7 +8,10 @@ from typing import Any
 import pytest
 
 from containerspec.validation import (
+    MAX_UID_GID,
+    is_root_user_part,
     validate_abs_fs_path,
+    validate_artifact_path,
     validate_bool,
     validate_directive_value,
     validate_image_ref,
@@ -16,8 +19,11 @@ from containerspec.validation import (
     validate_oci_digest,
     validate_package,
     validate_path,
+    validate_repo_name,
+    validate_stage_name,
     validate_str,
     validate_tuple,
+    validate_user_spec,
     validate_version,
 )
 from tests.conftest import _sha256_digest
@@ -80,6 +86,7 @@ _VALID_IMAGE_REFS = [
 
 _SCALAR_VALIDATORS: list[Callable[..., str]] = [
     validate_name,
+    validate_stage_name,
     validate_version,
     validate_path,
 ]
@@ -164,6 +171,93 @@ def test_image_ref_digest_error_names_algorithm_and_length() -> None:
     assert "Invalid copy_from_image image digest" in message
     assert "sha256" in message
     assert "64 lowercase hex" in message
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("builder", id="lowercase"),
+        pytest.param("Builder", id="preserves-caller-casing"),
+        pytest.param("b", id="single-letter"),
+        pytest.param("build-stage_1.2", id="allowed-punctuation"),
+    ],
+)
+def test_accepts_buildkit_stage_names_unchanged(name: str) -> None:
+    assert validate_stage_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("1builder", id="leading-digit"),
+        pytest.param("_builder", id="leading-underscore"),
+        pytest.param("-builder", id="leading-dash"),
+        pytest.param("builder/app", id="slash"),
+        pytest.param("builder@sha256:abc", id="image-digest"),
+        pytest.param("builder user", id="space"),
+        pytest.param("büilder", id="non-ascii"),
+        pytest.param("builder\nUSER root", id="newline-injection"),
+        pytest.param("builder:", id="trailing-colon"),
+    ],
+)
+def test_rejects_names_outside_buildkit_stage_grammar(name: str) -> None:
+    with pytest.raises(ValueError, match="Invalid stage name"):
+        validate_stage_name(name)
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param("root", id="root"),
+        pytest.param("0", id="zero"),
+        pytest.param("00", id="zero-padded"),
+        pytest.param("000", id="zero-padded-long"),
+        pytest.param("root:1000", id="root-with-group"),
+        pytest.param("0:1000", id="zero-with-group"),
+        pytest.param("00:0", id="zero-padded-with-zero-group"),
+    ],
+)
+def test_is_root_user_part_recognizes_root_spellings(user: str) -> None:
+    assert is_root_user_part(user) is True
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param("app", id="named-user"),
+        pytest.param("1000", id="numeric-user"),
+        pytest.param("1000:0", id="numeric-user-zero-group"),
+        pytest.param("rooted", id="root-prefix"),
+    ],
+)
+def test_is_root_user_part_rejects_non_root_spellings(user: str) -> None:
+    assert is_root_user_part(user) is False
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param(f"{MAX_UID_GID}", id="uid-at-max"),
+        pytest.param(f"0:{MAX_UID_GID}", id="gid-at-max"),
+        pytest.param("app:1000", id="named-user-group"),
+        pytest.param("0000000000:1", id="padded-zero-uid"),
+    ],
+)
+def test_user_spec_accepts_values_within_uid_gid_bounds(user: str) -> None:
+    assert validate_user_spec(user, field="switch_user user") == user
+
+
+@pytest.mark.parametrize(
+    ("user", "field"),
+    [
+        pytest.param(f"{MAX_UID_GID + 1}", "switch_user user", id="uid-too-large"),
+        pytest.param(f"0:{MAX_UID_GID + 1}", "switch_user user group", id="gid-too-large"),
+        pytest.param("9" * 5000, "switch_user user", id="uid-beyond-int-parse-limit"),
+    ],
+)
+def test_user_spec_rejects_uid_gid_above_the_linux_maximum(user: str, field: str) -> None:
+    with pytest.raises(ValueError, match=rf"{field} must be <= {MAX_UID_GID}"):
+        validate_user_spec(user, field="switch_user user")
 
 
 @pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
@@ -324,3 +418,98 @@ def test_directive_value_rejects_a_trailing_backslash() -> None:
 def test_validate_tuple_rejects_non_tuple_containers(bad: object) -> None:
     with pytest.raises(TypeError, match="field must be a tuple"):
         validate_tuple(bad, field="field")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("x", id="single-character"),
+        pytest.param("myapp", id="single-component"),
+        pytest.param("myorg/myapp", id="org-and-name"),
+        pytest.param("myorg/sub/team__app", id="double-underscore"),
+        pytest.param("team--app", id="repeated-dashes"),
+        pytest.param("team.app", id="dot-separator"),
+        pytest.param("team_app", id="underscore-separator"),
+        pytest.param("localhost/myapp", id="localhost"),
+        pytest.param("localhost:5000/myapp", id="localhost-port"),
+        pytest.param("127.0.0.1/myapp", id="ipv4"),
+        pytest.param("[::1]:5000/myapp", id="bracketed-ipv6"),
+        pytest.param("MyRegistry.example.com/myapp", id="uppercase-registry"),
+        pytest.param("MyRegistry/myapp", id="uppercase-single-label-registry"),
+        pytest.param("REGISTRY.EXAMPLE.COM/myapp", id="uppercase-multi-label-registry"),
+        pytest.param("a" * 255, id="at-max-length"),
+    ],
+)
+def test_repo_name_accepts_untagged_distribution_reference_names(name: str) -> None:
+    assert validate_repo_name(name) == name
+
+
+@pytest.mark.parametrize(
+    ("name", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param(b"myapp", "must be a str", id="bytes"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("   ", "Invalid repository name", id="whitespace"),
+        pytest.param("--file", "Invalid repository name", id="flag-like"),
+        pytest.param("myapp:latest", "Invalid repository name", id="tag"),
+        pytest.param("myapp@sha256:" + "a" * 64, "Invalid repository name", id="digest"),
+        pytest.param("MyApp", "Invalid repository name", id="uppercase-path"),
+        pytest.param("myorg/MyApp", "Invalid repository name", id="uppercase-nested-path"),
+        pytest.param("team___app", "Invalid repository name", id="triple-underscore"),
+        pytest.param("team..app", "Invalid repository name", id="double-dot"),
+        pytest.param("team._app", "Invalid repository name", id="mixed-separators"),
+        pytest.param("./app", "Invalid repository name", id="leading-dot"),
+        pytest.param("/app", "Invalid repository name", id="leading-slash"),
+        pytest.param("myorg/", "Invalid repository name", id="trailing-slash"),
+        pytest.param("myorg//app", "Invalid repository name", id="empty-component"),
+        pytest.param("myorg/-app", "Invalid repository name", id="leading-dash-component"),
+        pytest.param("myapp:5000", "Invalid repository name", id="port-without-path"),
+        pytest.param("myorg/app\n", "Invalid repository name", id="trailing-newline"),
+        pytest.param("myorg app", "Invalid repository name", id="space"),
+        pytest.param("a" * 256, "limited to 255", id="over-max-length"),
+    ],
+)
+def test_repo_name_rejects_malformed_or_tagged_names(name: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_repo_name(name)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("rootfs.ext4", id="bare-name"),
+        pytest.param("/var/lib/containerspec/rootfs.ext4", id="absolute"),
+        pytest.param("dir/image.tar", id="relative"),
+    ],
+)
+def test_artifact_path_accepts_artifact_file_paths(path: str) -> None:
+    assert validate_artifact_path(path) == path
+
+
+@pytest.mark.parametrize(
+    ("path", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param(b"rootfs", "must be a str", id="bytes"),
+        pytest.param("", "empty or whitespace-only", id="empty"),
+        pytest.param("   ", "empty or whitespace-only", id="whitespace"),
+        pytest.param("/", "not a directory", id="root"),
+        pytest.param(".", "not a directory", id="dot"),
+        pytest.param("..", "not a directory", id="dot-dot"),
+        pytest.param("dir/..", "not a directory", id="dot-dot-component"),
+        pytest.param("out/rootfs.ext4/", "not a directory", id="trailing-slash"),
+        pytest.param("out/rootfs.ext4/.", "not a directory", id="trailing-dot"),
+        pytest.param("dir/", "not a directory", id="trailing-dir"),
+        pytest.param("a\x00b", "NUL, CR, and LF", id="nul"),
+        pytest.param("a\rb", "NUL, CR, and LF", id="carriage-return"),
+        pytest.param("a\nb", "NUL, CR, and LF", id="newline"),
+    ],
+)
+def test_artifact_path_rejects_directory_only_or_control_character_paths(
+    path: Any, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_artifact_path(path)

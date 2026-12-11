@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -21,22 +22,31 @@ except ImportError:  # pragma: no cover - Windows
 
 from containerspec._process import (
     current_clock,
+    observe_abandoned_task,
     redact_text,
+    run_cleanup_command,
     track_abandoned_task,
     wait_absorbing_cancel,
 )
-from containerspec._staging import file_sha256, remove_tree_async, validate_and_hash_artifact
+from containerspec._staging import (
+    file_sha256,
+    remove_tree_async,
+    run_with_lease,
+    validate_and_hash_artifact,
+)
 from containerspec.rootfs import (
     check_mke2fs,
     convert_oci_to_rootfs,
     create_ext4,
     write_sidecar,
 )
+from containerspec.validation import validate_artifact_path, validate_image_ref, validate_repo_name
 
 logger = logging.getLogger("containerspec")
 
 ARTIFACT_FINALIZATION_TIMEOUT_SECONDS: float = 60.0
 _SLOW_VERIFY_SECONDS: float = 5.0
+_BUILDAH_ROOTFS_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 _PUBLISH_LOCK_UNAVAILABLE_MSG: Final[str] = (
     "File-target publication locking requires POSIX fcntl.flock"
 )
@@ -245,16 +255,15 @@ async def _export_and_publish(
         hash_task = asyncio.create_task(_run_hashing())
         try:
             artifact_size, artifact_sha256 = await asyncio.shield(hash_task)
-        except BaseException:
-            if not hash_task.done():
-                hashing_abandoned = True
-                track_abandoned_task(
-                    hash_task,
-                    event="containerspec.export.hashing_failed",
-                    extra={"path": str(final_path), "export_dir": str(export_dir)},
-                )
-            elif not hash_task.cancelled():
-                hash_task.exception()
+        except BaseException as exc:
+            # An unfinished worker transfers ``export_dir`` cleanup to its own
+            # finally; a settled one leaves it with the outer finally.
+            hashing_abandoned = observe_abandoned_task(
+                hash_task,
+                exc,
+                event="containerspec.export.hashing_failed",
+                extra={"path": str(final_path), "export_dir": str(export_dir)},
+            )
             raise
 
         clock = current_clock()
@@ -264,16 +273,13 @@ async def _export_and_publish(
             completed, was_cancelled = await wait_absorbing_cancel(
                 finalization, timeout=ARTIFACT_FINALIZATION_TIMEOUT_SECONDS
             )
-        except BaseException:
-            if not finalization.done():
-                finalization_abandoned = True
-                track_abandoned_task(
-                    finalization,
-                    event="containerspec.export.finalization_failed",
-                    extra={"path": str(final_path), "export_dir": str(export_dir)},
-                )
-            elif not finalization.cancelled():
-                finalization.exception()
+        except BaseException as exc:
+            finalization_abandoned = observe_abandoned_task(
+                finalization,
+                exc,
+                event="containerspec.export.finalization_failed",
+                extra={"path": str(final_path), "export_dir": str(export_dir)},
+            )
             raise
         if completed:
             finalization.result()
@@ -496,6 +502,9 @@ class DockerTarget:
 
     name: str
 
+    def __post_init__(self) -> None:
+        validate_repo_name(self.name, field="DockerTarget name")
+
     @property
     def needs_client(self) -> bool:
         return True
@@ -531,16 +540,27 @@ class DockerTarget:
         pull: bool,
         context_path: str = ".",
     ) -> BuiltImage:
-        await backend.solve_and_export(
-            dockerfile=dockerfile,
-            tag=tag,
-            output_type="docker",
-            output_path=None,
-            labels={"containerspec.image_spec": canonical_json},
-            pull=pull,
-            context_path=context_path,
+        solve_kwargs: dict[str, Any] = {
+            "dockerfile": dockerfile,
+            "tag": tag,
+            "output_type": "docker",
+            "output_path": None,
+            "labels": {"containerspec.image_spec": canonical_json},
+            "pull": pull,
+            "context_path": context_path,
+        }
+        from containerspec.backends import DockerBackend, docker_client_lease
+
+        if isinstance(backend, DockerBackend):
+            # Forward the build's client so the fallback build reuses its daemon
+            # connection instead of opening another one.
+            solve_kwargs["client"] = client
+        await backend.solve_and_export(**solve_kwargs)
+        digest = await run_with_lease(
+            docker_client_lease(client),
+            functools.partial(_resolve_local_image_digest, client, tag),
+            abandoned_extra={"operation": "resolve_local_digest"},
         )
-        digest = await asyncio.to_thread(_resolve_local_image_digest, client, tag)
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
@@ -577,6 +597,8 @@ class FirecrackerRootfsTarget:
             raise ValueError(
                 f"FirecrackerRootfsTarget size_mb must be a positive integer, got {self.size_mb!r}"
             )
+        validate_artifact_path(self.path, field="FirecrackerRootfsTarget path")
+        validate_image_ref(self.converter_image, field="converter_image")
 
     @property
     def name(self) -> str:
@@ -602,6 +624,8 @@ class FirecrackerRootfsTarget:
 
     def preflight_export(self) -> None:
         _require_publish_lock_support()
+        if self.converter == "mke2fs":
+            check_mke2fs()
 
     async def export(
         self,
@@ -636,23 +660,60 @@ class FirecrackerRootfsTarget:
                     converter_image=self.converter_image,
                 )
             else:
+                from containerspec.backends import BuildahBackend
+
                 check_mke2fs()
                 # The filesystem tree needs its own directory so the ext4 image is
                 # not packed into the image it is producing.
                 rootfs_dir = staged.parent / "rootfs"
                 rootfs_dir.mkdir()
-                await backend.solve_and_export(
-                    dockerfile=dockerfile,
-                    tag=tag,
-                    output_type="local",
-                    output_path=str(rootfs_dir),
-                    labels=labels,
-                    pull=pull,
-                    context_path=context_path,
+                use_buildah_unshare = (
+                    isinstance(backend, BuildahBackend) and backend.requires_unshare
                 )
-                await create_ext4(
-                    rootfs_dir=str(rootfs_dir), dest=str(staged), size_mb=self.size_mb
-                )
+                primary_failed = False
+                try:
+                    await backend.solve_and_export(
+                        dockerfile=dockerfile,
+                        tag=tag,
+                        output_type="local",
+                        output_path=str(rootfs_dir),
+                        labels=labels,
+                        pull=pull,
+                        context_path=context_path,
+                    )
+                    await create_ext4(
+                        rootfs_dir=str(rootfs_dir),
+                        dest=str(staged),
+                        size_mb=self.size_mb,
+                        buildah_unshare=use_buildah_unshare,
+                    )
+                except BaseException:
+                    primary_failed = True
+                    raise
+                finally:
+                    if use_buildah_unshare:
+                        # The exported tree is owned by subordinate host IDs, so only
+                        # a removal inside the Buildah user namespace can unlink it.
+                        # This runs before _export_and_publish removes the staging
+                        # directory from the host.
+                        _, was_cancelled, cleanup_err = await run_cleanup_command(
+                            [
+                                "buildah",
+                                "unshare",
+                                "--",
+                                "rm",
+                                "-rf",
+                                "--",
+                                str(rootfs_dir),
+                            ],
+                            label="buildah.rootfs_cleanup",
+                            timeout=_BUILDAH_ROOTFS_CLEANUP_TIMEOUT_SECONDS,
+                        )
+                        if not primary_failed:
+                            if was_cancelled:
+                                raise asyncio.CancelledError
+                            if cleanup_err is not None:
+                                raise cleanup_err
 
         await _export_and_publish(
             Path(self.path),
@@ -672,6 +733,9 @@ class OciTarget:
     """Build an OCI tarball. No Docker daemon needed."""
 
     path: str
+
+    def __post_init__(self) -> None:
+        validate_artifact_path(self.path, field="OciTarget path")
 
     @property
     def name(self) -> str:

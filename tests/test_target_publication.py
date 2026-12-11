@@ -93,7 +93,9 @@ class TestExportPublicationFailures:
     ) -> None:
         rootfs_path, sidecar_before = _publish_existing_rootfs(tmp_path, converter="mke2fs")
 
-        async def produce_invalid(*, rootfs_dir: str, dest: str, size_mb: int) -> None:
+        async def produce_invalid(
+            *, rootfs_dir: str, dest: str, size_mb: int, buildah_unshare: bool = False
+        ) -> None:
             _materialize_fault(fault, dest)
 
         with (
@@ -552,6 +554,76 @@ class TestExportPublicationFailures:
         finally:
             release_hash.set()
 
+        _assert_published_artifact_untouched(oci_path, sidecar_before)
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_a_hashing_failure_from_the_same_turn(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        oci_path = tmp_path / "image.tar"
+        sidecar_before = _publish_existing_artifact(oci_path)
+        hash_16 = "abc123def4567890"
+        target = OciTarget(path=str(oci_path))
+        hash_started = threading.Event()
+        release_hash = threading.Event()
+        reported = asyncio.Event()
+        workers: list[asyncio.Task[Any]] = []
+        real_create_task = asyncio.create_task
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        def capture_worker(coro: Any) -> asyncio.Task[Any]:
+            worker = real_create_task(coro)
+            workers.append(worker)
+            return worker
+
+        def failing_hash(staged: Path) -> tuple[int, str]:
+            hash_started.set()
+            assert release_hash.wait(timeout=5), "test did not release hashing worker"
+            raise RuntimeError("hashing worker failed")
+
+        class _WarningObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.export.hashing_failed":
+                    reported.set()
+
+        observer = _WarningObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        task = asyncio.create_task(
+            target.export(
+                dockerfile="FROM base\n",
+                tag=f"containerspec-oci:sha-{hash_16}",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+        )
+        try:
+            with (
+                patch("containerspec.targets.asyncio.create_task", side_effect=capture_worker),
+                patch(
+                    "containerspec.targets.validate_and_hash_artifact",
+                    autospec=True,
+                    side_effect=failing_hash,
+                ),
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+            ):
+                assert await asyncio.to_thread(hash_started.wait, 5)
+                (worker,) = workers
+                # Finish hashing and cancellation together, with the worker
+                # already done when the caller observes CancelledError.
+                worker.add_done_callback(lambda _: task.cancel())
+                release_hash.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                await asyncio.wait_for(reported.wait(), timeout=5)
+        finally:
+            release_hash.set()
+            cs_logger.removeHandler(observer)
+
+        (record,) = log_records(caplog, "containerspec.export.hashing_failed")
+        assert getattr(record, "error", None) == "hashing worker failed"
         _assert_published_artifact_untouched(oci_path, sidecar_before)
 
     @pytest.mark.asyncio

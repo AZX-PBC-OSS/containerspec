@@ -15,7 +15,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast, overload
 
@@ -32,6 +32,7 @@ from containerspec._staging import (
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
+    run_with_lease,
     stage_directory_tree,
     staged_name,
     symlinked_source_error,
@@ -68,6 +69,7 @@ from containerspec.layers import (
     RunCommands,
     RustInstall,
     SwitchUser,
+    SystemUpdate,
     User,
     UvPipInstall,
     UvxInstall,
@@ -82,6 +84,7 @@ from containerspec.renderers import (
     build_render_context,
     format_directive_value,
     render_layer,
+    resolve_chown_uid_gid,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
@@ -90,9 +93,10 @@ from containerspec.validation import (
     validate_env_mapping,
     validate_image_ref,
     validate_int,
-    validate_name,
     validate_oci_digest,
     validate_package,
+    validate_repo_name,
+    validate_stage_name,
     validate_str,
     validate_tuple,
     validate_volume_path,
@@ -157,6 +161,23 @@ def _require_image_spec(spec: object) -> None:
         raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
 
 
+def _require_stage_spec(stage: object) -> StageSpec:
+    """Reject a non-``StageSpec`` argument at the construction boundary."""
+    if not isinstance(stage, StageSpec):
+        raise TypeError(f"stage must be a StageSpec, got {type(stage).__name__}")
+    return stage
+
+
+def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[str]) -> None:
+    """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
+    for layer in spec.layers:
+        if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
+            raise ValueError(
+                f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
+                "use copy_from_stage() to copy from a stage"
+            )
+
+
 @dataclass(frozen=True)
 class StageSpec:
     """A named build stage for multi-stage Dockerfiles.
@@ -169,7 +190,7 @@ class StageSpec:
     spec: ImageSpec
 
     def __post_init__(self) -> None:
-        validate_name(self.name, field="stage name")
+        validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
 
 
@@ -286,13 +307,17 @@ class ImageSpec:
     stages: tuple[StageSpec, ...] = ()
     distro: str | None = None
     stage_name: str | None = None
+    # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
+    # sets it, so a registry base can never be mistaken for a stage by name.
+    _base_is_stage: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
         validate_bool(self.pin_digest, field="pin_digest")
+        validate_bool(self._base_is_stage, field="base stage flag")
         validate_distro(self.distro)
         if self.stage_name is not None:
-            validate_name(self.stage_name, field="stage name")
+            validate_stage_name(self.stage_name, field="stage name")
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
 
@@ -344,18 +369,28 @@ class ImageSpec:
         *,
         stage_name: str | None = None,
         distro: str | None = None,
+        pin_digest: bool | None = None,
     ) -> ImageSpec:
-        """Create an ImageSpec whose base is an earlier named build stage."""
+        """Create an ImageSpec whose base is an earlier named build stage.
+
+        ``pin_digest`` inherits ``stage.spec.pin_digest`` when omitted, so a child
+        of a digest-pinned stage stays pinned and a child of an unpinned stage
+        still pulls. Pass an explicit boolean to override either way.
+        """
+        stage = _require_stage_spec(stage)
+        if pin_digest is not None:
+            validate_bool(pin_digest, field="pin_digest")
         effective_distro = distro if distro is not None else stage.spec.distro
         spec = cls(
             base=stage.name,
-            pin_digest=False,
+            pin_digest=stage.spec.pin_digest if pin_digest is None else pin_digest,
             layers=(),
             stages=(stage,),
             distro=effective_distro,
             stage_name=stage_name,
+            _base_is_stage=True,
         )
-        spec._validate_final_stage_name({s.name for s in spec._collect_stages()})
+        spec._collect_stages()
         return spec
 
     def _with(self, layer: AnyLayer) -> ImageSpec:
@@ -418,16 +453,8 @@ class ImageSpec:
         return self._with_packages(AptInstall, packages)
 
     def apt_update(self) -> ImageSpec:
-        """Run apt-get update && apt-get dist-upgrade -y to bring base image to latest."""
-        return self._with(
-            RunCommands(
-                commands=(
-                    "DEBIAN_FRONTEND=noninteractive apt-get update && "
-                    "apt-get dist-upgrade -y --no-install-recommends && "
-                    "apt-get clean && rm -rf /var/lib/apt/lists/*",
-                )
-            )
-        )
+        """Bring the base image's packages up to date with apt-get dist-upgrade."""
+        return self._with(SystemUpdate(manager="apt"))
 
     def apk_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(ApkInstall, packages)
@@ -436,16 +463,16 @@ class ImageSpec:
         return self._with_packages(DnfInstall, packages)
 
     def dnf_update(self) -> ImageSpec:
-        """Run dnf upgrade to bring base image to latest."""
-        return self._with(RunCommands(commands=("dnf upgrade -y && dnf clean all",)))
+        """Bring the base image's packages up to date with dnf upgrade."""
+        return self._with(SystemUpdate(manager="dnf"))
 
     def pacman_install(self, *packages: str) -> ImageSpec:
         """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
         return self._with_packages(PacmanInstall, packages)
 
     def pacman_update(self) -> ImageSpec:
-        """Run pacman -Syu to bring Arch base to latest."""
-        return self._with(RunCommands(commands=("pacman -Syu --noconfirm",)))
+        """Bring the Arch base's packages up to date with pacman -Syu."""
+        return self._with(SystemUpdate(manager="pacman"))
 
     def aur_install(self, *packages: str) -> ImageSpec:
         """Install packages from the AUR (Arch User Repository).
@@ -460,8 +487,8 @@ class ImageSpec:
         return self._with_packages(ZypperInstall, packages)
 
     def zypper_update(self) -> ImageSpec:
-        """Run zypper update to bring openSUSE base to latest."""
-        return self._with(RunCommands(commands=("zypper update -y",)))
+        """Bring the openSUSE base's packages up to date with zypper update."""
+        return self._with(SystemUpdate(manager="zypper"))
 
     def yarn_install(self, *packages: str) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node."""
@@ -561,7 +588,12 @@ class ImageSpec:
                 selected yet, or if the active user has no statically known numeric
                 uid and gid (for example ``switch_user("nobody")``).
         """
-        return self._with(Chown(path=path, uid=uid, gid=gid))
+        layer = Chown(path=path, uid=uid, gid=gid)
+        if uid is None and gid is None:
+            # Fail at construction when no preceding user can own the path;
+            # ``_render_chown`` keeps the same check for directly built layers.
+            resolve_chown_uid_gid(layer, build_render_context(self))
+        return self._with(layer)
 
     def user(
         self,
@@ -589,7 +621,8 @@ class ImageSpec:
                 still recorded in ``/etc/passwd`` (driving runtime ``$HOME``),
                 while render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
-                stays ``None`` (unless ``ENV HF_HOME`` is set), and installers that
+                stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
+                value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
                 ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
                 ``brew_install()``) fail fast. To opt back in after provisioning a
@@ -845,13 +878,15 @@ class ImageSpec:
             dest=dest,
             chown=chown,
         )
-        collected = self._with_stage(stage)._collect_stages()
-        self._validate_final_stage_name({s.name for s in collected})
-
         with_layer = self._with(layer)
-        if any(s.name == stage.name for s in with_layer.stages):
+        updated = with_layer._with_stage(stage)
+        # Validate the full candidate graph including the new layer and stage before
+        # deciding whether the stage is already registered, so duplicate-name conflicts
+        # and layer-level shadowing still fail eagerly.
+        updated._collect_stages()
+        if any(s.name.lower() == stage.name.lower() for s in with_layer.stages):
             return with_layer
-        return with_layer._with_stage(stage)
+        return updated
 
     def copy_from_image(
         self,
@@ -875,9 +910,15 @@ class ImageSpec:
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
         constructed, so an invalid reference or destination fails immediately.
+        An ``image`` matching a defined stage name is rejected to prevent
+        stage/registry ambiguity; use ``copy_from_stage()``.
         """
         normalized_src = _normalize_copy_src(src)
-        return self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        updated = self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        # A bare copy_from_image() image that matches a stage name is ambiguous,
+        # so reject it as soon as the graph is known.
+        updated._collect_stages()
+        return updated
 
     def with_stage(self, name: str) -> StageSpec:
         """Create a named build stage from this spec for use in multi-stage builds."""
@@ -915,21 +956,16 @@ class ImageSpec:
     def _validate_final_stage_name(self, stage_names: set[str]) -> None:
         if self.stage_name is None:
             return
-        if self.stage_name in stage_names:
+        if self.stage_name.lower() in {name.lower() for name in stage_names}:
             raise ValueError(
                 f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
             )
 
-    def _pinned_from_ref(
-        self,
-        resolved_digests: Mapping[str, str],
-        *,
-        stage_names: set[str],
-    ) -> str:
+    def _pinned_from_ref(self, resolved_digests: Mapping[str, str]) -> str:
         if (
             self.pin_digest
+            and not self._base_is_stage
             and "@" not in self.base
-            and self.base not in stage_names
             and self.base in resolved_digests
         ):
             return f"{self.base}@{resolved_digests[self.base]}"
@@ -943,11 +979,17 @@ class ImageSpec:
         buildkit: bool,
         stages_with_hashes: tuple[tuple[StageSpec, str], ...],
         warned_pin: list[bool],
+        include_stage_name: bool = True,
     ) -> dict[str, Any]:
+        # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
+        # never its own ``stage_name``, so that alias is invisible in the emitted
+        # Dockerfile and must not reach validation, rendering, or the payload.
+        effective_stage_name = self.stage_name if include_stage_name else None
         stage_names = {s.name for s, _ in stages_with_hashes}
-        self._validate_final_stage_name(stage_names)
+        if include_stage_name:
+            self._validate_final_stage_name(stage_names)
 
-        base_is_unpinned = self.pin_digest and "@" not in self.base and self.base not in stage_names
+        base_is_unpinned = self.pin_digest and not self._base_is_stage and "@" not in self.base
         if base_is_unpinned and self.base in resolved_digests:
             base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
         else:
@@ -975,7 +1017,7 @@ class ImageSpec:
                 extra={"reason": "no client available for daemonless target, using tag string"},
             )
 
-        from_ref = self._pinned_from_ref(resolved_digests, stage_names=stage_names)
+        from_ref = self._pinned_from_ref(resolved_digests)
 
         layers = [
             layer_payload(
@@ -989,7 +1031,7 @@ class ImageSpec:
             from_ref=from_ref,
             buildkit=buildkit,
             include_header=True,
-            stage_as=self.stage_name,
+            stage_as=effective_stage_name,
             resolved_digests=resolved_digests,
             # Copy sources render canonically so this identity survives a fresh
             # scratch parent per run; every other directive renders verbatim.
@@ -1009,44 +1051,58 @@ class ImageSpec:
             payload["buildkit"] = False
         if self.distro:
             payload["distro"] = self.distro
-        if self.stage_name:
-            payload["stage_name"] = self.stage_name
+        if effective_stage_name:
+            payload["stage_name"] = effective_stage_name
         if stages_with_hashes:
             payload["stages"] = [
                 {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
             ]
         return payload
 
-    def _collect_stages(
+    def _collect_stages(self) -> tuple[StageSpec, ...]:
+        """Collect transitive stages in dependency order and validate the stage graph."""
+        stages = self._collect_stages_unvalidated()
+        self._validate_stage_graph(stages)
+        return stages
+
+    def _collect_stages_unvalidated(
         self,
         *,
         _memo: dict[int, tuple[StageSpec, ...]] | None = None,
     ) -> tuple[StageSpec, ...]:
         """Collect all stages transitively in dependency order, deduplicating identical stages.
 
-        Raises ``ValueError`` if two stages share a name with different specs.
+        Raises ``ValueError`` when two stages share a name (case-insensitively) with
+        different specs, or when identical specs are spelled with different casing.
         """
         memo = _memo if _memo is not None else {}
         ordered: list[StageSpec] = []
-        seen_specs: dict[str, ImageSpec] = {}
+        seen: dict[str, tuple[str, ImageSpec]] = {}
 
         def _add(stage: StageSpec) -> None:
-            existing = seen_specs.get(stage.name)
+            key = stage.name.lower()
+            existing = seen.get(key)
             if existing is not None:
-                if existing is not stage.spec and existing != stage.spec:
+                existing_name, existing_spec = existing
+                if existing_name != stage.name:
+                    raise ValueError(
+                        f"Conflicting stage names {existing_name!r} and {stage.name!r} "
+                        "differ only in case; BuildKit stage names are case-insensitive"
+                    )
+                if existing_spec is not stage.spec and existing_spec != stage.spec:
                     raise ValueError(
                         f"Conflicting duplicate stage name {stage.name!r}: "
                         f"two stages share the name {stage.name!r} with different specs"
                     )
                 return
-            seen_specs[stage.name] = stage.spec
+            seen[key] = (stage.name, stage.spec)
             ordered.append(stage)
 
         def _visit(stage: StageSpec) -> None:
             spec_id = id(stage.spec)
             deps = memo.get(spec_id)
             if deps is None:
-                deps = stage.spec._collect_stages(_memo=memo)
+                deps = stage.spec._collect_stages_unvalidated(_memo=memo)
                 memo[spec_id] = deps
             for dep in deps:
                 _add(dep)
@@ -1056,6 +1112,31 @@ class ImageSpec:
             _visit(stage)
 
         return tuple(ordered)
+
+    def _validate_stage_graph(self, stages: tuple[StageSpec, ...]) -> None:
+        """Reject ambiguous stage references before any network or staging I/O."""
+        self._validate_final_stage_name({s.name for s in stages})
+        defined_names = {s.name.lower() for s in stages}
+        if self.stage_name is not None:
+            defined_names.add(self.stage_name.lower())
+
+        prior_names: set[str] = set()
+        for stage in stages:
+            spec = stage.spec
+            if not spec._base_is_stage and spec.base.lower() in prior_names:
+                raise ValueError(
+                    f"Stage {stage.name!r} has FROM {spec.base!r}, which shadows an earlier "
+                    "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
+                )
+            _reject_stage_shadowing_copy_from_images(spec, defined_names)
+            prior_names.add(stage.name.lower())
+
+        if not self._base_is_stage and self.base.lower() in prior_names:
+            raise ValueError(
+                f"FROM {self.base!r} shadows an earlier build stage of the same name; "
+                "use ImageSpec.from_stage() to build on a stage"
+            )
+        _reject_stage_shadowing_copy_from_images(self, defined_names)
 
     def _hash_collected_stages(
         self,
@@ -1067,7 +1148,8 @@ class ImageSpec:
     ) -> tuple[tuple[StageSpec, str], ...]:
         """Collect transitive stages in topological order and hash each stage once."""
         stage_memo: dict[int, tuple[StageSpec, ...]] = {}
-        ordered_stages = self._collect_stages(_memo=stage_memo)
+        ordered_stages = self._collect_stages_unvalidated(_memo=stage_memo)
+        self._validate_stage_graph(ordered_stages)
         if not ordered_stages:
             return ()
 
@@ -1083,11 +1165,35 @@ class ImageSpec:
                 buildkit=buildkit,
                 stages_with_hashes=dep_entries,
                 warned_pin=warned_pin,
+                include_stage_name=False,
             )
             stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
             hashes_by_name[stage.name] = stage_hash
             result.append((stage, stage_hash))
         return tuple(result)
+
+    def _has_unpinned_external_refs(
+        self,
+        *,
+        resolved_digests: Mapping[str, str] | None,
+        buildkit: bool,
+    ) -> bool:
+        """Whether the rendered Dockerfile carries a tag-only external image reference.
+
+        Derived from the references rendering actually emits rather than from the
+        caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
+        a daemonless build resolves no digests, leaving a floating tag tag-only,
+        while an already-pinned parent stage leaves nothing to refresh.
+        """
+        digests = resolved_digests or {}
+        for spec in (*(stage.spec for stage in self._collect_stages()), self):
+            if not spec._base_is_stage and "@" not in spec._pinned_from_ref(digests):
+                return True
+            for layer in spec.layers:
+                ref = _unpinned_image_ref(layer, buildkit=buildkit)
+                if ref is not None and not (spec.pin_digest and ref in digests):
+                    return True
+        return False
 
     def _collect_unpinned_refs(self, *, buildkit: bool) -> tuple[str, ...]:
         """Collect deduplicated unpinned image refs eligible for digest pinning.
@@ -1096,8 +1202,6 @@ class ImageSpec:
         layers across all collected stages and ``self`` before returning.
         """
         stages = self._collect_stages()
-        stage_names = {s.name for s in stages}
-        self._validate_final_stage_name(stage_names)
         specs = (*(s.spec for s in stages), self)
         if not buildkit:
             # A portable custom uv pin is known to be invalid. Reject it before
@@ -1115,19 +1219,17 @@ class ImageSpec:
                 seen.add(ref)
                 ordered.append(ref)
 
-        def _collect_from_spec(spec: ImageSpec, visible_stages: set[str]) -> None:
-            if spec.base not in visible_stages:
+        def _collect_from_spec(spec: ImageSpec) -> None:
+            if not spec._base_is_stage:
                 _add(spec.base, eligible=spec.pin_digest)
             for layer in spec.layers:
                 ref = _unpinned_image_ref(layer, buildkit=buildkit)
                 if ref is not None:
                     _add(ref, eligible=spec.pin_digest)
 
-        prior_stage_names: set[str] = set()
         for stage in stages:
-            _collect_from_spec(stage.spec, prior_stage_names)
-            prior_stage_names.add(stage.name)
-        _collect_from_spec(self, prior_stage_names)
+            _collect_from_spec(stage.spec)
+        _collect_from_spec(self)
 
         return tuple(ordered)
 
@@ -1382,7 +1484,9 @@ class ImageSpec:
            ``buildkit=True``.
 
         An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise.
+        raises ``ValueError`` otherwise. ``name`` must be an untagged repository
+        name (``distribution/reference`` grammar), so a tag or digest suffix
+        raises ``ValueError``.
 
         To match a build's exact tag, pass the same ``client`` (or
         ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
@@ -1390,8 +1494,9 @@ class ImageSpec:
         """
         if client is not None and resolved_digests is not None:
             raise ValueError("tag() accepts either 'client' or 'resolved_digests', not both")
+        validated_name = validate_repo_name(name, field="tag name")
         return (
-            f"{name}:sha-"
+            f"{validated_name}:sha-"
             f"{self.content_hash(client=client, buildkit=buildkit, resolved_digests=resolved_digests)[:16]}"
         )
 
@@ -1503,9 +1608,7 @@ class ImageSpec:
     ) -> str:
         digests: Mapping[str, str] = resolved_digests or {}
         collected_stages = self._collect_stages()
-        stage_names = {s.name for s in collected_stages}
-        self._validate_final_stage_name(stage_names)
-        from_ref = self._pinned_from_ref(digests, stage_names=stage_names)
+        from_ref = self._pinned_from_ref(digests)
 
         if not collected_stages:
             final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
@@ -1521,9 +1624,8 @@ class ImageSpec:
             return "\n".join(lines) + "\n"
 
         lines: list[str] = []
-        prior_stage_names: set[str] = set()
         for stage_idx, stage in enumerate(collected_stages):
-            stage_from = stage.spec._pinned_from_ref(digests, stage_names=prior_stage_names)
+            stage_from = stage.spec._pinned_from_ref(digests)
             stage_staged = (
                 staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
             )
@@ -1541,7 +1643,6 @@ class ImageSpec:
                 )
             )
             lines.append("")
-            prior_stage_names.add(stage.name)
 
         final_staged = (
             staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
@@ -1638,6 +1739,10 @@ class ImageSpec:
         must exist on disk — an explicit ``content_hash=`` skips construction-time
         hashing, never build-time staging.
 
+        A spec with no ``Copy`` layers still receives an isolated empty temporary
+        context directory: the host working directory may hold unrelated files and
+        must never be sent to the builder.
+
         Returns ``(context_path, effective_dockerfile)``.
         """
         collected_stages = self._collect_stages()
@@ -1650,11 +1755,14 @@ class ImageSpec:
         ]
 
         if not copy_entries:
+            # Zero-Copy builds still hand the builders an isolated context: the
+            # host working directory may contain unrelated and sensitive files,
+            # and ``.`` would expose all of them to BuildKit/Buildah.
             dockerfile = self._render_dockerfile(
                 buildkit=buildkit,
                 resolved_digests=resolved_digests,
             )
-            return ".", dockerfile
+            return tempfile.mkdtemp(prefix="containerspec-context-"), dockerfile
 
         started = time.monotonic()
         logger.debug(
@@ -1795,9 +1903,13 @@ class ImageSpec:
             )
         return result
 
-    def _parent_stage(self) -> StageSpec | None:
+    def parent_stage(self) -> StageSpec | None:
+        """Return the registered build stage this spec builds FROM, when it is stage-derived."""
+        if not self._base_is_stage:
+            return None
+        base_lower = self.base.lower()
         for stage in self.stages:
-            if stage.name == self.base:
+            if stage.name.lower() == base_lower:
                 return stage
         return None
 
@@ -1866,232 +1978,317 @@ class ImageSpec:
         ``content_hash()``).
 
         Blocking Docker client, digest lookup, cache check, and build-context
-        staging operations are offloaded to worker threads via
-        ``asyncio.to_thread`` so concurrent builds do not block the event loop.
+        staging operations are offloaded to leased worker threads so concurrent
+        builds do not block the event loop, and a worker that fails after the
+        caller stopped waiting still logs its failure instead of dropping it.
         Cancelling mid-build still removes a staged context: whichever of the caller
         and the staging worker finishes second owns that removal.
+
+        When no ``client`` is supplied, the client ``build()`` creates for a
+        client-requiring target is closed on every exit path, after any in-flight
+        Docker worker still leasing it has finished. A
+        ``DockerBackend(client=...)`` is reused instead of opening a second daemon
+        connection, and a conflicting ``client`` plus ``DockerBackend(client=...)``
+        raises ``ValueError``.
         """
-        from containerspec.backends import auto_detect_backend
+        from containerspec.backends import (
+            BuildahBackend,
+            DockerBackend,
+            DockerClientOwner,
+            auto_detect_backend,
+            bind_docker_client_owner,
+            close_docker_client,
+            ensure_compatible_docker_clients,
+            open_docker_client,
+        )
         from containerspec.targets import AtomicCacheTarget, DockerTarget, PreflightTarget
 
         resolved_target: BuildTarget = (
             DockerTarget(name=target) if isinstance(target, str) else target
         )
-        if client is None and resolved_target.needs_client:
-            import docker
 
-            client = await asyncio.to_thread(docker.from_env)
-        if backend is None:
-            backend = await asyncio.to_thread(
-                auto_detect_backend, target=resolved_target, client=client
-            )
-
-        use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-        resolved_digests: dict[str, str] | None = (
-            await asyncio.to_thread(self._resolve_all_digests, client=client, buildkit=use_buildkit)
-            if client is not None
-            else None
-        )
-        canonical = self._canonical_json(
-            client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
-        )
-        hash_str = _hash_canonical_json(canonical)
-        hash_16 = hash_str[:16]
-        tag = f"{resolved_target.name}:sha-{hash_16}"
-        target_name = type(resolved_target).__name__
-
-        logger.info(
-            "containerspec.build.start",
-            extra={
-                "target": target_name,
-                "hash": hash_16,
-                "base": self.base,
-                "backend": type(backend).__name__,
-                "buildkit": use_buildkit,
-            },
-        )
-
-        failed_logged = False
-
-        def _summarize_error(exc: Exception) -> str:
-            """Return the one-line cause summary used in logs and the outer error."""
-            raw_summary = (
-                exc.reason
-                if isinstance(exc, BuildError)
-                else (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
-            )
-            # Idempotent: an already-redacted summary is returned unchanged, while a
-            # summary from a ``BuildError`` built outside the redaction context is
-            # redacted exactly once here.
-            return redact_text(raw_summary)
-
-        def _emit_build_failed(
-            exc: Exception,
-            *,
-            cause_summary: str | None = None,
-            dockerfile_debug_path: str | None = None,
-            stderr: str | None = None,
-        ) -> None:
-            """Emit ``containerspec.build.failed`` once per build."""
-            nonlocal failed_logged
-            if failed_logged:
-                return
-            summary = cause_summary if cause_summary is not None else _summarize_error(exc)
-            cmd = exc.cmd if isinstance(exc, BuildError) else None
-            returncode = exc.returncode if isinstance(exc, BuildError) else None
-            if stderr is None and isinstance(exc, BuildError):
-                stderr = exc.stderr
-            error_extra: dict[str, Any] = {
-                "hash": hash_16,
-                "tag": redact_text(tag),
-                "target": target_name,
-                "error": summary,
-            }
-            if dockerfile_debug_path is not None:
-                error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
-            if cmd is not None:
-                error_extra["cmd"] = redact_cmd(cmd)
-            if returncode is not None:
-                error_extra["rc"] = returncode
-            if stderr is not None:
-                error_extra["stderr"] = redact_text(stderr)
-            logger.error("containerspec.build.failed", extra=error_extra)
-            failed_logged = True
-
-        def _build_error(
-            exc: Exception,
-            *,
-            dockerfile_debug_path: str | None = None,
-            dockerfile_write_error: OSError | None = None,
-        ) -> BuildError:
-            """Log a failed preflight or export and wrap its cause for the caller."""
-            cause_summary = _summarize_error(exc)
-            cmd = exc.cmd if isinstance(exc, BuildError) else None
-            stderr = exc.stderr if isinstance(exc, BuildError) else None
-            returncode = exc.returncode if isinstance(exc, BuildError) else None
-            _emit_build_failed(
-                exc,
-                cause_summary=cause_summary,
-                dockerfile_debug_path=dockerfile_debug_path,
-                stderr=stderr,
-            )
-            # Redact each not-yet-safe dynamic part before marking the composition.
-            # The summary is already marked, so redacting the whole message would
-            # transform it twice; leaving these parts unprocessed could leak paths.
-            safe_target_name = redact_text(resolved_target.name)
-            message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
-            if dockerfile_write_error is not None:
-                safe_write_error = redact_text(str(dockerfile_write_error))
-                message += f". Failed to save debug Dockerfile ({safe_write_error})"
-            elif dockerfile_debug_path is not None:
-                safe_debug_path = redact_text(dockerfile_debug_path)
-                message += f". Failed Dockerfile saved to {safe_debug_path}"
-            # Every dynamic part was sanitized above; mark the composed message to
-            # keep BuildError from running a second pass over the cause summary.
-            return BuildError(
-                RedactedText(message),
-                cmd=cmd,
-                stderr=stderr,
-                returncode=returncode,
-                dockerfile_path=dockerfile_debug_path,
-            )
-
+        # Redaction must be active before the Docker client is created so teardown
+        # diagnostics are scrubbed like every other build message.
         with bind_output_redaction(self._collect_output_redactions()):
+            client_owner: DockerClientOwner | None = None
+            primary_failed = False
             try:
-                if isinstance(resolved_target, AtomicCacheTarget):
-                    cached: object = await asyncio.to_thread(
-                        resolved_target.lookup_cache, hash=hash_16, client=client
-                    )
-                    if cached is not None:
-                        logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                        return self._enrich_result(cached)
-                elif await asyncio.to_thread(resolved_target.exists, hash=hash_16, client=client):
-                    logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                    cached = await asyncio.to_thread(
-                        resolved_target.result_from_cache, hash=hash_16, client=client
-                    )
-                    return self._enrich_result(cached)
-
-                logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
-
-                if isinstance(resolved_target, PreflightTarget):
-                    try:
-                        resolved_target.preflight_export()
-                    except MissingToolError as e:
-                        _emit_build_failed(e)
-                        raise
-                    except Exception as e:
-                        raise _build_error(e) from e
-
-                pull = not self.pin_digest
-
-                staging = StagingHandoff()
-                try:
-                    context_path, dockerfile = await asyncio.to_thread(
-                        staging.stage,
+                if client is None and resolved_target.needs_client:
+                    if isinstance(backend, DockerBackend) and backend.client is not None:
+                        # Reuse the backend's daemon connection rather than opening a second one.
+                        client = backend.client
+                    else:
+                        client = await open_docker_client()
+                        client_owner = DockerClientOwner(client)
+                if backend is None:
+                    backend = await run_with_lease(
+                        None,
                         functools.partial(
-                            self._prepare_build_context,
-                            buildkit=use_buildkit,
-                            resolved_digests=resolved_digests,
+                            auto_detect_backend, target=resolved_target, client=client
                         ),
+                        abandoned_extra={"operation": "detect_backend"},
                     )
-                    try:
-                        with bind_staging_handoff(staging):
-                            result: object = await resolved_target.export(
-                                dockerfile=dockerfile,
-                                tag=tag,
-                                canonical_json=canonical,
-                                client=client,
-                                backend=backend,
-                                pull=pull,
-                                context_path=context_path,
-                            )
-                    except MissingToolError as e:
-                        _emit_build_failed(e)
-                        raise
-                    except Exception as e:
-                        debug_path, write_err = await asyncio.to_thread(
-                            _save_failed_dockerfile, dockerfile, hash_16=hash_16
+                if isinstance(backend, DockerBackend):
+                    ensure_compatible_docker_clients(backend.client, client)
+
+                use_buildkit = bool(getattr(backend, "supports_buildkit", True))
+                resolved_digests: dict[str, str] | None = (
+                    await run_with_lease(
+                        client_owner,
+                        functools.partial(
+                            self._resolve_all_digests, client=client, buildkit=use_buildkit
+                        ),
+                        abandoned_extra={"operation": "resolve_digests"},
+                    )
+                    if client is not None
+                    else None
+                )
+                canonical = self._canonical_json(
+                    client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
+                )
+                hash_str = _hash_canonical_json(canonical)
+                hash_16 = hash_str[:16]
+                tag = f"{resolved_target.name}:sha-{hash_16}"
+                target_name = type(resolved_target).__name__
+
+                logger.info(
+                    "containerspec.build.start",
+                    extra={
+                        "target": target_name,
+                        "hash": hash_16,
+                        "base": self.base,
+                        "backend": type(backend).__name__,
+                        "buildkit": use_buildkit,
+                    },
+                )
+
+                failed_logged = False
+
+                def _summarize_error(exc: Exception) -> str:
+                    """Return the one-line cause summary used in logs and the outer error."""
+                    raw_summary = (
+                        exc.reason
+                        if isinstance(exc, BuildError)
+                        else (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+                    )
+                    # Idempotent: an already-redacted summary is returned unchanged, while a
+                    # summary from a ``BuildError`` built outside the redaction context is
+                    # redacted exactly once here.
+                    return redact_text(raw_summary)
+
+                def _emit_build_failed(
+                    exc: Exception,
+                    *,
+                    cause_summary: str | None = None,
+                    dockerfile_debug_path: str | None = None,
+                    stderr: str | None = None,
+                ) -> None:
+                    """Emit ``containerspec.build.failed`` once per build."""
+                    nonlocal failed_logged
+                    if failed_logged:
+                        return
+                    summary = cause_summary if cause_summary is not None else _summarize_error(exc)
+                    cmd = exc.cmd if isinstance(exc, BuildError) else None
+                    returncode = exc.returncode if isinstance(exc, BuildError) else None
+                    if stderr is None and isinstance(exc, BuildError):
+                        stderr = exc.stderr
+                    error_extra: dict[str, Any] = {
+                        "hash": hash_16,
+                        "tag": redact_text(tag),
+                        "target": target_name,
+                        "error": summary,
+                    }
+                    if dockerfile_debug_path is not None:
+                        error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
+                    if cmd is not None:
+                        error_extra["cmd"] = redact_cmd(cmd)
+                    if returncode is not None:
+                        error_extra["rc"] = returncode
+                    if stderr is not None:
+                        error_extra["stderr"] = redact_text(stderr)
+                    logger.error("containerspec.build.failed", extra=error_extra)
+                    failed_logged = True
+
+                def _build_error(
+                    exc: Exception,
+                    *,
+                    dockerfile_debug_path: str | None = None,
+                    dockerfile_write_error: OSError | None = None,
+                ) -> BuildError:
+                    """Log a failed preflight or export and wrap its cause for the caller."""
+                    cause_summary = _summarize_error(exc)
+                    cmd = exc.cmd if isinstance(exc, BuildError) else None
+                    stderr = exc.stderr if isinstance(exc, BuildError) else None
+                    returncode = exc.returncode if isinstance(exc, BuildError) else None
+                    _emit_build_failed(
+                        exc,
+                        cause_summary=cause_summary,
+                        dockerfile_debug_path=dockerfile_debug_path,
+                        stderr=stderr,
+                    )
+                    # Redact each not-yet-safe dynamic part before marking the composition.
+                    # The summary is already marked, so redacting the whole message would
+                    # transform it twice; leaving these parts unprocessed could leak paths.
+                    safe_target_name = redact_text(resolved_target.name)
+                    message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
+                    if dockerfile_write_error is not None:
+                        safe_write_error = redact_text(str(dockerfile_write_error))
+                        message += f". Failed to save debug Dockerfile ({safe_write_error})"
+                    elif dockerfile_debug_path is not None:
+                        safe_debug_path = redact_text(dockerfile_debug_path)
+                        message += f". Failed Dockerfile saved to {safe_debug_path}"
+                    # Every dynamic part was sanitized above; mark the composed message to
+                    # keep BuildError from running a second pass over the cause summary.
+                    return BuildError(
+                        RedactedText(message),
+                        cmd=cmd,
+                        stderr=stderr,
+                        returncode=returncode,
+                        dockerfile_path=dockerfile_debug_path,
+                    )
+
+                try:
+                    if isinstance(resolved_target, AtomicCacheTarget):
+                        cached: object = await run_with_lease(
+                            client_owner,
+                            functools.partial(
+                                resolved_target.lookup_cache, hash=hash_16, client=client
+                            ),
+                            abandoned_extra={"operation": "lookup_cache"},
                         )
-                        raise _build_error(
-                            e,
-                            dockerfile_debug_path=debug_path,
-                            dockerfile_write_error=write_err,
-                        ) from e
-                finally:
-                    # The staged context holds a full copy of the user's sources; it must
-                    # not survive the build, success or failure. When a staging or export
-                    # worker still holds a lease, that worker owns removal instead (see
-                    # StagingHandoff). Removal runs off the event loop shielded against
-                    # repeat cancellation so large trees neither stall nor leak.
-                    staged_dir = staging.release()
-                    if staged_dir is not None:
-                        await remove_tree_async(staged_dir)
-            except asyncio.CancelledError:
-                if not failed_logged:
-                    logger.info(
-                        "containerspec.build.cancelled",
-                        extra={"hash": hash_16, "tag": redact_text(tag), "target": target_name},
+                        if cached is not None:
+                            logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                            return self._enrich_result(cached)
+                    elif await run_with_lease(
+                        client_owner,
+                        functools.partial(resolved_target.exists, hash=hash_16, client=client),
+                        abandoned_extra={"operation": "check_cache"},
+                    ):
+                        logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                        cached = await run_with_lease(
+                            client_owner,
+                            functools.partial(
+                                resolved_target.result_from_cache, hash=hash_16, client=client
+                            ),
+                            abandoned_extra={"operation": "read_cache"},
+                        )
+                        return self._enrich_result(cached)
+
+                    logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
+
+                    if isinstance(resolved_target, PreflightTarget):
+                        try:
+                            resolved_target.preflight_export()
+                        except MissingToolError as e:
+                            _emit_build_failed(e)
+                            raise
+                        except Exception as e:
+                            raise _build_error(e) from e
+
+                    if isinstance(backend, BuildahBackend):
+                        try:
+                            backend.preflight()
+                        except MissingToolError as e:
+                            _emit_build_failed(e)
+                            raise
+
+                    pull = self._has_unpinned_external_refs(
+                        resolved_digests=resolved_digests, buildkit=use_buildkit
                     )
+
+                    staging = StagingHandoff()
+                    try:
+                        context_path, dockerfile = await run_with_lease(
+                            None,
+                            functools.partial(
+                                staging.stage,
+                                functools.partial(
+                                    self._prepare_build_context,
+                                    buildkit=use_buildkit,
+                                    resolved_digests=resolved_digests,
+                                ),
+                            ),
+                            abandoned_extra={"operation": "stage_build_context"},
+                        )
+                        try:
+                            with (
+                                bind_staging_handoff(staging),
+                                bind_docker_client_owner(client_owner),
+                            ):
+                                result: object = await resolved_target.export(
+                                    dockerfile=dockerfile,
+                                    tag=tag,
+                                    canonical_json=canonical,
+                                    client=client,
+                                    backend=backend,
+                                    pull=pull,
+                                    context_path=context_path,
+                                )
+                        except MissingToolError as e:
+                            _emit_build_failed(e)
+                            raise
+                        except Exception as e:
+                            debug_path, write_err = await asyncio.to_thread(
+                                _save_failed_dockerfile, dockerfile, hash_16=hash_16
+                            )
+                            raise _build_error(
+                                e,
+                                dockerfile_debug_path=debug_path,
+                                dockerfile_write_error=write_err,
+                            ) from e
+                    finally:
+                        # The staged context holds a full copy of the user's sources; it must
+                        # not survive the build, success or failure. When a staging or export
+                        # worker still holds a lease, that worker owns removal instead (see
+                        # StagingHandoff). Removal runs off the event loop shielded against
+                        # repeat cancellation so large trees neither stall nor leak.
+                        staged_dir = staging.release()
+                        if staged_dir is not None:
+                            await remove_tree_async(staged_dir)
+                except asyncio.CancelledError:
+                    if not failed_logged:
+                        logger.info(
+                            "containerspec.build.cancelled",
+                            extra={
+                                "hash": hash_16,
+                                "tag": redact_text(tag),
+                                "target": target_name,
+                            },
+                        )
+                    raise
+                except Exception as e:
+                    _emit_build_failed(e)
+                    raise
+            except BaseException:
+                primary_failed = True
                 raise
-            except Exception as e:
-                _emit_build_failed(e)
-                raise
+            finally:
+                if client_owner is not None:
+                    deferred_client = client_owner.release_owner()
+                    if deferred_client is not None:
+                        await close_docker_client(deferred_client, primary_failed=primary_failed)
+
         logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
         return self._enrich_result(result)
 
     def _resolve_hf_home(self) -> str | None:
         """Resolve HF_HOME from env layers (last one wins) or the active user's home.
 
-        Returns ``None`` when a non-root user is active and its home directory is not
-        statically known, rather than claiming root's cache directory.
+        Returns ``None`` when the winning ``HF_HOME`` uses variable expansion, or
+        when a non-root user's home directory is not statically known, rather than
+        claiming an unresolved or root-owned cache directory.
         """
         current: ImageSpec | None = self
         while current is not None:
             for layer in reversed(current.layers):
                 if isinstance(layer, Env) and "HF_HOME" in layer.vars:
-                    return layer.vars["HF_HOME"]
-            parent = current._parent_stage()
+                    raw_hf_home = layer.vars["HF_HOME"]
+                    if layer.expand and "$" in raw_hf_home:
+                        # The winning HF_HOME expands at build time, so the host
+                        # cannot report a static cache path (mirrors ENV HOME).
+                        return None
+                    return raw_hf_home
+            parent = current.parent_stage()
             current = parent.spec if parent is not None else None
         home = build_render_context(self).known_home
         if home is None:

@@ -62,11 +62,12 @@ print(rootfs.path, rootfs.hash, rootfs.size_mb)
 
 `DockerTarget` returns a `BuiltImage` with `tag`, `digest` (the built image's ID
 in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
-report one), `hf_home` (`str | None`, resolved from `HF_HOME` else
-`{home}/.cache/huggingface` for the active user; `None` when a non-root user's
-home directory is not statically known, including accounts created with
-`create_home=False`), and `uid` (`int | None`, resolved from the active user; `0`
-for root and `None` when the numeric uid is not statically known).
+report one), `hf_home` (`str | None`, resolved from a statically known `HF_HOME`
+else `{home}/.cache/huggingface` for the active user; `None` when the winning
+`HF_HOME` uses variable expansion or a non-root user's home directory is not
+statically known, including accounts created with `create_home=False`), and `uid`
+(`int | None`, resolved from the active user; `0` for root and `None` when the
+numeric uid is not statically known).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
@@ -199,9 +200,11 @@ host-path-independent paths (`ctx_<sha256>` for directories and
 `ctx_<sha256>/<basename>` for files), so relocated identical sources emit
 byte-identical `COPY` instructions for BuildKit layer cache reuse across runs.
 For an auto-hashed source in
-an otherwise unchanged copy layer, changing its content, kind, mode bits, or
-image-facing basename does recalculate it. A source passed with an explicit
-`content_hash=` is never statted, so it canonicalises as a file: a directory
+an otherwise unchanged copy layer, changing its content, kind, image-facing
+basename, or mode bits does recalculate it, except that a directory source's own
+root mode is ignored because Docker copies only its contents. A source passed
+with an explicit `content_hash=` is never statted, so it canonicalises as a file:
+a directory
 keeps its basename instead of `"."`, and a glob-like name keeps its full source
 text. Literal explicit-hash paths still discard their host parents.
 
@@ -386,8 +389,8 @@ Key portable rendering and user-switching behaviors:
   `switch_user()`. With `create_home=False`, `home` is still recorded in
   `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache
   mounts are omitted and `uv_pip_install()` renders `--no-cache`,
-  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` is set, and the installers
-  that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
+  `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
+  literal value, and the installers that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
   `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`.
   `npm_install()`, `yarn_install()`, and `go_install()` omit their optional home
   cache mounts and still render, while still writing caches or global installs
@@ -524,14 +527,15 @@ except BuildError as e:
     # e.__cause__ retains the original backend or target exception
 ```
 
-The saved Dockerfile lets you inspect the exact generated instructions. When no
-local `copy()` sources were staged, you can reproduce the build directly:
+The saved Dockerfile lets you inspect the exact generated instructions. When the
+Dockerfile contains no context-relative `COPY` instructions (for example a spec
+with no local `copy()` sources), you can reproduce the build directly:
 
 ```bash
 docker buildx build -f /tmp/containerspec-failed-<hash>-<random>.Dockerfile .
 ```
 
-When local `copy()` sources were staged, the temporary build context directory
+When it does contain staged `copy()` sources, the isolated temporary build context
 is cleaned up on exit, so the saved Dockerfile is for inspecting instructions
 rather than running directly without recreating the build context.
 

@@ -44,12 +44,21 @@ The backend executes the build. If you do not pass `backend=` to `build()`,
 |---------|---------------|-------------|----------|
 | `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | `docker` CLI with `buildx` |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | `buildah` (Linux, daemonless) |
-| `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | `containerspec[build]` (docker-py); declares `supports_buildkit = False` so `build()` automatically renders a non-BuildKit Dockerfile |
+| `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | `containerspec[build]` (docker-py); declares `supports_buildkit = False` so `build()` automatically renders a non-BuildKit Dockerfile. `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 
 For non-Docker targets, `auto_detect_backend()` prefers `BuildahBackend`, then
 `BuildKitBackend` (when `docker buildx version` succeeds), then `DockerBackend`
 (which will error for non-Docker output types — install `buildah` or
 `docker buildx`).
+
+On rootless Linux, `BuildahBackend` runs filesystem exports, `mke2fs` ext4
+creation, and temporary-tree cleanup inside a Buildah user namespace, so
+container UIDs/GIDs (including container-owned `0600`/`0700` files) are
+preserved in the rootfs image. Rootful Linux and non-Linux hosts keep the
+direct mount/copy path. Direct callers of
+`BuildahBackend.solve_and_export(output_type="local")` on a rootless host must
+remove the destination with `buildah unshare -- rm -rf -- <dest>`;
+`FirecrackerRootfsTarget` performs that cleanup itself.
 
 ### Firecracker rootfs converters
 
@@ -74,12 +83,15 @@ image:
   `pin_digest=False` to disable digest resolution explicitly.
 - `build()` is `async` — `await` it or wrap with `asyncio.run()`.
 - `MissingToolError` is raised when `mke2fs` or `buildah` is required but not
-  on `PATH`. `ImageSpec.build()` wraps build and export failures in `BuildError`
-  with a concise failure reason in the message, exposing `.cmd`, `.stderr`, and
-  `.returncode` for subprocess failures (`docker buildx`, `buildah`, `mke2fs`,
-  `tar`, `oci2rootfs`) and `docker-py` `build_log` output on `DockerBackend`,
-  plus `.dockerfile_path` (when written), while keeping the underlying exception
-  chained on `__cause__`.
+  on `PATH`. On a cache miss, `build()` checks the target's prerequisites
+  (file-target locking, `mke2fs` for the `mke2fs` converter, `buildah` for
+  `BuildahBackend`) before staging, so a missing tool fails fast; cache hits skip
+  these preflights. `ImageSpec.build()` wraps build and export failures in
+  `BuildError` with a concise failure reason in the message, exposing `.cmd`,
+  `.stderr`, and `.returncode` for subprocess failures (`docker buildx`,
+  `buildah`, `mke2fs`, `tar`, `oci2rootfs`) and `docker-py` `build_log` output
+  on `DockerBackend`, plus `.dockerfile_path` (when written), while keeping the
+  underlying exception chained on `__cause__`.
 
 ## Installing host tools
 

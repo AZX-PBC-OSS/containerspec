@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -454,6 +455,212 @@ class TestMultiStageBuild:
         assert payload_2["stages"][0]["hash"] != payload_1["stages"][0]["hash"]
         hash_2 = runtime.content_hash(client=client)
         assert hash_1 != hash_2
+
+
+class TestStageProvenanceAndDigests:
+    def test_from_stage_records_its_parent_stage(self) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+
+        assert ImageSpec.from_stage(stage).parent_stage() is stage
+        assert ImageSpec.from_registry("base").parent_stage() is None
+        assert ImageSpec(base="base").parent_stage() is None
+
+    @pytest.mark.parametrize(
+        ("parent_pin_digest", "child_pin_digest"),
+        [(True, True), (False, False)],
+    )
+    def test_from_stage_inherits_the_parent_pin_digest(
+        self, parent_pin_digest: bool, child_pin_digest: bool
+    ) -> None:
+        stage = ImageSpec.from_registry(
+            "debian:bookworm-slim", pin_digest=parent_pin_digest
+        ).with_stage("builder")
+
+        assert ImageSpec.from_stage(stage).pin_digest is child_pin_digest
+
+    def test_from_stage_pin_digest_override_wins(self) -> None:
+        pinned = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=True).with_stage(
+            "pinned"
+        )
+        unpinned = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "unpinned"
+        )
+
+        assert ImageSpec.from_stage(pinned, pin_digest=False).pin_digest is False
+        assert ImageSpec.from_stage(unpinned, pin_digest=True).pin_digest is True
+
+    def test_from_stage_rejects_non_stage_specs_and_non_bool_overrides(self) -> None:
+        stage = ImageSpec.from_registry("base", pin_digest=False).with_stage("builder")
+
+        with pytest.raises(TypeError, match="stage must be a StageSpec"):
+            ImageSpec.from_stage("builder")  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(ValueError, match="pin_digest must be a bool"):
+            ImageSpec.from_stage(stage, pin_digest="yes")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.asyncio
+    async def test_from_stage_pins_its_own_copy_from_image_ref(self) -> None:
+        digest = _sha256_digest("a5")
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id=digest)
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        child = ImageSpec.from_stage(stage, pin_digest=True).copy_from_image(
+            "assets:1", "/out/", "/app/"
+        )
+
+        resolved = await child.resolve_digests(client=client)
+
+        assert resolved == {"assets:1": digest}
+        df = child.to_dockerfile(resolved_digests=resolved)
+        assert "FROM builder\n" in df
+        assert f"COPY --from=assets:1@{digest} /out/ /app/" in df
+
+    @pytest.mark.asyncio
+    async def test_from_stage_pins_its_own_uv_image_ref(self) -> None:
+        uv_digest = _sha256_digest("22")
+        client = MagicMock()
+        client.images.get_registry_data.return_value = MagicMock(id=uv_digest)
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        child = ImageSpec.from_stage(stage, pin_digest=True).add_python("3.12", uv_version="0.14.0")
+
+        resolved = await child.resolve_digests(client=client)
+
+        assert resolved == {"ghcr.io/astral-sh/uv:0.14.0": uv_digest}
+        assert (
+            f"COPY --from=ghcr.io/astral-sh/uv:0.14.0@{uv_digest} /uv /uvx /bin/"
+            in child.to_dockerfile(resolved_digests=resolved)
+        )
+
+    def test_stage_parent_ref_is_never_treated_as_a_registry_image(self) -> None:
+        digest = _sha256_digest("bb")
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        child = ImageSpec.from_stage(stage, pin_digest=True)
+
+        df = child.to_dockerfile(resolved_digests={"builder": digest})
+
+        assert "FROM builder\n" in df
+        assert f"builder@{digest}" not in df
+        assert child.content_hash(resolved_digests={"builder": digest}) == child.content_hash(
+            resolved_digests={}
+        )
+
+    def test_parent_stage_lookup_is_case_insensitive(self) -> None:
+        stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .with_stage("Builder")
+        )
+        child = replace(ImageSpec.from_stage(stage), base="BUILDER").uv_pip_install("httpx")
+
+        after_child = child.to_dockerfile().split("FROM BUILDER\n", 1)[1]
+
+        assert "--mount=type=cache,target=/home/app/.cache/uv" in after_child
+
+
+class TestStageIdentityAndShadowing:
+    def test_stage_names_require_a_leading_letter(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False)
+
+        with pytest.raises(ValueError, match="Invalid stage name"):
+            builder.with_stage("1builder")
+        with pytest.raises(ValueError, match="Invalid stage name"):
+            StageSpec(name="1builder", spec=builder)
+        with pytest.raises(ValueError, match="Invalid stage name"):
+            ImageSpec.from_registry("node:22", pin_digest=False, stage_name="1builder")
+
+    def test_stage_name_keeps_caller_casing_in_the_dockerfile(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("Builder")
+        runtime = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            builder, "/app/dist", "/srv"
+        )
+
+        df = runtime.to_dockerfile()
+
+        assert "FROM node:22 AS Builder\n" in df
+        assert "COPY --from=Builder /app/dist /srv" in df
+
+    def test_case_variant_stage_names_collide_even_with_equal_specs(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).workdir("/app")
+        upper = builder.with_stage("Builder")
+        lower = builder.with_stage("builder")
+        runtime = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            upper, "/out", "/out"
+        )
+
+        with pytest.raises(ValueError, match="differ only in case"):
+            runtime.copy_from_stage(lower, "/out", "/out")
+
+    def test_final_stage_name_conflict_is_case_insensitive(self) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("App")
+
+        with pytest.raises(ValueError, match="conflicts with an earlier stage"):
+            ImageSpec.from_stage(stage, stage_name="app")
+
+    def test_registry_from_shadowing_a_stage_name_is_rejected_eagerly(self) -> None:
+        stage = ImageSpec.from_registry("busybox:1.36", pin_digest=False).with_stage("alpine")
+
+        with pytest.raises(ValueError, match="shadows an earlier build stage"):
+            ImageSpec.from_registry("alpine", pin_digest=False).copy_from_stage(
+                stage, "/out", "/out"
+            )
+
+    def test_stage_from_shadowing_a_prior_stage_is_rejected_at_graph_collection(self) -> None:
+        prior = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage("base")
+        shadow_spec = ImageSpec(base="base", pin_digest=False, stages=(prior,))
+        shadow = shadow_spec.with_stage("shadow")
+
+        with pytest.raises(ValueError, match="shadows an earlier build stage"):
+            ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+                shadow, "/out", "/out"
+            )
+
+    def test_copy_from_image_matching_a_known_stage_is_rejected_eagerly(self) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            stage, "/out", "/out"
+        )
+
+        with pytest.raises(ValueError, match=r"copy_from_image\('builder'\) shadows"):
+            runtime.copy_from_image("builder", "/x", "/y")
+
+    def test_copy_from_image_matching_a_stage_case_variant_is_rejected_eagerly(self) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            stage, "/out", "/out"
+        )
+
+        with pytest.raises(ValueError, match=r"copy_from_image\('Builder'\) shadows"):
+            runtime.copy_from_image("Builder", "/x", "/y")
+
+    def test_copy_from_image_matching_a_stage_added_later_is_rejected_at_graph_collection(
+        self,
+    ) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "assets"
+        )
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_image(
+            "assets", "/x", "/y"
+        )
+
+        with pytest.raises(ValueError, match=r"copy_from_image\('assets'\) shadows"):
+            runtime.copy_from_stage(stage, "/out", "/out")
+
+    def test_copy_from_image_matching_the_final_stage_name_is_rejected_eagerly(self) -> None:
+        with pytest.raises(ValueError, match=r"copy_from_image\('app'\) shadows"):
+            ImageSpec.from_registry("runtime", pin_digest=False, stage_name="app").copy_from_image(
+                "app", "/x", "/y"
+            )
 
 
 class TestMultiStageSyntaxDirective:

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
+import signal
 import sys
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
@@ -17,6 +22,7 @@ from containerspec._process import (
     abandoned_tasks,
     bind_output_redaction,
     communicate_and_check,
+    observe_abandoned_task,
     redact_cmd,
     redact_text,
     run_bounded_cleanup,
@@ -25,6 +31,66 @@ from containerspec._process import (
     track_abandoned_task,
 )
 from tests.conftest import FakeClock, log_records, make_proc
+
+
+async def _assert_process_gone(pid: int, *, settle_seconds: float = 2.0) -> None:
+    """Assert ``pid`` leaves the process table within ``settle_seconds``.
+
+    A descendant of a killed leader is reparented and reaped by init, not by this
+    process, so a delivered ``SIGKILL`` can appear as a short-lived zombie. Polling
+    bounds that wait without accepting a survivor: a grandchild that ignored
+    ``SIGTERM`` keeps running for its full sleep and fails here.
+    """
+    deadline = asyncio.get_running_loop().time() + settle_seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            pytest.fail(f"process {pid} survived teardown; it is still in the process table")
+        await asyncio.sleep(0.02)
+
+
+async def _spawn_session_leader(*, ignore_sigterm: bool = False) -> asyncio.subprocess.Process:
+    """Spawn a real process in its own session that idles until it is signalled.
+
+    The child reports readiness before the caller signals it, so an
+    ``ignore_sigterm`` leader cannot be killed by a ``SIGTERM`` that arrives while
+    its interpreter is still starting up.
+    """
+    script = "import signal, sys, time\n"
+    if ignore_sigterm:
+        script += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    script += "sys.stdout.write('ready\\n')\nsys.stdout.flush()\ntime.sleep(60)\n"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    assert await asyncio.wait_for(proc.stdout.readline(), timeout=5) == b"ready\n"
+    return proc
+
+
+async def _stop_session_leader(proc: asyncio.subprocess.Process) -> None:
+    """Kill and reap a test-spawned session leader, which spawns no children of its own."""
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(ProcessLookupError):
+        await proc.wait()
+
+
+class TestCommandSpawn:
+    @pytest.mark.asyncio
+    async def test_missing_executable_propagates_from_command_spawn(self, tmp_path: Path) -> None:
+        """Shielding creation must not turn an ordinary spawn failure into cancellation."""
+        missing = tmp_path / "missing-executable"
+
+        with pytest.raises(FileNotFoundError):
+            await asyncio.wait_for(run_command([str(missing)], label="process.spawn"), timeout=5)
 
 
 class TestCommandCancellation:
@@ -92,6 +158,158 @@ class TestCommandCancellation:
         proc.terminate.assert_called_once_with()
         assert wait_finished.is_set()
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_cancelling_a_running_command_terminates_grandchild_in_process_group(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation must signal the process group so wrapped grandchildren cannot survive."""
+        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.5)
+        pidfile = tmp_path / "grandchild.pid"
+        grandchild_script = "import time; time.sleep(60)"
+        child_script = (
+            "import os, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {grandchild_script!r}])\n"
+            f"tmp = {str(pidfile)!r} + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(p.pid))\n"
+            f"os.replace(tmp, {str(pidfile)!r})\n"
+            "p.wait()\n"
+        )
+
+        task = asyncio.create_task(
+            run_command([sys.executable, "-c", child_script], label="process.group")
+        )
+        grandchild_pid: int | None = None
+        try:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not pidfile.exists():
+                if asyncio.get_running_loop().time() >= deadline:
+                    pytest.fail("grandchild pidfile did not appear within 5s")
+                await asyncio.sleep(0.02)
+            grandchild_pid = int(pidfile.read_text(encoding="utf-8").strip())
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=10)
+
+            await _assert_process_gone(grandchild_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(task, timeout=5)
+            if grandchild_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(grandchild_pid, signal.SIGKILL)
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_cancelling_while_the_child_is_being_created_reaps_its_process_group(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation during creation must not abandon the tree the child already spawned."""
+        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.5)
+        pidfile = tmp_path / "spawn-grandchild.pid"
+        grandchild_script = "import time; time.sleep(60)"
+        child_script = (
+            "import os, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {grandchild_script!r}])\n"
+            f"tmp = {str(pidfile)!r} + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(p.pid))\n"
+            f"os.replace(tmp, {str(pidfile)!r})\n"
+            "p.wait()\n"
+        )
+        real_exec = asyncio.create_subprocess_exec
+        spawn_started = asyncio.Event()
+        finish_spawn = asyncio.Event()
+
+        async def held_exec(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            proc = await real_exec(*args, **kwargs)
+            spawn_started.set()
+            await finish_spawn.wait()
+            return proc
+
+        grandchild_pid: int | None = None
+        with patch("containerspec._process.asyncio.create_subprocess_exec", held_exec):
+            task = asyncio.create_task(
+                run_command([sys.executable, "-c", child_script], label="process.group.spawn")
+            )
+            try:
+                await asyncio.wait_for(spawn_started.wait(), timeout=5)
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while not pidfile.exists():
+                    if asyncio.get_running_loop().time() >= deadline:
+                        pytest.fail("grandchild pidfile did not appear within 5s")
+                    await asyncio.sleep(0.02)
+                grandchild_pid = int(pidfile.read_text(encoding="utf-8").strip())
+
+                task.cancel()
+                finish_spawn.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=10)
+
+                await _assert_process_gone(grandchild_pid)
+            finally:
+                finish_spawn.set()
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(task, timeout=5)
+                if grandchild_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(grandchild_pid, signal.SIGKILL)
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_cancelling_a_running_command_escalates_sigkill_to_sigterm_trapping_grandchild(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If the session leader exits on SIGTERM, a SIGTERM-ignoring grandchild is SIGKILLed."""
+        monkeypatch.setattr("containerspec._process.TERMINATE_GRACE_SECONDS", 0.2)
+        pidfile = tmp_path / "trapping-grandchild.pid"
+        grandchild_script = (
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"tmp = {str(pidfile)!r} + '.tmp'\n"
+            "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            f"os.replace(tmp, {str(pidfile)!r})\n"
+            "time.sleep(60)\n"
+        )
+        child_script = (
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {grandchild_script!r}])\n"
+            "time.sleep(60)\n"
+        )
+
+        task = asyncio.create_task(
+            run_command([sys.executable, "-c", child_script], label="process.group.escalate")
+        )
+        grandchild_pid: int | None = None
+        try:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not pidfile.exists():
+                if asyncio.get_running_loop().time() >= deadline:
+                    pytest.fail("SIGTERM-trapping grandchild pidfile did not appear within 5s")
+                await asyncio.sleep(0.02)
+            grandchild_pid = int(pidfile.read_text(encoding="utf-8").strip())
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            await _assert_process_gone(grandchild_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(task, timeout=5)
+            if grandchild_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(grandchild_pid, signal.SIGKILL)
+
 
 class TestTerminateProcess:
     @pytest.mark.asyncio
@@ -131,6 +349,7 @@ class TestTerminateProcess:
         assert getattr(unreaped, "pid", None) == 4242
         assert getattr(unreaped, "grace_seconds", None) == TERMINATE_GRACE_SECONDS
         assert getattr(unreaped, "label", None) == "buildah.bud"
+        assert getattr(unreaped, "reason", None) == "leader_stuck"
 
     @pytest.mark.asyncio
     async def test_kill_fallback_returns_after_the_child_is_reaped(
@@ -161,6 +380,116 @@ class TestTerminateProcess:
         proc.kill.assert_called_once_with()
         assert reaped.is_set()
         assert not log_records(caplog, "containerspec.process.reap_failed")
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_falls_back_to_the_direct_child_when_the_group_is_not_ours_to_signal(
+        self,
+        fake_clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A group we may not signal still gets its leader terminated and then killed."""
+        proc = await _spawn_session_leader(ignore_sigterm=True)
+        signalled: list[int] = []
+        signalled_now = asyncio.Event()
+
+        def refusing_killpg(pgid: int, sig: int) -> None:
+            signalled.append(sig)
+            signalled_now.set()
+            raise PermissionError(1, "not permitted")
+
+        monkeypatch.setattr(os, "killpg", refusing_killpg)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                task = asyncio.create_task(
+                    terminate_process(proc, label="buildah.copy", process_group=True)
+                )
+                await asyncio.wait_for(signalled_now.wait(), timeout=5)
+                fake_clock.advance(TERMINATE_GRACE_SECONDS)
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            await _stop_session_leader(proc)
+
+        assert signalled == [signal.SIGTERM]
+        assert proc.returncode == -signal.SIGKILL
+        assert not log_records(caplog, "containerspec.process.reap_failed")
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_stops_waiting_when_the_group_probe_is_not_permitted(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unreadable group is not a reason to escalate or to warn about survivors."""
+        proc = await _spawn_session_leader()
+        signalled: list[int] = []
+        real_killpg = os.killpg
+
+        def probing_killpg(pgid: int, sig: int) -> None:
+            signalled.append(sig)
+            if sig == 0:
+                raise PermissionError(1, "not permitted")
+            real_killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", probing_killpg)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                await asyncio.wait_for(
+                    terminate_process(proc, label="buildah.copy", process_group=True), timeout=5
+                )
+        finally:
+            await _stop_session_leader(proc)
+
+        assert signal.SIGKILL not in signalled
+        assert proc.returncode == -signal.SIGTERM
+        assert not log_records(caplog, "containerspec.process.reap_failed")
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+    @pytest.mark.asyncio
+    async def test_reports_a_process_group_that_outlives_sigkill(
+        self,
+        fake_clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A descendant surviving SIGKILL is reported within the two grace windows."""
+        proc = await _spawn_session_leader()
+        signalled: list[int] = []
+        real_killpg = os.killpg
+        sigterm_probe = asyncio.Event()
+        sigkill_probe = asyncio.Event()
+
+        def persisting_killpg(pgid: int, sig: int) -> None:
+            signalled.append(sig)
+            if sig == 0:
+                # Every probe finds a live member, so the group never empties.
+                (sigkill_probe if signal.SIGKILL in signalled else sigterm_probe).set()
+                return
+            real_killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", persisting_killpg)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                task = asyncio.create_task(
+                    terminate_process(proc, label="buildah.copy", process_group=True)
+                )
+                # The leader dies on SIGTERM, so its survivor window starts polling here.
+                await asyncio.wait_for(sigterm_probe.wait(), timeout=5)
+                fake_clock.advance(TERMINATE_GRACE_SECONDS)
+                await asyncio.wait_for(sigkill_probe.wait(), timeout=5)
+                # Never a third window: this one ends escalation.
+                fake_clock.advance(TERMINATE_GRACE_SECONDS)
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            await _stop_session_leader(proc)
+
+        (unreaped,) = log_records(caplog, "containerspec.process.reap_failed")
+        assert getattr(unreaped, "reason", None) == "group_survived"
+        assert getattr(unreaped, "pid", None) == proc.pid
+        assert getattr(unreaped, "grace_seconds", None) == TERMINATE_GRACE_SECONDS
+        assert getattr(unreaped, "label", None) == "buildah.copy"
 
     @pytest.mark.asyncio
     async def test_tolerates_a_process_that_already_exited(self) -> None:
@@ -798,6 +1127,106 @@ class TestShieldedWaitPrimitives:
         (warning,) = [r for r in caplog.records if r.message == "containerspec.test.abandoned"]
         assert getattr(warning, "label", None) == "demo"
         assert "background boom" in getattr(warning, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_observe_abandoned_task_tracks_an_unsettled_worker(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A worker still running is handed off and logs its later failure."""
+        release = asyncio.Event()
+
+        async def failing_work() -> None:
+            await release.wait()
+            raise RuntimeError("late boom")
+
+        before = set(abandoned_tasks)
+        task = asyncio.create_task(failing_work())
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            handed_off = observe_abandoned_task(
+                task,
+                asyncio.CancelledError(),
+                event="containerspec.test.abandoned",
+                extra={"operation": "stage_build_context"},
+            )
+            assert handed_off is True
+            assert task in abandoned_tasks - before
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        assert task not in abandoned_tasks
+        (warning,) = log_records(caplog, "containerspec.test.abandoned")
+        assert getattr(warning, "operation", None) == "stage_build_context"
+        assert "late boom" in getattr(warning, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_observe_abandoned_task_logs_a_worker_that_settled_this_turn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A worker that failed in the cancellation turn keeps its diagnostic."""
+
+        async def failing_work() -> None:
+            raise RuntimeError("settled boom")
+
+        task = asyncio.create_task(failing_work())
+        await asyncio.sleep(0)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            handed_off = observe_abandoned_task(
+                task,
+                asyncio.CancelledError(),
+                event="containerspec.test.abandoned",
+                extra={},
+            )
+
+        assert handed_off is False
+        assert task not in abandoned_tasks
+        (warning,) = log_records(caplog, "containerspec.test.abandoned")
+        assert "settled boom" in getattr(warning, "error", "")
+
+    @pytest.mark.asyncio
+    async def test_observe_abandoned_task_does_not_log_the_propagated_exception_twice(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An exception the caller already sees propagating is not logged again."""
+        failure = RuntimeError("propagated boom")
+
+        async def failing_work() -> None:
+            raise failure
+
+        task = asyncio.create_task(failing_work())
+        await asyncio.sleep(0)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            handed_off = observe_abandoned_task(
+                task, failure, event="containerspec.test.abandoned", extra={}
+            )
+
+        assert handed_off is False
+        assert not log_records(caplog, "containerspec.test.abandoned")
+
+    @pytest.mark.asyncio
+    async def test_observe_abandoned_task_ignores_cancelled_and_successful_workers(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        succeeded = asyncio.create_task(asyncio.sleep(0))
+        cancelled = asyncio.create_task(asyncio.sleep(60))
+        cancelled.cancel()
+        await asyncio.gather(succeeded, cancelled, return_exceptions=True)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            for task in (succeeded, cancelled):
+                assert (
+                    observe_abandoned_task(
+                        task,
+                        asyncio.CancelledError(),
+                        event="containerspec.test.abandoned",
+                        extra={},
+                    )
+                    is False
+                )
+
+        assert not log_records(caplog, "containerspec.test.abandoned")
 
     @pytest.mark.asyncio
     async def test_abandoned_task_failure_log_redacts_external_error(

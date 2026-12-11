@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -24,7 +24,12 @@ from containerspec import (
     FirecrackerRootfsTarget,
     MissingToolError,
 )
-from containerspec.backends import _BUILDAH_CLEANUP_TIMEOUT_SECONDS
+from containerspec._process import bind_output_redaction
+from containerspec.backends import (
+    _BUILDAH_CLEANUP_TIMEOUT_SECONDS,
+    _DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS,
+    close_docker_client,
+)
 from tests.conftest import FakeClock, log_records, make_proc
 
 
@@ -44,6 +49,24 @@ def _buildah_step(cmd: Sequence[str]) -> str:
             return "buildah.push.oci"
         return f"buildah.{cmd[1]}"
     return cmd[0]
+
+
+@pytest.fixture
+def rootful_buildah() -> Iterator[None]:
+    """Force the rootful export path independently of the host running the tests."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=False
+    ):
+        yield
+
+
+@pytest.fixture
+def rootless_buildah() -> Iterator[None]:
+    """Force the rootless export path independently of the host running the tests."""
+    with patch.object(
+        BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=True
+    ):
+        yield
 
 
 class TestBuildKitBackend:
@@ -261,6 +284,76 @@ class TestBuildKitBackend:
         cmd = list(mock_exec.call_args.args)
         builder_idx = cmd.index("--builder")
         assert cmd[builder_idx + 1] == "mybuilder"
+
+
+class TestBuildxOutputEncoding:
+    @pytest.mark.parametrize(
+        ("output_type", "output_path", "expected"),
+        [
+            pytest.param("oci", "/tmp/image.tar", "type=oci,dest=/tmp/image.tar", id="oci"),
+            pytest.param("local", "rootfs", "type=local,dest=rootfs", id="relative-local"),
+            pytest.param("docker", None, "type=docker", id="no-destination"),
+        ],
+    )
+    def test_simple_outputs_are_byte_identical(
+        self, output_type: str, output_path: str | None, expected: str
+    ) -> None:
+        from containerspec.backends import _format_buildx_output
+
+        assert _format_buildx_output(output_type, output_path) == expected
+
+    @pytest.mark.parametrize(
+        "output_path",
+        [
+            pytest.param("/tmp/with,comma/rootfs", id="comma"),
+            pytest.param('/tmp/with"quote/rootfs', id="quote"),
+            pytest.param('/tmp/with,both"chars', id="comma-and-quote"),
+        ],
+    )
+    def test_csv_quoting_round_trips_special_paths(self, output_path: str) -> None:
+        import csv
+
+        from containerspec.backends import _format_buildx_output
+
+        formatted = _format_buildx_output("local", output_path)
+
+        assert list(csv.reader([formatted])) == [["type=local", f"dest={output_path}"]]
+
+    @pytest.mark.parametrize(
+        ("output_type", "output_path", "match"),
+        [
+            pytest.param("", "/tmp/out", "output_type", id="empty-type"),
+            pytest.param("oci,dest=/tmp", "/tmp/out", "output_type", id="comma-type"),
+            pytest.param('oci"x', "/tmp/out", "output_type", id="quote-type"),
+            pytest.param("oci=x", "/tmp/out", "output_type", id="equals-type"),
+            pytest.param("oci\nlocal", "/tmp/out", "output_type", id="newline-type"),
+            pytest.param("local", "/tmp/a\x00b", "output_path", id="nul-path"),
+            pytest.param("local", "/tmp/a\rb", "output_path", id="cr-path"),
+            pytest.param("local", "/tmp/a\nb", "output_path", id="lf-path"),
+        ],
+    )
+    def test_rejects_values_buildkit_cannot_parse(
+        self, output_type: str, output_path: str, match: str
+    ) -> None:
+        from containerspec.backends import _format_buildx_output
+
+        with pytest.raises(BuildError, match=match):
+            _format_buildx_output(output_type, output_path)
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_buildx_receives_csv_escaped_output_argv(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="local",
+            output_path="/tmp/with,comma/rootfs",
+            labels={},
+            pull=False,
+        )
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == 'type=local,"dest=/tmp/with,comma/rootfs"'
 
 
 class TestWriteDockerfileTemp:
@@ -507,6 +600,17 @@ class TestBuildahBackend:
             )
         mock_exec.assert_not_called()
 
+    def test_preflight_raises_when_buildah_is_missing(self) -> None:
+        with (
+            patch("containerspec.rootfs.shutil.which", return_value=None),
+            pytest.raises(MissingToolError, match="buildah not found"),
+        ):
+            BuildahBackend().preflight()
+
+    def test_preflight_passes_when_buildah_is_on_path(self) -> None:
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            BuildahBackend().preflight()
+
     @pytest.mark.asyncio
     async def test_raises_missing_tool_when_buildah_absent(self) -> None:
         with patch("containerspec.rootfs.shutil.which", return_value=None):
@@ -568,7 +672,9 @@ class TestBuildahBackend:
         assert list(mock_exec.call_args_list[1].args) == ["buildah", "rmi", "-f", temp_tag]
 
     @pytest.mark.asyncio
-    async def test_export_filesystem_mount_copy_umount_rm_sequence(self) -> None:
+    async def test_export_filesystem_mount_copy_umount_rm_sequence(
+        self, rootful_buildah: None
+    ) -> None:
         backend = BuildahBackend()
         cmds: list[list[str]] = []
 
@@ -595,6 +701,7 @@ class TestBuildahBackend:
         assert cmds[4] == ["buildah", "rm", container_name]
 
 
+@pytest.mark.usefixtures("rootful_buildah")
 class TestBuildahExportTeardown:
     """``BuildahBackend._export_filesystem`` teardown driven via subprocess doubles."""
 
@@ -1072,6 +1179,115 @@ class TestBuildahExportTeardown:
         assert getattr(warning, "label", None) == "buildah.umount"
 
 
+class TestBuildahRootlessExport:
+    """Rootless Linux export runs in a Buildah user namespace instead of host mounting."""
+
+    @pytest.mark.parametrize(
+        ("platform", "euid", "expected"),
+        [
+            pytest.param("linux", 1000, True, id="rootless-linux"),
+            pytest.param("linux", 0, False, id="rootful-linux"),
+            pytest.param("darwin", 1000, False, id="non-linux"),
+        ],
+    )
+    def test_requires_unshare_matches_host_privileges(
+        self, platform: str, euid: int, expected: bool
+    ) -> None:
+        with (
+            patch("containerspec.backends.sys.platform", platform),
+            patch("containerspec.backends.os.geteuid", return_value=euid, create=True),
+        ):
+            assert BuildahBackend().requires_unshare is expected
+
+    @pytest.mark.asyncio
+    async def test_exports_inside_buildah_unshare_and_tears_down_plainly(
+        self, rootless_buildah: None
+    ) -> None:
+        cmds: list[list[str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            cmds.append(list(cmd))
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            return make_proc(returncode=0)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+
+        container_name = cmds[0][3]
+        assert container_name.startswith("containerspec-export-")
+        assert cmds == [
+            ["buildah", "from", "--name", container_name, "x:sha-abc"],
+            [
+                "buildah",
+                "unshare",
+                "--mount",
+                f"root={container_name}",
+                "--",
+                "/bin/sh",
+                "-c",
+                'exec cp -a -- "$root/." "$1/"',
+                "--",
+                "/tmp/rootfs",
+            ],
+            ["buildah", "umount", container_name],
+            ["buildah", "rm", container_name],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_not_mounted_teardown_is_benign_after_rootless_export(
+        self, rootless_buildah: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            if cmd[1] == "umount":
+                return make_proc(
+                    returncode=125,
+                    stderr=b"Error unmounting container: container is not mounted",
+                )
+            return make_proc(returncode=0)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        ):
+            await BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+
+        assert not log_records(caplog, "containerspec.buildah.cleanup_failed")
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_rootless_export_unmounts_and_removes(
+        self,
+        rootless_buildah: None,
+        running_proc: tuple[MagicMock, asyncio.Event],
+    ) -> None:
+        unshare_proc, unshare_started = running_proc
+        recorded: list[list[str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: object) -> MagicMock:
+            recorded.append(list(cmd))
+            if cmd[1] == "from":
+                return make_proc(returncode=0, stdout=b"containerspec-export-ignored\n")
+            if cmd[1] == "unshare":
+                return unshare_proc
+            return make_proc(returncode=0)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            task = asyncio.create_task(
+                BuildahBackend()._export_filesystem(tag="x:sha-abc", dest="/tmp/rootfs")
+            )
+            await asyncio.wait_for(unshare_started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        container_name = recorded[0][3]
+        assert [cmd[1] for cmd in recorded] == ["from", "unshare", "umount", "rm"]
+        assert recorded[2] == ["buildah", "umount", container_name]
+        assert recorded[3] == ["buildah", "rm", container_name]
+
+
 class TestBuildahImageReclamation:
     """Temporary buildah image reclamation across success, failure, timeout, and concurrency."""
 
@@ -1444,6 +1660,107 @@ class TestDockerBackend:
         fake_client.close.assert_called_once_with()
 
     @pytest.mark.asyncio
+    async def test_cancellation_defers_ephemeral_client_close_until_the_build_worker_exits(
+        self,
+    ) -> None:
+        build_started = threading.Event()
+        release_build = threading.Event()
+        build_finished = threading.Event()
+        client_closed = threading.Event()
+        client_state_during_build: list[bool] = []
+        fake_client = MagicMock()
+        fake_client.closed = False
+
+        def close() -> None:
+            fake_client.closed = True
+            client_closed.set()
+
+        def build(**_kwargs: object) -> tuple[MagicMock, list[object]]:
+            build_started.set()
+            try:
+                assert release_build.wait(timeout=5)
+                client_state_during_build.append(fake_client.closed)
+                return MagicMock(), []
+            finally:
+                build_finished.set()
+
+        fake_client.close.side_effect = close
+        fake_client.images.build.side_effect = build
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = fake_client
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(
+                DockerBackend().solve_and_export(
+                    dockerfile="FROM base\n",
+                    tag="x:sha-abc",
+                    output_type="docker",
+                    output_path=None,
+                    labels={},
+                    pull=True,
+                )
+            )
+            assert await asyncio.to_thread(build_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            release_build.set()
+            assert await asyncio.to_thread(build_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        fake_client.close.assert_called_once_with()
+        assert client_state_during_build == [False]
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_a_build_failure_from_the_same_turn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        build_started = threading.Event()
+        release_build = threading.Event()
+        fake_client = MagicMock()
+        loop = asyncio.get_running_loop()
+        reported = asyncio.Event()
+
+        class _WarningObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    reported.set()
+
+        def build(**_kwargs: object) -> None:
+            build_started.set()
+            assert release_build.wait(timeout=5)
+            # Deliver cancellation and the worker failure in one event-loop turn.
+            loop.call_soon_threadsafe(task.cancel)
+            raise RuntimeError("build worker failed")
+
+        fake_client.images.build.side_effect = build
+        task = asyncio.create_task(
+            DockerBackend(client=fake_client).solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+        )
+        observer = _WarningObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with caplog.at_level(logging.WARNING, logger="containerspec"):
+                assert await asyncio.to_thread(build_started.wait, 5)
+                release_build.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                await asyncio.wait_for(reported.wait(), timeout=5)
+        finally:
+            cs_logger.removeHandler(observer)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "error", None) == "build worker failed"
+        fake_client.close.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_closes_ephemeral_client_on_build_failure(self) -> None:
         fake_client = MagicMock()
         fake_client.images.build.side_effect = RuntimeError("daemon disconnected")
@@ -1477,6 +1794,255 @@ class TestDockerBackend:
             pull=False,
         )
         client.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_uses_forwarded_client_without_opening_a_second_connection(self) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+        fake_docker = MagicMock()
+
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            await DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                client=client,
+            )
+
+        fake_docker.from_env.assert_not_called()
+        client.images.build.assert_called_once()
+        client.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_accepts_the_same_client_forwarded_and_held(self) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+
+        await DockerBackend(client=client).solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            client=client,
+        )
+
+        client.images.build.assert_called_once()
+        client.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rejects_conflicting_clients_before_building(self) -> None:
+        held_client = MagicMock()
+        forwarded_client = MagicMock()
+        fake_docker = MagicMock()
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            pytest.raises(ValueError, match="Conflicting Docker clients"),
+        ):
+            await DockerBackend(client=held_client).solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                client=forwarded_client,
+            )
+
+        fake_docker.from_env.assert_not_called()
+        held_client.images.build.assert_not_called()
+        forwarded_client.images.build.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_staged_context_uses_fileobj(self, tmp_path: Path) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+        empty_context = tmp_path / "empty-context"
+        empty_context.mkdir()
+
+        await DockerBackend(client=client).solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            context_path=str(empty_context),
+        )
+
+        kwargs = client.images.build.call_args.kwargs
+        assert "path" not in kwargs
+        assert kwargs["fileobj"].read() == b"FROM base\n"
+
+    @pytest.mark.asyncio
+    async def test_client_acquisition_failure_propagates_without_an_abandoned_worker_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An ordinary acquisition error reaches the caller once, not as a background failure."""
+        failure = RuntimeError("docker config failed")
+        fake_docker = MagicMock()
+        fake_docker.from_env.side_effect = failure
+
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            pytest.raises(RuntimeError, match="docker config failed") as exc_info,
+        ):
+            await DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+
+        assert exc_info.value is failure
+        assert not log_records(caplog, "containerspec.build.abandoned_worker_failed")
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_client_acquisition_closes_late_client_once(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        late_client = MagicMock()
+        late_client.close.side_effect = closed.set
+        fake_docker = MagicMock()
+
+        def from_env() -> MagicMock:
+            started.set()
+            assert release.wait(timeout=5)
+            return late_client
+
+        fake_docker.from_env.side_effect = from_env
+        with patch.dict(sys.modules, {"docker": fake_docker}):
+            task = asyncio.create_task(
+                DockerBackend().solve_and_export(
+                    dockerfile="FROM base\n",
+                    tag="x:sha-abc",
+                    output_type="docker",
+                    output_path=None,
+                    labels={},
+                    pull=False,
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            release.set()
+            assert await asyncio.to_thread(closed.wait, 5)
+
+        late_client.close.assert_called_once_with()
+        late_client.images.build.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_a_late_client_acquisition_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        reported = asyncio.Event()
+        secret = "docker-config-secret"
+        fake_docker = MagicMock()
+
+        def from_env() -> None:
+            started.set()
+            assert release.wait(timeout=5)
+            raise RuntimeError(f"could not read Docker config: {secret}")
+
+        class _WarningObserver(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.msg == "containerspec.build.abandoned_worker_failed":
+                    reported.set()
+
+        fake_docker.from_env.side_effect = from_env
+        observer = _WarningObserver()
+        cs_logger = logging.getLogger("containerspec")
+        cs_logger.addHandler(observer)
+        try:
+            with (
+                patch.dict(sys.modules, {"docker": fake_docker}),
+                bind_output_redaction({secret: "<redacted>"}),
+                caplog.at_level(logging.WARNING, logger="containerspec"),
+            ):
+                task = asyncio.create_task(
+                    DockerBackend().solve_and_export(
+                        dockerfile="FROM base\n",
+                        tag="x:sha-abc",
+                        output_type="docker",
+                        output_path=None,
+                        labels={},
+                        pull=False,
+                    )
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                release.set()
+                await asyncio.wait_for(reported.wait(), timeout=5)
+        finally:
+            cs_logger.removeHandler(observer)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "operation", None) == "docker.from_env"
+        assert getattr(record, "error", None) == "could not read Docker config: <redacted>"
+
+    @pytest.mark.asyncio
+    async def test_cancellation_reports_an_acquisition_failure_from_the_same_turn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        fake_docker = MagicMock()
+        workers: list[asyncio.Task[Any]] = []
+        real_create_task = asyncio.create_task
+
+        def capture_worker(coro: Any) -> asyncio.Task[Any]:
+            worker = real_create_task(coro)
+            workers.append(worker)
+            return worker
+
+        def from_env() -> None:
+            started.set()
+            assert release.wait(timeout=5)
+            raise RuntimeError("docker config failed")
+
+        fake_docker.from_env.side_effect = from_env
+        task = asyncio.create_task(
+            DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+        )
+        with (
+            patch.dict(sys.modules, {"docker": fake_docker}),
+            patch("containerspec.backends.asyncio.create_task", side_effect=capture_worker),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+        ):
+            assert await asyncio.to_thread(started.wait, 5)
+            (worker,) = workers
+            # Complete acquisition and cancellation together, with the worker
+            # already done when the caller observes CancelledError.
+            worker.add_done_callback(lambda _: task.cancel())
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            await asyncio.sleep(0)
+
+        (record,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
+        assert getattr(record, "operation", None) == "docker.from_env"
+        assert getattr(record, "error", None) == "docker config failed"
 
     @pytest.mark.asyncio
     async def test_translates_docker_build_error_with_generator_build_log(self) -> None:
@@ -1715,6 +2281,98 @@ def _run_raising(exc: BaseException) -> Callable[..., subprocess.CompletedProces
         raise exc
 
     return _raise
+
+
+class TestCloseDockerClient:
+    @pytest.mark.asyncio
+    async def test_close_timeout_is_an_error_without_a_primary_failure(
+        self, fake_clock: FakeClock
+    ) -> None:
+        close_started = threading.Event()
+        release_close = threading.Event()
+        close_finished = threading.Event()
+        client = MagicMock()
+
+        def close() -> None:
+            close_started.set()
+            try:
+                assert release_close.wait(timeout=5)
+            finally:
+                close_finished.set()
+
+        client.close.side_effect = close
+        task = asyncio.create_task(close_docker_client(client, primary_failed=False))
+        try:
+            assert await asyncio.to_thread(close_started.wait, 5)
+            fake_clock.advance(_DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS)
+            with pytest.raises(TimeoutError, match="docker client close timed out after 30s"):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            release_close.set()
+            if close_started.is_set():
+                assert await asyncio.to_thread(close_finished.wait, 5)
+
+    @pytest.mark.asyncio
+    async def test_cancellation_finishes_close_then_propagates(self) -> None:
+        close_started = threading.Event()
+        release_close = threading.Event()
+        close_finished = threading.Event()
+        client = MagicMock()
+
+        def close() -> None:
+            close_started.set()
+            try:
+                assert release_close.wait(timeout=5)
+            finally:
+                close_finished.set()
+
+        client.close.side_effect = close
+        task = asyncio.create_task(close_docker_client(client, primary_failed=False))
+        assert await asyncio.to_thread(close_started.wait, 5)
+
+        task.cancel()
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert close_finished.is_set()
+        client.close.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_raises_close_failure_after_a_successful_build(self) -> None:
+        client = MagicMock()
+        client.close.side_effect = RuntimeError("close failed")
+
+        with pytest.raises(RuntimeError, match="close failed"):
+            await close_docker_client(client, primary_failed=False)
+
+    @pytest.mark.asyncio
+    async def test_suppresses_close_failure_while_a_primary_error_propagates(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = MagicMock()
+        client.close.side_effect = RuntimeError("close failed")
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await close_docker_client(client, primary_failed=True)
+
+        (record,) = log_records(caplog, "containerspec.docker.client_close_failed")
+        assert getattr(record, "error", None) == "close failed"
+
+    @pytest.mark.asyncio
+    async def test_close_diagnostics_are_redacted(self, caplog: pytest.LogCaptureFixture) -> None:
+        client = MagicMock()
+        client.close.side_effect = RuntimeError("failed for token hunter2")
+
+        with (
+            bind_output_redaction({"hunter2": "<redacted>"}),
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+        ):
+            await close_docker_client(client, primary_failed=True)
+
+        (record,) = log_records(caplog, "containerspec.docker.client_close_failed")
+        assert "hunter2" not in str(getattr(record, "error", ""))
+        assert "<redacted>" in str(getattr(record, "error", ""))
 
 
 class TestAutoDetect:

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import ImageSpec
+from containerspec.layers import Chown
 from tests.conftest import _sha256_digest
 
 
@@ -208,6 +209,28 @@ class TestImageSpecHash:
         assert "stage_name" not in unnamed._canonical_payload(client=None)
         assert named._canonical_payload(client=None)["stage_name"] == "runtime"
         assert unnamed.content_hash(client=None) != named.content_hash(client=None)
+
+    def test_collected_stage_name_does_not_affect_multistage_hash(self) -> None:
+        """A collected stage renders under StageSpec.name, so its own stage_name is invisible."""
+        unnamed_builder = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .workdir("/src")
+            .with_stage("builder")
+        )
+        named_builder = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, stage_name="ignored")
+            .workdir("/src")
+            .with_stage("builder")
+        )
+        spec_a = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            unnamed_builder, "/src", "/app"
+        )
+        spec_b = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).copy_from_stage(
+            named_builder, "/src", "/app"
+        )
+
+        assert spec_a.to_dockerfile() == spec_b.to_dockerfile()
+        assert spec_a.content_hash(client=None) == spec_b.content_hash(client=None)
 
     def test_multistage_content_hash_resolves_shared_base_once(self) -> None:
         client = MagicMock()
@@ -471,7 +494,7 @@ class TestImageSpecHash:
                 id="busybox-add-python",
             ),
             pytest.param(
-                ImageSpec.from_registry("alpine:3.20", pin_digest=False).chown("/data"),
+                ImageSpec(base="alpine:3.20", pin_digest=False, layers=(Chown("/data"),)),
                 "no preceding",
                 id="chown-without-user",
             ),
@@ -705,10 +728,10 @@ class TestGoldenHash:
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
         '], "pin_digest": false, '
-        '"render_sha256": "ecf3e7aa97d60c323fea3949799d373123e0c058f52e5840e5576761fad5174e"}'
+        '"render_sha256": "94dec37489e8c2dfd6c30dc5b8fd96a66d81397520542f8d439ba21998d820ca"}'
     )
 
-    _GOLDEN_HASH = "6c7cce45f83ae55c"
+    _GOLDEN_HASH = "4ac34ef90d4af489"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

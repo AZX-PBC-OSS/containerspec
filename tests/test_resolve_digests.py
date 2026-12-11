@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from containerspec import ImageSpec, OciTarget
+from containerspec import CopyFromImage, ImageSpec, OciTarget
 from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
@@ -225,6 +225,28 @@ class TestResolveDigests:
                 ImageSpec.from_registry("python:3.12-slim", pin_digest=pin_digest).copy_from_image(
                     pinned_ref, "/bin/tool", "/usr/local/bin/tool"
                 )
+
+    @pytest.mark.asyncio
+    async def test_rejects_stage_shadowing_before_calling_resolver(self) -> None:
+        stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=True).with_stage(
+            "assets"
+        )
+        spec = ImageSpec(
+            base="runtime",
+            pin_digest=True,
+            layers=(CopyFromImage(image="assets", src="/out", dest="/out"),),
+            stages=(stage,),
+        )
+        resolver_calls: list[str] = []
+
+        def resolver(ref: str) -> str:
+            resolver_calls.append(ref)
+            return _sha256_digest("ab")
+
+        with pytest.raises(ValueError, match="shadows a build stage"):
+            await spec.resolve_digests(resolver=resolver)
+
+        assert resolver_calls == []
 
     @pytest.mark.asyncio
     async def test_requires_exactly_one_of_client_or_resolver(self) -> None:

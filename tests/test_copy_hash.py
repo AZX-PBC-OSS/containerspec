@@ -383,6 +383,36 @@ class TestHashPathIntegrity:
         hash_after = hash_path(str(script))
         assert hash_before != hash_after
 
+    def test_directory_root_mode_does_not_change_copy_content_hash(self, tmp_path: Path) -> None:
+        """Docker copies a directory's contents, so the host root mode never reaches the image."""
+        root = tmp_path / "tree"
+        root.mkdir()
+        (root / "app.py").write_text("print(1)\n")
+        (root / "sub").mkdir()
+        (root / "sub" / "data.txt").write_text("data\n")
+
+        hashes = set()
+        for mode in (0o700, 0o755, 0o775):
+            root.chmod(mode)
+            hashes.add(_copy(str(root), "/app").content_hash(client=None))
+
+        assert len(hashes) == 1
+
+    def test_child_directory_mode_change_updates_hash(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_path
+
+        root = tmp_path / "tree"
+        root.mkdir()
+        child = root / "pkg"
+        child.mkdir()
+        (child / "module.py").write_text("VALUE = 1\n")
+        child.chmod(0o755)
+        hash_before = hash_path(str(root))
+
+        child.chmod(0o700)
+
+        assert hash_path(str(root)) != hash_before
+
     def test_directory_file_mode_change_updates_hash(self, tmp_path: Path) -> None:
         from containerspec._staging import hash_path
 

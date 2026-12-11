@@ -7,7 +7,9 @@ import codecs
 import contextlib
 import hashlib
 import logging
+import os
 import re
+import signal
 import time
 from collections import deque
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
@@ -23,6 +25,8 @@ logger = logging.getLogger("containerspec")
 
 # How long a child gets to honour SIGTERM before teardown escalates to SIGKILL.
 TERMINATE_GRACE_SECONDS: float = 5.0
+# How often teardown re-probes a process group for surviving descendants.
+_GROUP_POLL_SECONDS: Final[float] = 0.05
 MAX_CAPTURED_OUTPUT_BYTES: Final[int] = 1_048_576
 _STREAM_READ_CHUNK_BYTES: Final[int] = 65536
 _OUTPUT_TRUNCATED_PREFIX_STR: Final[str] = "... (output truncated)\n"
@@ -370,6 +374,33 @@ def track_abandoned_task(
     task.add_done_callback(_on_done)
 
 
+def observe_abandoned_task(
+    task: asyncio.Task[Any],
+    exc: BaseException,
+    *,
+    event: str,
+    extra: Mapping[str, Any],
+) -> bool:
+    """Observe a shielded worker whose result ``exc`` interrupted delivery of.
+
+    Returns whether ``task`` is now handed off to background tracking, i.e.
+    whether it is still running and its own cleanup owns whatever resource it
+    holds. A worker that settled in the same turn as ``exc`` leaves cleanup with
+    the caller, but a failure different from ``exc`` is still logged: retrieving
+    its exception here is the only chance to surface it, and skipping the log
+    would drop the diagnostic entirely.
+    """
+    if task.cancelled():
+        return False
+    if not task.done():
+        track_abandoned_task(task, event=event, extra=dict(extra))
+        return True
+    task_exc = task.exception()
+    if task_exc is not None and task_exc is not exc:
+        logger.warning(event, extra={**extra, "error": redact_error(task_exc)})
+    return False
+
+
 def _redact_spec_label_value(raw_value: str) -> str:
     if _REDACTED_PLACEHOLDER_RE.fullmatch(raw_value):
         return raw_value
@@ -595,42 +626,164 @@ async def run_cleanup_command(
     return timed_out, was_cancelled, err
 
 
+def _owned_process_group(proc: asyncio.subprocess.Process, *, process_group: bool) -> int | None:
+    """Return the POSIX process group to signal, or ``None`` to signal only the child.
+
+    Requires the child to have been started with ``start_new_session=True``, which
+    makes it a group leader whose PID is also the PGID; ``os.getpgid`` would race
+    with the leader exiting. Exact ``type`` rather than ``isinstance`` because
+    autospec ``Process`` doubles claim to be instances while carrying synthetic
+    PIDs that are not ours to signal.
+    """
+    if (
+        process_group
+        and type(proc) is asyncio.subprocess.Process
+        and os.name == "posix"
+        and hasattr(os, "killpg")
+        and proc.pid > 0
+    ):
+        return proc.pid
+    return None
+
+
+def _signal_process_group(pgid: int, sig: int) -> bool:
+    """Send ``sig`` to every member of ``pgid``; return whether the group was ours to signal.
+
+    ``ProcessLookupError`` means the group is already empty and needs no fallback.
+    ``PermissionError`` means the group is not ours to signal, so the caller must
+    fall back to the direct child instead.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return True
+
+
+def _group_has_live_members(pgid: int) -> bool:
+    """Whether any process remains in ``pgid``.
+
+    A ``PermissionError`` probe reports no members: the group is then not ours to
+    inspect or signal either, so waiting on it would only burn the grace window.
+    An unreaped zombie descendant also counts, and only init can reap it, so the
+    survivor warning this drives is advisory rather than proof of a live process.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+async def _poll_process_group_exit(pgid: int) -> None:
+    """Return once ``pgid`` has no live members."""
+    # Process-group liveness is a synchronous kernel probe with no awaitable event
+    # source, so polling is the only way to observe it.
+    while _group_has_live_members(pgid):  # noqa: ASYNC110
+        await asyncio.sleep(_GROUP_POLL_SECONDS)
+
+
+async def _wait_for_process_group_exit(
+    pgid: int,
+    *,
+    timeout: float,  # noqa: ASYNC109 -- Clock-backed bounded wait primitive; asyncio.timeout cannot absorb caller cancellation
+) -> tuple[bool, bool]:
+    """Wait up to ``timeout`` on the active clock for ``pgid`` to lose every member.
+
+    Returns ``(emptied, was_cancelled)``. Caller cancellation is absorbed so an
+    aborted build still tears its process group down; the caller re-raises it.
+    """
+    probe = asyncio.create_task(_poll_process_group_exit(pgid))
+    emptied, cancelled = await wait_absorbing_cancel(probe, timeout=timeout)
+    if not emptied:
+        probe.cancel()
+        _, cancelled_during_cancel = await wait_absorbing_cancel(probe)
+        cancelled = cancelled or cancelled_during_cancel
+    return emptied, cancelled
+
+
+def _log_reap_failed(pid: int, label: str, *, reason: str) -> None:
+    """Report a child or descendant teardown that ran out of grace, naming which one."""
+    logger.warning(
+        "containerspec.process.reap_failed",
+        extra={
+            "pid": pid,
+            "grace_seconds": TERMINATE_GRACE_SECONDS,
+            "label": label,
+            "reason": reason,
+        },
+    )
+
+
 async def terminate_process(
     proc: asyncio.subprocess.Process,
     *,
     label: str = "process",
+    process_group: bool = False,
 ) -> None:
     """Stop a child process and reap it, escalating to ``kill`` after a grace period.
 
     Cancellation and failure paths own a child the event loop will never wait on
     again; without this a cancelled build leaves ``buildx``/``buildah``/``mke2fs``/
     ``tar``/``docker run`` running after the caller has gone.
+
+    ``process_group`` signals the child's whole POSIX process group rather than
+    the child alone, so a wrapper that re-execs a helper spawning its own children
+    (rootless ``buildah unshare``) cannot leave those descendants running next to
+    teardown. It requires ``start_new_session=True`` at spawn time so that group
+    is the child's own and never the caller's. Both phases stay inside one
+    ``TERMINATE_GRACE_SECONDS`` window each, so the worst case remains
+    ``2 * TERMINATE_GRACE_SECONDS``.
     """
+    pgid = _owned_process_group(proc, process_group=process_group)
     waiter = asyncio.create_task(proc.wait())
     was_cancelled = False
+    clock = current_clock()
 
-    with contextlib.suppress(ProcessLookupError):
-        proc.terminate()
+    term_deadline = clock.now() + TERMINATE_GRACE_SECONDS
+    if pgid is not None and not _signal_process_group(pgid, signal.SIGTERM):
+        pgid = None
+    if pgid is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+
     exited, cancelled = await wait_absorbing_cancel(waiter, timeout=TERMINATE_GRACE_SECONDS)
     was_cancelled = was_cancelled or cancelled
-    if not exited:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        exited, cancelled = await wait_absorbing_cancel(waiter, timeout=TERMINATE_GRACE_SECONDS)
+
+    # A leader that honours SIGTERM can still leave descendants behind; they get
+    # the rest of this window, never a fresh one.
+    group_emptied = True
+    if exited and pgid is not None:
+        group_emptied, cancelled = await _wait_for_process_group_exit(
+            pgid, timeout=term_deadline - clock.now()
+        )
         was_cancelled = was_cancelled or cancelled
+
+    if not exited or not group_emptied:
+        kill_deadline = clock.now() + TERMINATE_GRACE_SECONDS
+        if pgid is not None and not _signal_process_group(pgid, signal.SIGKILL):
+            pgid = None
         if not exited:
-            # The child may be stuck in the kernel; do not also leak our waiter.
-            waiter.cancel()
-            _, cancelled = await wait_absorbing_cancel(waiter)
+            if pgid is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            exited, cancelled = await wait_absorbing_cancel(waiter, timeout=TERMINATE_GRACE_SECONDS)
             was_cancelled = was_cancelled or cancelled
-            logger.warning(
-                "containerspec.process.reap_failed",
-                extra={
-                    "pid": proc.pid,
-                    "grace_seconds": TERMINATE_GRACE_SECONDS,
-                    "label": label,
-                },
+            if not exited:
+                # The child may be stuck in the kernel; do not also leak our waiter.
+                waiter.cancel()
+                _, cancelled = await wait_absorbing_cancel(waiter)
+                was_cancelled = was_cancelled or cancelled
+                _log_reap_failed(proc.pid, label, reason="leader_stuck")
+        if exited and pgid is not None:
+            group_emptied, cancelled = await _wait_for_process_group_exit(
+                pgid, timeout=kill_deadline - clock.now()
             )
+            was_cancelled = was_cancelled or cancelled
+            if not group_emptied:
+                _log_reap_failed(proc.pid, label, reason="group_survived")
     if exited:
         waiter.result()
     if was_cancelled:
@@ -739,14 +892,16 @@ async def communicate_and_check(
     label: str,
     check: bool = True,
     max_output_bytes: int = MAX_CAPTURED_OUTPUT_BYTES,
+    process_group: bool = False,
 ) -> tuple[int, bytes, bytes]:
     """Wait for ``proc`` to finish, capturing bounded trailing output and checking exit status.
 
     Drains stdout and stderr concurrently with ``proc.wait()`` while bounding
     buffered output to ``max_output_bytes``. Reaps the child on cancellation or
-    interruption, applies active output redaction while draining stderr before
+    interruption, applying active output redaction while draining stderr before
     bounding, logs ``containerspec.{label}.failed`` at ``DEBUG`` on non-zero
-    exit, and raises ``BuildError`` when ``check`` is True.
+    exit, and raises ``BuildError`` when ``check`` is True. ``process_group``
+    forwards to :func:`terminate_process` for children spawned in their own session.
     """
     stdout_task = asyncio.create_task(
         _read_stream_tail(proc.stdout, max_bytes=max_output_bytes, redact=False)
@@ -769,7 +924,7 @@ async def communicate_and_check(
                 task.result()
         # A cancelled or failed wait leaves the child running; reap it before
         # the caller sees the failure, then let the original exception propagate.
-        await terminate_process(proc, label=label)
+        await terminate_process(proc, label=label, process_group=process_group)
         raise
     rc = proc.returncode
     if rc == 0:
@@ -795,19 +950,73 @@ async def communicate_and_check(
     return rc, stdout, stderr_text.encode("utf-8")
 
 
+async def _reap_cancelled_spawn(
+    spawn: asyncio.Task[asyncio.subprocess.Process],
+    *,
+    label: str,
+    process_group: bool,
+) -> None:
+    """Terminate the child a cancelled ``run_command`` was still creating.
+
+    A child exists as soon as its transport starts, so cancellation can win while
+    ``create_subprocess_exec`` is still awaiting pipe setup. The awaiting future
+    then discards the ``Process`` and nothing owns the child — or any descendants
+    it already spawned. Creation errors are moot here: the caller is already
+    receiving ``CancelledError`` and there is no process to clean up.
+    """
+    completed, _ = await wait_absorbing_cancel(spawn)
+    if not completed:
+        return
+    if spawn.exception() is not None:
+        return
+    await terminate_process(spawn.result(), label=label, process_group=process_group)
+
+
 async def run_command(
     cmd: Sequence[str],
     *,
     label: str,
 ) -> tuple[int, bytes, bytes]:
-    """Run a subprocess, log start/completion, and raise ``BuildError`` on failure."""
+    """Run a subprocess, log start/completion, and raise ``BuildError`` on failure.
+
+    Every child gets its own POSIX session, so cancelling the build can signal the
+    child's whole process group: ``buildah unshare`` and shell wrappers re-exec
+    helpers that spawn their own ``cp``/``mke2fs`` children, which a signal aimed
+    at the direct child alone would leave running beside teardown. Detached
+    children no longer receive the foreground terminal's signals, so they rely on
+    this cancellation path.
+    """
     safe_cmd = redact_cmd(cmd)
     logger.info(f"containerspec.{label}.run", extra={"cmd": safe_cmd})
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    use_process_group = os.name == "posix"
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=use_process_group,
+        )
     )
-    rc, stdout, stderr = await communicate_and_check(proc, cmd=cmd, label=label, check=True)
+    try:
+        proc = await asyncio.shield(spawn)
+    except BaseException:
+        _, _, reap_err = await run_bounded_cleanup(
+            _reap_cancelled_spawn(spawn, label=label, process_group=use_process_group),
+            timeout=TERMINATE_GRACE_SECONDS,
+            label=f"{label}.spawn_cleanup",
+        )
+        if reap_err is not None:
+            logger.warning(
+                "containerspec.cleanup.failed",
+                extra={
+                    "label": f"{label}.spawn_cleanup",
+                    "cmd": safe_cmd,
+                    "error": redact_error(reap_err),
+                },
+            )
+        raise
+    rc, stdout, stderr = await communicate_and_check(
+        proc, cmd=cmd, label=label, check=True, process_group=use_process_group
+    )
     logger.info(f"containerspec.{label}.complete")
     return rc, stdout, stderr

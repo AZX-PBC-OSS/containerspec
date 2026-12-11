@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -41,6 +41,57 @@ class TestImageSpecHash:
         b = ImageSpec.from_registry("base", pin_digest=False).pip_install("vllm")
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
+    @pytest.mark.parametrize(
+        ("installer", "options"),
+        [
+            pytest.param(
+                "pip_install", {"index_url": "https://pypi.internal/simple"}, id="pip-index-url"
+            ),
+            pytest.param(
+                "uv_pip_install", {"index_url": "https://pypi.internal/simple"}, id="uv-index-url"
+            ),
+            pytest.param(
+                "uv_pip_install", {"extra_index_url": ["https://b/simple"]}, id="extra-index-url"
+            ),
+            pytest.param("uv_pip_install", {"find_links": ["/app/wheels"]}, id="find-links"),
+            pytest.param("uv_pip_install", {"no_deps": True}, id="no-deps"),
+            pytest.param("uv_pip_install", {"no_build_isolation": True}, id="no-build-isolation"),
+            pytest.param("uv_pip_install", {"pre": True}, id="pre"),
+        ],
+    )
+    def test_python_install_option_changes_hash(
+        self, installer: str, options: dict[str, Any]
+    ) -> None:
+        plain = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)("httpx")
+        configured = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)(
+            "httpx", **options
+        )
+
+        assert plain.content_hash(client=None) != configured.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("option", "first", "second"),
+        [
+            pytest.param(
+                "extra_index_url", "https://a/simple", "https://b/simple", id="extra-index-url"
+            ),
+            pytest.param("find_links", "/app/wheels", "wheels", id="find-links"),
+        ],
+    )
+    def test_source_order_and_duplicates_change_hash(
+        self, option: str, first: str, second: str
+    ) -> None:
+        def spec(values: list[str]) -> ImageSpec:
+            options: dict[str, Any] = {option: values}
+            return ImageSpec.from_registry("base", pin_digest=False).pip_install("httpx", **options)
+
+        assert spec([second, first]).content_hash(client=None) != spec(
+            [first, second]
+        ).content_hash(client=None)
+        assert spec([first]).content_hash(client=None) != spec([first, first]).content_hash(
+            client=None
+        )
+
     def test_apt_vs_apk_different_hash(self) -> None:
         a = ImageSpec.from_registry("base", pin_digest=False).apt_install("pkg")
         b = ImageSpec.from_registry("base", pin_digest=False).apk_install("pkg")
@@ -50,6 +101,29 @@ class TestImageSpecHash:
         a = ImageSpec.from_registry("base-a", pin_digest=False)
         b = ImageSpec.from_registry("base-b", pin_digest=False)
         assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("method", "version_field", "pins"),
+        [
+            pytest.param("pnpm_install", "pnpm_version", ("9.12.3", "9.12.2"), id="pnpm"),
+            pytest.param("yarn_install", "yarn_version", ("1.22.22", "1.22.21"), id="yarn"),
+        ],
+    )
+    def test_package_manager_version_pin_changes_hash(
+        self, method: str, version_field: str, pins: tuple[str, str]
+    ) -> None:
+        def spec(version: str | None) -> ImageSpec:
+            options = {} if version is None else {version_field: version}
+            return getattr(ImageSpec.from_registry("base", pin_digest=False), method)(
+                "cowsay", **options
+            )
+
+        first_pin, second_pin = pins
+        unpinned = spec(None).content_hash(client=None)
+        first_pin_hash = spec(first_pin).content_hash(client=None)
+
+        assert first_pin_hash != unpinned
+        assert spec(second_pin).content_hash(client=None) != first_pin_hash
 
     def test_pin_digest_false_no_client_needed(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False)

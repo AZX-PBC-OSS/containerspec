@@ -58,6 +58,10 @@ def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
     return next(layer for layer in payload["layers"] if layer["type"] == layer_type)
 
 
+_PYTHON_PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
+    (UvPipInstall, "uv_pip_install"),
+    (PipInstall, "pip_install"),
+]
 _PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
     (AptInstall, "apt_install"),
     (ApkInstall, "apk_install"),
@@ -65,8 +69,7 @@ _PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
     (PacmanInstall, "pacman_install"),
     (ZypperInstall, "zypper_install"),
     (AurInstall, "aur_install"),
-    (UvPipInstall, "uv_pip_install"),
-    (PipInstall, "pip_install"),
+    *_PYTHON_PACKAGE_INSTALL_LAYERS,
     (NpmInstall, "npm_install"),
     (PnpmInstall, "pnpm_install"),
     (BrewInstall, "brew_install"),
@@ -76,7 +79,14 @@ _PACKAGE_INSTALL_LAYERS: list[tuple[type[Layer], str]] = [
     (GemInstall, "gem_install"),
     (GoInstall, "go_install"),
 ]
+# Non-Python managers shell-validate bare package names; the pip family accepts
+# PEP 508 requirements and index options instead (see TestPythonPackageInstall).
+_SHELL_PACKAGE_INSTALL_LAYERS = [
+    entry for entry in _PACKAGE_INSTALL_LAYERS if entry not in _PYTHON_PACKAGE_INSTALL_LAYERS
+]
 _PACKAGE_INSTALL_IDS = [label for _, label in _PACKAGE_INSTALL_LAYERS]
+_SHELL_PACKAGE_INSTALL_IDS = [label for _, label in _SHELL_PACKAGE_INSTALL_LAYERS]
+_PYTHON_PACKAGE_INSTALL_IDS = [label for _, label in _PYTHON_PACKAGE_INSTALL_LAYERS]
 
 
 class TestLayerPayload:
@@ -853,7 +863,7 @@ class TestPackageInstallLayerValidation:
             layer_cls(())
 
     @pytest.mark.parametrize(
-        ("layer_cls", "label"), _PACKAGE_INSTALL_LAYERS, ids=_PACKAGE_INSTALL_IDS
+        ("layer_cls", "label"), _SHELL_PACKAGE_INSTALL_LAYERS, ids=_SHELL_PACKAGE_INSTALL_IDS
     )
     @pytest.mark.parametrize(
         ("package", "match"),
@@ -867,6 +877,247 @@ class TestPackageInstallLayerValidation:
     ) -> None:
         with pytest.raises(ValueError, match=match):
             layer_cls((package,))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestPythonPackageInstall:
+    """Construction-time contract of the pip-family layers."""
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize(
+        "requirement",
+        [
+            pytest.param("httpx>=0.27.0", id="specifier"),
+            pytest.param("/app/wheels/pkg-1.0-py3-none-any.whl[extra]", id="local-wheel-extras"),
+            pytest.param("./app", id="relative-directory"),
+            pytest.param(".[dev]", id="current-directory-extras"),
+            pytest.param('pkg; python_version < "3.13"', id="environment-marker"),
+            pytest.param("pkg @ https://example.test/pkg.whl#sha256=abc", id="direct-url"),
+            pytest.param("git+ssh://git@example.test/repo@v1#subdirectory=lib", id="vcs-ssh"),
+        ],
+    )
+    def test_accepts_python_requirements(
+        self, layer_cls: Callable[..., Layer], label: str, requirement: str
+    ) -> None:
+        layer = layer_cls((requirement,))
+
+        assert layer.packages == (requirement,)  # type: ignore[attr-defined]  # Layer-typed factory result
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize(
+        ("requirement", "match"),
+        [
+            pytest.param("-r requirements.txt", "cannot start with '-'", id="flag-injection"),
+            pytest.param("httpx\n", "leading or trailing whitespace", id="trailing-newline"),
+            pytest.param(" httpx", "leading or trailing whitespace", id="leading-space"),
+            pytest.param("", "empty or whitespace-only", id="empty"),
+            pytest.param("pkg\x00", "control characters", id="nul"),
+            pytest.param(123, "must be a str", id="non-str"),
+        ],
+    )
+    def test_rejects_unsafe_requirements(
+        self, layer_cls: Callable[..., Layer], label: str, requirement: object, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            layer_cls((requirement,))  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    def test_carries_index_and_install_options_verbatim(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        layer = layer_cls(
+            ("httpx",),
+            index_url="https://pypi.internal/simple",
+            extra_index_url=("https://b/simple", "https://a/simple", "https://a/simple"),
+            find_links=("/app/wheels", "wheels"),
+            no_deps=True,
+            no_build_isolation=True,
+            pre=True,
+        )
+
+        assert layer.index_url == "https://pypi.internal/simple"  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer.extra_index_url == (  # type: ignore[attr-defined]  # Layer-typed factory result
+            "https://b/simple",
+            "https://a/simple",
+            "https://a/simple",
+        )
+        assert layer.find_links == ("/app/wheels", "wheels")  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer.no_deps is True  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer.no_build_isolation is True  # type: ignore[attr-defined]  # Layer-typed factory result
+        assert layer.pre is True  # type: ignore[attr-defined]  # Layer-typed factory result
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    def test_rejects_non_tuple_option_containers(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(TypeError, match=rf"{label} extra_index_url must be a tuple"):
+            layer_cls(("httpx",), extra_index_url=["https://a/simple"])  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(TypeError, match=rf"{label} find_links must be a tuple"):
+            layer_cls(("httpx",), find_links=["/app/wheels"])  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize("flag", ["no_deps", "no_build_isolation", "pre"])
+    def test_rejects_non_bool_install_flags(
+        self, layer_cls: Callable[..., Layer], label: str, flag: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} {flag} must be a bool"):
+            layer_cls(("httpx",), **{flag: 1})
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    @pytest.mark.parametrize(
+        ("kwargs", "field"),
+        [
+            pytest.param(
+                {"packages": ("pkg @ https://user:pw@h/x.whl",)}, "package", id="packages"
+            ),
+            pytest.param(
+                {"index_url": "https://user:pw@index/simple"}, "index_url", id="index-url"
+            ),
+            pytest.param(
+                {"extra_index_url": ("https://user:pw@index/simple",)},
+                "extra_index_url",
+                id="extra-index-url",
+            ),
+            pytest.param(
+                {"find_links": ("https://user:pw@index/simple",)}, "find_links", id="find-links"
+            ),
+        ],
+    )
+    def test_rejects_embedded_credentials_without_echoing_them(
+        self,
+        layer_cls: Callable[..., Layer],
+        label: str,
+        kwargs: dict[str, Any],
+        field: str,
+    ) -> None:
+        options = {"packages": ("httpx",), **kwargs}
+
+        with pytest.raises(ValueError, match=rf"{label} {field}") as exc_info:
+            layer_cls(**options)
+
+        message = str(exc_info.value)
+        assert "user" not in message
+        assert "pw" not in message
+        assert "SecretMount" in message
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _PYTHON_PACKAGE_INSTALL_LAYERS, ids=_PYTHON_PACKAGE_INSTALL_IDS
+    )
+    def test_payload_carries_option_order_and_flags(
+        self, layer_cls: Callable[..., AnyLayer], label: str
+    ) -> None:
+        layer = layer_cls(
+            ("httpx",),
+            index_url="https://pypi.internal/simple",
+            extra_index_url=("https://b/simple", "https://a/simple", "https://a/simple"),
+            find_links=("/app/wheels", "wheels", "/app/wheels"),
+            no_deps=True,
+            no_build_isolation=True,
+            pre=True,
+        )
+
+        assert layer_payload(layer) == {
+            "type": label,
+            "packages": ["httpx"],
+            "index_url": "https://pypi.internal/simple",
+            "extra_index_url": ["https://b/simple", "https://a/simple", "https://a/simple"],
+            "find_links": ["/app/wheels", "wheels", "/app/wheels"],
+            "no_deps": True,
+            "no_build_isolation": True,
+            "pre": True,
+        }
+
+
+_VERSION_PINNED_PACKAGE_MANAGER_LAYERS: list[tuple[type[Layer], str, str, str]] = [
+    (PnpmInstall, "pnpm_install", "pnpm_version", "9.12.3"),
+    (YarnInstall, "yarn_install", "yarn_version", "1.22.22"),
+]
+_VERSION_PINNED_PACKAGE_MANAGER_IDS = [
+    label for _, label, _, _ in _VERSION_PINNED_PACKAGE_MANAGER_LAYERS
+]
+
+
+class TestPackageManagerVersionPin:
+    """Exact SemVer pinning of the npm-bootstrapped JS package managers."""
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    def test_payload_carries_the_pin_only_when_set(
+        self, layer_cls: Callable[..., AnyLayer], label: str, version_field: str, pin: str
+    ) -> None:
+        unpinned = layer_cls(("cowsay",))
+        pinned = layer_cls(("cowsay",), **{version_field: pin})
+
+        assert getattr(unpinned, version_field) is None
+        assert layer_payload(unpinned) == {"type": label, "packages": ["cowsay"]}
+        assert getattr(pinned, version_field) == pin
+        assert layer_payload(pinned) == {
+            "type": label,
+            "packages": ["cowsay"],
+            version_field: pin,
+        }
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    @pytest.mark.parametrize(
+        "version",
+        [
+            pytest.param("latest", id="dist-tag"),
+            pytest.param("^9.12.0", id="caret-range"),
+            pytest.param("9.12", id="partial-version"),
+            pytest.param("v9.12.0", id="v-prefix"),
+        ],
+    )
+    def test_rejects_a_floating_version(
+        self,
+        layer_cls: Callable[..., AnyLayer],
+        label: str,
+        version_field: str,
+        pin: str,
+        version: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} {version_field}"):
+            layer_cls(("cowsay",), **{version_field: version})
+
+    @pytest.mark.parametrize(
+        ("layer_cls", "label", "version_field", "pin"),
+        _VERSION_PINNED_PACKAGE_MANAGER_LAYERS,
+        ids=_VERSION_PINNED_PACKAGE_MANAGER_IDS,
+    )
+    def test_rejects_a_non_str_version(
+        self, layer_cls: Callable[..., AnyLayer], label: str, version_field: str, pin: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"{label} {version_field} must be a str"):
+            layer_cls(("cowsay",), **{version_field: 9})
+
+    @pytest.mark.parametrize(
+        "version",
+        [
+            pytest.param("0.27.5", id="pre-1.x"),
+            pytest.param("2.4.3", id="yarn-2"),
+            pytest.param("4.0.0", id="yarn-4"),
+        ],
+    )
+    def test_yarn_install_rejects_non_classic_versions(self, version: str) -> None:
+        with pytest.raises(ValueError, match=r"yarn_install yarn_version.*Yarn Classic 1\.x"):
+            YarnInstall(("cowsay",), yarn_version=version)
 
 
 class TestEnvLayerValidation:

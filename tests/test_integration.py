@@ -26,7 +26,8 @@ import signal
 import subprocess
 import tarfile
 import uuid
-from collections.abc import Callable, Iterator
+import zipfile
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -378,6 +379,53 @@ def _find_debugfs() -> str:
     pytest.fail("debugfs not found on PATH (install e2fsprogs)")
 
 
+def _write_minimal_wheel(
+    directory: Path,
+    *,
+    distribution: str,
+    version: str,
+    module: str,
+    requires_dist: Sequence[str] = (),
+) -> Path:
+    """Write a minimal pure-Python wheel with stdlib ``zipfile``.
+
+    Building the wheel on the host lets the container install run through pip's
+    and uv's real local-wheel path without network access or a build backend.
+    """
+    dist_info = f"{distribution}-{version}.dist-info"
+    wheel_path = directory / f"{distribution}-{version}-py3-none-any.whl"
+    metadata_lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {distribution.replace('_', '-')}",
+        f"Version: {version}",
+        "Summary: containerspec local wheel install fixture",
+        *(f"Requires-Dist: {req}" for req in requires_dist),
+    ]
+    metadata = "\n".join(metadata_lines) + "\n"
+    wheel_metadata = (
+        "Wheel-Version: 1.0\n"
+        "Generator: containerspec-tests\n"
+        "Root-Is-Purelib: true\n"
+        "Tag: py3-none-any\n"
+    )
+    # Hash and size fields may be empty in RECORD; pip and uv accept an
+    # unhashed RECORD for a wheel installed from a local file.
+    record = "\n".join(
+        (
+            f"{module}.py,,",
+            f"{dist_info}/METADATA,,",
+            f"{dist_info}/WHEEL,,",
+            f"{dist_info}/RECORD,,",
+        )
+    )
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        archive.writestr(f"{module}.py", f'__version__ = "{version}"\n')
+        archive.writestr(f"{dist_info}/METADATA", metadata)
+        archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
+        archive.writestr(f"{dist_info}/RECORD", f"{record}\n")
+    return wheel_path
+
+
 class TestDockerTargetBuild:
     @pytest.mark.asyncio
     async def test_python_pip_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:
@@ -421,6 +469,67 @@ class TestDockerTargetBuild:
         result = _docker_run(built.tag, "python", "-c", "import httpx; print('uv-ok')")
         assert result.returncode == 0, result.stderr.decode()
         assert b"uv-ok" in result.stdout
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    async def test_pip_installs_a_local_wheel_with_find_links_and_no_deps(
+        self,
+        tmp_path: Path,
+        installer: str,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        wheel_dir = tmp_path / "wheels"
+        wheel_dir.mkdir()
+        _write_minimal_wheel(
+            wheel_dir,
+            distribution="containerspec_wheel_fixture",
+            version="1.2.3",
+            module="containerspec_wheel_fixture",
+            requires_dist=("containerspec-dep-fixture==0.1.0",),
+        )
+        _write_minimal_wheel(
+            wheel_dir,
+            distribution="containerspec_dep_fixture",
+            version="0.1.0",
+            module="containerspec_dep_fixture",
+        )
+        direct_wheel = _write_minimal_wheel(
+            wheel_dir,
+            distribution="containerspec_direct_wheel",
+            version="2.0.0",
+            module="containerspec_direct_wheel",
+        )
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        if installer == "uv_pip_install":
+            spec = spec.add_python("3.12")
+        install = getattr(spec.copy(str(wheel_dir), "/app/wheels/"), installer)
+        spec = install(
+            "containerspec-wheel-fixture==1.2.3",
+            f"/app/wheels/{direct_wheel.name}",
+            find_links=["/app/wheels"],
+            no_deps=True,
+        ).entrypoint([])
+
+        built = await spec.build(docker_tag_factory(f"containerspec-test-{installer}-wheel"))
+
+        check = (
+            "import importlib\n"
+            "import containerspec_wheel_fixture as wheel_pkg\n"
+            "import containerspec_direct_wheel as direct_pkg\n"
+            "assert wheel_pkg.__version__ == '1.2.3', wheel_pkg.__version__\n"
+            "assert direct_pkg.__version__ == '2.0.0', direct_pkg.__version__\n"
+            "try:\n"
+            "    importlib.import_module('containerspec_dep_fixture')\n"
+            "except ModuleNotFoundError:\n"
+            "    print('ok')\n"
+            "else:\n"
+            "    raise AssertionError('containerspec_dep_fixture must not be installed')\n"
+        )
+        result = _docker_run(built.tag, "python", "-c", check)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().strip() == "ok"
 
     @pytest.mark.asyncio
     async def test_node_nvm_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:
@@ -716,19 +825,22 @@ class TestRootlessToolInstalls:
         assert b"ripgrep" in result.stdout
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("pnpm_version", [None, "9.12.3"], ids=["unpinned", "pinned"])
     async def test_pnpm_install_builds_and_runs_as_non_root(
-        self, docker_tag_factory: Callable[[str], str]
+        self,
+        pnpm_version: str | None,
+        docker_tag_factory: Callable[[str], str],
     ) -> None:
-        """pnpm_install() used to fail the build outright: `pnpm add -g` errors
-        with "configured global bin directory ... is not in PATH" unless
-        PNPM_HOME is set and exported to PATH first."""
+        """pnpm_install() must configure PNPM_HOME and PATH so `pnpm add -g`
+        succeeds both unpinned and with an exact SemVer pin, placing global
+        binaries under /opt/pnpm/bin when installed as root."""
         from containerspec import ImageSpec
 
         spec = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
-            .pnpm_install("cowsay")
+            .pnpm_install("cowsay", pnpm_version=pnpm_version)
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
@@ -736,28 +848,68 @@ class TestRootlessToolInstalls:
         result = _docker_run(built.tag, "/opt/pnpm/bin/cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
+        version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode()
+        reported = version.stdout.decode().strip()
+        if pnpm_version is not None:
+            assert reported == pnpm_version
+        else:
+            assert reported
 
     @pytest.mark.asyncio
-    async def test_yarn_install_builds_and_runs(
+    async def test_pinned_pnpm_install_builds_and_runs_after_user(
         self, docker_tag_factory: Callable[[str], str]
     ) -> None:
-        """yarn_install() assumed yarn was already on PATH, but nvm-installed
-        node doesn't bundle yarn (only official node Docker images do via
-        corepack) — `yarn global add` failed with "executable file not
-        found". Must bootstrap yarn via npm first."""
+        """A pinned pnpm_install() after .user() must place global binaries
+        under the active user's PNPM_HOME/bin and pin pnpm to that release."""
+        from containerspec import ImageSpec
+
+        pinned_pnpm = "9.12.3"
+        spec = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .apt_install("curl", "ca-certificates")
+            .user(uid=1000, gid=1000, name="app")
+            .nvm_install("22")
+            .pnpm_install("cowsay", pnpm_version=pinned_pnpm)
+            .entrypoint([])
+        )
+        built = await spec.build(docker_tag_factory("containerspec-test-pnpm-after-user"))
+        result = _docker_run(built.tag, "/home/app/.local/share/pnpm/bin/cowsay", "hi", timeout=60)
+        assert result.returncode == 0, result.stderr.decode()
+        assert b"hi" in result.stdout
+        version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode()
+        assert version.stdout.decode().strip() == pinned_pnpm
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yarn_version", [None, "1.22.22"], ids=["unpinned", "pinned"])
+    async def test_yarn_install_builds_and_runs(
+        self,
+        yarn_version: str | None,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        """yarn_install() must bootstrap yarn via npm before `yarn global add`,
+        working both unpinned and with an exact Yarn Classic 1.x pin."""
         from containerspec import ImageSpec
 
         spec = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
-            .yarn_install("cowsay")
+            .yarn_install("cowsay", yarn_version=yarn_version)
             .entrypoint([])
         )
         built = await spec.build(docker_tag_factory("containerspec-test-yarn"))
         result = _docker_run(built.tag, "cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
+        version = _docker_run(built.tag, "yarn", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode()
+        reported = version.stdout.decode().strip()
+        if yarn_version is not None:
+            assert reported == yarn_version
+        else:
+            assert reported
 
 
 class TestAlpineBuild:

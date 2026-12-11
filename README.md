@@ -99,9 +99,10 @@ for complete docstring-level signatures and types.
 ### `ImageSpec` methods
 
 Every method returns a new frozen `ImageSpec` (the original is never mutated).
-Install/package layers sort their inputs within the layer so reordering
-arguments does not change the hash; `run_commands` preserves order. Methods that
-take packages raise `ValueError` if called with no arguments.
+Install/package layers sort their package requirements within the layer so
+reordering arguments does not change the hash, while `index_url` sources passed
+as `extra_index_url`/`find_links` and `run_commands` preserve caller order.
+Methods that take packages raise `ValueError` if called with no arguments.
 
 #### Construction
 
@@ -127,8 +128,42 @@ take packages raise `ValueError` if called with no arguments.
 | `zypper_update()` | `ImageSpec` | openSUSE. One atomic `RUN` running `zypper --non-interactive update` with the same mounted cache handling (the persistent repository-rewriting `modifyrepo --all --keep-packages` prelude while mounted, same-layer `zypper clean -a` when unmounted). |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
-| `uv_pip_install(*packages)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
-| `pip_install(*packages)` | `ImageSpec` | Standard `pip install`. Packages sorted. Uses a pip cache mount when BuildKit is enabled and the active home is known; passes `--no-cache-dir` whenever no mount is emitted. |
+| `uv_pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Accepts PEP 508 requirements (specifiers, extras, markers), local wheel/directory specs, and direct URL/VCS references, sorted within the layer. `index_url`, `extra_index_url`, and URL `find_links` entries must be absolute `http`/`https`/`file` URLs without embedded userinfo, query strings, or fragments; `extra_index_url` and `find_links` keep the caller's order and duplicates. Renders `--index-url`, `--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then `--prerelease=allow` when `pre=True`. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
+| `pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Standard `pip install` with the same requirement and option contract as `uv_pip_install()`, rendering `--pre` instead of `--prerelease=allow`. Uses a pip cache mount when BuildKit is enabled and the active home is known; passes `--no-cache-dir` whenever no mount is emitted. |
+
+Python requirements and indexes. `uv_pip_install()` and `pip_install()` pass
+each requirement to `pip`/`uv` as a single exec-form argument, so PEP 508
+requirements — specifiers, extras, environment markers, local wheels and
+directories, and direct URL/VCS references — need no shell quoting:
+
+```python
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .copy("wheels/", "/app/wheels/")
+    .copy("app/", "/app/")
+    .pip_install(
+        "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
+        "./app",
+        'httpx; python_version >= "3.12"',
+        index_url="https://pypi.internal/simple",
+        extra_index_url=["https://mirror.internal/simple"],
+        find_links=["/app/wheels"],
+        no_deps=True,
+    )
+)
+```
+
+Requirements are sorted within the layer so reordering arguments keeps the
+content hash stable, while `extra_index_url` and `find_links` keep the caller's
+order and duplicates because uv resolves indexes by priority. `index_url`,
+`extra_index_url`, and URL `find_links` entries must be absolute `http`,
+`https`, or `file` URLs and reject embedded userinfo, query strings, and
+fragments (blocking presigned tokens and SAS keys). Requirement URLs reject
+embedded userinfo (allowing passwordless SSH usernames such as
+`git+ssh://git@host/repo`), while query strings and fragments (such as
+`#sha256=` or `#subdirectory=`) pass through verbatim into the rendered
+Dockerfile and `content_hash()` — do not put presigned wheel URLs with secret
+query tokens directly in requirements.
 
 #### Language toolchains
 
@@ -136,13 +171,37 @@ take packages raise `ValueError` if called with no arguments.
 |--------|---------|-------|
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
-| `pnpm_install(*packages)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. |
-| `yarn_install(*packages)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. |
+| `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
+| `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
 | `gem_install(*packages)` | `ImageSpec` | RubyGems (`gem install`). Packages sorted. Requires Ruby on PATH. |
 | `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
 | `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
+
+Node package-manager pins. `pnpm_install()` and `yarn_install()` bootstrap the
+manager itself with `npm install -g`, so pin it to make rebuilds reproducible:
+
+```python
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .apt_install("curl", "ca-certificates")
+    .nvm_install("22")
+    .pnpm_install("typescript", pnpm_version="9.12.3")
+    .yarn_install("prettier", yarn_version="1.22.22")
+)
+```
+
+Only an exact SemVer 2.0.0 release is accepted — dist-tags (`latest`), ranges
+(`^9.12.0`), partial versions (`9.12`), and `v`/`=` prefixes are rejected at
+construction because they would float the build away from the pin. For
+`yarn_install()`, `yarn_version` must also be a Yarn Classic `1.x` release
+because `yarn_install()` renders `yarn global add` (removed in Yarn 2+). The pin
+is part of `layer_payload()` and therefore of `content_hash()`, so changing it
+rebuilds the layer; omitting it renders the same unpinned bootstrap as before. A
+pinned pnpm install also passes `--config.global-bin-dir=PNPM_HOME/bin`, because
+pnpm releases before 11 install global binaries into `PNPM_HOME` itself; the
+override is scoped to that one `pnpm add` command.
 
 #### Filesystem / metadata
 

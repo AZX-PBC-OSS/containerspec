@@ -562,6 +562,85 @@ airgapped_dockerfile = spec.to_dockerfile(syntax=None)
 pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
 ```
 
+## Python requirements and indexes
+
+`pip_install()` and `uv_pip_install()` pass each requirement to `pip`/`uv` as a
+single exec-form argument, so PEP 508 requirements — specifiers, extras,
+environment markers, local wheels and directories, and direct URL/VCS
+references — need no shell quoting:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .copy("wheels/", "/app/wheels/")
+    .copy("app/", "/app/")
+    .workdir("/app")
+    .pip_install(
+        "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
+        ".[dev]",
+        'httpx; python_version >= "3.12"',
+        index_url="https://pypi.internal/simple",
+        extra_index_url=["https://mirror-a.internal/simple", "https://mirror-b.internal/simple"],
+        find_links=["/app/wheels"],
+        no_deps=True,
+    )
+)
+
+print(spec.to_dockerfile())
+```
+
+Requirements are sorted within the layer so reordering arguments keeps the
+content hash stable; `extra_index_url` and `find_links` keep the caller's order
+and duplicates because uv resolves indexes by priority. Flags render after the
+cache flag and before the requirements in a fixed order: `--index-url`,
+`--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then
+`--prerelease=allow` (uv) or `--pre` (pip) when `pre=True`.
+
+`index_url`, `extra_index_url`, and URL `find_links` entries must be absolute
+`http`, `https`, or `file` URLs and reject embedded userinfo, query strings, and
+fragments (blocking presigned tokens and SAS keys), with an error that never
+repeats the value. Requirement URLs reject embedded userinfo (allowing
+passwordless SSH usernames such as `git+ssh://git@host/repo`, which select the
+remote account rather than a secret), while query strings and fragments (such as
+`#sha256=` or `#subdirectory=`) pass through verbatim into the rendered
+Dockerfile and `content_hash()` — callers must not put presigned wheel URLs with
+secret query tokens directly in requirements.
+
+## Node package-manager pins
+
+`pnpm_install()` and `yarn_install()` bootstrap the package manager itself with
+`npm install -g`, so an unpinned call installs whatever release is current when
+the image is built. Pass `pnpm_version` or `yarn_version` to pin the
+bootstrapped manager to an exact release:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .apt_install("curl", "ca-certificates")
+    .nvm_install("22")
+    .pnpm_install("typescript", pnpm_version="9.12.3")
+    .yarn_install("prettier", yarn_version="1.22.22")
+    .entrypoint([])
+)
+
+print(spec.to_dockerfile())
+# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN ["npm", "install", "-g", "yarn@1.22.22"]
+```
+
+Only an exact SemVer 2.0.0 release is accepted. Dist-tags (`latest`), ranges
+(`^9.12.0`), partial versions (`9.12`), leading zeros, and `v`/`=` prefixes are
+rejected when the layer is constructed because they would float the build away
+from the pin. `yarn_version` must be an exact Yarn Classic `1.x` SemVer release
+because `yarn_install()` renders `yarn global add` (removed in Yarn 2+). The pin
+participates in `layer_payload()` and `content_hash()`, so a different pin
+rebuilds the layer, while omitting it keeps the existing unpinned Dockerfile and
+hash unchanged.
+
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`

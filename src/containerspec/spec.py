@@ -62,6 +62,7 @@ from containerspec.validation import (
     validate_image_ref,
     validate_int,
     validate_package,
+    validate_python_requirement,
     validate_repo_name,
     validate_stage_name,
     validate_str,
@@ -139,6 +140,19 @@ def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple
             f"{type(commands).__name__}"
         )
     return tuple(commands)
+
+
+def _normalize_python_sources(value: object, *, option: str) -> tuple[str, ...]:
+    """Normalize an index / find-links option to a tuple, preserving order and duplicates."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, bytes | bytearray) or not isinstance(value, Sequence):
+        raise TypeError(f"{option} must be a str or a sequence of str, got {type(value).__name__}")
+    # Elements are validated by the layer the caller constructs; this only
+    # narrows the container shape. Caller order and duplicates stay intact.
+    return cast(tuple[str, ...], tuple(cast(Sequence[object], value)))
 
 
 @dataclass(frozen=True)
@@ -287,6 +301,36 @@ class ImageSpec:
         # instead of a sort TypeError; the layer then revalidates the frozen tuple.
         return self._with(layer_cls(tuple(sorted(packages, key=validate_package))))
 
+    def _with_python_packages(
+        self,
+        layer_cls: type[PipInstall | UvPipInstall],
+        label: str,
+        packages: tuple[str, ...],
+        *,
+        index_url: str | None,
+        extra_index_url: str | Sequence[str] | None,
+        find_links: str | Sequence[str] | None,
+        no_deps: bool,
+        no_build_isolation: bool,
+        pre: bool,
+    ) -> ImageSpec:
+        # Same validate-then-sort shape as _with_packages; index and find-links
+        # order is preserved verbatim because uv resolves indexes by priority.
+        sorted_packages = tuple(sorted(packages, key=validate_python_requirement))
+        return self._with(
+            layer_cls(
+                sorted_packages,
+                index_url=index_url,
+                extra_index_url=_normalize_python_sources(
+                    extra_index_url, option=f"{label} extra_index_url"
+                ),
+                find_links=_normalize_python_sources(find_links, option=f"{label} find_links"),
+                no_deps=no_deps,
+                no_build_isolation=no_build_isolation,
+                pre=pre,
+            )
+        )
+
     def add_python(
         self,
         version: str,
@@ -369,9 +413,19 @@ class ImageSpec:
         """Bring the openSUSE base's packages up to date with zypper update."""
         return self._with(SystemUpdate(manager="zypper"))
 
-    def yarn_install(self, *packages: str) -> ImageSpec:
-        """Install npm packages globally via yarn. Requires nvm_install or base with node."""
-        return self._with_packages(YarnInstall, packages)
+    def yarn_install(self, *packages: str, yarn_version: str | None = None) -> ImageSpec:
+        """Install npm packages globally via yarn. Requires nvm_install or base with node.
+
+        ``yarn_version`` pins the yarn release bootstrapped with ``npm`` to an exact
+        Yarn Classic ``1.x`` SemVer 2.0.0 release such as ``"1.22.22"``; omitting it
+        installs the latest release. Dist-tags, ranges, partial versions, and
+        non-``1.x`` releases are rejected because floating specs drift away from the
+        pin and ``yarn_install()`` renders ``yarn global add`` (removed in Yarn 2+).
+        """
+        return self._with_packages(
+            lambda layer_packages: YarnInstall(layer_packages, yarn_version=yarn_version),
+            packages,
+        )
 
     def gem_install(self, *packages: str) -> ImageSpec:
         """Install Ruby gems. Requires Ruby in base image or installed via run_commands."""
@@ -384,11 +438,82 @@ class ImageSpec:
         """
         return self._with_packages(GoInstall, packages)
 
-    def uv_pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvPipInstall, packages)
+    def uv_pip_install(
+        self,
+        *packages: str,
+        index_url: str | None = None,
+        extra_index_url: str | Sequence[str] | None = None,
+        find_links: str | Sequence[str] | None = None,
+        no_deps: bool = False,
+        no_build_isolation: bool = False,
+        pre: bool = False,
+    ) -> ImageSpec:
+        """Install Python requirements with ``uv pip install``.
 
-    def pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PipInstall, packages)
+        Requirements may be PEP 508 specifiers and markers, local wheel or
+        directory specs (``./app``, ``.[dev]``,
+        ``/app/wheels/pkg-1.0-py3-none-any.whl[extra]``), and direct URL or VCS
+        references. They render as exec-form argv and are sorted within the layer
+        for hash stability.
+
+        ``index_url`` and ``extra_index_url`` select the indexes uv consults;
+        ``extra_index_url`` keeps the caller's order and duplicates because uv
+        resolves indexes by priority. ``find_links`` adds local directories or
+        HTML pages to search. ``no_deps`` and ``no_build_isolation`` map to the
+        pip flags of the same name, and ``pre`` allows prereleases.
+
+        ``index_url``, ``extra_index_url``, and URL ``find_links`` entries must be
+        absolute ``http``, ``https``, or ``file`` URLs and reject embedded
+        userinfo, query strings, and fragments (blocking presigned tokens and SAS
+        keys). Requirement URLs reject embedded userinfo (allowing passwordless
+        SSH usernames such as ``git+ssh://git@host/repo``), while query strings
+        and fragments (such as ``#sha256=`` or ``#subdirectory=``) pass through
+        verbatim into the rendered Dockerfile and :meth:`content_hash` — do not
+        put presigned wheel URLs with secret query tokens directly in requirements.
+        """
+        return self._with_python_packages(
+            UvPipInstall,
+            "uv_pip_install",
+            packages,
+            index_url=index_url,
+            extra_index_url=extra_index_url,
+            find_links=find_links,
+            no_deps=no_deps,
+            no_build_isolation=no_build_isolation,
+            pre=pre,
+        )
+
+    def pip_install(
+        self,
+        *packages: str,
+        index_url: str | None = None,
+        extra_index_url: str | Sequence[str] | None = None,
+        find_links: str | Sequence[str] | None = None,
+        no_deps: bool = False,
+        no_build_isolation: bool = False,
+        pre: bool = False,
+    ) -> ImageSpec:
+        """Install Python requirements with ``pip install``.
+
+        Requirements, options, and URL validation rules behave as in
+        :meth:`uv_pip_install`, with ``pre`` rendering pip's ``--pre`` flag.
+        ``index_url``, ``extra_index_url``, and URL ``find_links`` entries reject
+        embedded userinfo, query strings, and fragments; requirement URLs reject
+        embedded userinfo (allowing passwordless SSH usernames) while preserving
+        query strings and fragments verbatim, so do not put presigned wheel URLs
+        with secret query tokens directly in requirements.
+        """
+        return self._with_python_packages(
+            PipInstall,
+            "pip_install",
+            packages,
+            index_url=index_url,
+            extra_index_url=extra_index_url,
+            find_links=find_links,
+            no_deps=no_deps,
+            no_build_isolation=no_build_isolation,
+            pre=pre,
+        )
 
     def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Set environment variables (ENV).
@@ -905,8 +1030,18 @@ class ImageSpec:
     def npm_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(NpmInstall, packages)
 
-    def pnpm_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PnpmInstall, packages)
+    def pnpm_install(self, *packages: str, pnpm_version: str | None = None) -> ImageSpec:
+        """Install pnpm packages globally. Requires nvm_install or base with node.
+
+        ``pnpm_version`` pins the pnpm release bootstrapped with ``npm`` to an exact
+        SemVer 2.0.0 version such as ``"9.12.0"``; omitting it installs the latest
+        release. Dist-tags, ranges, and partial versions are rejected because they
+        would float the build away from the pin.
+        """
+        return self._with_packages(
+            lambda layer_packages: PnpmInstall(layer_packages, pnpm_version=pnpm_version),
+            packages,
+        )
 
     def brew_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(BrewInstall, packages)

@@ -34,9 +34,13 @@ from containerspec.validation import (
     validate_label_mapping,
     validate_mount_target,
     validate_name,
+    validate_npm_version,
     validate_octal_mode,
     validate_package,
     validate_path,
+    validate_python_find_links,
+    validate_python_index_url,
+    validate_python_requirement,
     validate_secret_mount_id,
     validate_stage_name,
     validate_str,
@@ -80,6 +84,45 @@ class _PackageInstall(Layer):
             raise ValueError(f"{self._LABEL} requires at least one package")
         for package in cast(tuple[object, ...], self.packages):
             validate_package(package)
+
+
+@dataclass(frozen=True)
+class _PythonPackageInstall(Layer):
+    """Base for pip-family installs: Python requirements plus index and install options.
+
+    Requirements render as exec-form argv, so pip and uv stay the semantic PEP 508
+    parser; construction only enforces the trust-boundary rules. ``extra_index_url``
+    and ``find_links`` keep the caller's order and duplicates because uv resolves
+    indexes by priority.
+    """
+
+    packages: tuple[str, ...]
+    _LABEL: ClassVar[str] = "package install"
+    _: KW_ONLY
+    index_url: str | None = None
+    extra_index_url: tuple[str, ...] = ()
+    find_links: tuple[str, ...] = ()
+    no_deps: bool = False
+    no_build_isolation: bool = False
+    pre: bool = False
+
+    def __post_init__(self) -> None:
+        validate_tuple(self.packages, field=f"{self._LABEL} packages")
+        if not self.packages:
+            raise ValueError(f"{self._LABEL} requires at least one package")
+        for package in cast(tuple[object, ...], self.packages):
+            validate_python_requirement(package, field=f"{self._LABEL} package")
+        if self.index_url is not None:
+            validate_python_index_url(self.index_url, field=f"{self._LABEL} index_url")
+        validate_tuple(self.extra_index_url, field=f"{self._LABEL} extra_index_url")
+        for url in cast(tuple[object, ...], self.extra_index_url):
+            validate_python_index_url(url, field=f"{self._LABEL} extra_index_url")
+        validate_tuple(self.find_links, field=f"{self._LABEL} find_links")
+        for entry in cast(tuple[object, ...], self.find_links):
+            validate_python_find_links(entry, field=f"{self._LABEL} find_links")
+        validate_bool(self.no_deps, field=f"{self._LABEL} no_deps")
+        validate_bool(self.no_build_isolation, field=f"{self._LABEL} no_build_isolation")
+        validate_bool(self.pre, field=f"{self._LABEL} pre")
 
 
 def _validate_command_sequence(commands: object, *, field: str) -> None:
@@ -189,12 +232,12 @@ class SystemUpdate(Layer):
 
 
 @dataclass(frozen=True)
-class UvPipInstall(_PackageInstall):
+class UvPipInstall(_PythonPackageInstall):
     _LABEL: ClassVar[str] = "uv_pip_install"
 
 
 @dataclass(frozen=True)
-class PipInstall(_PackageInstall):
+class PipInstall(_PythonPackageInstall):
     _LABEL: ClassVar[str] = "pip_install"
 
 
@@ -644,6 +687,13 @@ class NpmInstall(_PackageInstall):
 @dataclass(frozen=True)
 class PnpmInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "pnpm_install"
+    _: KW_ONLY
+    pnpm_version: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.pnpm_version is not None:
+            validate_npm_version(self.pnpm_version, field=f"{self._LABEL} pnpm_version")
 
 
 @dataclass(frozen=True)
@@ -669,6 +719,19 @@ class UvxInstall(_PackageInstall):
 @dataclass(frozen=True)
 class YarnInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "yarn_install"
+    _: KW_ONLY
+    yarn_version: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.yarn_version is not None:
+            validate_npm_version(self.yarn_version, field=f"{self._LABEL} yarn_version")
+            if not self.yarn_version.startswith("1."):
+                raise ValueError(
+                    f"Invalid {self._LABEL} yarn_version: {self.yarn_version!r}. "
+                    "yarn_install() renders 'yarn global add', which only Yarn Classic 1.x "
+                    "supports (Yarn 2+ removed 'yarn global')."
+                )
 
 
 @dataclass(frozen=True)
@@ -827,6 +890,24 @@ def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
     return payload
 
 
+def _python_install_payload(layer_type: str, layer: _PythonPackageInstall) -> dict[str, Any]:
+    """Serialize a pip-family install, omitting default options to keep hashes stable."""
+    payload: dict[str, Any] = {"type": layer_type, "packages": list(layer.packages)}
+    if layer.index_url is not None:
+        payload["index_url"] = layer.index_url
+    if layer.extra_index_url:
+        payload["extra_index_url"] = list(layer.extra_index_url)
+    if layer.find_links:
+        payload["find_links"] = list(layer.find_links)
+    if layer.no_deps:
+        payload["no_deps"] = True
+    if layer.no_build_isolation:
+        payload["no_build_isolation"] = True
+    if layer.pre:
+        payload["pre"] = True
+    return payload
+
+
 def layer_payload(
     layer: AnyLayer,
     *,
@@ -868,9 +949,9 @@ def layer_payload(
         case AurInstall():
             return {"type": "aur_install", "packages": list(layer.packages)}
         case UvPipInstall():
-            return {"type": "uv_pip_install", "packages": list(layer.packages)}
+            return _python_install_payload("uv_pip_install", layer)
         case PipInstall():
-            return {"type": "pip_install", "packages": list(layer.packages)}
+            return _python_install_payload("pip_install", layer)
         case Env():
             payload: dict[str, Any] = {"type": "env", "vars": dict(layer.vars)}
             if layer.expand:
@@ -974,7 +1055,13 @@ def layer_payload(
         case NpmInstall():
             return {"type": "npm_install", "packages": list(layer.packages)}
         case PnpmInstall():
-            return {"type": "pnpm_install", "packages": list(layer.packages)}
+            pnpm_payload: dict[str, Any] = {
+                "type": "pnpm_install",
+                "packages": list(layer.packages),
+            }
+            if layer.pnpm_version is not None:
+                pnpm_payload["pnpm_version"] = layer.pnpm_version
+            return pnpm_payload
         case BrewInstall():
             return {"type": "brew_install", "packages": list(layer.packages)}
         case RustInstall():
@@ -984,7 +1071,13 @@ def layer_payload(
         case UvxInstall():
             return {"type": "uvx_install", "packages": list(layer.packages)}
         case YarnInstall():
-            return {"type": "yarn_install", "packages": list(layer.packages)}
+            yarn_payload: dict[str, Any] = {
+                "type": "yarn_install",
+                "packages": list(layer.packages),
+            }
+            if layer.yarn_version is not None:
+                yarn_payload["yarn_version"] = layer.yarn_version
+            return yarn_payload
         case GemInstall():
             return {"type": "gem_install", "packages": list(layer.packages)}
         case GoInstall():

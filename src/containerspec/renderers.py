@@ -972,8 +972,26 @@ def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
+def _python_install_flags(layer: UvPipInstall | PipInstall, *, prerelease_flag: str) -> list[str]:
+    """Render index and install flags in deterministic, priority-preserving order."""
+    flags: list[str] = []
+    if layer.index_url is not None:
+        flags.extend(("--index-url", layer.index_url))
+    for url in layer.extra_index_url:
+        flags.extend(("--extra-index-url", url))
+    for path in layer.find_links:
+        flags.extend(("--find-links", path))
+    if layer.no_deps:
+        flags.append("--no-deps")
+    if layer.no_build_isolation:
+        flags.append("--no-build-isolation")
+    if layer.pre:
+        flags.append(prerelease_flag)
+    return flags
+
+
 def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    pkgs_repr = ", ".join(json.dumps(package) for package in layer.packages)
     # A live BuildKit cache mount already persists uv's cache; ``--no-cache`` is
     # only correct when there is nowhere to cache (BuildKit disabled, or the
     # active user has no statically known home — a create_home=False account owns
@@ -986,13 +1004,20 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
         "ENV UV_LINK_MODE=copy",
         _exec_run(
             [cache_mount],
-            ["uv", "pip", "install", *cache_args, *layer.packages],
+            [
+                "uv",
+                "pip",
+                "install",
+                *cache_args,
+                *_python_install_flags(layer, prerelease_flag="--prerelease=allow"),
+                *layer.packages,
+            ],
         ),
     ]
 
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    pkgs_repr = ", ".join(json.dumps(package) for package in layer.packages)
     # ``--no-cache-dir`` would defeat an active BuildKit cache mount, so it is
     # only emitted when no mount persists pip's cache.
     cache_mount = _home_cache_mount(".cache/pip", ctx)
@@ -1001,7 +1026,13 @@ def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
         f"# pip_install({pkgs_repr})",
         _exec_run(
             [cache_mount],
-            ["pip", "install", *cache_args, *layer.packages],
+            [
+                "pip",
+                "install",
+                *cache_args,
+                *_python_install_flags(layer, prerelease_flag="--pre"),
+                *layer.packages,
+            ],
         ),
     ]
 
@@ -1413,21 +1444,55 @@ def _render_npm_install(layer: NpmInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
+def _global_package_spec(name: str, version: str | None) -> str:
+    """Pin a bootstrapped package manager to ``name@version`` when a pin is given."""
+    return name if version is None else f"{name}@{version}"
+
+
+def _pnpm_global_bin_dir_args(pnpm_bin: str, version: str | None) -> list[str]:
+    """Name pnpm's global bin directory when the manager release is pinned.
+
+    pnpm releases before 11 install global binaries into ``PNPM_HOME`` itself and
+    later ones into ``PNPM_HOME/bin``, so a pin can select either layout. Naming
+    the directory the emitted ``PATH`` already carries keeps one documented
+    location for every pinned release. The override is scoped to the ``add``
+    command, so the rest of the image keeps pnpm's own defaults.
+    """
+    if version is None:
+        return []
+    return [f"--config.global-bin-dir={pnpm_bin}"]
+
+
 def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
     # pnpm refuses `add -g` unless PNPM_HOME is set and its bin dir is on
     # PATH. Root uses /opt/pnpm so a later non-root .user() can traverse it;
     # non-root installs under its own writable home directory.
     pnpm_home = "/opt/pnpm" if ctx.is_root else f"{ctx.home}/.local/share/pnpm"
+    pnpm_bin = f"{pnpm_home}/bin"
+    cache_mount = _home_cache_mount(".local/share/pnpm/store", ctx)
+    # BuildKit creates missing parent directories of a cache mount as root,
+    # leaving non-root PNPM_HOME unwritable by the active user unless the
+    # directory tree already exists before the mounted RUN executes.
+    prepare_dirs = (
+        [_exec_run([], ["mkdir", "-p", pnpm_bin])] if not ctx.is_root and cache_mount else []
+    )
     # Split: install pnpm itself, then add packages with the pnpm store cache.
     return [
         f"# pnpm_install({pkgs_repr})",
-        _exec_run([], ["npm", "install", "-g", "pnpm"]),
+        _exec_run([], ["npm", "install", "-g", _global_package_spec("pnpm", layer.pnpm_version)]),
         f"ENV PNPM_HOME={pnpm_home}",
-        f"ENV PATH={pnpm_home}/bin:$PATH",
+        f"ENV PATH={pnpm_bin}:$PATH",
+        *prepare_dirs,
         _exec_run(
-            [_home_cache_mount(".local/share/pnpm/store", ctx)],
-            ["pnpm", "add", "-g", *layer.packages],
+            [cache_mount],
+            [
+                "pnpm",
+                "add",
+                "-g",
+                *_pnpm_global_bin_dir_args(pnpm_bin, layer.pnpm_version),
+                *layer.packages,
+            ],
         ),
     ]
 
@@ -1529,7 +1594,7 @@ def _render_yarn_install(layer: YarnInstall, ctx: RenderContext) -> list[str]:
     # already on PATH — bootstrap it via npm first, same pattern as pnpm.
     return [
         f"# yarn_install({pkgs_repr})",
-        _exec_run([], ["npm", "install", "-g", "yarn"]),
+        _exec_run([], ["npm", "install", "-g", _global_package_spec("yarn", layer.yarn_version)]),
         _exec_run(
             [_home_cache_mount(".cache/yarn", ctx)],
             ["yarn", "global", "add", *layer.packages],

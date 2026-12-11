@@ -24,15 +24,18 @@ from containerspec import (
     Healthcheck,
     ImageSpec,
     Label,
+    Layer,
     NpmInstall,
     NvmInstall,
     PipInstall,
+    PnpmInstall,
     RunCommands,
     SwitchUser,
     User,
     UvPipInstall,
     Volume,
     Workdir,
+    YarnInstall,
 )
 from containerspec.validation import MAX_UID_GID
 
@@ -73,6 +76,56 @@ class TestImageSpecFluentApi:
         spec = ImageSpec.from_registry("base").pip_install("httpx", "rich")
         assert isinstance(spec.layers[0], PipInstall)
         assert spec.layers[0].packages == ("httpx", "rich")
+
+    def test_pip_install_sorts_pep508_requirements(self) -> None:
+        spec = ImageSpec.from_registry("base").pip_install(
+            "requests", "/app/wheels/pkg-1.0-py3-none-any.whl[extra]", ".[dev]"
+        )
+        assert isinstance(spec.layers[0], PipInstall)
+        assert spec.layers[0].packages == (
+            ".[dev]",
+            "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
+            "requests",
+        )
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    def test_install_options_preserve_order_and_duplicates(self, installer: str) -> None:
+        spec = getattr(ImageSpec.from_registry("base"), installer)(
+            "httpx",
+            index_url="https://pypi.internal/simple",
+            extra_index_url="https://a/simple",
+            find_links=["https://b/simple", "https://a/simple", "https://a/simple"],
+            no_deps=True,
+            no_build_isolation=True,
+            pre=True,
+        )
+        layer = spec.layers[0]
+
+        assert isinstance(layer, PipInstall | UvPipInstall)
+        assert layer.index_url == "https://pypi.internal/simple"
+        assert layer.extra_index_url == ("https://a/simple",)
+        assert layer.find_links == ("https://b/simple", "https://a/simple", "https://a/simple")
+        assert layer.no_deps is True
+        assert layer.no_build_isolation is True
+        assert layer.pre is True
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    @pytest.mark.parametrize("option", ["extra_index_url", "find_links"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(b"https://a/simple", id="bytes"),
+            pytest.param(bytearray(b"https://a/simple"), id="bytearray"),
+            pytest.param(3, id="non-sequence"),
+        ],
+    )
+    def test_install_options_reject_invalid_containers(
+        self, installer: str, option: str, value: object
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), installer)
+
+        with pytest.raises(TypeError, match=rf"{option} must be a str or a sequence"):
+            install("httpx", **{option: value})
 
     def test_env_sorted_by_key(self) -> None:
         spec = ImageSpec.from_registry("base").env({"B": "2", "A": "1"})
@@ -260,6 +313,44 @@ class TestImageSpecFluentApi:
         spec = ImageSpec.from_registry("base").npm_install("typescript", "prettier")
         assert isinstance(spec.layers[0], NpmInstall)
         assert spec.layers[0].packages == ("prettier", "typescript")
+
+    @pytest.mark.parametrize(
+        ("method", "layer_cls", "version_field", "version"),
+        [
+            pytest.param("pnpm_install", PnpmInstall, "pnpm_version", "9.12.3", id="pnpm"),
+            pytest.param("yarn_install", YarnInstall, "yarn_version", "1.22.22", id="yarn"),
+        ],
+    )
+    def test_package_manager_install_forwards_the_optional_version_pin(
+        self, method: str, layer_cls: type[Layer], version_field: str, version: str
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), method)
+
+        pinned = install("typescript", **{version_field: version})
+        unpinned = install("typescript")
+
+        assert isinstance(pinned.layers[0], layer_cls)
+        assert getattr(pinned.layers[0], version_field) == version
+        assert getattr(unpinned.layers[0], version_field) is None
+
+    @pytest.mark.parametrize(
+        ("method", "version_field", "range"),
+        [
+            pytest.param("pnpm_install", "pnpm_version", "^9.12.0", id="pnpm"),
+            pytest.param("yarn_install", "yarn_version", "^1.22.22", id="yarn"),
+        ],
+    )
+    def test_package_manager_install_rejects_a_floating_version_pin(
+        self, method: str, version_field: str, range: str
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), method)
+
+        with pytest.raises(ValueError, match=version_field):
+            install("typescript", **{version_field: range})
+
+    def test_yarn_install_rejects_non_classic_version_pin(self) -> None:
+        with pytest.raises(ValueError, match=r"yarn_install yarn_version.*Yarn Classic 1\.x"):
+            ImageSpec.from_registry("base").yarn_install("typescript", yarn_version="2.4.3")
 
     def test_dnf_install_sorted(self) -> None:
         spec = ImageSpec.from_registry("base").dnf_install("git", "curl")
@@ -898,6 +989,14 @@ class TestFluentEagerValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match="package name must be a str"):
             base.apt_install("git", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    def test_python_installers_reject_a_non_str_package_before_sorting(
+        self, installer: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="package must be a str"):
+            getattr(base, installer)("httpx", 1)
 
     def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

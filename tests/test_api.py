@@ -134,6 +134,20 @@ class TestImageSpecFluentApi:
         assert spec.layers[0].uid == 0
         assert spec.layers[0].gid == 0
 
+    def test_label_expand_flag(self) -> None:
+        spec = ImageSpec.from_registry("base").label(
+            {"org.opencontainers.image.revision": "$GIT_SHA"}, expand=True
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, Label)
+        assert layer.expand is True
+
+    def test_user_switch_false_flag(self) -> None:
+        spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="app", switch=False)
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.switch is False
+
     def test_user(self) -> None:
         spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="warden")
         assert isinstance(spec.layers[0], User)
@@ -761,6 +775,13 @@ class TestInputValidation:
             base.label({123: "val"})  # type: ignore[dict-item]
         with pytest.raises(ValueError, match="must be a str"):
             base.label({"org.example.port": 8080})  # type: ignore[dict-item]
+
+    def test_label_and_user_reject_non_bool_flags(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="label expand must be a bool"):
+            base.label({"org.example": "1"}, expand=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="user switch must be a bool"):
+            base.user(uid=1000, gid=1000, name="app", switch=1)  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
         ("bad_value", "match"),

@@ -23,6 +23,7 @@ from containerspec.layers import (
     Arg,
     AurInstall,
     BrewInstall,
+    CacheMount,
     CargoInstall,
     Chown,
     Cmd,
@@ -44,7 +45,9 @@ from containerspec.layers import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunMount,
     RustInstall,
+    SecretMount,
     SwitchUser,
     SystemUpdate,
     User,
@@ -54,13 +57,14 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
+    require_buildkit_for_layer,
     uv_image_ref,
 )
 from containerspec.validation import (
     MAX_UID_GID,
     escape_copy_literal,
     is_root_user_part,
-    require_buildkit_for_uv_version,
+    normalize_abs_path,
     validate_abs_fs_path,
     validate_image_ref,
     validate_int,
@@ -193,6 +197,24 @@ def _exec_run(mounts: list[str], args: list[str]) -> str:
     return " ".join(["RUN", *active_mounts, json.dumps(args)])
 
 
+def _inherited_owner_params(ctx: RenderContext) -> list[str] | None:
+    """Ownership params a mount inherits from the active build user.
+
+    Returns ``None`` when the active user is non-root with no statically known
+    numeric uid: BuildKit would then create a root-owned mount that user cannot
+    access, so a cache mount is omitted and a non-world-readable secret mount
+    raises ``ValueError``.
+    """
+    if ctx.is_root:
+        return []
+    if ctx.uid is None:
+        return None
+    params = [f"uid={ctx.uid}"]
+    if ctx.gid is not None:
+        params.append(f"gid={ctx.gid}")
+    return params
+
+
 def _cache_mount(
     target: str,
     ctx: RenderContext,
@@ -214,15 +236,14 @@ def _cache_mount(
     """
     if not ctx.buildkit:
         return ""
-    if not root_only and not ctx.is_root and ctx.uid is None:
-        return ""
-    if root_only or ctx.is_root:
-        owner = ""
-    elif ctx.gid is not None:
-        owner = f",uid={ctx.uid},gid={ctx.gid}"
+    if root_only:
+        owner: list[str] = []
     else:
-        owner = f",uid={ctx.uid}"
-    return f"--mount=type=cache,target={target},sharing={sharing}{owner}"
+        inherited = _inherited_owner_params(ctx)
+        if inherited is None:
+            return ""
+        owner = inherited
+    return ",".join([f"--mount=type=cache,target={target}", f"sharing={sharing}", *owner])
 
 
 def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "locked") -> str:
@@ -239,10 +260,68 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
     return _cache_mount(f"{home.rstrip('/')}/{rel_path}", ctx, sharing=sharing)
 
 
-def _normalize_abs_path(path: str) -> str:
-    """Normalize a POSIX path, collapsing POSIX-preserved leading ``//`` to ``/``."""
-    norm = posixpath.normpath(path)
-    return f"/{norm.lstrip('/')}" if norm.startswith("//") else norm
+def _mount_owner_params(uid: int | None, gid: int | None, ctx: RenderContext) -> list[str] | None:
+    """Ownership params for a typed mount: explicit ``uid``/``gid`` win, else inherit.
+
+    Returns ``None`` only when the mount sets no explicit ownership and the
+    active non-root user has no statically known numeric uid (see
+    :func:`_inherited_owner_params`).
+    """
+    if uid is None and gid is None:
+        return _inherited_owner_params(ctx)
+    params: list[str] = []
+    if uid is not None:
+        params.append(f"uid={uid}")
+    if gid is not None:
+        params.append(f"gid={gid}")
+    return params
+
+
+def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
+    """Render one ``run_commands()`` mount flag, or ``""`` when it must be omitted.
+
+    An explicit ``uid``/``gid`` on the mount wins verbatim. Otherwise the mount
+    inherits the active non-root user's ownership, which is what makes a cache
+    writable or a secret readable by that user; with no statically known owner,
+    a cache mount is omitted (a root-owned volume it cannot write to is worse
+    than no cache), while a secret mount raises ``ValueError`` unless it sets
+    a world-readable ``mode`` (other-read bit set, such as ``"0444"``).
+    """
+    match mount:
+        case CacheMount():
+            if not ctx.buildkit:
+                return ""
+            owner = _mount_owner_params(mount.uid, mount.gid, ctx)
+            if owner is None:
+                return ""
+            params = [f"type=cache,target={mount.target}", f"sharing={mount.sharing}"]
+            if mount.id is not None:
+                params.append(f"id={mount.id}")
+            if mount.mode is not None:
+                params.append(f"mode={mount.mode}")
+        case SecretMount():
+            owner = _mount_owner_params(mount.uid, mount.gid, ctx)
+            if owner is None:
+                effective_mode = mount.mode or "0400"
+                if (int(effective_mode, 8) & 0o004) == 0:
+                    raise ValueError(
+                        f"SecretMount({mount.id!r}) cannot be read by active user "
+                        f"{ctx.user_directive!r}: its numeric uid is not statically known, "
+                        f"so BuildKit would mount the secret as root with mode {effective_mode}. "
+                        "Pass explicit uid=/gid=, a world-readable mode= (for example "
+                        'mode="0444"), or switch to a numeric UID or .user()-created account.'
+                    )
+                owner = []
+            params = [f"type=secret,id={mount.id}"]
+            if mount.target is not None:
+                params.append(f"target={mount.target}")
+            if mount.required:
+                params.append("required=true")
+            if mount.mode is not None:
+                params.append(f"mode={mount.mode}")
+        case _:
+            assert_never(mount)
+    return f"--mount={','.join([*params, *owner])}"
 
 
 class _KnownUser(NamedTuple):
@@ -444,7 +523,7 @@ class RenderContext:
 
     def _validate_switch_user_home(self, user: str, home: str) -> None:
         """Ensure an explicit ``switch_user(..., home=...)`` agrees with runtime ``$HOME``."""
-        norm_home = _normalize_abs_path(home)
+        norm_home = normalize_abs_path(home)
         if self.env_home_set:
             if self.env_home is None:
                 raise ValueError(
@@ -453,7 +532,7 @@ class RenderContext:
                     "(expand=True): a bare USER directive does not override ENV HOME. Set a "
                     f'literal .env({{"HOME": {home!r}}}) before switch_user().'
                 )
-            if norm_home != _normalize_abs_path(self.env_home):
+            if norm_home != normalize_abs_path(self.env_home):
                 hint = (
                     f" or pass home={self.env_home!r}." if self._safe_env_home is not None else "."
                 )
@@ -466,7 +545,7 @@ class RenderContext:
             return
 
         identity = self._lookup_identity(user)
-        if identity is not None and norm_home != _normalize_abs_path(identity.passwd_home):
+        if identity is not None and norm_home != normalize_abs_path(identity.passwd_home):
             raise ValueError(
                 f"switch_user({user!r}, home={home!r}) conflicts with the account's "
                 f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
@@ -485,12 +564,15 @@ class RenderContext:
                 home=layer.effective_home if layer.create_home else None,
                 passwd_home=layer.effective_home,
             )
+            # The account is always registered for later .switch_user() lookups;
+            # with switch=False the previously active user stays active.
             self.known_users[layer.name] = identity
             self.known_uids[layer.uid] = identity
-            self.current_user = layer
-            self.switched_user = None
-            self.switched_home = None
-            self.has_selected_user = True
+            if layer.switch:
+                self.current_user = layer
+                self.switched_user = None
+                self.switched_home = None
+                self.has_selected_user = True
         elif isinstance(layer, Env):
             if "HOME" in layer.vars:
                 raw_home = layer.vars["HOME"]
@@ -566,6 +648,7 @@ def render_layer(
     paths the caller wrote. ``staged_copy_sources`` substitutes the staged
     context paths directly when rendering the build Dockerfile.
     """
+    require_buildkit_for_layer(layer, buildkit=ctx.buildkit)
     match layer:
         case AddPython():
             return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)
@@ -588,7 +671,7 @@ def render_layer(
         case Label():
             return _render_label(layer)
         case RunCommands():
-            return _render_run_commands(layer)
+            return _render_run_commands(layer, ctx)
         case Workdir():
             return _render_workdir(layer)
         case Chown():
@@ -683,7 +766,6 @@ def _render_add_python(
     resolved_digests: Mapping[str, str] | None = None,
 ) -> list[str]:
     version = layer.version
-    require_buildkit_for_uv_version(layer.uv_version, buildkit=ctx.buildkit)
     if _add_python_distro(spec, ctx) == "busybox":
         raise ValueError(
             "add_python() is not supported on BusyBox bases: uv-managed Python needs a "
@@ -975,17 +1057,17 @@ def _render_arg(layer: Arg) -> list[str]:
 def _render_label(layer: Label) -> list[str]:
     lines = [f"# label({json.dumps(dict(layer.labels))})"]
     for k, v in layer.labels.items():
-        formatted = format_directive_value(v, expand=False, always_quote=True)
+        formatted = format_directive_value(v, expand=layer.expand, always_quote=True)
         lines.append(f"LABEL {k}={formatted}")
     return lines
 
 
-def _render_run_commands(layer: RunCommands) -> list[str]:
+def _render_run_commands(layer: RunCommands, ctx: RenderContext) -> list[str]:
     cmds_repr = ", ".join(json.dumps(cmd) for cmd in layer.commands)
-    if len(layer.commands) == 1:
-        return [f"# run_commands({cmds_repr})", f"RUN {layer.commands[0]}"]
     chained = " && ".join(layer.commands)
-    return [f"# run_commands({cmds_repr})", f"RUN {chained}"]
+    mount_flags = (_run_mount_flag(mount, ctx) for mount in layer.mounts)
+    prefix = "".join(f"{flag} " for flag in mount_flags if flag)
+    return [f"# run_commands({cmds_repr})", f"RUN {prefix}{chained}"]
 
 
 def _render_workdir(layer: Workdir) -> list[str]:
@@ -1000,6 +1082,12 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
             validate_int(layer.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID),
         )
     if not ctx.has_selected_user:
+        if ctx.known_users:
+            raise ValueError(
+                f'chown("{layer.path}"): root is still active because the preceding .user() '
+                "call used switch=False. Call .switch_user(<name or uid>) to activate the "
+                "account before .chown(), or pass uid= and gid= explicitly."
+            )
         raise ValueError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '
             f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
@@ -1069,6 +1157,8 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
         comment += f", home={json.dumps(layer.home)}"
     if layer.shell is not None:
         comment += f", shell={json.dumps(layer.shell)}"
+    if not layer.switch:
+        comment += ", switch=False"
     comment += ")"
 
     if layer.create_home and layer.home is None and layer.shell is None:
@@ -1084,7 +1174,7 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
                 "user_add_no_create_home on its DistroProfile"
             )
         home = layer.effective_home
-        home_parent = posixpath.dirname(_normalize_abs_path(home))
+        home_parent = posixpath.dirname(normalize_abs_path(home))
         shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
         user_cmd = template.format(
             user_exists=build_user_exists_check(
@@ -1102,11 +1192,10 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    return [
-        comment,
-        f"RUN {group_cmd} && {user_cmd}",
-        f"USER {uid}:{gid}",
-    ]
+    lines = [comment, f"RUN {group_cmd} && {user_cmd}"]
+    if layer.switch:
+        lines.append(f"USER {uid}:{gid}")
+    return lines
 
 
 def _render_entrypoint(layer: Entrypoint) -> list[str]:
@@ -1172,18 +1261,21 @@ def _format_copy_parts(
     src: str | tuple[str, ...],
     dest: str,
     chown: str | None,
+    chmod: str | None,
 ) -> tuple[str, str, str]:
-    """Format already-validated COPY sources, chown flag, and comment args."""
+    """Format already-validated COPY sources, ``--chown``/``--chmod`` flags, and comment args."""
     raw_srcs = (src,) if isinstance(src, str) else src
     srcs_str = " ".join(raw_srcs)
     src_repr = f'"{raw_srcs[0]}"' if isinstance(src, str) else json.dumps(list(raw_srcs))
+    flags = ""
+    comment_opts = ""
     if chown is not None:
-        chown_flag = f"--chown={chown} "
-        chown_repr = f', chown="{chown}"'
-    else:
-        chown_flag = ""
-        chown_repr = ""
-    return srcs_str, chown_flag, f'{src_repr}, "{dest}"{chown_repr}'
+        flags += f"--chown={chown} "
+        comment_opts += f', chown="{chown}"'
+    if chmod is not None:
+        flags += f"--chmod={chmod} "
+        comment_opts += f', chmod="{chmod}"'
+    return srcs_str, flags, f'{src_repr}, "{dest}"{comment_opts}'
 
 
 def _copy_src_tokens(layer: Copy, *, canonical: bool = False) -> tuple[str, ...]:
@@ -1210,7 +1302,7 @@ def _render_copy(
 ) -> list[str]:
     """Render a ``COPY`` layer, optionally by canonical or staged source identity."""
     source = layer.canonical_src if canonical_copy_sources else layer.src
-    _, chown_flag, comment_args = _format_copy_parts(source, layer.dest, layer.chown)
+    _, copy_flags, comment_args = _format_copy_parts(source, layer.dest, layer.chown, layer.chmod)
     if staged_sources is not None:
         if len(staged_sources) != len(layer.src_paths):
             raise ValueError(
@@ -1223,15 +1315,17 @@ def _render_copy(
         sources = " ".join(_copy_src_tokens(layer, canonical=canonical_copy_sources))
     return [
         f"# copy({comment_args})",
-        f"COPY {chown_flag}{sources} {layer.dest}",
+        f"COPY {copy_flags}{sources} {layer.dest}",
     ]
 
 
 def _render_copy_from_stage(layer: CopyFromStage) -> list[str]:
-    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
+    srcs_str, copy_flags, comment_args = _format_copy_parts(
+        layer.src, layer.dest, layer.chown, layer.chmod
+    )
     return [
         f'# copy_from_stage("{layer.stage_name}", {comment_args})',
-        f"COPY --from={layer.stage_name} {chown_flag}{srcs_str} {layer.dest}",
+        f"COPY --from={layer.stage_name} {copy_flags}{srcs_str} {layer.dest}",
     ]
 
 
@@ -1253,10 +1347,12 @@ def _render_copy_from_image(
             f"{image}@{resolved_digests[image]}",
             field="copy_from_image image",
         )
-    srcs_str, chown_flag, comment_args = _format_copy_parts(layer.src, layer.dest, layer.chown)
+    srcs_str, copy_flags, comment_args = _format_copy_parts(
+        layer.src, layer.dest, layer.chown, layer.chmod
+    )
     return [
         f'# copy_from_image("{image}", {comment_args})',
-        f"COPY --from={from_ref} {chown_flag}{srcs_str} {layer.dest}",
+        f"COPY --from={from_ref} {copy_flags}{srcs_str} {layer.dest}",
     ]
 
 

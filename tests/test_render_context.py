@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import CacheMount, ImageSpec, SecretMount
 
 
 class TestRenderContextCacheMounts:
@@ -61,6 +61,161 @@ class TestRenderContextCacheMounts:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("httpx")
         df = spec.to_dockerfile()
         assert "/root/.cache/uv" in df
+
+
+class TestRunCommandsMountOwnership:
+    """``run_commands()`` mounts inherit the active user's ownership at render time."""
+
+    def test_cache_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 make"
+            in spec.to_dockerfile()
+        )
+
+    def test_secret_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="warden")
+            .run_commands("make", mounts=[SecretMount("build_token")])
+        )
+
+        assert "RUN --mount=type=secret,id=build_token,uid=1000,gid=1001 make" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_omits_ownership_for_root(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "make", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        assert "RUN --mount=type=cache,target=/var/cache/app,sharing=locked make" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_is_omitted_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "RUN make" in df
+        assert "type=cache" not in df
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_mode"),
+        [
+            pytest.param(None, "0400", id="default-mode"),
+            pytest.param("0440", "0440", id="group-only-mode"),
+        ],
+    )
+    def test_secret_mount_fails_fast_for_an_unknown_non_root_user_without_read_access(
+        self, mode: str | None, expected_mode: str
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[SecretMount("build_token", mode=mode)])
+        )
+
+        for call in (spec.to_dockerfile, lambda: spec.content_hash(client=None)):
+            with pytest.raises(ValueError) as exc_info:
+                call()
+            msg = str(exc_info.value)
+            assert "build_token" in msg
+            assert "nobody" in msg
+            assert expected_mode in msg
+
+    @pytest.mark.parametrize(
+        ("mount", "expected_flag"),
+        [
+            pytest.param(
+                SecretMount("build_token", uid=65534),
+                "--mount=type=secret,id=build_token,uid=65534",
+                id="explicit-uid",
+            ),
+            pytest.param(
+                SecretMount("build_token", gid=65534),
+                "--mount=type=secret,id=build_token,gid=65534",
+                id="explicit-gid",
+            ),
+            pytest.param(
+                SecretMount("build_token", mode="0444"),
+                "--mount=type=secret,id=build_token,mode=0444",
+                id="world-readable-mode",
+            ),
+        ],
+    )
+    def test_secret_mount_escape_hatches_render_for_an_unknown_non_root_user(
+        self, mount: SecretMount, expected_flag: str
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[mount])
+        )
+
+        assert f"RUN {expected_flag} make" in spec.to_dockerfile()
+        assert len(spec.content_hash(client=None)) == 64
+
+    def test_explicit_cache_ownership_survives_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[CacheMount("/var/cache/app", uid=1000, gid=1001)])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1001 make"
+            in spec.to_dockerfile()
+        )
+
+    def test_deferred_user_creation_leaves_mount_ownership_root_until_switch(self) -> None:
+        deferred = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        while_root = deferred.run_commands("make", mounts=[CacheMount("/var/cache/app")])
+        after_switch = while_root.switch_user("warden").run_commands(
+            "make again", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        assert "RUN --mount=type=cache,target=/var/cache/app,sharing=locked make" in (
+            while_root.to_dockerfile()
+        )
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 "
+            "make again"
+        ) in after_switch.to_dockerfile()
+
+    def test_explicit_mount_ownership_wins_over_the_active_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_commands(
+                "make",
+                mounts=[
+                    CacheMount("/var/cache/app", uid=0),
+                    SecretMount("build_token", gid=0),
+                ],
+            )
+        )
+
+        run_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("RUN --mount=")
+        ]
+
+        assert run_lines == [
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=0 "
+            "--mount=type=secret,id=build_token,gid=0 make"
+        ]
 
 
 class TestSystemUpdateDistroInference:
@@ -332,6 +487,143 @@ class TestAlpineUserRendering:
         df = spec.to_dockerfile()
         assert "addgroup" in df
         assert "adduser" in df
+
+
+class TestDeferredUserCreation:
+    """``user(..., switch=False)`` registers an account without activating it."""
+
+    def test_deferred_creation_omits_user_directive_and_names_switch_in_comment(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        df = spec.to_dockerfile()
+        assert '# user(uid=1000, gid=1000, name="warden", switch=False)' in df
+        assert "then groupadd -g 1000 warden; fi &&" in df
+        assert "then useradd -u 1000 -g 1000 -m -d /home/warden warden; fi" in df
+        assert "USER" not in df
+
+    def test_deferred_creation_keeps_root_active(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert "/root/.cache/uv" in df
+        assert "/home/warden/.cache" not in df
+
+    def test_deferred_creation_keeps_an_earlier_user_active(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .user(uid=2000, gid=2000, name="svc", switch=False)
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert '# user(uid=2000, gid=2000, name="svc", switch=False)' in df
+        assert "RUN mkdir -p /data && chown -R 1000:1000 /data" in df
+        assert "USER 1000:1000" in df
+        assert "USER 2000:2000" not in df
+
+    def test_bare_chown_after_deferred_creation_fails_eagerly(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        with pytest.raises(
+            ValueError,
+            match=r'chown\("/data"\): root is still active.*switch=False.*\.switch_user\(',
+        ):
+            spec.chown("/data")
+
+    def test_switch_user_activates_the_registered_deferred_account(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("warden")
+            .uv_pip_install("httpx")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "RUN mkdir -p /data && chown -R 1000:1000 /data" in df
+        assert "USER warden" in df
+
+    def test_numeric_switch_user_activates_the_registered_deferred_account(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("1000")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+    @pytest.mark.parametrize(
+        ("create_home", "home", "expected_home"),
+        [
+            pytest.param(True, "/var/lib/warden", "/var/lib/warden", id="custom-home"),
+            pytest.param(False, None, None, id="disabled-home"),
+        ],
+    )
+    def test_deferred_account_activation_respects_home_options(
+        self, create_home: bool, home: str | None, expected_home: str | None
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="warden",
+                create_home=create_home,
+                home=home,
+                switch=False,
+            )
+            .switch_user("warden")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        if expected_home is None:
+            assert "--mount=type=cache" not in df
+            assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in df
+        else:
+            assert (
+                f"--mount=type=cache,target={expected_home}/.cache/uv,"
+                "sharing=locked,uid=1000,gid=1000" in df
+            )
+        expected_hf_home = None if expected_home is None else f"{expected_home}/.cache/huggingface"
+        assert spec._resolve_hf_home() == expected_hf_home
+
+    def test_deferred_account_activates_across_stage_inheritance(self) -> None:
+        parent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_stage(parent).switch_user("warden").uv_pip_install("httpx")
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+    def test_bare_chown_still_resolves_after_an_explicit_root_switch(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("root")
+            .chown("/data")
+        )
+        chown_section = spec.to_dockerfile().split("# chown", 1)[1]
+        assert "RUN mkdir -p /data && chown -R 0:0 /data" in chown_section
+        assert "USER" not in chown_section
 
 
 class TestSwitchUserRenderContext:

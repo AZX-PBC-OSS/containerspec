@@ -23,6 +23,7 @@ from containerspec import (
     BuildKitBackend,
     BuildTarget,
     BuiltImage,
+    CacheMount,
     DockerBackend,
     DockerTarget,
     FirecrackerRootfs,
@@ -31,6 +32,7 @@ from containerspec import (
     MissingToolError,
     OciArtifact,
     OciTarget,
+    SecretMount,
 )
 from tests.conftest import (
     EXT4_IMAGE_BYTES,
@@ -1687,6 +1689,27 @@ class TestBuildMetadataEnrichment:
         with pytest.raises(ValueError, match="/etc/passwd home '/nonexistent'"):
             await mismatched.build("warden/test", client=client, backend=FakeBackend())
 
+    @pytest.mark.asyncio
+    async def test_deferred_user_stays_root_until_switch_user(self) -> None:
+        deferred = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", switch=False
+        )
+        activated = deferred.switch_user("app")
+        inherited = ImageSpec.from_stage(deferred.with_stage("builder"))
+        client = FakeDockerClient()
+
+        for spec, expected_uid, expected_hf_home in (
+            (deferred, 0, "/root/.cache/huggingface"),
+            (activated, 1000, "/home/app/.cache/huggingface"),
+            (inherited, 0, "/root/.cache/huggingface"),
+            (inherited.switch_user("app"), 1000, "/home/app/.cache/huggingface"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=FakeBackend())
+
+            assert isinstance(result, BuiltImage)
+            assert result.uid == expected_uid
+            assert result.hf_home == expected_hf_home
+
 
 class TestBuildErrorHandling:
     @pytest.mark.asyncio
@@ -2266,6 +2289,34 @@ class TestBuildSecretRedaction:
         assert_no_secret_in_logs(caplog, forbidden)
 
     @pytest.mark.asyncio
+    async def test_buildkit_redacts_sensitive_expanded_label_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        label_secret = "super-secret-label-token-112233"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
+            {"org.opencontainers.image.token": label_secret}, expand=True
+        )
+        echoed_stderr = (
+            f'LABEL org.opencontainers.image.token="{label_secret}"\n'
+            "process exited with exit code 1 on linux/amd64"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=FakeDockerClient(), backend=BuildKitBackend())
+
+        outer = exc_info.value
+        assert outer.stderr is not None
+        assert "LABEL org.opencontainers.image.token=<redacted>" in outer.stderr
+        for text in (outer.stderr, str(outer)):
+            assert label_secret not in text
+            assert 'LABEL org.opencontainers.image.token="' not in text
+
+    @pytest.mark.asyncio
     async def test_docker_backend_redacts_echoed_secrets_across_worker_thread(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -2838,6 +2889,51 @@ class TestBuildDockerBackendNonBuildKit:
         assert client.images.build_calls == []
 
     @pytest.mark.asyncio
+    async def test_docker_backend_rejects_a_secret_mount_before_staging(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04").run_commands(
+            "make", mounts=[SecretMount("build_token")]
+        )
+        client = FakeDockerClient(registry_error=RuntimeError("registry unavailable"))
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(
+            ValueError, match=r"SecretMount\('build_token'\).*to_dockerfile\(\).*--secret"
+        ):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.registry_calls == []
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_rejects_copy_chmod_before_staging(self) -> None:
+        """A missing source proves the build was rejected before staging ran."""
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).copy(
+            "/nonexistent/run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="755"
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_degrades_a_cache_mount_by_omission(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).run_commands(
+            "make", mounts=[CacheMount("/var/cache/app")]
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        df = client.images.build_calls[0]["fileobj"].read().decode()
+        assert "RUN make" in df
+        assert "--mount" not in df
+
+    @pytest.mark.asyncio
     async def test_docker_backend_produces_distinct_tag_from_buildkit_backend(self) -> None:
         spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).add_python("3.12")
 
@@ -3113,3 +3209,116 @@ class TestCustomCacheTargetDispatch:
         assert len(miss_target.exists_calls) == 1
         assert miss_target.cache_calls == []
         assert len(miss_target.export_calls) == 1
+
+
+class TestBuildSecretMountRejection:
+    """``build()`` fails closed on ``SecretMount`` before client, backend, registry, or staging work."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("required", [False, True], ids=["optional-secret", "required-secret"])
+    async def test_rejects_secret_mount_across_backends_and_default_detection_before_io(
+        self, tmp_path: Path, required: bool
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("ubuntu:24.04")
+            .copy("/nonexistent/app.py", "/app/app.py", content_hash="sha256:abc")
+            .run_commands("make", mounts=[SecretMount("build_token", required=required)])
+        )
+        client = FakeDockerClient(registry_error=RuntimeError("registry unavailable"))
+        oci_target = OciTarget(path=str(tmp_path / "out.tar"))
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("auto_detect_backend must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+        ):
+            cases: list[tuple[str | BuildTarget, Any, Any]] = [
+                ("warden/test", client, BuildKitBackend()),
+                (oci_target, None, BuildahBackend()),
+                ("warden/test", client, DockerBackend(client=client)),
+                ("warden/test", None, None),
+            ]
+            for target, case_client, case_backend in cases:
+                with pytest.raises(ValueError) as exc_info:
+                    await spec.build(target, client=case_client, backend=case_backend)
+                msg = str(exc_info.value)
+                assert "build_token" in msg
+                assert "to_dockerfile()" in msg
+                assert "--secret" in msg
+
+        assert client.images.registry_calls == []
+        assert client.images.get_calls == []
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_secret_mount_in_transitive_stages_before_io(self) -> None:
+        builder = (
+            ImageSpec.from_registry("node:22")
+            .run_commands("make", mounts=[SecretMount("stage_token", required=True)])
+            .with_stage("builder")
+        )
+        via_copy = ImageSpec.from_registry("nginx:alpine").copy_from_stage(
+            builder, "/app/dist", "/srv/www"
+        )
+        via_from = ImageSpec.from_stage(builder).workdir("/app")
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("auto_detect_backend must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+        ):
+            for spec in (via_copy, via_from):
+                with pytest.raises(ValueError) as exc_info:
+                    await spec.build("warden/app", client=None, backend=None)
+                msg = str(exc_info.value)
+                assert "stage_token" in msg
+                assert "to_dockerfile()" in msg
+                assert "--secret" in msg
+
+    @pytest.mark.asyncio
+    async def test_rendering_hashing_and_digest_resolution_stay_available_for_secret_mounts(
+        self,
+    ) -> None:
+        digest = _sha256_digest("ab")
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=True).run_commands(
+            "make", mounts=[SecretMount("build_token", required=True)]
+        )
+        client = FakeDockerClient(registry_digests={"ubuntu:24.04": digest})
+
+        resolved = await spec.resolve_digests(client=client)
+        assert resolved == {"ubuntu:24.04": digest}
+
+        dockerfile = spec.to_dockerfile(resolved_digests=resolved)
+        assert f"FROM ubuntu:24.04@{digest}" in dockerfile
+        assert "--mount=type=secret,id=build_token,required=true" in dockerfile
+        assert len(spec.content_hash(resolved_digests=resolved)) == 64
+        assert spec.tag("warden/app", resolved_digests=resolved).startswith("warden/app:sha-")
+
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit.*--secret"):
+            spec.to_dockerfile(buildkit=False)
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit.*--secret"):
+            spec.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit.*--secret"):
+            spec.tag("warden/app", client=None, buildkit=False)
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit.*--secret"):
+            await spec.resolve_digests(client=client, buildkit=False)

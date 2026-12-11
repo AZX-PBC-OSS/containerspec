@@ -1862,3 +1862,114 @@ class TestZeroCopyContext:
             assert dockerfile == spec.to_dockerfile(buildkit=True)
         finally:
             cleanup_build_context(context_dir)
+
+
+class TestStagedContextWithExplicitRoot:
+    """Staging resolves ``copy()`` sources against ``context_dir`` roots."""
+
+    @staticmethod
+    def _write_service(root: Path, *, marker: str) -> Path:
+        (root / "web" / "assets").mkdir(parents=True)
+        (root / "web" / "index.html").write_text(f"<h1>{marker}</h1>\n")
+        (root / "web" / "assets" / "logo.txt").write_text(f"{marker}\n")
+        return root
+
+    @pytest.mark.parametrize(
+        ("first_marker", "second_marker"),
+        [("one", "two"), ("same", "same")],
+        ids=["different-content", "identical-content"],
+    )
+    def test_same_relative_source_from_two_roots_stages_separately(
+        self, tmp_path: Path, first_marker: str, second_marker: str
+    ) -> None:
+        """Distinct roots never share a slot, even when their base staged keys collide."""
+        first = self._write_service(tmp_path / "checkout-1", marker=first_marker)
+        second = self._write_service(tmp_path / "checkout-2", marker=second_marker)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=first)
+            .copy("web", "/srv/one")
+            .copy("web", "/srv/two", context_dir=second)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/srv/one"] != targets["/srv/two"]
+            staged_one = Path(context_dir) / targets["/srv/one"]
+            staged_two = Path(context_dir) / targets["/srv/two"]
+            assert (staged_one / "index.html").read_text() == f"<h1>{first_marker}</h1>\n"
+            assert (staged_two / "index.html").read_text() == f"<h1>{second_marker}</h1>\n"
+            assert _staged_entries(context_dir) == sorted(
+                [targets["/srv/one"], targets["/srv/two"]]
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_relocated_roots_emit_identical_staged_copy_lines(self, tmp_path: Path) -> None:
+        """Identical trees relocated to another root hash and stage identically."""
+        first = self._write_service(tmp_path / "checkout-1", marker="same")
+        second = self._write_service(tmp_path / "checkout-2", marker="same")
+        spec_first = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=first
+        ).copy("web", "/srv/app")
+        spec_second = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=second
+        ).copy("web", "/srv/app")
+
+        ctx_first, df_first = spec_first._prepare_build_context()
+        ctx_second, df_second = spec_second._prepare_build_context()
+        try:
+            first_lines = [line for line in df_first.splitlines() if line.startswith("COPY ")]
+            second_lines = [line for line in df_second.splitlines() if line.startswith("COPY ")]
+            assert first_lines == second_lines
+            assert str(first) not in df_first
+            staged_src = _copy_targets(df_first)["/srv/app"]
+            assert (Path(ctx_first) / staged_src / "index.html").read_text() == "<h1>same</h1>\n"
+        finally:
+            cleanup_build_context(ctx_first)
+            cleanup_build_context(ctx_second)
+
+    def test_mutated_source_under_the_root_fails_staged_reverification(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._write_service(tmp_path / "checkout", marker="before")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "web", "/srv/app"
+        )
+        (root / "web" / "index.html").write_text("<h1>after</h1>\n")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_missing_source_under_the_root_fails_at_build_time(self, tmp_path: Path) -> None:
+        root = tmp_path / "checkout"
+        root.mkdir()
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "web", "/srv/app", content_hash="sha256:abc"
+        )
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            spec._prepare_build_context()
+
+    def test_symlink_escape_is_rejected_at_staging_and_leaves_no_context(
+        self, tmp_path: Path
+    ) -> None:
+        """An explicit-hash copy is disk-free to build, so the root is checked at staging."""
+        root = self._write_service(tmp_path / "checkout", marker="one")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("host secret\n")
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+        # Construction performs no I/O here, so the escape must fail when staging reads.
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "linked/secret.txt", "/srv/secret.txt", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="outside copy\\(\\) context_dir"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before

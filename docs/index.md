@@ -34,14 +34,25 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources. Ordered `.dockerignore` rules with
-  `!` re-inclusion are supported through `load_dockerignore()`, and hashing and
+  `!` re-inclusion are supported through `load_dockerignore()`, which also rebases
+  a repository-root file onto a subdirectory copy with `subdir=`; hashing and
   build-context staging select exactly the same entries.
+- **Monorepo-friendly copies** — `context_dir=` resolves `copy()` sources
+  against an explicit host root (inherited by `from_stage()`, overridable per
+  call), so a service directory is copied without `os.chdir()` while hashes,
+  staged names, and Dockerfiles stay independent of where the checkout lives.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
 - **Context-aware rendering** — cache mounts follow the active `USER`, including
   a custom `user(home=...)` service directory; `chown` gets a `USER root`
   sandwich under non-root users.
+- **`COPY --chmod` and typed `RUN` mounts** — `copy()`, `copy_from_stage()`, and
+  `copy_from_image()` take a validated `chmod=` (three or four octal digits,
+  canonicalized to four), and `run_commands(mounts=[...])` attaches typed
+  BuildKit `CacheMount`/`SecretMount` flags that inherit the active user's
+  ownership. Secrets stay out of the spec: the caller passes them with
+  `docker buildx build --secret id=...,src=...` (or `buildah build --secret`).
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit

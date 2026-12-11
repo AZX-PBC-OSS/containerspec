@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast, overload
@@ -41,6 +42,7 @@ from containerspec.layers import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunMount,
     RustInstall,
     SwitchUser,
     SystemUpdate,
@@ -55,6 +57,7 @@ from containerspec.layers import (
 from containerspec.renderers import build_render_context, resolve_chown_uid_gid
 from containerspec.validation import (
     validate_bool,
+    validate_context_dir,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
@@ -162,11 +165,20 @@ class ImageSpec:
     # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
     # sets it, so a registry base can never be mistaken for a stage by name.
     _base_is_stage: bool = field(default=False, repr=False)
+    # Fluent default host root for subsequent ``copy()`` calls, normalized to an
+    # absolute path. Each copy layer records the root it actually resolves
+    # against, so this stays a construction convenience and never participates in
+    # equality: two stages staging identical files from the same roots must not
+    # conflict only because an unused default differed.
+    context_dir: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
         validate_bool(self.pin_digest, field="pin_digest")
         validate_bool(self._base_is_stage, field="base stage flag")
+        object.__setattr__(
+            self, "context_dir", validate_context_dir(self.context_dir, field="context_dir")
+        )
         validate_distro(self.distro)
         if self.stage_name is not None:
             validate_stage_name(self.stage_name, field="stage name")
@@ -181,6 +193,7 @@ class ImageSpec:
         pin_digest: bool = True,
         distro: DistroName | None = None,
         stage_name: str | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
 
@@ -196,11 +209,16 @@ class ImageSpec:
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
             stage_name: Optional ``AS <name>`` alias for the final stage.
+            context_dir: Default host root that later ``copy()`` sources resolve against, so a
+                monorepo service directory can be copied without changing the process working
+                directory. Inherited by ``from_stage()`` and overridable per ``copy()`` call.
 
         Raises:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
                 valid image reference (including a malformed ``@<digest>`` payload);
-                or if ``distro`` is not a known distro family name.
+                if ``distro`` is not a known distro family name; or if ``context_dir``
+                is empty/whitespace or contains a NUL character.
+            TypeError: If ``context_dir`` is not a text path or is a ``bytes`` path.
         """
         validated_base = validate_str(base, field="base image")
         if not validated_base.strip():
@@ -212,6 +230,7 @@ class ImageSpec:
             stages=(),
             distro=distro,
             stage_name=stage_name,
+            context_dir=validate_context_dir(context_dir, field="from_registry() context_dir"),
         )
 
     @classmethod
@@ -222,17 +241,24 @@ class ImageSpec:
         stage_name: str | None = None,
         distro: DistroName | None = None,
         pin_digest: bool | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
 
         ``pin_digest`` inherits ``stage.spec.pin_digest`` when omitted, so a child
         of a digest-pinned stage stays pinned and a child of an unpinned stage
         still pulls. Pass an explicit boolean to override either way.
+        ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted.
         """
         stage = _require_stage_spec(stage)
         if pin_digest is not None:
             validate_bool(pin_digest, field="pin_digest")
         effective_distro = distro if distro is not None else stage.spec.distro
+        effective_context_dir = (
+            stage.spec.context_dir
+            if context_dir is None
+            else validate_context_dir(context_dir, field="from_stage() context_dir")
+        )
         spec = cls(
             base=stage.name,
             pin_digest=stage.spec.pin_digest if pin_digest is None else pin_digest,
@@ -241,6 +267,7 @@ class ImageSpec:
             distro=effective_distro,
             stage_name=stage_name,
             _base_is_stage=True,
+            context_dir=effective_context_dir,
         )
         spec._collect_stages()
         return spec
@@ -390,19 +417,28 @@ class ImageSpec:
         By default (``expand=False``), ``$`` characters in ``default`` are
         escaped so literal values survive Docker build-time substitution intact.
         Pass ``expand=True`` to allow intentional build-time variable expansion
-        such as ``arg("SUB", "$BASE/app", expand=True)``.
+        such as ``arg("SUB", "$BASE/app", expand=True)``. ``build()`` does not
+        forward ``--build-arg``, so ``expand=True`` references resolve from an
+        ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
+        external builder via :meth:`to_dockerfile`.
         """
         return self._with(Arg(name=name, default=default, expand=expand))
 
-    def label(self, labels: Mapping[str, str]) -> ImageSpec:
+    def label(self, labels: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Attach OCI image metadata labels (``LABEL``).
 
         Keys are validated against an OCI-compatible allowlist (alphanumeric
         segments separated by ``.``, ``_``, ``-``, or ``/``), rejected when in
         the reserved ``containerspec`` / ``containerspec.*`` namespace, and
         sorted deterministically for hash stability. Values are validated like
-        other Dockerfile directives and rendered double-quoted with ``\\``,
-        ``"``, and ``$`` escaped.
+        other Dockerfile directives and rendered double-quoted with ``\\`` and
+        ``"`` escaped. By default (``expand=False``) ``$`` characters are also
+        escaped so values survive build-time substitution intact; pass
+        ``expand=True`` to leave ``$VAR`` / ``${VAR}`` references intact for
+        ``ARG``-backed metadata such as ``GIT_SHA`` or ``BUILD_VERSION``.
+        ``build()`` does not forward ``--build-arg``, so ``expand=True``
+        references resolve from an ``ARG`` default, a preceding ``ENV``, or
+        ``--build-arg`` passed to an external builder via :meth:`to_dockerfile`.
 
         Labels participate in ``content_hash()``. To embed a spec's hash as a
         version label without recursion, compute the hash on the unlabeled spec
@@ -412,12 +448,42 @@ class ImageSpec:
             df = base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"}).to_dockerfile()
 
         Do not use ``.label()`` as secret storage: label values are stored in
-        plain text in image metadata and saved debug Dockerfiles.
+        plain text in image metadata and saved debug Dockerfiles. Sensitive
+        label values are still redacted from build diagnostics, matching the
+        exact rendered directive either way.
         """
-        return self._with(Label(labels=labels))
+        return self._with(Label(labels=labels, expand=expand))
 
-    def run_commands(self, *commands: str) -> ImageSpec:
-        return self._with(RunCommands(commands=commands))
+    def run_commands(self, *commands: str, mounts: Sequence[RunMount] = ()) -> ImageSpec:
+        """Chain commands into one ``RUN`` layer, optionally with BuildKit mounts.
+
+        Multiple commands render as a single ``RUN cmd1 && cmd2`` (preserving
+        order); call ``.run_commands(...)`` again for a separate ``RUN`` layer.
+
+        Args:
+            mounts: BuildKit mounts to attach to the ``RUN``, rendered in the order
+                given before the commands. A :class:`CacheMount` persists a
+                directory across builds and is omitted from portable
+                (``buildkit=False``) output; a :class:`SecretMount` makes a
+                caller-supplied build secret available at ``/run/secrets/<id>``
+                and makes portable rendering raise ``ValueError``.
+                :meth:`build` does not forward build secrets and raises
+                ``ValueError`` for any spec containing a :class:`SecretMount`;
+                render with :meth:`to_dockerfile` and pass the secret externally
+                with ``docker buildx build --secret id=<id>,src=<file>`` or
+                ``buildah build --secret id=<id>,src=<file>``. Both mount types
+                inherit the active non-root user's ownership when its numeric
+                identity is known, unless ``uid``/``gid`` is set explicitly.
+                Without explicit ownership, an unknown non-root user omits a
+                cache mount, while a secret mount raises ``ValueError`` at render
+                time unless a world-readable ``mode`` (such as ``"0444"``) is set.
+
+        Raises:
+            ValueError: If called with no commands, or with an invalid mount field.
+            TypeError: If a mount is not a :class:`CacheMount` or :class:`SecretMount`,
+                or ``mounts`` is not a sequence.
+        """
+        return self._with(RunCommands(commands=commands, mounts=tuple(mounts)))
 
     def workdir(self, path: str) -> ImageSpec:
         """Set the working directory (WORKDIR).
@@ -437,7 +503,9 @@ class ImageSpec:
 
         Raises:
             ValueError: If only one of ``uid``/``gid`` is given, if no user has been
-                selected yet, or if the active user has no statically known numeric
+                selected yet (with an actionable message mentioning ``switch=False``
+                when an earlier ``.user(..., switch=False)`` created an account without
+                activating it), or if the active user has no statically known numeric
                 uid and gid (for example ``switch_user("nobody")``).
         """
         layer = Chown(path=path, uid=uid, gid=gid)
@@ -457,8 +525,9 @@ class ImageSpec:
         create_home: bool = True,
         home: str | None = None,
         shell: str | None = None,
+        switch: bool = True,
     ) -> ImageSpec:
-        """Create a non-root user.
+        """Create a non-root user and switch to it (or defer with ``switch=False``).
 
         Args:
             uid: User ID.
@@ -490,6 +559,14 @@ class ImageSpec:
                 provisioned and opted into via ``switch_user(..., home=...)``.
             shell: Absolute container path to the account's login shell, for example
                 ``/usr/sbin/nologin``. Defaults to the distro's choice.
+            switch: Switch to the account (default True). Pass ``switch=False`` to
+                create and register the account without leaving the active user:
+                the ``RUN`` line emits group/user creation only, and a later
+                ``.switch_user(name)`` (or numeric UID) activates the account for
+                ownership resolution, cache mounts, and ``BuiltImage.uid`` /
+                ``BuiltImage.hf_home``. After initial root with no user selected, bare
+                ``.chown()`` fails eagerly and names ``switch=False``; an earlier active
+                user remains valid for ownership resolution.
 
         ``home`` and ``shell`` are validated as absolute container paths; they are
         never required to exist on the build host.
@@ -503,6 +580,7 @@ class ImageSpec:
                 create_home=create_home,
                 home=home,
                 shell=shell,
+                switch=switch,
             )
         )
 
@@ -580,7 +658,9 @@ class ImageSpec:
         *,
         content_hash: str | None = None,
         chown: str | None = None,
+        chmod: str | None = None,
         ignore: Sequence[str] | None = None,
+        context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
         """Copy one or more files or directories into the image (COPY).
 
@@ -589,10 +669,23 @@ class ImageSpec:
         treats any other destination as a single file name and rejects the
         copy. Single-source destinations have no such rule.
 
+        ``context_dir`` resolves every source against an explicit host root, so a
+        monorepo service or per-repository context can be copied without changing
+        the process working directory or rewriting relative paths. It defaults to
+        the spec's ``from_registry()``/``from_stage()`` root and a per-call value
+        overrides it for this layer only. Relative sources — including ``"."`` for
+        the root itself — are joined to that root; absolute sources and lexical
+        ``..`` segments are rejected at construction, before any disk access.
+        Existence, directory-ness, and symlink containment are checked only when
+        sources are read, so an explicit ``content_hash=`` stays fully disk-free.
+        A symlinked source, or a symlinked intermediate directory that resolves
+        outside the root, raises ``ValueError``; the root itself may be a symlink.
+
         For cache busting, the source content is hashed and included in the
         canonical payload. The hash covers source content, kind, and the name
         each file contributes to the image, but never the host parent directory
-        a source happens to live in — so identical inputs staged from a fresh
+        a source happens to live in — nor, with ``context_dir``, the root the
+        source was resolved from — so identical inputs staged from a fresh
         scratch directory per run share a cache key, while distinct file
         basenames still produce distinct ones. Two modes:
 
@@ -644,10 +737,15 @@ class ImageSpec:
         a symlink source.
 
         Invalid arguments fail before any disk access: a non-``str``
-        ``content_hash``, an invalid ``src``/``dest``/``chown``, or a malformed
-        ``ignore`` pattern raises ``ValueError`` (a wrong container shape raises
-        ``TypeError``) even for sources that do not exist yet. ``content_hash``
-        itself stays opaque — it is never parsed as an OCI digest.
+        ``content_hash``, an invalid ``src``/``dest``/``chown``/``chmod``, an
+        invalid ``context_dir``, or a malformed ``ignore`` pattern raises
+        ``ValueError`` (a wrong container shape raises ``TypeError``) even for
+        sources that do not exist yet.
+        ``content_hash`` itself stays opaque — it is never parsed as an OCI
+        digest. ``chmod`` takes three or four octal digits (``"755"``,
+        ``"0755"``), is canonicalized to the four-digit form, and renders
+        ``COPY --chmod=0755``; it requires BuildKit, so ``buildkit=False``
+        rendering raises ``ValueError``.
 
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
@@ -680,13 +778,21 @@ class ImageSpec:
             chown=chown,
             ignore=ignore_patterns,
             auto_hashed=auto_hashed,
+            chmod=chmod,
+            context_dir=(
+                self.context_dir
+                if context_dir is None
+                else validate_context_dir(context_dir, field="copy() context_dir")
+            ),
         )
         if not auto_hashed:
             return self._with(layer)
         if ignore_patterns:
-            ensure_ignore_has_directory(layer.src_paths)
+            ensure_ignore_has_directory(layer.src_paths, context_dir=layer.context_dir)
         try:
-            source_hash = hash_copy_sources(layer.src_paths, ignore=ignore_patterns)
+            source_hash = hash_copy_sources(
+                layer.src_paths, ignore=ignore_patterns, context_dir=layer.context_dir
+            )
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
             raise FileNotFoundError(
@@ -710,13 +816,16 @@ class ImageSpec:
         dest: str,
         *,
         chown: str | None = None,
+        chmod: str | None = None,
     ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The stage name and copy fields are validated when the layer is
-        constructed, before the stage graph is collected.
+        constructed, before the stage graph is collected. ``chmod`` takes three
+        or four octal digits and renders ``COPY --chmod=0755``; it requires
+        BuildKit, so ``buildkit=False`` rendering raises ``ValueError``.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -729,6 +838,7 @@ class ImageSpec:
             src=normalized_src,
             dest=dest,
             chown=chown,
+            chmod=chmod,
         )
         with_layer = self._with(layer)
         updated = with_layer._with_stage(stage)
@@ -747,6 +857,7 @@ class ImageSpec:
         dest: str,
         *,
         chown: str | None = None,
+        chmod: str | None = None,
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
@@ -761,12 +872,17 @@ class ImageSpec:
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
-        constructed, so an invalid reference or destination fails immediately.
+        constructed, so an invalid reference, destination, or ``chmod`` fails
+        immediately. ``chmod`` takes three or four octal digits and renders
+        ``COPY --chmod=0755``; it requires BuildKit, so ``buildkit=False``
+        rendering raises ``ValueError``.
         An ``image`` matching a defined stage name is rejected to prevent
         stage/registry ambiguity; use ``copy_from_stage()``.
         """
         normalized_src = _normalize_copy_src(src)
-        updated = self._with(CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown))
+        updated = self._with(
+            CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown, chmod=chmod)
+        )
         # A bare copy_from_image() image that matches a stage name is ambiguous,
         # so reject it as soon as the graph is known.
         updated._collect_stages()
@@ -846,8 +962,10 @@ class ImageSpec:
                 callables are offloaded via ``asyncio.to_thread``. Mutually exclusive
                 with ``client``.
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
-                rendering (``False``). Custom ``add_python(uv_version=...)`` layers
-                require ``buildkit=True`` and raise ``ValueError`` before any I/O.
+                rendering (``False``). Layers portable rendering cannot express — an
+                explicit ``add_python(uv_version=...)``, a ``SecretMount`` on
+                ``run_commands()``, or ``COPY --chmod`` — require ``buildkit=True``
+                and raise ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -855,7 +973,7 @@ class ImageSpec:
 
         Raises:
             ValueError: If neither or both of ``client`` and ``resolver`` are given,
-                or if ``buildkit=False`` is incompatible with custom ``uv_version``.
+                or if ``buildkit=False`` is incompatible with a layer in the spec.
             TypeError: If ``resolver`` is not callable.
             RuntimeError: If the client or resolver returns ``None``, an empty string,
                 a non-string, or a malformed OCI digest (``sha256``, ``sha512``, and
@@ -946,8 +1064,10 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``content_hash()`` defaults
            to ``buildkit=True``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise.
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``) and ``buildkit`` mode that ``build()`` will use, or
@@ -993,8 +1113,10 @@ class ImageSpec:
            ``False`` for ``DockerBackend``), while ``tag()`` defaults to
            ``buildkit=True``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise. ``name`` must be an untagged repository
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise. ``name`` must be an untagged repository
         name (``distribution/reference`` grammar), so a tag or digest suffix
         raises ``ValueError``.
 
@@ -1054,8 +1176,10 @@ class ImageSpec:
         must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
-        An explicit ``add_python(uv_version=...)`` requires ``buildkit=True`` and
-        raises ``ValueError`` otherwise: portable rendering can only verify the
+        A layer portable rendering cannot express — an explicit
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
+        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
+        ``ValueError`` otherwise: portable rendering can only verify the
         built-in uv tarball against its baked-in checksums.
         """
         if syntax is not None:
@@ -1177,7 +1301,12 @@ class ImageSpec:
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
 
-        A spec with an explicit ``add_python(uv_version=...)`` requires a
+        A spec containing a ``SecretMount`` raises ``ValueError`` immediately
+        (on any backend, including in transitive stages) because ``build()``
+        does not forward build secrets; render with :meth:`to_dockerfile` and
+        build externally with ``docker buildx build --secret ...`` or
+        ``buildah build --secret ...``. A spec with an explicit
+        ``add_python(uv_version=...)`` or ``COPY --chmod`` requires a
         BuildKit-capable backend and raises ``ValueError`` before staging or
         backend execution otherwise.
 

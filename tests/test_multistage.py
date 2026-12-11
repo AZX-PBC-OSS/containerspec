@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import Copy, CopyFromStage, ImageSpec, StageSpec
+from containerspec import Copy, CopyFromStage, ImageSpec, SecretMount, StageSpec
 from tests.conftest import _sha256_digest
 
 
@@ -269,6 +270,34 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
             runtime.copy_from_stage(second, "/app/", "/second/")
 
+    def test_conflicting_stage_differing_only_in_copy_context_dir_raises(
+        self, tmp_path: Path
+    ) -> None:
+        """Two roots for the same relative source are distinct work, so the name conflicts."""
+        roots: list[Path] = []
+        for root_name in ("checkout-1", "checkout-2"):
+            root = tmp_path / root_name
+            (root / "web").mkdir(parents=True)
+            (root / "web" / "index.html").write_text("<h1>same</h1>\n")
+            roots.append(root)
+        first, second = roots
+
+        def builder(root: Path) -> StageSpec:
+            return (
+                ImageSpec.from_registry("base", pin_digest=False, context_dir=root)
+                .copy("web", "/app")
+                .with_stage("builder")
+            )
+
+        spec = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            builder(first), "/app/", "/first/"
+        )
+        # The same root again is identical work, so it deduplicates instead of conflicting.
+        spec.copy_from_stage(builder(first), "/app/", "/second/")
+
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
+            spec.copy_from_stage(builder(second), "/app/", "/third/")
+
     def test_conflicting_transitive_stage_name_raises(self) -> None:
         shared_a = (
             ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
@@ -381,6 +410,36 @@ class TestMultiStageBuild:
         )
 
         with pytest.raises(ValueError, match="requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+
+    def test_copy_from_stage_chmod_renders_and_requires_buildkit(self) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app/run.sh", "/usr/local/bin/run.sh", chmod="755"
+        )
+
+        assert (
+            "COPY --from=builder --chmod=0755 /app/run.sh /usr/local/bin/run.sh"
+            in runtime.to_dockerfile()
+        )
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            runtime.tag("app", client=None, buildkit=False)
+
+    def test_buildkit_only_layer_in_a_transitive_stage_fails_closed(self) -> None:
+        builder = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .run_commands("make", mounts=[SecretMount("build_token")])
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        with pytest.raises(ValueError, match="SecretMount"):
+            runtime.to_dockerfile(buildkit=False)
+        with pytest.raises(ValueError, match="SecretMount"):
             runtime.content_hash(client=None, buildkit=False)
 
     @pytest.mark.asyncio

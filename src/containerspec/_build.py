@@ -41,6 +41,7 @@ from containerspec._staging import (
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
+    resolve_copy_host_path,
     run_with_lease,
     stage_directory_tree,
     staged_name,
@@ -58,7 +59,7 @@ from containerspec.backends import (
     ensure_compatible_docker_clients,
     open_docker_client,
 )
-from containerspec.layers import Arg, Copy, Env, Label
+from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
 from containerspec.targets import AtomicCacheTarget, BuildTarget, DockerTarget, PreflightTarget
@@ -99,6 +100,11 @@ _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainer
 # the layer's ignore patterns. The same sources staged to several destinations
 # hash once.
 type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
+# One staged source's identity: the host root it was resolved from, the
+# context-relative source, its kind, and the ignore rules applied. Two layers
+# copying the same relative source from different roots stage separately, while
+# the same source copied to several destinations stages once.
+type _StagedSourceKey = tuple[str | None, str, bool, tuple[str, ...]]
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -179,7 +185,9 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                         and k.lower() not in _NON_SENSITIVE_LABEL_KEYS
                         and _SENSITIVE_KEY_MATCHER.is_sensitive(k)
                     ):
-                        formatted = format_directive_value(v, expand=False, always_quote=True)
+                        formatted = format_directive_value(
+                            v, expand=layer.expand, always_quote=True
+                        )
                         replacements[f"LABEL {k}={formatted}"] = f"LABEL {k}=<redacted>"
                         _add_json_pair(k, v)
                         if len(v) >= 4:
@@ -242,8 +250,8 @@ def prepare_build_context(
     )
 
     context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-    staged: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
-    staged_names: dict[tuple[str, bool, tuple[str, ...]], str] = {}
+    staged: dict[str, _StagedSourceKey] = {}
+    staged_names: dict[_StagedSourceKey, str] = {}
     staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
     staged_hashes: dict[_StagedHashKey, str] = {}
 
@@ -251,8 +259,8 @@ def prepare_build_context(
         for spec_idx, layer_idx, layer in copy_entries:
             src_stats: list[tuple[str, Path, os.stat_result]] = []
             for src in layer.src_paths:
-                src_path = Path(src)
                 try:
+                    src_path = resolve_copy_host_path(src, layer.context_dir)
                     st = os.lstat(src_path)
                 except (FileNotFoundError, NotADirectoryError):
                     raise FileNotFoundError(
@@ -274,7 +282,7 @@ def prepare_build_context(
                 is_dir = stat.S_ISDIR(st.st_mode)
                 if not is_dir and not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"Unsupported file type for copy() staging: {src_path}")
-                source_key = (src, is_dir, layer.ignore)
+                source_key: _StagedSourceKey = (layer.context_dir, src, is_dir, layer.ignore)
                 dest_name = staged_names.get(source_key)
                 if dest_name is None:
                     src_hash = (
@@ -359,6 +367,21 @@ def prepare_build_context(
     return context_dir, dockerfile
 
 
+def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
+    """Reject specs containing ``SecretMount`` before ``build()`` opens clients or stages."""
+    for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
+        for layer in candidate.layers:
+            if isinstance(layer, RunCommands):
+                for mount in layer.mounts:
+                    if isinstance(mount, SecretMount):
+                        raise ValueError(
+                            f"SecretMount({mount.id!r}) is not supported by ImageSpec.build(): "
+                            "build() does not forward build secrets. Render with to_dockerfile() "
+                            "and build externally with `docker buildx build --secret ...` or "
+                            "`buildah build --secret ...`."
+                        )
+
+
 async def execute_build(
     spec: ImageSpec,
     target: str | BuildTarget,
@@ -386,6 +409,7 @@ async def execute_build(
     ``client`` plus ``DockerBackend(client=...)`` raises ``ValueError``.
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
+    _reject_secret_mounts_in_build(spec)
 
     # Redaction must be active before the Docker client is created so teardown
     # diagnostics are scrubbed like every other build message.

@@ -13,13 +13,17 @@ from containerspec.validation import (
     validate_abs_fs_path,
     validate_artifact_path,
     validate_bool,
+    validate_cache_mount_id,
     validate_directive_value,
     validate_image_ref,
+    validate_mount_target,
     validate_name,
     validate_oci_digest,
+    validate_octal_mode,
     validate_package,
     validate_path,
     validate_repo_name,
+    validate_secret_mount_id,
     validate_stage_name,
     validate_str,
     validate_tuple,
@@ -322,6 +326,134 @@ def test_abs_fs_path_rejects_relative_paths(path: str) -> None:
 def test_abs_fs_path_rejects_unsafe_values(value: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_abs_fs_path(value, field="user home")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("755", "0755", id="three-digits"),
+        pytest.param("0755", "0755", id="four-digits"),
+        pytest.param("644", "0644", id="file-mode"),
+        pytest.param("7777", "7777", id="setuid-setgid-sticky"),
+        pytest.param("000", "0000", id="no-permissions"),
+    ],
+)
+def test_octal_mode_canonicalizes_to_four_digits(value: str, expected: str) -> None:
+    assert validate_octal_mode(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(755, "must be a str", id="int"),
+        pytest.param(b"755", "must be a str", id="bytes"),
+        pytest.param("", "Invalid mode", id="empty"),
+        pytest.param("75", "Invalid mode", id="two-digit-truncation"),
+        pytest.param("7", "Invalid mode", id="one-digit-truncation"),
+        pytest.param("07555", "Invalid mode", id="five-digits"),
+        pytest.param("0888", "Invalid mode", id="non-octal-digits"),
+        pytest.param("8", "Invalid mode", id="eight"),
+        pytest.param("+755", "Invalid mode", id="plus-sign"),
+        pytest.param("-755", "Invalid mode", id="minus-sign"),
+        pytest.param(" 755", "Invalid mode", id="leading-space"),
+        pytest.param("755 ", "Invalid mode", id="trailing-space"),
+        pytest.param("u+x", "Invalid mode", id="symbolic"),
+        pytest.param("0755\n", "Invalid mode", id="trailing-newline"),
+        pytest.param("\u0660\u0667\u0665\u0665", "Invalid mode", id="non-ascii-digits"),
+    ],
+)
+def test_octal_mode_rejects_invalid_modes(value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_octal_mode(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("/root/.cache/uv", "/root/.cache/uv", id="absolute"),
+        pytest.param("/var/cache//apt", "/var/cache/apt", id="repeated-slash"),
+        pytest.param("/var/./cache", "/var/cache", id="dot-segment"),
+        pytest.param("//run/secrets", "/run/secrets", id="leading-double-slash"),
+        pytest.param("/home/app/.cache/go-build", "/home/app/.cache/go-build", id="nested"),
+    ],
+)
+def test_mount_target_normalizes_container_paths(value: str, expected: str) -> None:
+    assert validate_mount_target(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param("var/cache", "Must be an absolute path", id="relative"),
+        pytest.param("/", "Must name a directory below '/'", id="root"),
+        pytest.param("//", "Must name a directory below '/'", id="double-slash-root"),
+        pytest.param("/var/../etc", "Must not contain a '..' segment", id="parent-segment"),
+        pytest.param("/var/cache; id", "Invalid mount target", id="semicolon"),
+        pytest.param("/var/$CACHE", "Invalid mount target", id="variable-expansion"),
+        pytest.param("/var/cache\nRUN id", "Invalid mount target", id="newline-injection"),
+    ],
+)
+def test_mount_target_rejects_unsafe_paths(value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_mount_target(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("pip-cache", id="simple"),
+        pytest.param("team/uv-cache", id="path-shaped"),
+        pytest.param("team//uv-cache", id="repeated-slash-preserved"),
+        pytest.param("v1.2_cache", id="dots-and-underscore"),
+        pytest.param("1", id="leading-digit"),
+    ],
+)
+def test_cache_mount_id_accepts_unambiguous_ids(value: str) -> None:
+    assert validate_cache_mount_id(value) == value
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("/", "not only '/'", id="lone-slash"),
+        pytest.param("//", "not only '/'", id="double-slash"),
+        pytest.param("pip-cache/", "Must not end with '/'", id="trailing-slash"),
+        pytest.param("team/../pip", "Must not contain a '..' segment", id="parent-segment"),
+        pytest.param("pip cache", "Invalid cache mount id", id="space"),
+        pytest.param("pip;id", "Invalid cache mount id", id="semicolon"),
+        pytest.param("pip\ncache", "Invalid cache mount id", id="newline"),
+    ],
+)
+def test_cache_mount_id_rejects_ambiguous_ids(value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_cache_mount_id(value)
+
+
+@pytest.mark.parametrize(
+    "value", [pytest.param("build_token", id="simple"), pytest.param("npmrc-1.2", id="dotted")]
+)
+def test_secret_mount_id_accepts_flat_identifiers(value: str) -> None:
+    assert validate_secret_mount_id(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("", id="empty"),
+        pytest.param("_token", id="leading-underscore"),
+        pytest.param("team/token", id="slash"),
+        pytest.param("build token", id="space"),
+        pytest.param("token\nid", id="newline"),
+    ],
+)
+def test_secret_mount_id_rejects_non_identifier_values(value: object) -> None:
+    with pytest.raises(ValueError):
+        validate_secret_mount_id(value)
 
 
 _VALID_PACKAGE_NAMES = [

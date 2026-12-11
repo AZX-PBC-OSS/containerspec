@@ -4,8 +4,10 @@ Covers pure Dockerfile generation, composed feature slices (custom ``uv``
 pinning, host-path-independent ``copy()`` hashing, ``load_dockerignore()``, and
 ``tors``-backed output redaction), the assembled hardened-image workflow
 (non-root account, deny-by-default ``.dockerignore`` negation, optional syntax
-directive), and the digest-resolving multi-stage pipeline through
-``ImageSpec``'s public entry points.
+directive), the assembled monorepo workflow (ARG-backed label expansion, a
+deferred account switch, ``COPY --chmod``, typed RUN mounts, subdirectory
+``.dockerignore`` rebasing, and ``context_dir=``), and the digest-resolving
+multi-stage pipeline through ``ImageSpec``'s public entry points.
 Runs in default CI without CONTAINERSPEC_E2E=1 and without a Docker daemon.
 """
 
@@ -24,8 +26,10 @@ from containerspec import (
     BuildError,
     BuildKitBackend,
     BuiltImage,
+    CacheMount,
     Copy,
     ImageSpec,
+    SecretMount,
     load_dockerignore,
 )
 from containerspec.distros import DistroName
@@ -611,3 +615,149 @@ class TestAssembledPipeline:
                 match=re.escape("resolved_digests digest for 'ghcr.io/acme/runtime:2.0'"),
             ):
                 render()
+
+
+class TestMonorepoContextWorkflow:
+    """ARG-backed label expansion, a deferred account switch, ``COPY --chmod``,
+    typed RUN mounts, subdirectory ``.dockerignore`` rebasing, and ``context_dir=``
+    compose into one monorepo image driven through the public API.
+
+    ``web/`` is copied out of the repository without changing the process working
+    directory, the shipped tree is exactly what the rebased root ``.dockerignore``
+    selects, and ``build()`` stages that same tree before exporting.
+    """
+
+    @staticmethod
+    def _write_monorepo(root: Path) -> Path:
+        (root / "web" / "public" / "brand").mkdir(parents=True)
+        (root / "web" / "dist").mkdir()
+        (root / "scripts").mkdir()
+        (root / "web" / "index.html").write_text("<h1>monorepo</h1>\n")
+        (root / "web" / "main.js").write_text("console.log('hi')\n")
+        (root / "web" / "dist" / "bundle.js").write_text("excluded build output\n")
+        (root / "web" / "public" / "hero.png").write_bytes(b"excluded hero png")
+        (root / "web" / "public" / "brand" / "logo.png").write_bytes(b"brand png")
+        (root / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho deploy\n")
+        (root / ".dockerignore").write_text(
+            "*\n!web/\nweb/dist/\n**/*.png\n!web/public/brand/logo.png\n"
+        )
+        return root
+
+    def _spec(self, root: Path, *, include_secret: bool = True) -> ImageSpec:
+        mounts: list[CacheMount | SecretMount] = [
+            CacheMount("/home/app/.cache", sharing="shared"),
+        ]
+        if include_secret:
+            mounts.append(SecretMount("deploy-key", required=True, mode="400"))
+        return (
+            ImageSpec.from_registry(
+                "python:3.12-slim", pin_digest=False, distro="debian", context_dir=root
+            )
+            .arg("GIT_SHA", "unknown")
+            .label({"org.opencontainers.image.version": "$GIT_SHA"}, expand=True)
+            .apt_install("git")
+            .user(uid=10001, gid=10001, name="app", switch=False)
+            .copy(
+                "web",
+                "/srv/web",
+                chmod="755",
+                ignore=load_dockerignore(root / ".dockerignore", subdir="web"),
+            )
+            .copy("scripts/deploy.sh", "/usr/local/bin/deploy.sh", chmod="0700")
+            .switch_user("app")
+            .chown("/srv/web")
+            .run_commands("deploy.sh --prepare", mounts=mounts)
+            .workdir("/srv/web")
+            .cmd(["python", "-m", "http.server"])
+        )
+
+    def test_rendered_dockerfile_carries_every_feature_without_the_host_root(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._write_monorepo(tmp_path / "repo")
+
+        spec = self._spec(root)
+        df = spec.to_dockerfile()
+
+        assert 'LABEL org.opencontainers.image.version="$GIT_SHA"' in df
+        # The account is created but root stays active until the explicit switch.
+        assert '# user(uid=10001, gid=10001, name="app", switch=False)' in df
+        assert "useradd -u 10001 -g 10001 -m -d /home/app app" in df
+        assert '# switch_user("app")\nUSER app' in df
+        assert "USER 10001:10001" not in df
+        # Sources are repository-relative, copied with their canonical mode.
+        assert "COPY --chmod=0755 web /srv/web" in df
+        assert "COPY --chmod=0700 scripts/deploy.sh /usr/local/bin/deploy.sh" in df
+        # The activated account owns both mounts and the copied tree.
+        assert "--mount=type=cache,target=/home/app/.cache,sharing=shared,uid=10001,gid=10001" in df
+        assert "--mount=type=secret,id=deploy-key,required=true,mode=0400,uid=10001,gid=10001" in df
+        assert "RUN mkdir -p /srv/web && chown -R 10001:10001 /srv/web" in df
+        # The host checkout never leaks into the rendered Dockerfile.
+        assert str(root) not in df
+        assert len(spec.content_hash(client=None)) == 64
+
+    def test_rebased_dockerignore_governs_the_assembled_cache_key(self, tmp_path: Path) -> None:
+        root = self._write_monorepo(tmp_path / "repo")
+        before = self._spec(root).content_hash(client=None)
+
+        (root / "web" / "dist" / "bundle.js").write_text("excluded change\n")
+        (root / "web" / "public" / "hero.png").write_bytes(b"excluded change")
+        assert self._spec(root).content_hash(client=None) == before
+
+        (root / "web" / "main.js").write_text("console.log('changed')\n")
+        assert self._spec(root).content_hash(client=None) != before
+
+    def test_prepared_context_stages_the_rebased_tree_and_the_script(self, tmp_path: Path) -> None:
+        root = self._write_monorepo(tmp_path / "repo")
+        spec = self._spec(root)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            staged_roots = sorted(
+                entry.name for entry in Path(context_dir).iterdir() if entry.name.startswith("ctx_")
+            )
+            trees = [
+                {
+                    path.relative_to(Path(context_dir) / name).as_posix()
+                    for path in (Path(context_dir) / name).rglob("*")
+                    if path.is_file()
+                }
+                for name in staged_roots
+            ]
+            assert {"index.html", "main.js", "public/brand/logo.png"} in trees
+            assert {"deploy.sh"} in trees
+            assert "dist/bundle.js" not in set().union(*trees)
+            assert "public/hero.png" not in set().union(*trees)
+            # COPY reads the staged context, never the caller's checkout path.
+            assert "COPY --chmod=0755 ctx_" in dockerfile
+            assert "COPY --chmod=0700 ctx_" in dockerfile
+            assert str(root) not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    @pytest.mark.asyncio
+    async def test_build_stages_the_rebased_context_and_activates_the_account(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._write_monorepo(tmp_path / "repo")
+        backend = FakeBackend()
+
+        with pytest.raises(ValueError, match=r"deploy-key.*to_dockerfile\(\).*--secret"):
+            await self._spec(root, include_secret=True).build(
+                "monorepo/app", client=FakeDockerClient(), backend=backend
+            )
+        assert backend.calls == []
+
+        spec = self._spec(root, include_secret=False)
+        built = await spec.build("monorepo/app", client=FakeDockerClient(), backend=backend)
+
+        assert isinstance(built, BuiltImage)
+        assert built.tag == spec.tag("monorepo/app", client=None)
+        assert built.uid == 10001
+        assert built.hf_home == "/home/app/.cache/huggingface"
+        assert len(backend.calls) == 1
+        build_dockerfile = backend.calls[0]["dockerfile"]
+        assert "COPY --chmod=0755 ctx_" in build_dockerfile
+        assert "COPY --chmod=0700 ctx_" in build_dockerfile
+        assert "USER app" in build_dockerfile
+        assert str(root) not in build_dockerfile

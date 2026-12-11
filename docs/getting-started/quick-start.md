@@ -113,6 +113,55 @@ files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
 
+## BuildKit cache and secret mounts
+
+`run_commands()` takes typed mounts for tooling ContainerSpec has no helper for.
+`CacheMount` persists a directory across builds, and `SecretMount` exposes a
+caller-supplied build secret for one `RUN` without putting its value in the spec:
+
+```python
+from containerspec import CacheMount, ImageSpec, SecretMount
+
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).run_commands(
+    "make -C /src install",
+    mounts=[
+        CacheMount("/var/cache/ccache"),
+        SecretMount("build_token", required=True),
+    ],
+)
+```
+
+Mounts render in the order given, before the commands, on the single chained
+`RUN`, and inherit the active non-root user's `uid`/`gid` so the cache is
+writable and secrets are readable by that user (for an unknown non-root user
+without explicit `uid=`/`gid=`, cache mounts are omitted and secret mounts
+raise `ValueError` unless a world-readable `mode=` such as `"0444"` is set).
+Under `buildkit=False` a cache mount is omitted (without cross-build
+persistence); a secret mount instead raises `ValueError`, because the classic
+builder has no way to pass it. `ImageSpec.build()` does not forward build
+secrets and raises `ValueError` for any spec containing a `SecretMount` (on any
+backend, including in transitive stages) — render with `to_dockerfile()` and
+pass secrets to the builder yourself:
+
+```bash
+docker buildx build --secret id=build_token,src=./build_token.txt -f Dockerfile .
+buildah build --secret id=build_token,src=./build_token.txt -f Dockerfile .
+```
+
+`copy()`, `copy_from_stage()`, and `copy_from_image()` also accept `chmod=`
+(three or four octal digits) to set the mode as the file lands instead of
+adding a `RUN chmod` layer:
+
+```python
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+    "./run.sh", "/usr/local/bin/run.sh", chmod="755"
+)
+print(spec.to_dockerfile())  # COPY --chmod=0755 ./run.sh /usr/local/bin/run.sh
+```
+
+`COPY --chmod` requires BuildKit, so portable `buildkit=False` rendering raises
+`ValueError` rather than emitting a directive the classic builder rejects.
+
 ## copy() with content hashing
 
 `copy()` hashes local sources at spec construction time and includes the hash
@@ -208,6 +257,28 @@ a directory
 keeps its basename instead of `"."`, and a glob-like name keeps its full source
 text. Literal explicit-hash paths still discard their host parents.
 
+### Copying a subdirectory with an explicit context root
+
+`context_dir=` resolves copy sources against an explicit host root, so a
+monorepo service directory can be copied without changing the process working
+directory:
+
+```python
+from containerspec import ImageSpec, load_dockerignore
+
+spec = ImageSpec.from_registry("node:22", pin_digest=False, context_dir="./repo").copy(
+    "web", "/app", ignore=load_dockerignore("./repo/.dockerignore", subdir="web")
+)
+```
+
+The root is normalized to an absolute path at construction without disk access,
+inherited by `from_stage()`, and overridable per `copy()` call. Absolute sources
+and `..` segments are rejected, and a symlinked source or escaping symlinked
+directory fails closed; the root itself may be a symlink. The root never reaches
+the Dockerfile, staged names, or content hash, so identical trees from two
+checkouts build and cache identically — while two stages copying the same
+relative source from different roots are a real stage-name conflict.
+
 ### Loading .dockerignore rules
 
 `load_dockerignore()` translates a Docker-style `.dockerignore` file into
@@ -244,6 +315,21 @@ entry basenames at any depth (see [copy() with content
 hashing](#copy-with-content-hashing)), so moving a rule between the two APIs
 can change what is excluded and hashed.
 
+Pass `subdir=` to rebase the root file onto a subdirectory copy:
+
+```python
+spec.copy("web", "/app", ignore=load_dockerignore("./.dockerignore", subdir="web"))
+```
+
+Each rule is rebased exactly (the segment-level derivative, not a prefix
+strip), so ancestor rules, `!` re-inclusions, and rules such as `**/web/dist`
+keep their meaning inside `web/`; a rule that already matched `web` becomes the
+universal `**`, and a rule that cannot match inside is dropped. `None`, `"."`,
+and `"./"` return the unchanged root translation, every rule is still validated
+with `{path}:{lineno}` diagnostics even when dropped, and an empty,
+whitespace-only, absolute, backslash-separated, control-character, or
+`..`-containing `subdir` raises `ValueError`.
+
 ## Render a Dockerfile without Docker
 
 `to_dockerfile()`, `content_hash()`, and `tag()` run locally in memory — no
@@ -273,10 +359,16 @@ survive Docker build-time substitution intact. Pass `expand=True` to opt in to
 build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)`
 or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
-Attach OCI metadata with `label(labels)` — keys are validated against an
+Attach OCI metadata with `label(labels, *, expand=False)` — keys are validated against an
 OCI-compatible allowlist (rejecting the reserved `containerspec` /
 `containerspec.*` namespace), sorted deterministically, and rendered with
-double-quoted values. Because labels participate in `content_hash()`, compute
+double-quoted values. By default `$` in values is escaped so values survive
+build-time substitution intact; pass `expand=True` to leave `$VAR` / `${VAR}`
+references intact for `ARG`-backed metadata such as a `GIT_SHA` build arg.
+`build()` does not forward `--build-arg`, so `expand=True` references resolve
+from an `ARG` default, a preceding `ENV`, or `--build-arg` passed to an
+external builder via `to_dockerfile()`.
+Because labels participate in `content_hash()`, compute
 the hash on the unlabeled spec first when stamping a version label:
 
 ```python
@@ -380,7 +472,7 @@ Key portable rendering and user-switching behaviors:
   `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
-- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)`**
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True)`**
   creates the account and sets `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
@@ -402,11 +494,21 @@ Key portable rendering and user-switching behaviors:
   directory outside `.user()`, opt back in with matching runtime `$HOME` via
   either `.user(..., create_home=False, home="/var/lib/app").chown("/var/lib/app").switch_user("app", home="/var/lib/app")`
   or `.user(..., create_home=False, home="/nonexistent").env({"HOME": "/var/lib/app"}).chown("/var/lib/app").switch_user("app", home="/var/lib/app")`.
+  Pass `switch=False` to create and register the account without leaving the
+  active user: root (or whoever is active) stays active so root-privileged
+  install steps continue, the `RUN` line emits account creation only, and a
+  later `.switch_user(name)` (or numeric UID) activates the registered account
+  for ownership resolution, cache mounts, and `BuiltImage.uid` /
+  `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()`
+  fails eagerly with an error naming `switch=False`; an earlier active user
+  remains valid for ownership resolution.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a
   `USER root` sandwich when a non-root user is active. Without an explicit
-  `uid=`/`gid=` it raises `ValueError` when no user was selected, or when the
+  `uid=`/`gid=` it raises `ValueError` when no user was selected (naming
+  `switch=False` when an earlier `.user(..., switch=False)` created an account
+  without activating it), or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
 - **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None)`

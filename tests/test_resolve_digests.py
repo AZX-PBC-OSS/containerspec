@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from containerspec import CopyFromImage, ImageSpec, OciTarget
+from containerspec import CopyFromImage, ImageSpec, OciTarget, SecretMount
 from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
@@ -288,6 +288,24 @@ class TestResolveDigests:
 
         assert client.images.registry_calls == []
         assert resolver_calls == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_local_buildkit_only_layers_before_io(self) -> None:
+        """A secret mount or COPY --chmod fails before any registry lookup."""
+        specs = [
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True).run_commands(
+                "make", mounts=[SecretMount("build_token")]
+            ),
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy(
+                "app.py", "/app/app.py", content_hash="sha256:abc", chmod="755"
+            ),
+        ]
+
+        for spec in specs:
+            client = FakeDockerClient(registry_error=_CustomRegistryError("should not run"))
+            with pytest.raises(ValueError, match="requires BuildKit"):
+                await spec.resolve_digests(client=client, buildkit=False)
+            assert client.images.registry_calls == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_digest", _MALFORMED_DIGESTS)

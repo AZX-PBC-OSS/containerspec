@@ -9,9 +9,9 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import CacheMount, ImageSpec, SecretMount
 from containerspec.distros import DistroName, build_user_exists_check
-from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck
+from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
@@ -246,6 +246,57 @@ class TestDockerfile:
             )
             assert f"COPY {src} /app/" in spec.to_dockerfile()
 
+    def test_copy_renders_canonical_chmod_after_chown(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "init.sh",
+            "/app/init.sh",
+            content_hash="sha256:abc",
+            chown="1000:1000",
+            chmod="755",
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "COPY --chown=1000:1000 --chmod=0755 init.sh /app/init.sh" in df
+        assert '# copy("init.sh", "/app/init.sh", chown="1000:1000", chmod="0755")' in df
+
+    def test_copy_chmod_renders_without_chown(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="0700"
+        )
+
+        assert "COPY --chmod=0700 run.sh /usr/local/bin/run.sh" in spec.to_dockerfile()
+
+    def test_copy_with_context_dir_renders_the_same_relative_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit root replaces a manual ``chdir`` without changing the Dockerfile."""
+        repo = tmp_path / "repo"
+        (repo / "web").mkdir(parents=True)
+        (repo / "web" / "index.html").write_text("<h1>hi</h1>\n")
+        monkeypatch.chdir(repo)
+        chdir_copy = ImageSpec.from_registry("base", pin_digest=False).copy("web", "/srv/web")
+        monkeypatch.chdir(tmp_path)
+
+        rooted_copy = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo).copy(
+            "web", "/srv/web"
+        )
+
+        copy_lines = [line for line in chdir_copy.to_dockerfile().splitlines() if "COPY" in line]
+        assert copy_lines == [
+            line for line in rooted_copy.to_dockerfile().splitlines() if "COPY" in line
+        ]
+        assert copy_lines == ["COPY web /srv/web"]
+        assert str(repo) not in rooted_copy.to_dockerfile()
+
+    def test_copy_chmod_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "run.sh", "/usr/local/bin/run.sh", content_hash="sha256:abc", chmod="555"
+        )
+
+        with pytest.raises(ValueError, match="COPY chmod='0555' requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
+
     def test_copy_from_stage(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False).workdir("/app")
         stage = builder.with_stage("builder")
@@ -258,6 +309,33 @@ class TestDockerfile:
         assert "COPY --from=builder /app/dist /usr/share/nginx/html" in df
         assert "FROM node:22 AS builder" in df
         assert "FROM nginx:alpine" in df
+
+    def test_copy_from_stage_renders_chmod(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/run.sh", "/usr/local/bin/run.sh", chown="root:root", chmod="755"
+        )
+
+        assert (
+            "COPY --from=builder --chown=root:root --chmod=0755 /app/run.sh /usr/local/bin/run.sh"
+        ) in runtime.to_dockerfile()
+
+    def test_copy_from_image_renders_chmod(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/tool", "/usr/local/bin/tool", chmod="4755"
+        )
+
+        assert (
+            "COPY --from=ghcr.io/acme/tools:1.2 --chmod=4755 /tool /usr/local/bin/tool"
+        ) in spec.to_dockerfile()
+
+    def test_copy_from_image_chmod_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/tool", "/usr/local/bin/tool", chmod="755"
+        )
+
+        with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
 
     def test_cmd_none_renders_comment_only(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).cmd(None)
@@ -282,6 +360,17 @@ class TestDockerfile:
         spec = ImageSpec(base="base", pin_digest=False, layers=(Chown("/data"),))
 
         with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
+            spec.to_dockerfile()
+
+    def test_chown_after_deferred_user_creation_fails_at_render_time(self) -> None:
+        """A directly built Chown layer hits the same deferred-user check at render."""
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(User(uid=1000, gid=1000, name="warden", switch=False), Chown("/data")),
+        )
+
+        with pytest.raises(ValueError, match=r"root is still active.*switch=False"):
             spec.to_dockerfile()
 
     def test_user_name_rejects_shell_metacharacters(self) -> None:
@@ -656,6 +745,45 @@ class TestDockerfile:
         df = spec.to_dockerfile()
         assert '# run_commands("echo \\"a\\\\\\\\\\"")\n' in df
         assert 'RUN echo "a\\\\"\n' in df
+
+    def test_run_commands_renders_mounts_in_caller_order_before_the_chained_commands(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "pip install .",
+            "pip check",
+            mounts=[
+                CacheMount("/var/cache/app", id="team/app", mode="0770"),
+                SecretMount("build_token", target="/run/secrets/token", required=True),
+            ],
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,id=team/app,mode=0770 "
+            "--mount=type=secret,id=build_token,target=/run/secrets/token,required=true "
+            "pip install . && pip check"
+        ) in df
+        assert '# run_commands("pip install .", "pip check")' in df
+
+    def test_run_commands_omits_cache_mounts_from_portable_output(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        df = spec.to_dockerfile(buildkit=False)
+
+        assert "RUN echo hi" in df
+        assert "--mount" not in df
+
+    def test_run_commands_secret_mount_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi", mounts=[SecretMount("build_token")]
+        )
+
+        with pytest.raises(ValueError, match=r"SecretMount.*requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
 
     def test_pip_install_renders_exec_form(self) -> None:
         """pip_install emits exec-form RUN with a JSON array (no shell)."""
@@ -1906,6 +2034,32 @@ class TestLabelRendering:
         workdir_idx = df.index("WORKDIR /app")
         second_idx = df.index('LABEL org.opencontainers.image.version="2.0.0"')
         assert first_idx < workdir_idx < second_idx
+
+    def test_label_expand_leaves_dollar_references_unescaped(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {
+                "org.opencontainers.image.revision": "$GIT_SHA",
+                "org.opencontainers.image.version": "${BUILD_VERSION}-dev",
+            },
+            expand=True,
+        )
+        label_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("LABEL ")
+        ]
+        assert label_lines == [
+            'LABEL org.opencontainers.image.revision="$GIT_SHA"',
+            'LABEL org.opencontainers.image.version="${BUILD_VERSION}-dev"',
+        ]
+
+    def test_label_expand_still_quotes_and_escapes_backslashes_and_quotes(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {"com.example.note": 'say "hi" \\x $USER'},
+            expand=True,
+        )
+        label_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("LABEL ")
+        ]
+        assert label_lines == ['LABEL com.example.note="say \\"hi\\" \\\\x $USER"']
 
 
 class TestSyntaxDirective:

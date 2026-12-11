@@ -1466,3 +1466,423 @@ class TestLoadDockerignore:
 
         staged = staged_relative_files(spec)
         assert staged == {"main.py", "sub/mod.pyc", "sub/Mod.txt"}
+
+
+class TestLoadDockerignoreSubdir:
+    """``load_dockerignore(..., subdir=)`` rebases every rule onto a subdirectory."""
+
+    @staticmethod
+    def _write(tmp_path: Path, text: str) -> Path:
+        path = tmp_path / ".dockerignore"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _write_monorepo(root: Path) -> Path:
+        """A repository tree whose ``web/`` subtree needs ancestors, negations, and globs."""
+        files = (
+            "app/main.py",
+            "web/index.html",
+            "web/main.ts",
+            "web/keep.log",
+            "web/drop.log",
+            "web/dist/bundle.js",
+            "web/dist/nested/chunk.js",
+            "web/src/index.ts",
+            "web/src/main.ts",
+            "web/src/web/dist/generated.js",
+            "web/a/b.txt",
+            "web/a/c.txt",
+            "web/generated/out.txt",
+            "web/docs/notes.md",
+            "other/x.txt",
+        )
+        for name in files:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{name}\n")
+        return root
+
+    @staticmethod
+    def _selected(root: Path, patterns: tuple[str, ...]) -> set[str]:
+        from containerspec._staging import iter_tree_entries
+
+        return {rel for rel, _path, _stat in iter_tree_entries(root, patterns)}
+
+    def test_root_subdirs_preserve_the_exact_root_translation(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(
+            tmp_path, "# header\n*\n!app/\n**/*.png\n!web/public/brand/*.png\nweb/dist/\n"
+        )
+        root_translation = load_dockerignore(path)
+
+        for subdir in (None, ".", "./", ".//./"):
+            assert load_dockerignore(path, subdir=subdir) == root_translation
+
+    @pytest.mark.parametrize(
+        ("subdir", "problem"),
+        [
+            pytest.param("", "empty or whitespace-only", id="empty"),
+            pytest.param("   ", "empty or whitespace-only", id="whitespace"),
+            pytest.param("/web", "must be relative", id="absolute"),
+            pytest.param("web\\dist", "path separators", id="backslash"),
+            pytest.param("web/../dist", "'..' segment", id="parent-segment"),
+            pytest.param("..", "'..' segment", id="bare-parent"),
+            pytest.param("web/\x00dist", "control characters", id="nul"),
+            pytest.param("web\n/dist", "control characters", id="newline"),
+            pytest.param("web/\x85dist", "control characters", id="c1-control"),
+        ],
+    )
+    def test_invalid_subdirs_fail_closed(self, tmp_path: Path, subdir: str, problem: str) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "web/dist\n")
+
+        with pytest.raises(ValueError, match=re.escape(problem)):
+            load_dockerignore(path, subdir=subdir)
+
+    def test_non_string_subdir_is_a_type_error(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "web/dist\n")
+
+        with pytest.raises(TypeError, match="subdir must be a str or None"):
+            load_dockerignore(path, subdir=b"web")  # type: ignore[arg-type]  # runtime boundary
+
+    def test_derives_exact_rule_suffixes_in_file_order(self, tmp_path: Path) -> None:
+        """Ancestors become universal rules, inner rules keep only live suffixes."""
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(
+            tmp_path,
+            "*.md\nsub/*.txt\nweb/*\n**/web/dist\nweb/**\n!web/generated\na/**/b\n",
+        )
+
+        assert load_dockerignore(path, subdir="web") == (
+            "/*",
+            "**/web/dist",
+            "/dist",
+            "**",
+            "!/generated",
+        )
+        assert load_dockerignore(path, subdir="./web//") == load_dockerignore(path, subdir="web")
+
+    def test_treats_glob_metacharacters_in_subdir_as_literal_names(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "web[[]1]/dist\nweb[[]1]/keep.txt\nweb1/dist\n")
+
+        assert load_dockerignore(path, subdir="web[1]") == ("/dist", "/keep.txt")
+        assert load_dockerignore(path, subdir="web1") == ("/dist",)
+
+    def test_validates_every_rule_even_when_the_subdir_drops_it(self, tmp_path: Path) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "web/*\nnope**\n")
+
+        with pytest.raises(ValueError, match=re.escape(f"{path}:2") + ".*whole path segment"):
+            load_dockerignore(path, subdir="web")
+
+    @pytest.mark.parametrize(
+        "rules",
+        [
+            pytest.param("web\n", id="excluded-subdirectory"),
+            pytest.param("!web\n", id="reincluded-subdirectory"),
+            pytest.param("web/dist/\n", id="excluded-inner-directory"),
+            pytest.param("**/web/dist\n", id="double-star-ancestor"),
+            pytest.param("web/**\n", id="trailing-double-star"),
+            pytest.param("**/**/dist\n", id="consecutive-double-star"),
+            pytest.param("**/*.log\n!web/keep.log\n", id="negation-after-glob"),
+            pytest.param("web/[ab]/\nweb/?.log\n", id="character-class-and-question"),
+            pytest.param("web/generated/**\n!web/generated/out.txt\n", id="reincluded-file"),
+            pytest.param("*\n!web/\nweb/*\n!web/keep.log\n", id="layered-deny-and-reinclusion"),
+            pytest.param("web/a\n!web/a/b.txt\nweb/a\n", id="reexcluded-ancestor"),
+            pytest.param("web\n!web/**\n", id="universal-reinclusion-after-exclusion"),
+            pytest.param("**\n", id="universal-exclusion"),
+            pytest.param("**\n!web/keep.log\n", id="deny-everything-but-one-reincluded-file"),
+        ],
+    )
+    def test_rebased_selection_matches_the_full_tree_subset(
+        self, tmp_path: Path, rules: str
+    ) -> None:
+        """The derivative selects exactly the entries the full-tree scan keeps under ``web/``."""
+        from containerspec._staging import load_dockerignore
+
+        tree = self._write_monorepo(tmp_path / "repo")
+        path = self._write(tmp_path, rules)
+        full = self._selected(tree, load_dockerignore(path))
+        expected = {rel.removeprefix("web/") for rel in full if rel.startswith("web/")}
+
+        rebased = load_dockerignore(path, subdir="web")
+
+        assert self._selected(tree / "web", rebased) == expected
+
+    def test_nested_subdir_selection_matches_the_full_tree_subset(self, tmp_path: Path) -> None:
+        """Derivation composes across segments without dropping ordered negations."""
+        from containerspec._staging import load_dockerignore
+
+        tree = self._write_monorepo(tmp_path / "repo")
+        path = self._write(
+            tmp_path,
+            "*\n!web/\n!web/src/\nweb/src/*.ts\n!web/src/index.ts\n**/web/dist\n",
+        )
+        full = self._selected(tree, load_dockerignore(path))
+        expected = {rel.removeprefix("web/src/") for rel in full if rel.startswith("web/src/")}
+
+        rebased = load_dockerignore(path, subdir="web/./src")
+
+        assert expected == {"index.ts", "web"}
+        assert self._selected(tree / "web" / "src", rebased) == expected
+
+    def test_rebase_preserves_literal_exclamation_in_residual_directory(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        tree = tmp_path / "repo"
+        output = tree / "web" / "!generated" / "output.txt"
+        output.parent.mkdir(parents=True)
+        output.write_text("excluded\n")
+        path = self._write(tmp_path, "web/!generated/output.txt\n")
+        full = self._selected(tree, load_dockerignore(path))
+        expected = {rel.removeprefix("web/") for rel in full if rel.startswith("web/")}
+
+        rebased = load_dockerignore(path, subdir="web")
+
+        assert rebased == ("/!generated/output.txt",)
+        assert self._selected(tree / "web", rebased) == expected
+
+    def test_subdir_rebase_ships_the_same_files_through_copy_and_staging(
+        self, tmp_path: Path
+    ) -> None:
+        """``subdir=`` output drives hashing and staging like a whole-tree copy's subset."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        tree = self._write_monorepo(tmp_path / "repo")
+        path = self._write(tmp_path, "*\n!web/\nweb/src/*\n!web/src/index.ts\n")
+        full_patterns = load_dockerignore(path)
+        rebased_patterns = load_dockerignore(path, subdir="web")
+
+        def copy_full() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(tree), "/app", ignore=full_patterns
+            )
+
+        def copy_web() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False, context_dir=tree).copy(
+                "web", "/app", ignore=rebased_patterns
+            )
+
+        whole = staged_relative_files(copy_full())
+        expected = {rel.removeprefix("web/") for rel in whole if rel.startswith("web/")}
+        assert {"src/index.ts", "main.ts", "keep.log"} <= expected
+        assert "src/main.ts" not in expected
+        assert staged_relative_files(copy_web()) == expected
+
+        before = copy_web().content_hash(client=None)
+        (tree / "web" / "src" / "main.ts").write_text("excluded change\n")
+        assert copy_web().content_hash(client=None) == before
+        (tree / "web" / "src" / "index.ts").write_text("included change\n")
+        assert copy_web().content_hash(client=None) != before
+
+
+class TestCopyContextDir:
+    """``context_dir=`` resolves copy sources against an explicit host root."""
+
+    @staticmethod
+    def _write_project(root: Path, *, marker: str = "same") -> Path:
+        (root / "web" / "assets").mkdir(parents=True)
+        (root / "web" / "index.html").write_text(f"<h1>{marker}</h1>\n")
+        (root / "web" / "assets" / "logo.txt").write_text(f"{marker}\n")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "entrypoint.sh").write_text(f"#!/bin/sh\necho {marker}\n")
+        return root
+
+    @staticmethod
+    def _spec(root: Path | str, src: str = "web", dest: str = "/app", **kwargs: Any) -> ImageSpec:
+        from containerspec import ImageSpec
+
+        return ImageSpec.from_registry("base", pin_digest=False, context_dir=root).copy(
+            src, dest, **kwargs
+        )
+
+    @staticmethod
+    def _staged_index_content(spec: ImageSpec) -> set[str]:
+        """Every staged ``index.html`` body, proving which roots staging actually read."""
+        from tests.conftest import cleanup_build_context
+
+        context_dir, _dockerfile = spec._prepare_build_context()
+        try:
+            return {path.read_text() for path in Path(context_dir).rglob("index.html")}
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_identical_trees_under_different_roots_render_and_hash_alike(
+        self, tmp_path: Path
+    ) -> None:
+        first = self._write_project(tmp_path / "checkout-1")
+        second = self._write_project(tmp_path / "checkout-2")
+
+        spec_first = self._spec(first)
+        spec_second = self._spec(str(second))  # a plain str root is accepted too
+
+        assert spec_first.to_dockerfile() == spec_second.to_dockerfile()
+        assert "COPY web /app" in spec_first.to_dockerfile()
+        assert str(first) not in spec_first.to_dockerfile()
+        assert spec_first.content_hash(client=None) == spec_second.content_hash(client=None)
+        assert staged_relative_files(spec_first) == staged_relative_files(spec_second)
+
+    def test_per_call_context_dir_overrides_the_spec_default(self, tmp_path: Path) -> None:
+        first = self._write_project(tmp_path / "checkout-1", marker="one")
+        second = self._write_project(tmp_path / "checkout-2", marker="two")
+        direct_second = self._spec(second)
+
+        overridden = self._spec(first, context_dir=Path(second))
+
+        assert overridden.content_hash(client=None) == direct_second.content_hash(client=None)
+        assert overridden.content_hash(client=None) != self._spec(first).content_hash(client=None)
+
+    def test_from_stage_inherits_and_overrides_the_context_default(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        first = self._write_project(tmp_path / "checkout-1", marker="one")
+        second = self._write_project(tmp_path / "checkout-2", marker="two")
+        stage = self._spec(first).with_stage("builder")
+
+        inherited = ImageSpec.from_stage(stage).copy("web", "/app")
+        overridden = ImageSpec.from_stage(stage, context_dir=second).copy("web", "/app")
+
+        # The parent stage reads ``first`` either way; only the child layer's root moves.
+        assert self._staged_index_content(inherited) == {"<h1>one</h1>\n"}
+        assert self._staged_index_content(overridden) == {"<h1>one</h1>\n", "<h1>two</h1>\n"}
+
+    def test_sources_resolve_against_the_root_not_the_process_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._write_project(tmp_path / "repo")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+
+        spec = self._spec(root)
+
+        assert staged_relative_files(spec) == {"index.html", "assets/logo.txt"}
+
+    @pytest.mark.parametrize(
+        ("value", "error"),
+        [
+            pytest.param(b"/tmp/repo", TypeError, id="bytes"),
+            pytest.param(42, TypeError, id="non-path"),
+            pytest.param("", ValueError, id="empty"),
+            pytest.param("   ", ValueError, id="whitespace"),
+            pytest.param("/tmp/re\x00po", ValueError, id="nul"),
+        ],
+    )
+    def test_invalid_context_dir_values_are_rejected_at_construction(
+        self, value: object, error: type[Exception]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        with pytest.raises(error, match="context_dir"):
+            ImageSpec.from_registry(
+                "base",
+                pin_digest=False,
+                context_dir=value,  # type: ignore[arg-type]  # runtime boundary
+            )
+
+    def test_rejects_absolute_and_parent_sources_when_a_root_is_set(self, tmp_path: Path) -> None:
+        root = self._write_project(tmp_path / "repo")
+
+        with pytest.raises(ValueError, match="must be relative"):
+            self._spec(root, "/etc/passwd", "/app/passwd")
+        with pytest.raises(ValueError, match=re.escape("'..' segment")):
+            self._spec(root, "../secrets", "/app/secrets")
+
+        # A name containing dots is not a parent segment.
+        dotted = self._spec(root, "web/..notes.txt", "/app/notes.txt", content_hash="sha256:x")
+        assert "COPY web/..notes.txt /app/notes.txt" in dotted.to_dockerfile()
+
+    def test_explicit_content_hash_stays_disk_free_with_a_context_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing = tmp_path / "not-checked-out"
+
+        def fail_filesystem_access(*args: object, **kwargs: object) -> None:
+            raise AssertionError("explicit content_hash= must not access the filesystem")
+
+        monkeypatch.setattr(os, "stat", fail_filesystem_access)
+        monkeypatch.setattr(os, "lstat", fail_filesystem_access)
+
+        spec = self._spec(missing, "artifact.whl", "/app/artifact.whl", content_hash="sha256:abc")
+
+        assert "COPY artifact.whl /app/artifact.whl" in spec.to_dockerfile()
+        assert len(spec.content_hash(client=None)) == 64
+
+    def test_missing_source_under_the_root_names_the_source(self, tmp_path: Path) -> None:
+        root = self._write_project(tmp_path / "repo")
+
+        with pytest.raises(FileNotFoundError, match=re.escape("web/missing.py")):
+            self._spec(root, "web/missing.py", "/app/missing.py")
+
+    def test_symlinked_source_is_rejected(self, tmp_path: Path) -> None:
+        root = self._write_project(tmp_path / "repo")
+        (root / "web" / "linked.py").symlink_to(root / "web" / "index.html")
+
+        with pytest.raises(ValueError, match="is a symlink"):
+            self._spec(root, "web/linked.py", "/app/linked.py")
+
+    def test_intermediate_symlink_escaping_the_root_is_rejected(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("host secret\n")
+        root = self._write_project(tmp_path / "repo")
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(ValueError, match="outside copy\\(\\) context_dir"):
+            self._spec(root, "linked/secret.txt", "/app/secret.txt")
+
+    def test_intermediate_symlink_escape_is_rejected_even_when_the_leaf_is_missing(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._write_project(tmp_path / "repo")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(ValueError, match="outside copy\\(\\) context_dir"):
+            self._spec(root, "linked/missing.txt", "/app/missing.txt")
+
+    def test_symlinked_context_root_is_resolved_for_a_dot_source(self, tmp_path: Path) -> None:
+        root = self._write_project(tmp_path / "real")
+        link = tmp_path / "linked-checkout"
+        link.symlink_to(root, target_is_directory=True)
+
+        spec = self._spec(link, ".", "/app")
+
+        assert staged_relative_files(spec) == {
+            "web/index.html",
+            "web/assets/logo.txt",
+            "scripts/entrypoint.sh",
+        }
+        assert spec.content_hash(client=None) == self._spec(root, ".", "/app").content_hash(
+            client=None
+        )
+
+    def test_missing_or_non_directory_root_fails_clearly(self, tmp_path: Path) -> None:
+        root_file = tmp_path / "not-a-repo"
+        root_file.write_text("file, not a directory\n")
+
+        with pytest.raises(ValueError, match="not accessible"):
+            self._spec(tmp_path / "absent", "web", "/app")
+        with pytest.raises(ValueError, match="not a directory"):
+            self._spec(root_file, "web", "/app")
+
+    def test_ignore_patterns_apply_inside_the_context_root(self, tmp_path: Path) -> None:
+        root = self._write_project(tmp_path / "repo")
+        (root / "web" / "notes.tmp").write_text("noise\n")
+
+        spec = self._spec(root, ignore=["*.tmp"])
+
+        assert staged_relative_files(spec) == {"index.html", "assets/logo.txt"}

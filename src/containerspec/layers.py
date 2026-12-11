@@ -1,19 +1,28 @@
-"""Frozen layer dataclasses, closed ``AnyLayer`` union, and canonical payload serialization."""
+"""Frozen layer dataclasses, typed BuildKit mounts, and canonical payload serialization.
+
+The closed ``AnyLayer`` union collects every layer kind. ``CacheMount`` and
+``SecretMount`` are not layers — they attach to a ``RunCommands`` layer and are
+kept here so payload serialization and rendering share one definition.
+"""
 
 from __future__ import annotations
 
 import posixpath
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from types import MappingProxyType
-from typing import Any, ClassVar, Final, Literal, assert_never, cast
+from typing import Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
     MAX_UID_GID,
     is_root_user_part,
+    require_buildkit_for_uv_version,
     validate_abs_fs_path,
     validate_bool,
+    validate_cache_mount_id,
+    validate_context_copy_src,
+    validate_context_dir,
     validate_copy_dest,
     validate_directive_value,
     validate_duration,
@@ -23,9 +32,12 @@ from containerspec.validation import (
     validate_image_ref,
     validate_int,
     validate_label_mapping,
+    validate_mount_target,
     validate_name,
+    validate_octal_mode,
     validate_package,
     validate_path,
+    validate_secret_mount_id,
     validate_stage_name,
     validate_str,
     validate_tuple,
@@ -92,12 +104,28 @@ def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
     return tuple(validate_path(path, field=f"{prefix} src") for path in raw_paths)
 
 
-def _validate_copy_fields(layer: Copy | CopyFromStage | CopyFromImage, *, prefix: str) -> None:
-    """Validate the source, destination, and chown fields shared by every copy layer."""
-    source_count = len(_copy_src_paths(layer.src, prefix=prefix))
-    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=source_count)
+def _validate_copy_fields(
+    layer: Copy | CopyFromStage | CopyFromImage,
+    *,
+    prefix: str,
+    context_dir: str | None = None,
+) -> str | None:
+    """Validate the fields shared by every copy layer; return the canonical ``chmod``.
+
+    ``context_dir`` is the host root a :class:`Copy` source resolves against; with
+    one set every source must stay inside it. Stage and image copies read build
+    state instead of the host, so they never pass one.
+    """
+    src_paths = _copy_src_paths(layer.src, prefix=prefix)
+    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=len(src_paths))
+    if context_dir is not None:
+        for src in src_paths:
+            validate_context_copy_src(src, field=f"{prefix} src")
     if layer.chown is not None:
         validate_user_spec(layer.chown, field=f"{prefix} chown")
+    if layer.chmod is None:
+        return None
+    return validate_octal_mode(layer.chmod, field=f"{prefix} chmod")
 
 
 @dataclass(frozen=True)
@@ -199,16 +227,133 @@ class Arg(Layer):
 
 @dataclass(frozen=True)
 class Label(Layer):
+    """Attach OCI image metadata labels (``LABEL``).
+
+    With ``expand=False`` (the default) ``$`` characters in values are escaped
+    so values survive build-time substitution as literals. ``expand=True``
+    leaves ``$VAR`` / ``${VAR}`` references intact for ``ARG``-backed metadata
+    such as ``GIT_SHA`` or ``BUILD_VERSION``; ``\\`` and ``"`` are still
+    escaped and the value stays double-quoted either way. ``build()`` does not
+    forward ``--build-arg``, so ``expand=True`` references resolve from an
+    ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
+    external builder via ``to_dockerfile()``.
+    """
+
     labels: Mapping[str, str]
+    expand: bool = False
 
     def __post_init__(self) -> None:
         sorted_labels = validate_label_mapping(self.labels)
         object.__setattr__(self, "labels", frozen_mapping(sorted_labels))
+        validate_bool(self.expand, field="label expand")
+
+
+# BuildKit cache sharing modes; ``locked`` serialises concurrent builds writing
+# the same cache and is the safe default.
+type CacheSharing = Literal["shared", "private", "locked"]
+_CACHE_SHARING_MODES: Final[tuple[str, ...]] = get_args(CacheSharing.__value__)
+
+
+def _validate_mount_ownership(uid: object, gid: object, *, kind: str) -> None:
+    """Validate a mount's optional numeric ownership, each field independently."""
+    if uid is not None:
+        validate_int(uid, field=f"{kind} uid", min_value=0, max_value=MAX_UID_GID)
+    if gid is not None:
+        validate_int(gid, field=f"{kind} gid", min_value=0, max_value=MAX_UID_GID)
+
+
+@dataclass(frozen=True, slots=True)
+class CacheMount:
+    """A BuildKit ``--mount=type=cache`` for a ``run_commands()`` layer.
+
+    ``target`` is the absolute container directory the persistent cache mounts
+    at. ``sharing`` sets BuildKit's cache sharing mode, and ``id`` selects the
+    persistent volume when several mounts should share one cache. ``uid``,
+    ``gid``, and ``mode`` override the mount's ownership and permissions; by
+    default it is owned by the active non-root build user when that user's
+    numeric identity is known, matching the built-in package-manager caches.
+
+    Cache mounts are a BuildKit feature, so they are omitted from portable
+    (``buildkit=False``) output instead of failing the render.
+    """
+
+    target: str
+    _: KW_ONLY
+    sharing: CacheSharing = "locked"
+    id: str | None = None
+    uid: int | None = None
+    gid: int | None = None
+    mode: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "target", validate_mount_target(self.target, field="cache mount target")
+        )
+        if self.sharing not in _CACHE_SHARING_MODES:
+            valid = ", ".join(repr(option) for option in _CACHE_SHARING_MODES)
+            raise ValueError(f"cache mount sharing must be one of {valid} — got {self.sharing!r}")
+        if self.id is not None:
+            validate_cache_mount_id(self.id, field="cache mount id")
+        _validate_mount_ownership(self.uid, self.gid, kind="cache mount")
+        if self.mode is not None:
+            object.__setattr__(
+                self, "mode", validate_octal_mode(self.mode, field="cache mount mode")
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class SecretMount:
+    """A BuildKit ``--mount=type=secret`` for a ``run_commands()`` layer.
+
+    ``id`` names the secret the caller passes to the builder with ``docker
+    buildx build --secret id=<id>,src=<file>`` (or ``buildah build --secret
+    ...``); it is mounted at ``/run/secrets/<id>`` unless ``target`` overrides
+    the path. ``required`` fails the build when the secret is not supplied, and
+    ``mode``/``uid``/``gid`` override the mount's permissions and ownership.
+
+    Secret mounts are BuildKit-only: rendering portable (``buildkit=False``)
+    output raises ``ValueError`` because that build has no way to pass the
+    secret. ``ImageSpec.build()`` also raises ``ValueError`` because it does not
+    forward build secrets; render with ``to_dockerfile()`` and build externally
+    with ``--secret``.
+    """
+
+    id: str
+    _: KW_ONLY
+    target: str | None = None
+    required: bool = False
+    mode: str | None = None
+    uid: int | None = None
+    gid: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_secret_mount_id(self.id, field="secret mount id")
+        if self.target is not None:
+            object.__setattr__(
+                self, "target", validate_mount_target(self.target, field="secret mount target")
+            )
+        validate_bool(self.required, field="secret mount required")
+        _validate_mount_ownership(self.uid, self.gid, kind="secret mount")
+        if self.mode is not None:
+            object.__setattr__(
+                self, "mode", validate_octal_mode(self.mode, field="secret mount mode")
+            )
+
+
+type RunMount = CacheMount | SecretMount
 
 
 @dataclass(frozen=True)
 class RunCommands(Layer):
+    """Chain commands into one ``RUN``, optionally with BuildKit mounts.
+
+    ``mounts`` keeps the caller's order verbatim: BuildKit parses the flags left
+    to right, and two mounts of the same type are distinct caches or secrets, so
+    reordering or deduplicating them would change the build.
+    """
+
     commands: tuple[str, ...]
+    mounts: tuple[RunMount, ...] = ()
 
     def __post_init__(self) -> None:
         validate_tuple(self.commands, field="run_commands commands")
@@ -221,6 +366,13 @@ class RunCommands(Layer):
                 raise ValueError(f"run_commands command {index} cannot be blank")
             validated.append(command)
         object.__setattr__(self, "commands", tuple(validated))
+        validate_tuple(self.mounts, field="run_commands mounts")
+        for index, mount in enumerate(cast(tuple[object, ...], self.mounts)):
+            if not isinstance(mount, CacheMount | SecretMount):
+                raise TypeError(
+                    f"run_commands mounts[{index}] must be a CacheMount or SecretMount, "
+                    f"got {type(mount).__name__}"
+                )
 
 
 @dataclass(frozen=True)
@@ -251,12 +403,14 @@ class Chown(Layer):
 
 @dataclass(frozen=True)
 class User(Layer):
-    """Create a non-root account and switch to it.
+    """Create a non-root account and switch to it (or defer with ``switch=False``).
 
     ``create_home``, ``home``, and ``shell`` express hardened runtime accounts:
     no home directory, a service directory (``/var/lib/app``), or a login shell
     that cannot start an interactive session. The default ``create_home=True,
     home=None, shell=None`` keeps the distro's conventional account creation.
+    With ``switch=False`` the account is created and registered for later
+    ``switch_user()`` lookups while the previously active user stays active.
     """
 
     uid: int
@@ -266,6 +420,7 @@ class User(Layer):
     create_home: bool = True
     home: str | None = None
     shell: str | None = None
+    switch: bool = True
 
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0, max_value=MAX_UID_GID)
@@ -273,6 +428,7 @@ class User(Layer):
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
+        validate_bool(self.switch, field="user switch")
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -397,7 +553,8 @@ class Copy(Layer):
     """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
 
     Every field is validated at construction, so an invalid source, destination,
-    chown, ignore pattern, or boolean flag raises before any filesystem access.
+    chown, chmod, ignore pattern, context directory, or boolean flag raises before
+    any filesystem access. ``chmod`` is canonicalized to four octal digits.
     ``content_hash`` stays opaque to this layer: any ``str`` (including ``""``)
     is accepted because a caller-supplied digest need not be an OCI digest.
     """
@@ -418,9 +575,22 @@ class Copy(Layer):
     # staging addresses each source by content without extra I/O. Empty for
     # explicit-hash layers.
     src_hashes: tuple[str, ...] = field(default=(), repr=False)
+    chmod: str | None = None
+    # Host root every ``src`` resolves against, normalized to an absolute path.
+    # Equality keeps stage-conflict detection conservative (two stages copying the
+    # same relative source from different roots are a real conflict), while the
+    # payload, Dockerfile, staged name, and content hash never see it, so identical
+    # trees relocated to another root stay relocation-invariant.
+    context_dir: str | None = field(default=None, repr=False, compare=True)
 
     def __post_init__(self) -> None:
-        _validate_copy_fields(self, prefix="copy")
+        context_dir = validate_context_dir(self.context_dir, field="copy context_dir")
+        object.__setattr__(self, "context_dir", context_dir)
+        object.__setattr__(
+            self,
+            "chmod",
+            _validate_copy_fields(self, prefix="copy", context_dir=context_dir),
+        )
         validate_str(self.content_hash, field="copy content_hash")
         validate_tuple(self.ignore, field="copy ignore")
         for index, pattern in enumerate(self.ignore):
@@ -522,10 +692,11 @@ class CopyFromStage(Layer):
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+    chmod: str | None = None
 
     def __post_init__(self) -> None:
         validate_stage_name(self.stage_name, field="copy_from_stage stage name")
-        _validate_copy_fields(self, prefix="copy_from_stage")
+        object.__setattr__(self, "chmod", _validate_copy_fields(self, prefix="copy_from_stage"))
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -543,10 +714,11 @@ class CopyFromImage(Layer):
     src: str | tuple[str, ...]
     dest: str
     chown: str | None = None
+    chmod: str | None = None
 
     def __post_init__(self) -> None:
         validate_image_ref(self.image, field="copy_from_image image")
-        _validate_copy_fields(self, prefix="copy_from_image")
+        object.__setattr__(self, "chmod", _validate_copy_fields(self, prefix="copy_from_image"))
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -596,6 +768,63 @@ type AnyLayer = (
 def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
     """Wrap a dict in MappingProxyType for immutability."""
     return MappingProxyType(dict(vars))
+
+
+def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
+    """Reject a layer that portable rendering cannot express.
+
+    Portable (``buildkit=False``) rendering has no BuildKit frontend, so a
+    custom uv pin, a secret mount, or ``COPY --chmod`` would silently change
+    meaning or fail deep inside the builder. Both Dockerfile rendering and
+    unpinned-reference collection call this, so a digest lookup or staging step
+    can never run for a spec that cannot be built.
+    """
+    if buildkit:
+        return
+    match layer:
+        case AddPython():
+            require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
+        case RunCommands():
+            if any(isinstance(mount, SecretMount) for mount in layer.mounts):
+                raise ValueError(
+                    "run_commands(mounts=[SecretMount(...)]) requires BuildKit: portable "
+                    "(buildkit=False) rendering has no way to pass the secret. Render with "
+                    "buildkit=True and build externally with docker buildx build --secret or "
+                    "buildah build --secret, or omit the secret mount."
+                )
+        case Copy() | CopyFromStage() | CopyFromImage():
+            if layer.chmod is not None:
+                raise ValueError(
+                    f"COPY chmod={layer.chmod!r} requires BuildKit: portable (buildkit=False) "
+                    "rendering uses the classic builder, which does not support COPY --chmod. "
+                    "Build with a BuildKit-capable backend (BuildKit or Buildah), or omit chmod=."
+                )
+        case _:
+            # Every other layer has a portable rendering, possibly omitting optional caches.
+            return
+
+
+def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
+    """Serialize a ``run_commands()`` mount for the canonical hashing payload."""
+    payload: dict[str, Any]
+    match mount:
+        case CacheMount():
+            payload = {"type": "cache", "target": mount.target, "sharing": mount.sharing}
+            if mount.id is not None:
+                payload["id"] = mount.id
+        case SecretMount():
+            payload = {"type": "secret", "id": mount.id, "required": mount.required}
+            if mount.target is not None:
+                payload["target"] = mount.target
+        case _:
+            assert_never(mount)
+    if mount.uid is not None:
+        payload["uid"] = mount.uid
+    if mount.gid is not None:
+        payload["gid"] = mount.gid
+    if mount.mode is not None:
+        payload["mode"] = mount.mode
+    return payload
 
 
 def layer_payload(
@@ -659,9 +888,15 @@ def layer_payload(
                     arg_payload["expand"] = False
             return arg_payload
         case Label():
-            return {"type": "label", "labels": dict(layer.labels)}
+            label_payload: dict[str, Any] = {"type": "label", "labels": dict(layer.labels)}
+            if layer.expand:
+                label_payload["expand"] = True
+            return label_payload
         case RunCommands():
-            return {"type": "run_commands", "commands": list(layer.commands)}
+            run_payload: dict[str, Any] = {"type": "run_commands", "commands": list(layer.commands)}
+            if layer.mounts:
+                run_payload["mounts"] = [_run_mount_payload(mount) for mount in layer.mounts]
+            return run_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
         case Chown():
@@ -681,6 +916,8 @@ def layer_payload(
                 user_payload["home"] = layer.home
             if layer.shell is not None:
                 user_payload["shell"] = layer.shell
+            if not layer.switch:
+                user_payload["switch"] = False
             return user_payload
         case SwitchUser():
             switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}
@@ -727,6 +964,8 @@ def layer_payload(
             }
             if layer.chown is not None:
                 copy_payload["chown"] = layer.chown
+            if layer.chmod is not None:
+                copy_payload["chmod"] = layer.chmod
             if layer.ignore:
                 copy_payload["ignore"] = list(layer.ignore)
             return copy_payload
@@ -759,6 +998,8 @@ def layer_payload(
             }
             if layer.chown is not None:
                 stage_copy_payload["chown"] = layer.chown
+            if layer.chmod is not None:
+                stage_copy_payload["chmod"] = layer.chmod
             return stage_copy_payload
         case CopyFromImage():
             image_copy_payload: dict[str, Any] = {
@@ -776,6 +1017,8 @@ def layer_payload(
                 image_copy_payload["image_digest"] = resolved_digests[layer.image]
             if layer.chown is not None:
                 image_copy_payload["chown"] = layer.chown
+            if layer.chmod is not None:
+                image_copy_payload["chmod"] = layer.chmod
             return image_copy_payload
         case _:
             assert_never(layer)

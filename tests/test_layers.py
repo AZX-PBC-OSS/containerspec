@@ -16,6 +16,7 @@ from containerspec.layers import (
     Arg,
     AurInstall,
     BrewInstall,
+    CacheMount,
     CargoInstall,
     Chown,
     Cmd,
@@ -37,6 +38,7 @@ from containerspec.layers import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    SecretMount,
     SwitchUser,
     SystemUpdate,
     User,
@@ -102,6 +104,90 @@ class TestLayerPayload:
             "type": "run_commands",
             "commands": ["echo hi"],
         }
+
+    def test_run_commands_mounts_payload_preserves_caller_order(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi",
+            mounts=[
+                SecretMount("build_token"),
+                CacheMount("/var/cache/app", sharing="shared", id="team/app"),
+            ],
+        )
+
+        assert _layer_payload(spec, "run_commands") == {
+            "type": "run_commands",
+            "commands": ["echo hi"],
+            "mounts": [
+                {"type": "secret", "id": "build_token", "required": False},
+                {
+                    "type": "cache",
+                    "target": "/var/cache/app",
+                    "sharing": "shared",
+                    "id": "team/app",
+                },
+            ],
+        }
+
+    def test_run_commands_mount_payload_includes_canonical_options(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "echo hi",
+            mounts=[
+                CacheMount(
+                    "/var//cache/./app",
+                    sharing="private",
+                    id="team/app",
+                    uid=1000,
+                    gid=1001,
+                    mode="770",
+                ),
+                SecretMount(
+                    "build_token",
+                    target="/run//secrets/./token",
+                    required=True,
+                    mode="400",
+                    uid=0,
+                    gid=0,
+                ),
+            ],
+        )
+
+        assert _layer_payload(spec, "run_commands")["mounts"] == [
+            {
+                "type": "cache",
+                "target": "/var/cache/app",
+                "sharing": "private",
+                "id": "team/app",
+                "uid": 1000,
+                "gid": 1001,
+                "mode": "0770",
+            },
+            {
+                "type": "secret",
+                "id": "build_token",
+                "required": True,
+                "target": "/run/secrets/token",
+                "uid": 0,
+                "gid": 0,
+                "mode": "0400",
+            },
+        ]
+
+    def test_copy_chmod_payload_canonicalizes_and_omits_default(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+
+        plain_copy = base.copy("a.py", "/app/", content_hash="sha256:1")
+        chmod_copy = base.copy("a.py", "/app/", content_hash="sha256:1", chmod="755")
+        chmod_stage = base.copy_from_stage(stage, "/dist", "/srv", chmod="0700")
+        chmod_image = base.copy_from_image(
+            "ghcr.io/astral-sh/uv:0.13.7", "/uv", "/bin/", chmod="644"
+        )
+
+        assert "chmod" not in _layer_payload(plain_copy, "copy")
+        assert _layer_payload(chmod_copy, "copy")["chmod"] == "0755"
+        assert _layer_payload(chmod_stage, "copy_from_stage")["chmod"] == "0700"
+        assert _layer_payload(chmod_image, "copy_from_image")["chmod"] == "0644"
+        assert chmod_copy.content_hash(client=None) != plain_copy.content_hash(client=None)
 
     @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
     def test_update_helpers_payload_names_their_manager(self, manager: str) -> None:
@@ -235,6 +321,24 @@ class TestLayerPayload:
                 "org.opencontainers.image.version": "1.0.0",
             },
         }
+
+    def test_label_expand_payload_omits_default_and_records_true(self) -> None:
+        default_payload = layer_payload(Label(labels={"org.example": "1.0.0"}))
+        assert "expand" not in default_payload
+
+        expanded_payload = layer_payload(Label(labels={"org.example": "1.0.0"}, expand=True))
+        assert expanded_payload == {
+            "type": "label",
+            "labels": {"org.example": "1.0.0"},
+            "expand": True,
+        }
+
+    def test_user_switch_payload_omits_default_and_records_false(self) -> None:
+        default_payload = layer_payload(User(uid=1000, gid=1000, name="app"))
+        assert "switch" not in default_payload
+
+        deferred_payload = layer_payload(User(uid=1000, gid=1000, name="app", switch=False))
+        assert deferred_payload["switch"] is False
 
     def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
         """Directory sources copy their contents (``.``); files keep their basename."""
@@ -857,6 +961,68 @@ class TestRunCommandsLayerValidation:
 
         assert layer.commands == ("echo päss\ufffd",)
 
+    def test_rejects_a_non_tuple_mount_container(self) -> None:
+        with pytest.raises(TypeError, match="run_commands mounts must be a tuple"):
+            RunCommands(("echo hi",), mounts=[CacheMount("/var/cache/app")])  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_mount_that_is_not_typed(self) -> None:
+        with pytest.raises(TypeError, match=r"run_commands mounts\[0\] must be a CacheMount"):
+            RunCommands(("echo hi",), mounts=("--mount=type=cache",))  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestRunMountValidation:
+    def test_cache_mount_normalizes_its_target(self) -> None:
+        assert CacheMount("/var//cache/./app").target == "/var/cache/app"
+
+    def test_mount_options_are_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            CacheMount("/var/cache/app", "shared")  # type: ignore[misc]  # keyword-only contract
+        with pytest.raises(TypeError):
+            SecretMount("build_token", "/run/secrets/token")  # type: ignore[misc]  # keyword-only contract
+
+    def test_rejects_an_unknown_cache_sharing_mode(self) -> None:
+        with pytest.raises(ValueError, match="cache mount sharing must be one of"):
+            CacheMount("/var/cache/app", sharing="global")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param({"target": "/"}, "Must name a directory below", id="root-target"),
+            pytest.param({"id": "/"}, "not only '/'", id="lone-slash-id"),
+            pytest.param({"uid": True}, "cache mount uid must be an int", id="bool-uid"),
+            pytest.param({"gid": -1}, "cache mount gid must be >= 0", id="negative-gid"),
+            pytest.param(
+                {"uid": MAX_UID_GID + 1}, "cache mount uid must be <=", id="uid-above-maximum"
+            ),
+            pytest.param({"mode": "75"}, "Invalid cache mount mode", id="truncated-mode"),
+        ],
+    )
+    def test_cache_mount_rejects_invalid_fields(self, kwargs: dict[str, Any], match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            CacheMount(**{"target": "/var/cache/app", **kwargs})
+
+    def test_cache_mount_allows_one_sided_ownership(self) -> None:
+        mount = CacheMount("/var/cache/app", uid=1000)
+
+        assert (mount.uid, mount.gid) == (1000, None)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param({"id": ""}, "cannot be empty", id="empty-id"),
+            pytest.param({"target": "/run/../secrets"}, "'..' segment", id="parent-target"),
+            pytest.param({"required": "yes"}, "must be a bool", id="non-bool-required"),
+            pytest.param({"uid": True}, "secret mount uid must be an int", id="bool-uid"),
+            pytest.param({"mode": "u+x"}, "Invalid secret mount mode", id="symbolic-mode"),
+        ],
+    )
+    def test_secret_mount_rejects_invalid_fields(self, kwargs: dict[str, Any], match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            SecretMount(**{"id": "build_token", **kwargs})
+
+    def test_secret_mount_canonicalizes_its_mode(self) -> None:
+        assert SecretMount("build_token", mode="400").mode == "0400"
+
 
 class TestSystemUpdateLayerValidation:
     def test_rejects_an_unknown_manager(self) -> None:
@@ -923,6 +1089,14 @@ class TestPathAndUserLayerValidation:
     def test_user_rejects_a_non_bool_create_home_flag(self) -> None:
         with pytest.raises(ValueError, match="user create_home must be a bool"):
             User(uid=1000, gid=1000, name="app", create_home=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_rejects_a_non_bool_switch_flag(self) -> None:
+        with pytest.raises(ValueError, match="user switch must be a bool"):
+            User(uid=1000, gid=1000, name="app", switch=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_label_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="label expand must be a bool"):
+            Label({"org.example": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
 
     @pytest.mark.parametrize(
         ("option", "value", "match"),

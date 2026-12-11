@@ -653,6 +653,18 @@ class TestOutputRedaction:
             assert redact_text("1" * 15) == "1" * 15
             assert redact_text("2" * 16) == "<redacted>"
 
+    def test_sensitive_expanded_label_value_redacts_against_its_rendered_directive(self) -> None:
+        """Redaction parity: expanded label values must match the exact LABEL output."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {"org.opencontainers.image.token": "tok$ecret-1234"}, expand=True
+        )
+        with bind_output_redaction(_build.collect_output_redactions(spec)):
+            assert (
+                redact_text('LABEL org.opencontainers.image.token="tok$ecret-1234"')
+                == "LABEL org.opencontainers.image.token=<redacted>"
+            )
+            assert redact_text("tok$ecret-1234") == "<redacted>"
+
     def test_redaction_rules_accept_lone_surrogates_from_posix_env_values(self) -> None:
         """A surrogateescape-decoded ENV/ARG name or value must compile as a rule and redact.
 

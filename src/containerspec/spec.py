@@ -394,15 +394,18 @@ class ImageSpec:
         """
         return self._with(Arg(name=name, default=default, expand=expand))
 
-    def label(self, labels: Mapping[str, str]) -> ImageSpec:
+    def label(self, labels: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Attach OCI image metadata labels (``LABEL``).
 
         Keys are validated against an OCI-compatible allowlist (alphanumeric
         segments separated by ``.``, ``_``, ``-``, or ``/``), rejected when in
         the reserved ``containerspec`` / ``containerspec.*`` namespace, and
         sorted deterministically for hash stability. Values are validated like
-        other Dockerfile directives and rendered double-quoted with ``\\``,
-        ``"``, and ``$`` escaped.
+        other Dockerfile directives and rendered double-quoted with ``\\`` and
+        ``"`` escaped. By default (``expand=False``) ``$`` characters are also
+        escaped so values survive build-time substitution intact; pass
+        ``expand=True`` to leave ``$VAR`` / ``${VAR}`` references intact for
+        ``ARG``-backed metadata such as ``GIT_SHA`` or ``BUILD_VERSION``.
 
         Labels participate in ``content_hash()``. To embed a spec's hash as a
         version label without recursion, compute the hash on the unlabeled spec
@@ -412,9 +415,11 @@ class ImageSpec:
             df = base.label({"org.opencontainers.image.version": f"sha-{base.content_hash()[:16]}"}).to_dockerfile()
 
         Do not use ``.label()`` as secret storage: label values are stored in
-        plain text in image metadata and saved debug Dockerfiles.
+        plain text in image metadata and saved debug Dockerfiles. Sensitive
+        label values are still redacted from build diagnostics, matching the
+        exact rendered directive either way.
         """
-        return self._with(Label(labels=labels))
+        return self._with(Label(labels=labels, expand=expand))
 
     def run_commands(self, *commands: str) -> ImageSpec:
         return self._with(RunCommands(commands=commands))
@@ -437,7 +442,9 @@ class ImageSpec:
 
         Raises:
             ValueError: If only one of ``uid``/``gid`` is given, if no user has been
-                selected yet, or if the active user has no statically known numeric
+                selected yet (with an actionable message mentioning ``switch=False``
+                when an earlier ``.user(..., switch=False)`` created an account without
+                activating it), or if the active user has no statically known numeric
                 uid and gid (for example ``switch_user("nobody")``).
         """
         layer = Chown(path=path, uid=uid, gid=gid)
@@ -457,8 +464,9 @@ class ImageSpec:
         create_home: bool = True,
         home: str | None = None,
         shell: str | None = None,
+        switch: bool = True,
     ) -> ImageSpec:
-        """Create a non-root user.
+        """Create a non-root user and switch to it (or defer with ``switch=False``).
 
         Args:
             uid: User ID.
@@ -490,6 +498,14 @@ class ImageSpec:
                 provisioned and opted into via ``switch_user(..., home=...)``.
             shell: Absolute container path to the account's login shell, for example
                 ``/usr/sbin/nologin``. Defaults to the distro's choice.
+            switch: Switch to the account (default True). Pass ``switch=False`` to
+                create and register the account without leaving the active user:
+                the ``RUN`` line emits group/user creation only, and a later
+                ``.switch_user(name)`` (or numeric UID) activates the account for
+                ownership resolution, cache mounts, and ``BuiltImage.uid`` /
+                ``BuiltImage.hf_home``. After initial root with no user selected, bare
+                ``.chown()`` fails eagerly and names ``switch=False``; an earlier active
+                user remains valid for ownership resolution.
 
         ``home`` and ``shell`` are validated as absolute container paths; they are
         never required to exist on the build host.
@@ -503,6 +519,7 @@ class ImageSpec:
                 create_home=create_home,
                 home=home,
                 shell=shell,
+                switch=switch,
             )
         )
 

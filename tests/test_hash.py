@@ -381,6 +381,18 @@ class TestImageSpecHash:
         )
         assert stamped.content_hash(client=None) != base.content_hash(client=None)
 
+    def test_label_expand_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        literal = base.label({"org.opencontainers.image.revision": "$GIT_SHA"})
+        expanded = base.label({"org.opencontainers.image.revision": "$GIT_SHA"}, expand=True)
+        assert literal.content_hash(client=None) != expanded.content_hash(client=None)
+
+    def test_deferred_user_creation_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        switching = base.user(uid=1000, gid=1000, name="app")
+        deferred = base.user(uid=1000, gid=1000, name="app", switch=False)
+        assert switching.content_hash(client=None) != deferred.content_hash(client=None)
+
     def test_user_render_profile_change_updates_dockerfile_and_content_hash(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

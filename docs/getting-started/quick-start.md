@@ -273,10 +273,13 @@ survive Docker build-time substitution intact. Pass `expand=True` to opt in to
 build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)`
 or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
-Attach OCI metadata with `label(labels)` — keys are validated against an
+Attach OCI metadata with `label(labels, *, expand=False)` — keys are validated against an
 OCI-compatible allowlist (rejecting the reserved `containerspec` /
 `containerspec.*` namespace), sorted deterministically, and rendered with
-double-quoted values. Because labels participate in `content_hash()`, compute
+double-quoted values. By default `$` in values is escaped so values survive
+build-time substitution intact; pass `expand=True` to leave `$VAR` / `${VAR}`
+references intact for `ARG`-backed metadata such as a `GIT_SHA` build arg.
+Because labels participate in `content_hash()`, compute
 the hash on the unlabeled spec first when stamping a version label:
 
 ```python
@@ -380,7 +383,7 @@ Key portable rendering and user-switching behaviors:
   `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
-- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None)`**
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True)`**
   creates the account and sets `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
@@ -402,11 +405,21 @@ Key portable rendering and user-switching behaviors:
   directory outside `.user()`, opt back in with matching runtime `$HOME` via
   either `.user(..., create_home=False, home="/var/lib/app").chown("/var/lib/app").switch_user("app", home="/var/lib/app")`
   or `.user(..., create_home=False, home="/nonexistent").env({"HOME": "/var/lib/app"}).chown("/var/lib/app").switch_user("app", home="/var/lib/app")`.
+  Pass `switch=False` to create and register the account without leaving the
+  active user: root (or whoever is active) stays active so root-privileged
+  install steps continue, the `RUN` line emits account creation only, and a
+  later `.switch_user(name)` (or numeric UID) activates the registered account
+  for ownership resolution, cache mounts, and `BuiltImage.uid` /
+  `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()`
+  fails eagerly with an error naming `switch=False`; an earlier active user
+  remains valid for ownership resolution.
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a
   `USER root` sandwich when a non-root user is active. Without an explicit
-  `uid=`/`gid=` it raises `ValueError` when no user was selected, or when the
+  `uid=`/`gid=` it raises `ValueError` when no user was selected (naming
+  `switch=False` when an earlier `.user(..., switch=False)` created an account
+  without activating it), or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
 - **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None)`

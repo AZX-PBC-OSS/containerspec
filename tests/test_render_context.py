@@ -334,6 +334,143 @@ class TestAlpineUserRendering:
         assert "adduser" in df
 
 
+class TestDeferredUserCreation:
+    """``user(..., switch=False)`` registers an account without activating it."""
+
+    def test_deferred_creation_omits_user_directive_and_names_switch_in_comment(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        df = spec.to_dockerfile()
+        assert '# user(uid=1000, gid=1000, name="warden", switch=False)' in df
+        assert "then groupadd -g 1000 warden; fi &&" in df
+        assert "then useradd -u 1000 -g 1000 -m -d /home/warden warden; fi" in df
+        assert "USER" not in df
+
+    def test_deferred_creation_keeps_root_active(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert "/root/.cache/uv" in df
+        assert "/home/warden/.cache" not in df
+
+    def test_deferred_creation_keeps_an_earlier_user_active(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .user(uid=2000, gid=2000, name="svc", switch=False)
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert '# user(uid=2000, gid=2000, name="svc", switch=False)' in df
+        assert "RUN mkdir -p /data && chown -R 1000:1000 /data" in df
+        assert "USER 1000:1000" in df
+        assert "USER 2000:2000" not in df
+
+    def test_bare_chown_after_deferred_creation_fails_eagerly(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="warden", switch=False
+        )
+        with pytest.raises(
+            ValueError,
+            match=r'chown\("/data"\): root is still active.*switch=False.*\.switch_user\(',
+        ):
+            spec.chown("/data")
+
+    def test_switch_user_activates_the_registered_deferred_account(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("warden")
+            .uv_pip_install("httpx")
+            .chown("/data")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+        assert "RUN mkdir -p /data && chown -R 1000:1000 /data" in df
+        assert "USER warden" in df
+
+    def test_numeric_switch_user_activates_the_registered_deferred_account(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("1000")
+            .uv_pip_install("httpx")
+        )
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+    @pytest.mark.parametrize(
+        ("create_home", "home", "expected_home"),
+        [
+            pytest.param(True, "/var/lib/warden", "/var/lib/warden", id="custom-home"),
+            pytest.param(False, None, None, id="disabled-home"),
+        ],
+    )
+    def test_deferred_account_activation_respects_home_options(
+        self, create_home: bool, home: str | None, expected_home: str | None
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="warden",
+                create_home=create_home,
+                home=home,
+                switch=False,
+            )
+            .switch_user("warden")
+            .uv_pip_install("httpx")
+        )
+
+        df = spec.to_dockerfile()
+
+        if expected_home is None:
+            assert "--mount=type=cache" not in df
+            assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in df
+        else:
+            assert (
+                f"--mount=type=cache,target={expected_home}/.cache/uv,"
+                "sharing=locked,uid=1000,gid=1000" in df
+            )
+        expected_hf_home = None if expected_home is None else f"{expected_home}/.cache/huggingface"
+        assert spec._resolve_hf_home() == expected_hf_home
+
+    def test_deferred_account_activates_across_stage_inheritance(self) -> None:
+        parent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_stage(parent).switch_user("warden").uv_pip_install("httpx")
+        df = spec.to_dockerfile()
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in df
+        )
+
+    def test_bare_chown_still_resolves_after_an_explicit_root_switch(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch=False)
+            .switch_user("root")
+            .chown("/data")
+        )
+        chown_section = spec.to_dockerfile().split("# chown", 1)[1]
+        assert "RUN mkdir -p /data && chown -R 0:0 /data" in chown_section
+        assert "USER" not in chown_section
+
+
 class TestSwitchUserRenderContext:
     def test_unknown_named_user_keeps_conventional_tool_home(self) -> None:
         spec = (

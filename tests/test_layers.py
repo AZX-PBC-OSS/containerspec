@@ -236,6 +236,24 @@ class TestLayerPayload:
             },
         }
 
+    def test_label_expand_payload_omits_default_and_records_true(self) -> None:
+        default_payload = layer_payload(Label(labels={"org.example": "1.0.0"}))
+        assert "expand" not in default_payload
+
+        expanded_payload = layer_payload(Label(labels={"org.example": "1.0.0"}, expand=True))
+        assert expanded_payload == {
+            "type": "label",
+            "labels": {"org.example": "1.0.0"},
+            "expand": True,
+        }
+
+    def test_user_switch_payload_omits_default_and_records_false(self) -> None:
+        default_payload = layer_payload(User(uid=1000, gid=1000, name="app"))
+        assert "switch" not in default_payload
+
+        deferred_payload = layer_payload(User(uid=1000, gid=1000, name="app", switch=False))
+        assert deferred_payload["switch"] is False
+
     def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
         """Directory sources copy their contents (``.``); files keep their basename."""
         tree = tmp_path / "run-1" / "pkg"
@@ -923,6 +941,14 @@ class TestPathAndUserLayerValidation:
     def test_user_rejects_a_non_bool_create_home_flag(self) -> None:
         with pytest.raises(ValueError, match="user create_home must be a bool"):
             User(uid=1000, gid=1000, name="app", create_home=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_rejects_a_non_bool_switch_flag(self) -> None:
+        with pytest.raises(ValueError, match="user switch must be a bool"):
+            User(uid=1000, gid=1000, name="app", switch=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_label_rejects_a_non_bool_expand_flag(self) -> None:
+        with pytest.raises(ValueError, match="label expand must be a bool"):
+            Label({"org.example": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
 
     @pytest.mark.parametrize(
         ("option", "value", "match"),

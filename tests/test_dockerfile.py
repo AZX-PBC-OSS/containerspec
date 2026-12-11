@@ -11,7 +11,7 @@ import pytest
 
 from containerspec import ImageSpec
 from containerspec.distros import DistroName, build_user_exists_check
-from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck
+from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
@@ -282,6 +282,17 @@ class TestDockerfile:
         spec = ImageSpec(base="base", pin_digest=False, layers=(Chown("/data"),))
 
         with pytest.raises(ValueError, match=r"no preceding \.user\(\) or \.switch_user\(\) layer"):
+            spec.to_dockerfile()
+
+    def test_chown_after_deferred_user_creation_fails_at_render_time(self) -> None:
+        """A directly built Chown layer hits the same deferred-user check at render."""
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(User(uid=1000, gid=1000, name="warden", switch=False), Chown("/data")),
+        )
+
+        with pytest.raises(ValueError, match=r"root is still active.*switch=False"):
             spec.to_dockerfile()
 
     def test_user_name_rejects_shell_metacharacters(self) -> None:
@@ -1906,6 +1917,32 @@ class TestLabelRendering:
         workdir_idx = df.index("WORKDIR /app")
         second_idx = df.index('LABEL org.opencontainers.image.version="2.0.0"')
         assert first_idx < workdir_idx < second_idx
+
+    def test_label_expand_leaves_dollar_references_unescaped(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {
+                "org.opencontainers.image.revision": "$GIT_SHA",
+                "org.opencontainers.image.version": "${BUILD_VERSION}-dev",
+            },
+            expand=True,
+        )
+        label_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("LABEL ")
+        ]
+        assert label_lines == [
+            'LABEL org.opencontainers.image.revision="$GIT_SHA"',
+            'LABEL org.opencontainers.image.version="${BUILD_VERSION}-dev"',
+        ]
+
+    def test_label_expand_still_quotes_and_escapes_backslashes_and_quotes(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).label(
+            {"com.example.note": 'say "hi" \\x $USER'},
+            expand=True,
+        )
+        label_lines = [
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("LABEL ")
+        ]
+        assert label_lines == ['LABEL com.example.note="say \\"hi\\" \\\\x $USER"']
 
 
 class TestSyntaxDirective:

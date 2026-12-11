@@ -1687,6 +1687,27 @@ class TestBuildMetadataEnrichment:
         with pytest.raises(ValueError, match="/etc/passwd home '/nonexistent'"):
             await mismatched.build("warden/test", client=client, backend=FakeBackend())
 
+    @pytest.mark.asyncio
+    async def test_deferred_user_stays_root_until_switch_user(self) -> None:
+        deferred = ImageSpec.from_registry("python:3.12", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", switch=False
+        )
+        activated = deferred.switch_user("app")
+        inherited = ImageSpec.from_stage(deferred.with_stage("builder"))
+        client = FakeDockerClient()
+
+        for spec, expected_uid, expected_hf_home in (
+            (deferred, 0, "/root/.cache/huggingface"),
+            (activated, 1000, "/home/app/.cache/huggingface"),
+            (inherited, 0, "/root/.cache/huggingface"),
+            (inherited.switch_user("app"), 1000, "/home/app/.cache/huggingface"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=FakeBackend())
+
+            assert isinstance(result, BuiltImage)
+            assert result.uid == expected_uid
+            assert result.hf_home == expected_hf_home
+
 
 class TestBuildErrorHandling:
     @pytest.mark.asyncio
@@ -2264,6 +2285,34 @@ class TestBuildSecretRedaction:
         assert getattr(error_records[0], "rc", None) == 1
         assert getattr(error_records[0], "stderr", None) == outer.stderr
         assert_no_secret_in_logs(caplog, forbidden)
+
+    @pytest.mark.asyncio
+    async def test_buildkit_redacts_sensitive_expanded_label_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        label_secret = "super-secret-label-token-112233"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).label(
+            {"org.opencontainers.image.token": label_secret}, expand=True
+        )
+        echoed_stderr = (
+            f'LABEL org.opencontainers.image.token="{label_secret}"\n'
+            "process exited with exit code 1 on linux/amd64"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=FakeDockerClient(), backend=BuildKitBackend())
+
+        outer = exc_info.value
+        assert outer.stderr is not None
+        assert "LABEL org.opencontainers.image.token=<redacted>" in outer.stderr
+        for text in (outer.stderr, str(outer)):
+            assert label_secret not in text
+            assert 'LABEL org.opencontainers.image.token="' not in text
 
     @pytest.mark.asyncio
     async def test_docker_backend_redacts_echoed_secrets_across_worker_thread(

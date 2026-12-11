@@ -199,11 +199,22 @@ class Arg(Layer):
 
 @dataclass(frozen=True)
 class Label(Layer):
+    """Attach OCI image metadata labels (``LABEL``).
+
+    With ``expand=False`` (the default) ``$`` characters in values are escaped
+    so values survive build-time substitution as literals. ``expand=True``
+    leaves ``$VAR`` / ``${VAR}`` references intact for ``ARG``-backed metadata
+    such as ``GIT_SHA`` or ``BUILD_VERSION``; ``\\`` and ``"`` are still
+    escaped and the value stays double-quoted either way.
+    """
+
     labels: Mapping[str, str]
+    expand: bool = False
 
     def __post_init__(self) -> None:
         sorted_labels = validate_label_mapping(self.labels)
         object.__setattr__(self, "labels", frozen_mapping(sorted_labels))
+        validate_bool(self.expand, field="label expand")
 
 
 @dataclass(frozen=True)
@@ -251,12 +262,14 @@ class Chown(Layer):
 
 @dataclass(frozen=True)
 class User(Layer):
-    """Create a non-root account and switch to it.
+    """Create a non-root account and switch to it (or defer with ``switch=False``).
 
     ``create_home``, ``home``, and ``shell`` express hardened runtime accounts:
     no home directory, a service directory (``/var/lib/app``), or a login shell
     that cannot start an interactive session. The default ``create_home=True,
     home=None, shell=None`` keeps the distro's conventional account creation.
+    With ``switch=False`` the account is created and registered for later
+    ``switch_user()`` lookups while the previously active user stays active.
     """
 
     uid: int
@@ -266,6 +279,7 @@ class User(Layer):
     create_home: bool = True
     home: str | None = None
     shell: str | None = None
+    switch: bool = True
 
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0, max_value=MAX_UID_GID)
@@ -273,6 +287,7 @@ class User(Layer):
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
+        validate_bool(self.switch, field="user switch")
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -659,7 +674,10 @@ def layer_payload(
                     arg_payload["expand"] = False
             return arg_payload
         case Label():
-            return {"type": "label", "labels": dict(layer.labels)}
+            label_payload: dict[str, Any] = {"type": "label", "labels": dict(layer.labels)}
+            if layer.expand:
+                label_payload["expand"] = True
+            return label_payload
         case RunCommands():
             return {"type": "run_commands", "commands": list(layer.commands)}
         case Workdir():
@@ -681,6 +699,8 @@ def layer_payload(
                 user_payload["home"] = layer.home
             if layer.shell is not None:
                 user_payload["shell"] = layer.shell
+            if not layer.switch:
+                user_payload["switch"] = False
             return user_payload
         case SwitchUser():
             switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}

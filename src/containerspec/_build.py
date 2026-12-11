@@ -179,7 +179,9 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                         and k.lower() not in _NON_SENSITIVE_LABEL_KEYS
                         and _SENSITIVE_KEY_MATCHER.is_sensitive(k)
                     ):
-                        formatted = format_directive_value(v, expand=False, always_quote=True)
+                        formatted = format_directive_value(
+                            v, expand=layer.expand, always_quote=True
+                        )
                         replacements[f"LABEL {k}={formatted}"] = f"LABEL {k}=<redacted>"
                         _add_json_pair(k, v)
                         if len(v) >= 4:

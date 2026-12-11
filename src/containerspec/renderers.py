@@ -485,12 +485,15 @@ class RenderContext:
                 home=layer.effective_home if layer.create_home else None,
                 passwd_home=layer.effective_home,
             )
+            # The account is always registered for later .switch_user() lookups;
+            # with switch=False the previously active user stays active.
             self.known_users[layer.name] = identity
             self.known_uids[layer.uid] = identity
-            self.current_user = layer
-            self.switched_user = None
-            self.switched_home = None
-            self.has_selected_user = True
+            if layer.switch:
+                self.current_user = layer
+                self.switched_user = None
+                self.switched_home = None
+                self.has_selected_user = True
         elif isinstance(layer, Env):
             if "HOME" in layer.vars:
                 raw_home = layer.vars["HOME"]
@@ -975,7 +978,7 @@ def _render_arg(layer: Arg) -> list[str]:
 def _render_label(layer: Label) -> list[str]:
     lines = [f"# label({json.dumps(dict(layer.labels))})"]
     for k, v in layer.labels.items():
-        formatted = format_directive_value(v, expand=False, always_quote=True)
+        formatted = format_directive_value(v, expand=layer.expand, always_quote=True)
         lines.append(f"LABEL {k}={formatted}")
     return lines
 
@@ -1000,6 +1003,12 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
             validate_int(layer.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID),
         )
     if not ctx.has_selected_user:
+        if ctx.known_users:
+            raise ValueError(
+                f'chown("{layer.path}"): root is still active because the preceding .user() '
+                "call used switch=False. Call .switch_user(<name or uid>) to activate the "
+                "account before .chown(), or pass uid= and gid= explicitly."
+            )
         raise ValueError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '
             f"Add .user() or .switch_user() before .chown(), or pass uid= and gid= "
@@ -1069,6 +1078,8 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
         comment += f", home={json.dumps(layer.home)}"
     if layer.shell is not None:
         comment += f", shell={json.dumps(layer.shell)}"
+    if not layer.switch:
+        comment += ", switch=False"
     comment += ")"
 
     if layer.create_home and layer.home is None and layer.shell is None:
@@ -1102,11 +1113,10 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    return [
-        comment,
-        f"RUN {group_cmd} && {user_cmd}",
-        f"USER {uid}:{gid}",
-    ]
+    lines = [comment, f"RUN {group_cmd} && {user_cmd}"]
+    if layer.switch:
+        lines.append(f"USER {uid}:{gid}")
+    return lines
 
 
 def _render_entrypoint(layer: Entrypoint) -> list[str]:

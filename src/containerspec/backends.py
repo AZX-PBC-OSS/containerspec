@@ -168,7 +168,18 @@ class BuildBackend(Protocol):
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Build ``dockerfile`` and export the requested output.
+
+        ``build_args`` and ``platform`` are optional keyword-only invocation
+        inputs. For runtime compatibility, built-in targets omit both keyword
+        arguments on default builds (when neither is supplied), so custom
+        backends that predate them keep working at runtime; custom implementers
+        using strict static type checking should add
+        ``build_args: Mapping[str, str] | None = None`` and
+        ``platform: str | None = None`` to match the protocol.
+        """
+        ...
 
 
 def _validated_invocation_options(
@@ -452,7 +463,9 @@ class BuildKitBackend:
     ``cache_from`` and ``cache_to`` accept Buildx cache specifications (a
     shorthand registry reference or a ``type=...`` CSV record) and are emitted as
     repeated ``--cache-from`` / ``--cache-to`` flags. They are build transport,
-    not image content, so they never affect the content hash.
+    not image content, so they never affect the content hash. Exporting caches
+    with ``cache_to`` requires a ``docker-container`` or ``remote`` buildx
+    driver rather than the stock ``docker`` driver.
     """
 
     url: str | None = None

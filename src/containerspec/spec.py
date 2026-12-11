@@ -1517,10 +1517,14 @@ class ImageSpec:
         lets daemonless ``OciTarget`` and ``FirecrackerRootfsTarget`` builds pin
         digests instead of falling back to tag strings.
 
-        ``pull`` overrides the default pull policy, which pulls only when the
-        rendered Dockerfile still carries a tag-only external image reference.
-        Pass ``True`` to refresh a mutable tag and ``False`` to reuse local
-        layers. ``pull`` never affects the content hash.
+        ``pull`` governs ``--pull`` when a build runs (on cache misses),
+        overriding the default policy of pulling only when the rendered
+        Dockerfile still carries a tag-only external image reference. Pass
+        ``True`` to refresh a mutable tag during export and ``False`` to reuse
+        local layers. Because ``pull`` never affects the content hash, cache
+        hits still return the existing artifact; use ``pin_digest=True`` (or
+        ``resolved_digests``) to invalidate caches when a moving base tag
+        updates.
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:

@@ -131,7 +131,18 @@ class BuildTarget(Protocol):
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
-    ) -> Any: ...
+    ) -> Any:
+        """Export the built artifact on a cache miss.
+
+        ``build_args`` and ``platform`` are optional keyword-only invocation
+        inputs. For runtime compatibility, ``ImageSpec.build()`` omits both
+        keyword arguments on default builds (when neither is supplied), so
+        custom targets that predate them keep working at runtime; custom
+        implementers using strict static type checking should add
+        ``build_args: Mapping[str, str] | None = None`` and
+        ``platform: str | None = None`` to match the protocol.
+        """
+        ...
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> Any: ...
 

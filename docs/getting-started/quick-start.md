@@ -574,7 +574,7 @@ pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
 
 ```python
 import asyncio
-from containerspec import ImageSpec
+from containerspec import BuildKitBackend, ImageSpec
 
 spec = (
     ImageSpec.from_registry("alpine:3.20", pin_digest=False)
@@ -585,13 +585,16 @@ spec = (
 built = asyncio.run(
     spec.build(
         "myapp",
+        backend=BuildKitBackend(),
         build_args={"GREETING": "containerspec"},
         platform="linux/amd64",
         pull=False,
     )
 )
-# The tag you can compute without building matches the one build() produced:
-# spec.tag("myapp", build_args={"GREETING": "containerspec"}, platform="linux/amd64")
+# Matches BuildKit identity (pass buildkit=False to tag() when using DockerBackend):
+assert built.tag == spec.tag(
+    "myapp", build_args={"GREETING": "containerspec"}, platform="linux/amd64"
+)
 ```
 
 - `build_args` reach the builder as `--build-arg` (or docker-py `buildargs`).
@@ -599,14 +602,17 @@ built = asyncio.run(
   value, so tags stay stable and image labels/sidecars contain no argument
   values. Build arguments are **not** a secret channel — Docker records them in
   image history and provenance — so use `SecretMount` with an external
-  `--secret` for credentials. Sensitive arguments are still scrubbed from build
-  logs, stderr, and `BuildError` diagnostics.
+  `--secret` for credentials. Non-empty build arguments are still scrubbed from
+  command logs, build stderr, and `BuildError` diagnostics.
 - `platform` is validated as lowercase `os/arch[/variant]`, forwarded to
   `--platform`-capable builders, and recorded in the `containerspec.build.start`
   log.
-- `pull=True`/`False` overrides the default policy of pulling only when the
-  rendered Dockerfile still carries a tag-only external reference. `pull=None`
-  keeps that policy, and the value never changes the content hash.
+- `pull=True`/`False` governs `--pull` when a build runs (on cache misses),
+  overriding the default policy of pulling only when the rendered Dockerfile
+  still carries a tag-only external reference. `pull=None` keeps that policy.
+  Because `pull` never changes the content hash, cache hits still return the
+  existing artifact — use `pin_digest=True` (or `resolved_digests`) to
+  invalidate caches when a moving base tag updates.
 - `resolved_digests=` supplies pre-resolved manifests. On `build()` it may be
   combined with `client=`; the digests replace `get_registry_data()` while the
   client still serves cache lookup, inspection, and `DockerBackend`. It also
@@ -616,7 +622,10 @@ built = asyncio.run(
 
 Runtime `DockerTarget(labels=...)` values are applied on export but never enter
 the content hash, so a labels-only change reuses the cached image without
-relabeling it.
+relabeling it. External Buildx caches (`BuildKitBackend(cache_from=...,
+cache_to=...)`) likewise stay outside the content hash; exporting caches with
+`cache_to` requires a `docker-container` or `remote` buildx driver rather than
+the stock `docker` driver.
 
 ## Python requirements and indexes
 
@@ -871,3 +880,14 @@ in the README):
   when explicit distro selection is needed.
 - **Unified build errors:** Failed builds raise `BuildError` (a `RuntimeError`
   subclass) across backends rather than backend-specific exceptions.
+- **Reserved `containerspec*` label prefix:** `.label()` and
+  `DockerTarget(labels=...)` reserve every key starting with `containerspec`
+  (case-insensitively), not only `containerspec.*`. Rename custom keys using
+  that prefix to your own namespace (for example,
+  `containerspec-example.version` → `com.example.version`).
+- **Custom `BuildTarget` and `BuildBackend` protocols:** `BuildTarget.export()`
+  and `BuildBackend.solve_and_export()` gained optional keyword-only
+  `build_args` and `platform` parameters. Default builds omit both at runtime so
+  existing custom implementations keep working without changes; add the optional
+  parameters when targeting strict static type checking or supporting
+  `build_args`/`platform`.

@@ -355,6 +355,21 @@ def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     return _compile_ignore_rule(pattern).regex
 
 
+def _format_dockerignore_pattern(pattern: str, *, negated: bool) -> str:
+    """Format one translated ``.dockerignore`` rule for ``copy(ignore=...)``.
+
+    Slash-free rules are anchored to the copied root so ``copy()`` matches them
+    there rather than at any depth, and the universal ``**`` stays universal. A
+    pattern whose first segment starts with a literal ``!`` is anchored too:
+    ``copy()`` reads a leading ``!`` as a negation, so an unanchored positive
+    pattern such as ``!secrets/key.txt`` would silently re-include what the rule
+    excludes. Polarity is applied last, after anchoring.
+    """
+    if pattern != "**" and ("/" not in pattern or pattern.startswith("!")):
+        pattern = f"/{pattern}"
+    return f"!{pattern}" if negated else pattern
+
+
 def _translate_dockerignore_rule(rule: str, where: str) -> str:
     """Validate one ``.dockerignore`` rule and translate it to a pattern for ``ignore=``.
 
@@ -386,14 +401,7 @@ def _translate_dockerignore_rule(rule: str, where: str) -> str:
             f"{where}: rule {rule!r} does not name any path after normalization"
         )
 
-    translated = "/".join(segments)
-    # Docker rules without a slash are matched against paths relative to the
-    # context root only, while an unanchored copy() pattern would match the
-    # basename at any depth — anchor them explicitly.
-    if translated != "**" and "/" not in translated:
-        translated = f"/{translated}"
-    if negated:
-        translated = f"!{translated}"
+    translated = _format_dockerignore_pattern("/".join(segments), negated=negated)
 
     try:
         _compile_ignore_rule(translated, strict_docker=True)
@@ -424,10 +432,13 @@ def load_dockerignore(
       such as ``!app/`` and ``!web/public/brand/*.png`` ships exactly those
       paths. Whitespace after ``!`` is dropped (``! app/`` negates ``app``),
       ``!!foo`` negates the literal path ``!foo``, and a negated rule names a
-      path like any other rule. Re-excluding an ancestor after a deeper
-      re-inclusion (for example ``a``, ``!a/b``, ``a``) strictly excludes
-      ``a/b`` under last-match-wins semantics, intentionally stricter than
-      Docker/Moby's daemon (which still includes ``a/b``).
+      path like any other rule. A rule that does not itself start with ``!``
+      keeps a literal ``!`` in its first path segment
+      (``/!secrets/key.txt``, ``./!secrets/key.txt``) as part of the path, and
+      is anchored so ``copy()`` never reads it as a negation. Re-excluding an
+      ancestor after a deeper re-inclusion (for example ``a``, ``!a/b``, ``a``)
+      strictly excludes ``a/b`` under last-match-wins semantics, intentionally
+      stricter than Docker/Moby's daemon (which still includes ``a/b``).
     - A trailing ``/`` is dropped: Docker ignores it rather than restricting the
       rule to directories. ``./foo`` normalizes to ``foo`` and redundant
       slashes collapse.
@@ -570,7 +581,7 @@ def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[s
         return pattern.fullmatch(part) is not None
 
     def _polarized(pattern: str) -> str:
-        return f"!{pattern}" if negated else pattern
+        return _format_dockerignore_pattern(pattern, negated=negated)
 
     states = _epsilon_closure({0}, segments)
     if len(segments) in states:
@@ -589,13 +600,7 @@ def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[s
             return ()
     residuals: list[str] = []
     for state in sorted(frontier):
-        suffix = "/".join(segments[state:])
-        # Anchor slash-free suffixes so copy() does not match their basenames at
-        # any depth. A leading literal ``!`` also needs the anchor: without it,
-        # copy() would reinterpret a positive residual as a negation.
-        if "/" not in suffix or suffix.startswith("!"):
-            suffix = f"/{suffix}"
-        residuals.append(_polarized(suffix))
+        residuals.append(_polarized("/".join(segments[state:])))
     return tuple(dict.fromkeys(residuals))
 
 

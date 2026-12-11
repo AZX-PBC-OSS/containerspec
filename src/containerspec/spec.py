@@ -168,8 +168,9 @@ class ImageSpec:
     into a runtime image.
 
     Every field is validated when the spec is constructed: an invalid base image
-    reference, distro, stage name, or non-tuple layer/stage container fails
-    eagerly with ``ValueError``/``TypeError`` instead of at render time.
+    reference, distro, stage name, non-tuple layer/stage container, or a stage
+    that is not a ``StageSpec`` fails eagerly with ``ValueError``/``TypeError``
+    instead of at render time.
     """
 
     base: str
@@ -200,6 +201,8 @@ class ImageSpec:
             validate_stage_name(self.stage_name, field="stage name")
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
+        for stage in self.stages:
+            _require_stage_spec(stage)
 
     @classmethod
     def from_registry(
@@ -954,6 +957,8 @@ class ImageSpec:
 
         A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the copy.
+        ``stage`` must be a ``StageSpec``; a stage name string, ``None``, or an
+        ``ImageSpec`` raises ``TypeError`` before ``src``/``dest`` are validated.
         The stage name and copy fields are validated when the layer is
         constructed, before the stage graph is collected. ``chmod`` takes three
         or four octal digits and renders ``COPY --chmod=0755``; it requires
@@ -964,6 +969,7 @@ class ImageSpec:
         deduplicated; reusing a stage name with a different spec raises
         ``ValueError``.
         """
+        stage = _require_stage_spec(stage)
         normalized_src = _normalize_copy_src(src)
         layer = CopyFromStage(
             stage_name=stage.name,

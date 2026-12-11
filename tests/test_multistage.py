@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,6 +31,45 @@ class TestMultiStageBuild:
                 name="builder",
                 spec="node:22",  # type: ignore[arg-type]  # runtime type boundary
             )
+
+    @pytest.mark.parametrize(
+        "bad_stage",
+        [
+            pytest.param("builder", id="stage-name-string"),
+            pytest.param(None, id="none"),
+            pytest.param(SimpleNamespace(name="builder"), id="duck-typed-name"),
+            pytest.param(ImageSpec.from_registry("node:22", pin_digest=False), id="image-spec"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("src", "dest"),
+        [
+            pytest.param([], "/srv/", id="invalid-src"),
+            pytest.param("/app/dist", "", id="invalid-dest"),
+        ],
+    )
+    def test_copy_from_stage_rejects_a_non_stage_spec_before_copy_fields(
+        self, bad_stage: object, src: str | list[str], dest: str
+    ) -> None:
+        """The stage check runs before ``src``/``dest`` so the cause is never masked."""
+        runtime = ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+
+        with pytest.raises(TypeError, match="stage must be a StageSpec"):
+            runtime.copy_from_stage(bad_stage, src, dest)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "bad_stage",
+        [
+            pytest.param("builder", id="stage-name-string"),
+            pytest.param(None, id="none"),
+            pytest.param(ImageSpec.from_registry("node:22", pin_digest=False), id="image-spec"),
+        ],
+    )
+    def test_direct_construction_validates_every_stage_element(self, bad_stage: object) -> None:
+        builder = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+
+        with pytest.raises(TypeError, match="stage must be a StageSpec"):
+            ImageSpec(base="base", stages=(builder, bad_stage))  # type: ignore[arg-type]  # runtime type boundary
 
     def test_copy_from_stage_layer(self) -> None:
         builder = ImageSpec.from_registry("node:22", pin_digest=False)

@@ -1470,14 +1470,22 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     # non-root installs under its own writable home directory.
     pnpm_home = "/opt/pnpm" if ctx.is_root else f"{ctx.home}/.local/share/pnpm"
     pnpm_bin = f"{pnpm_home}/bin"
+    cache_mount = _home_cache_mount(".local/share/pnpm/store", ctx)
+    # BuildKit creates missing parent directories of a cache mount as root,
+    # leaving non-root PNPM_HOME unwritable by the active user unless the
+    # directory tree already exists before the mounted RUN executes.
+    prepare_dirs = (
+        [_exec_run([], ["mkdir", "-p", pnpm_bin])] if not ctx.is_root and cache_mount else []
+    )
     # Split: install pnpm itself, then add packages with the pnpm store cache.
     return [
         f"# pnpm_install({pkgs_repr})",
         _exec_run([], ["npm", "install", "-g", _global_package_spec("pnpm", layer.pnpm_version)]),
         f"ENV PNPM_HOME={pnpm_home}",
         f"ENV PATH={pnpm_bin}:$PATH",
+        *prepare_dirs,
         _exec_run(
-            [_home_cache_mount(".local/share/pnpm/store", ctx)],
+            [cache_mount],
             [
                 "pnpm",
                 "add",

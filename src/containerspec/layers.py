@@ -726,6 +726,12 @@ class YarnInstall(_PackageInstall):
         super().__post_init__()
         if self.yarn_version is not None:
             validate_npm_version(self.yarn_version, field=f"{self._LABEL} yarn_version")
+            if not self.yarn_version.startswith("1."):
+                raise ValueError(
+                    f"Invalid {self._LABEL} yarn_version: {self.yarn_version!r}. "
+                    "yarn_install() renders 'yarn global add', which only Yarn Classic 1.x "
+                    "supports (Yarn 2+ removed 'yarn global')."
+                )
 
 
 @dataclass(frozen=True)

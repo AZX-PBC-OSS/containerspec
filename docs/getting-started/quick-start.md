@@ -598,13 +598,15 @@ cache flag and before the requirements in a fixed order: `--index-url`,
 `--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then
 `--prerelease=allow` (uv) or `--pre` (pip) when `pre=True`.
 
-Index URLs must be absolute `http`, `https`, or `file` URLs and cannot carry
-credentials, query strings, or fragments — a presigned or authenticated URL
-would be baked into the image layer and its metadata. Requirements and
-find-links values that embed credentials are likewise rejected at construction,
-with an error that never repeats the value, rather than baked into the spec. A
-passwordless SSH username such as `git+ssh://git@host/repo` is allowed because
-it selects the remote account, not a secret.
+`index_url`, `extra_index_url`, and URL `find_links` entries must be absolute
+`http`, `https`, or `file` URLs and reject embedded userinfo, query strings, and
+fragments (blocking presigned tokens and SAS keys), with an error that never
+repeats the value. Requirement URLs reject embedded userinfo (allowing
+passwordless SSH usernames such as `git+ssh://git@host/repo`, which select the
+remote account rather than a secret), while query strings and fragments (such as
+`#sha256=` or `#subdirectory=`) pass through verbatim into the rendered
+Dockerfile and `content_hash()` — callers must not put presigned wheel URLs with
+secret query tokens directly in requirements.
 
 ## Node package-manager pins
 
@@ -633,9 +635,11 @@ print(spec.to_dockerfile())
 Only an exact SemVer 2.0.0 release is accepted. Dist-tags (`latest`), ranges
 (`^9.12.0`), partial versions (`9.12`), leading zeros, and `v`/`=` prefixes are
 rejected when the layer is constructed because they would float the build away
-from the pin. The pin participates in `layer_payload()` and `content_hash()`, so
-a different pin rebuilds the layer, while omitting it keeps the existing unpinned
-Dockerfile and hash unchanged.
+from the pin. `yarn_version` must be an exact Yarn Classic `1.x` SemVer release
+because `yarn_install()` renders `yarn global add` (removed in Yarn 2+). The pin
+participates in `layer_payload()` and `content_hash()`, so a different pin
+rebuilds the layer, while omitting it keeps the existing unpinned Dockerfile and
+hash unchanged.
 
 ## Caching
 

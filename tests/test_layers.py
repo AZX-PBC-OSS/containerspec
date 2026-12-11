@@ -1107,6 +1107,18 @@ class TestPackageManagerVersionPin:
         with pytest.raises(ValueError, match=rf"{label} {version_field} must be a str"):
             layer_cls(("cowsay",), **{version_field: 9})
 
+    @pytest.mark.parametrize(
+        "version",
+        [
+            pytest.param("0.27.5", id="pre-1.x"),
+            pytest.param("2.4.3", id="yarn-2"),
+            pytest.param("4.0.0", id="yarn-4"),
+        ],
+    )
+    def test_yarn_install_rejects_non_classic_versions(self, version: str) -> None:
+        with pytest.raises(ValueError, match=r"yarn_install yarn_version.*Yarn Classic 1\.x"):
+            YarnInstall(("cowsay",), yarn_version=version)
+
 
 class TestEnvLayerValidation:
     def test_rejects_non_mapping_vars(self) -> None:

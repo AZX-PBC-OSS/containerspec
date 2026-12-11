@@ -432,10 +432,15 @@ class TestRenderContextToolPaths:
         assert "ENV PNPM_HOME=/home/warden/.local/share/pnpm" in df
         assert "ENV PATH=/home/warden/.local/share/pnpm/bin:$PATH" in df
         assert "/opt/pnpm" not in df
-        assert (
+        mkdir_line = 'RUN ["mkdir", "-p", "/home/warden/.local/share/pnpm/bin"]'
+        mount_str = (
             "--mount=type=cache,target=/home/warden/.local/share/pnpm/store,"
             "sharing=locked,uid=1000,gid=1000"
-        ) in df
+        )
+        assert mkdir_line in df
+        assert mount_str in df
+        assert df.index(mkdir_line) < df.index(mount_str)
+        assert mkdir_line not in spec.to_dockerfile(buildkit=False)
 
     def test_pinned_pnpm_install_non_root_uses_user_home_bin_dir(self) -> None:
         spec = (

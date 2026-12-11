@@ -303,12 +303,13 @@ class ImageSpec:
 
     def _with_python_packages(
         self,
-        layer_cls: Callable[..., AnyLayer],
+        layer_cls: type[PipInstall | UvPipInstall],
+        label: str,
         packages: tuple[str, ...],
         *,
         index_url: str | None,
-        extra_index_url: tuple[str, ...],
-        find_links: tuple[str, ...],
+        extra_index_url: str | Sequence[str] | None,
+        find_links: str | Sequence[str] | None,
         no_deps: bool,
         no_build_isolation: bool,
         pre: bool,
@@ -320,8 +321,10 @@ class ImageSpec:
             layer_cls(
                 sorted_packages,
                 index_url=index_url,
-                extra_index_url=extra_index_url,
-                find_links=find_links,
+                extra_index_url=_normalize_python_sources(
+                    extra_index_url, option=f"{label} extra_index_url"
+                ),
+                find_links=_normalize_python_sources(find_links, option=f"{label} find_links"),
                 no_deps=no_deps,
                 no_build_isolation=no_build_isolation,
                 pre=pre,
@@ -414,9 +417,10 @@ class ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node.
 
         ``yarn_version`` pins the yarn release bootstrapped with ``npm`` to an exact
-        SemVer 2.0.0 version such as ``"1.22.22"``; omitting it installs the latest
-        release. Dist-tags, ranges, and partial versions are rejected because they
-        would float the build away from the pin.
+        Yarn Classic ``1.x`` SemVer 2.0.0 release such as ``"1.22.22"``; omitting it
+        installs the latest release. Dist-tags, ranges, partial versions, and
+        non-``1.x`` releases are rejected because floating specs drift away from the
+        pin and ``yarn_install()`` renders ``yarn global add`` (removed in Yarn 2+).
         """
         return self._with_packages(
             lambda layer_packages: YarnInstall(layer_packages, yarn_version=yarn_version),
@@ -458,16 +462,22 @@ class ImageSpec:
         HTML pages to search. ``no_deps`` and ``no_build_isolation`` map to the
         pip flags of the same name, and ``pre`` allows prereleases.
 
-        Values that embed credentials are rejected rather than baked into the spec.
+        ``index_url``, ``extra_index_url``, and URL ``find_links`` entries must be
+        absolute ``http``, ``https``, or ``file`` URLs and reject embedded
+        userinfo, query strings, and fragments (blocking presigned tokens and SAS
+        keys). Requirement URLs reject embedded userinfo (allowing passwordless
+        SSH usernames such as ``git+ssh://git@host/repo``), while query strings
+        and fragments (such as ``#sha256=`` or ``#subdirectory=``) pass through
+        verbatim into the rendered Dockerfile and :meth:`content_hash` — do not
+        put presigned wheel URLs with secret query tokens directly in requirements.
         """
         return self._with_python_packages(
             UvPipInstall,
+            "uv_pip_install",
             packages,
             index_url=index_url,
-            extra_index_url=_normalize_python_sources(
-                extra_index_url, option="uv_pip_install extra_index_url"
-            ),
-            find_links=_normalize_python_sources(find_links, option="uv_pip_install find_links"),
+            extra_index_url=extra_index_url,
+            find_links=find_links,
             no_deps=no_deps,
             no_build_isolation=no_build_isolation,
             pre=pre,
@@ -485,18 +495,21 @@ class ImageSpec:
     ) -> ImageSpec:
         """Install Python requirements with ``pip install``.
 
-        Requirements and options behave exactly as in :meth:`uv_pip_install`, with
-        ``pre`` rendering pip's ``--pre`` flag. Values that embed credentials are
-        rejected rather than baked into the spec.
+        Requirements, options, and URL validation rules behave as in
+        :meth:`uv_pip_install`, with ``pre`` rendering pip's ``--pre`` flag.
+        ``index_url``, ``extra_index_url``, and URL ``find_links`` entries reject
+        embedded userinfo, query strings, and fragments; requirement URLs reject
+        embedded userinfo (allowing passwordless SSH usernames) while preserving
+        query strings and fragments verbatim, so do not put presigned wheel URLs
+        with secret query tokens directly in requirements.
         """
         return self._with_python_packages(
             PipInstall,
+            "pip_install",
             packages,
             index_url=index_url,
-            extra_index_url=_normalize_python_sources(
-                extra_index_url, option="pip_install extra_index_url"
-            ),
-            find_links=_normalize_python_sources(find_links, option="pip_install find_links"),
+            extra_index_url=extra_index_url,
+            find_links=find_links,
             no_deps=no_deps,
             no_build_isolation=no_build_isolation,
             pre=pre,

@@ -348,6 +348,10 @@ class TestImageSpecFluentApi:
         with pytest.raises(ValueError, match=version_field):
             install("typescript", **{version_field: range})
 
+    def test_yarn_install_rejects_non_classic_version_pin(self) -> None:
+        with pytest.raises(ValueError, match=r"yarn_install yarn_version.*Yarn Classic 1\.x"):
+            ImageSpec.from_registry("base").yarn_install("typescript", yarn_version="2.4.3")
+
     def test_dnf_install_sorted(self) -> None:
         spec = ImageSpec.from_registry("base").dnf_install("git", "curl")
         assert isinstance(spec.layers[0], DnfInstall)
@@ -985,6 +989,14 @@ class TestFluentEagerValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match="package name must be a str"):
             base.apt_install("git", 1)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    def test_python_installers_reject_a_non_str_package_before_sorting(
+        self, installer: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="package must be a str"):
+            getattr(base, installer)("httpx", 1)
 
     def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)

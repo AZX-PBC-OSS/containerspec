@@ -13,7 +13,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
+from typing import Any, Final, Literal, Protocol, cast, get_args, runtime_checkable
 
 try:
     import fcntl as _fcntl
@@ -34,6 +34,7 @@ from containerspec._staging import (
     run_with_lease,
     validate_and_hash_artifact,
 )
+from containerspec.backends import BuildBackend
 from containerspec.rootfs import (
     check_mke2fs,
     convert_oci_to_rootfs,
@@ -41,14 +42,6 @@ from containerspec.rootfs import (
     write_sidecar,
 )
 from containerspec.validation import validate_artifact_path, validate_image_ref, validate_repo_name
-
-if TYPE_CHECKING:
-    # Annotation-only: backends.py imports this module's targets lazily, so a
-    # runtime import here would close the cycle.
-    from containerspec.backends import BuildBackend
-else:
-    # Keep the previously resolvable runtime Any annotation without a cycle.
-    BuildBackend = Any
 
 logger = logging.getLogger("containerspec")
 
@@ -581,8 +574,10 @@ class DockerTarget:
 
 
 # Closed set of Firecracker rootfs conversion modes; runtime validation in
-# ``FirecrackerRootfsTarget.__post_init__`` still guards the actual value.
+# ``FirecrackerRootfsTarget.__post_init__`` derives its allowlist directly from
+# this alias so static and runtime contracts stay in sync.
 type RootfsConverter = Literal["mke2fs", "oci2rootfs"]
+_ROOTFS_CONVERTERS: Final[tuple[str, ...]] = get_args(RootfsConverter.__value__)
 
 
 @dataclass(frozen=True)
@@ -601,10 +596,10 @@ class FirecrackerRootfsTarget:
     converter_image: str = "oci2rootfs:latest"
 
     def __post_init__(self) -> None:
-        if self.converter not in ("mke2fs", "oci2rootfs"):
+        if self.converter not in _ROOTFS_CONVERTERS:
+            allowed = " or ".join(repr(mode) for mode in _ROOTFS_CONVERTERS)
             raise ValueError(
-                f"FirecrackerRootfsTarget converter must be 'mke2fs' or 'oci2rootfs', "
-                f"got {self.converter!r}"
+                f"FirecrackerRootfsTarget converter must be {allowed}, got {self.converter!r}"
             )
         if type(self.size_mb) is not int or self.size_mb <= 0:
             raise ValueError(

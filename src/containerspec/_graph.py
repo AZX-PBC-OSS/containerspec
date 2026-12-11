@@ -431,3 +431,21 @@ def canonical_payload(
         stages_with_hashes=stages_with_hashes,
         warned_pin=warned_pin,
     )
+
+
+def canonical_json(
+    spec: ImageSpec,
+    *,
+    client_present: bool,
+    resolved_digests: Mapping[str, str] | None,
+    buildkit: bool,
+) -> str:
+    """Serialize the canonical hashing payload from already-resolved registry digests."""
+    return serialize_canonical_payload(
+        canonical_payload(
+            spec,
+            client_present=client_present,
+            resolved_digests=resolved_digests or {},
+            buildkit=buildkit,
+        )
+    )

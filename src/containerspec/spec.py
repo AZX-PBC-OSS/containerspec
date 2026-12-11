@@ -893,10 +893,16 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return _graph.serialize_canonical_payload(
-            self._canonical_payload(
-                client=client, resolved_digests=resolved_digests, buildkit=buildkit
-            )
+        digests: Mapping[str, str] = (
+            resolved_digests
+            if resolved_digests is not None
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
+        )
+        return _graph.canonical_json(
+            self,
+            client_present=client is not None,
+            resolved_digests=digests,
+            buildkit=buildkit,
         )
 
     def _content_hash(
@@ -1076,10 +1082,6 @@ class ImageSpec:
             resolved_digests=resolved_digests,
             staged_copy_sources=staged_copy_sources,
         )
-
-    def _collect_output_redactions(self) -> dict[str, str]:
-        """Collect build-scoped output redaction rules from ``ENV``, ``ARG``, and sensitive ``LABEL`` directives."""
-        return _build.collect_output_redactions(self)
 
     def _prepare_build_context(
         self,

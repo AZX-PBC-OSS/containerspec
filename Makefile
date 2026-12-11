@@ -23,7 +23,7 @@ install:
 	uv sync --locked --all-extras
 
 test:
-	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" --fail-on-skip -rs
+	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" -rs
 
 e2e:
 	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs

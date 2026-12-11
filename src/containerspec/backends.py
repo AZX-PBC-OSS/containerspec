@@ -34,11 +34,12 @@ from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
 
 if TYPE_CHECKING:
-    # Annotation-only: targets.py imports this module's backends lazily, so a
-    # runtime import here would close the cycle.
+    # Annotation-only: targets.py imports backends.py at module load, so
+    # backends.py keeps this TYPE_CHECKING / Any stand-in to keep the import
+    # graph acyclic.
     from containerspec.targets import BuildTarget
 else:
-    # Keep the previously resolvable runtime Any annotation without a cycle.
+    # Keep auto_detect_backend()'s annotation resolvable at runtime without a cycle.
     BuildTarget = Any
 
 logger = logging.getLogger("containerspec")

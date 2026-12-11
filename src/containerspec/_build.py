@@ -8,9 +8,10 @@ is their only consumer.
 
 The deterministic identity a build hashes (stage graph, rendering, canonical
 payload, digest resolution) lives in ``_graph`` and ``_digests``. This module
-never imports ``spec`` at runtime — the acyclic graph is
-``spec -> _build -> _graph, _digests`` — so ``ImageSpec`` is annotation-only and
-the build reaches the model's staging facade through its instance.
+keeps ``ImageSpec`` annotation-only so the module graph stays acyclic
+(``spec -> _build -> _graph, _digests``), while ``execute_build`` dispatches
+staging through ``spec._prepare_build_context`` to preserve that method as the
+staging patch seam.
 """
 
 from __future__ import annotations
@@ -420,13 +421,11 @@ async def execute_build(
                 if client is not None
                 else None
             )
-            canonical = _graph.serialize_canonical_payload(
-                _graph.canonical_payload(
-                    spec,
-                    client_present=client is not None,
-                    resolved_digests=resolved_digests or {},
-                    buildkit=use_buildkit,
-                )
+            canonical = _graph.canonical_json(
+                spec,
+                client_present=client is not None,
+                resolved_digests=resolved_digests,
+                buildkit=use_buildkit,
             )
             hash_str = _graph.hash_canonical_json(canonical)
             hash_16 = hash_str[:16]
@@ -585,10 +584,9 @@ async def execute_build(
                         functools.partial(
                             staging.stage,
                             functools.partial(
-                                # ``_build`` cannot import ``spec`` at runtime (acyclic
-                                # module graph), so staging runs through the model's own
-                                # seam; resolving it on the instance is also what lets
-                                # ``patch.object(ImageSpec, ...)`` intercept production.
+                                # Dispatch through the instance method to preserve
+                                # ``ImageSpec._prepare_build_context`` as the staging
+                                # patch seam during builds.
                                 spec._prepare_build_context,  # pyright: ignore[reportPrivateUsage]
                                 buildkit=use_buildkit,
                                 resolved_digests=resolved_digests,

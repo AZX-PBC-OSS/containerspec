@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import sys
+from pathlib import Path
 
 
 def main() -> int:
@@ -25,6 +27,19 @@ def main() -> int:
         )
 
     import containerspec
+
+    package_file: object = getattr(containerspec, "__file__", None)
+    if not isinstance(package_file, str):
+        raise SystemExit(
+            "smoke check failed: containerspec.__file__ is missing; expected an installed package"
+        )
+    package_path = Path(package_file).resolve()
+    env_prefix = Path(sys.prefix).resolve()
+    if not package_path.is_relative_to(env_prefix):
+        raise SystemExit(
+            f"smoke check failed: containerspec loaded from {package_path}, "
+            f"outside isolated environment {env_prefix}"
+        )
 
     installed_version = importlib.metadata.version("containerspec")
     if containerspec.__version__ != installed_version:

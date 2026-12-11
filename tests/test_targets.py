@@ -21,6 +21,7 @@ import containerspec.targets as targets_mod
 from containerspec import (
     AtomicCacheTarget,
     BuildahBackend,
+    BuildBackend,
     BuildError,
     BuildTarget,
     BuiltImage,
@@ -288,9 +289,7 @@ class TestBuildTargetAnnotations:
     def test_export_backend_annotation_resolves_at_runtime(
         self, target_type: type[BuildTarget]
     ) -> None:
-        # Static narrowing must not turn the previously resolvable Any annotation
-        # into a NameError for runtime callers or require a reciprocal import.
-        assert get_type_hints(target_type.export)["backend"] is Any
+        assert get_type_hints(target_type.export)["backend"] is BuildBackend
 
 
 class TestDockerTarget:
@@ -634,7 +633,11 @@ class TestFirecrackerRootfsConverter:
     def test_rootfs_converter_alias_covers_exactly_the_supported_modes(self) -> None:
         from containerspec.targets import RootfsConverter
 
-        assert set(get_args(RootfsConverter.__value__)) == {"mke2fs", "oci2rootfs"}
+        modes = get_args(RootfsConverter.__value__)
+        assert set(modes) == {"mke2fs", "oci2rootfs"}
+        for mode in modes:
+            target = FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter=mode)
+            assert target.converter == mode
 
     def test_oci2rootfs_needs_client(self) -> None:
         t = FirecrackerRootfsTarget(path="/tmp/rootfs.ext4", converter="oci2rootfs")

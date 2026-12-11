@@ -972,8 +972,26 @@ def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
+def _python_install_flags(layer: UvPipInstall | PipInstall, *, prerelease_flag: str) -> list[str]:
+    """Render index and install flags in deterministic, priority-preserving order."""
+    flags: list[str] = []
+    if layer.index_url is not None:
+        flags.extend(("--index-url", layer.index_url))
+    for url in layer.extra_index_url:
+        flags.extend(("--extra-index-url", url))
+    for path in layer.find_links:
+        flags.extend(("--find-links", path))
+    if layer.no_deps:
+        flags.append("--no-deps")
+    if layer.no_build_isolation:
+        flags.append("--no-build-isolation")
+    if layer.pre:
+        flags.append(prerelease_flag)
+    return flags
+
+
 def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    pkgs_repr = ", ".join(json.dumps(package) for package in layer.packages)
     # A live BuildKit cache mount already persists uv's cache; ``--no-cache`` is
     # only correct when there is nowhere to cache (BuildKit disabled, or the
     # active user has no statically known home — a create_home=False account owns
@@ -986,13 +1004,20 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
         "ENV UV_LINK_MODE=copy",
         _exec_run(
             [cache_mount],
-            ["uv", "pip", "install", *cache_args, *layer.packages],
+            [
+                "uv",
+                "pip",
+                "install",
+                *cache_args,
+                *_python_install_flags(layer, prerelease_flag="--prerelease=allow"),
+                *layer.packages,
+            ],
         ),
     ]
 
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
-    pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    pkgs_repr = ", ".join(json.dumps(package) for package in layer.packages)
     # ``--no-cache-dir`` would defeat an active BuildKit cache mount, so it is
     # only emitted when no mount persists pip's cache.
     cache_mount = _home_cache_mount(".cache/pip", ctx)
@@ -1001,7 +1026,13 @@ def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
         f"# pip_install({pkgs_repr})",
         _exec_run(
             [cache_mount],
-            ["pip", "install", *cache_args, *layer.packages],
+            [
+                "pip",
+                "install",
+                *cache_args,
+                *_python_install_flags(layer, prerelease_flag="--pre"),
+                *layer.packages,
+            ],
         ),
     ]
 

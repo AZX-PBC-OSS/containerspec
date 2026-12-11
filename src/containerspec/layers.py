@@ -37,6 +37,9 @@ from containerspec.validation import (
     validate_octal_mode,
     validate_package,
     validate_path,
+    validate_python_find_links,
+    validate_python_index_url,
+    validate_python_requirement,
     validate_secret_mount_id,
     validate_stage_name,
     validate_str,
@@ -80,6 +83,45 @@ class _PackageInstall(Layer):
             raise ValueError(f"{self._LABEL} requires at least one package")
         for package in cast(tuple[object, ...], self.packages):
             validate_package(package)
+
+
+@dataclass(frozen=True)
+class _PythonPackageInstall(Layer):
+    """Base for pip-family installs: Python requirements plus index and install options.
+
+    Requirements render as exec-form argv, so pip and uv stay the semantic PEP 508
+    parser; construction only enforces the trust-boundary rules. ``extra_index_url``
+    and ``find_links`` keep the caller's order and duplicates because uv resolves
+    indexes by priority.
+    """
+
+    packages: tuple[str, ...]
+    _LABEL: ClassVar[str] = "package install"
+    _: KW_ONLY
+    index_url: str | None = None
+    extra_index_url: tuple[str, ...] = ()
+    find_links: tuple[str, ...] = ()
+    no_deps: bool = False
+    no_build_isolation: bool = False
+    pre: bool = False
+
+    def __post_init__(self) -> None:
+        validate_tuple(self.packages, field=f"{self._LABEL} packages")
+        if not self.packages:
+            raise ValueError(f"{self._LABEL} requires at least one package")
+        for package in cast(tuple[object, ...], self.packages):
+            validate_python_requirement(package, field=f"{self._LABEL} package")
+        if self.index_url is not None:
+            validate_python_index_url(self.index_url, field=f"{self._LABEL} index_url")
+        validate_tuple(self.extra_index_url, field=f"{self._LABEL} extra_index_url")
+        for url in cast(tuple[object, ...], self.extra_index_url):
+            validate_python_index_url(url, field=f"{self._LABEL} extra_index_url")
+        validate_tuple(self.find_links, field=f"{self._LABEL} find_links")
+        for entry in cast(tuple[object, ...], self.find_links):
+            validate_python_find_links(entry, field=f"{self._LABEL} find_links")
+        validate_bool(self.no_deps, field=f"{self._LABEL} no_deps")
+        validate_bool(self.no_build_isolation, field=f"{self._LABEL} no_build_isolation")
+        validate_bool(self.pre, field=f"{self._LABEL} pre")
 
 
 def _validate_command_sequence(commands: object, *, field: str) -> None:
@@ -189,12 +231,12 @@ class SystemUpdate(Layer):
 
 
 @dataclass(frozen=True)
-class UvPipInstall(_PackageInstall):
+class UvPipInstall(_PythonPackageInstall):
     _LABEL: ClassVar[str] = "uv_pip_install"
 
 
 @dataclass(frozen=True)
-class PipInstall(_PackageInstall):
+class PipInstall(_PythonPackageInstall):
     _LABEL: ClassVar[str] = "pip_install"
 
 
@@ -827,6 +869,24 @@ def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
     return payload
 
 
+def _python_install_payload(layer_type: str, layer: _PythonPackageInstall) -> dict[str, Any]:
+    """Serialize a pip-family install, omitting default options to keep hashes stable."""
+    payload: dict[str, Any] = {"type": layer_type, "packages": list(layer.packages)}
+    if layer.index_url is not None:
+        payload["index_url"] = layer.index_url
+    if layer.extra_index_url:
+        payload["extra_index_url"] = list(layer.extra_index_url)
+    if layer.find_links:
+        payload["find_links"] = list(layer.find_links)
+    if layer.no_deps:
+        payload["no_deps"] = True
+    if layer.no_build_isolation:
+        payload["no_build_isolation"] = True
+    if layer.pre:
+        payload["pre"] = True
+    return payload
+
+
 def layer_payload(
     layer: AnyLayer,
     *,
@@ -868,9 +928,9 @@ def layer_payload(
         case AurInstall():
             return {"type": "aur_install", "packages": list(layer.packages)}
         case UvPipInstall():
-            return {"type": "uv_pip_install", "packages": list(layer.packages)}
+            return _python_install_payload("uv_pip_install", layer)
         case PipInstall():
-            return {"type": "pip_install", "packages": list(layer.packages)}
+            return _python_install_payload("pip_install", layer)
         case Env():
             payload: dict[str, Any] = {"type": "env", "vars": dict(layer.vars)}
             if layer.expand:

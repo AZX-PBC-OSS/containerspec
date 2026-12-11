@@ -62,6 +62,7 @@ from containerspec.validation import (
     validate_image_ref,
     validate_int,
     validate_package,
+    validate_python_requirement,
     validate_repo_name,
     validate_stage_name,
     validate_str,
@@ -139,6 +140,19 @@ def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple
             f"{type(commands).__name__}"
         )
     return tuple(commands)
+
+
+def _normalize_python_sources(value: object, *, option: str) -> tuple[str, ...]:
+    """Normalize an index / find-links option to a tuple, preserving order and duplicates."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, bytes | bytearray) or not isinstance(value, Sequence):
+        raise TypeError(f"{option} must be a str or a sequence of str, got {type(value).__name__}")
+    # Elements are validated by the layer the caller constructs; this only
+    # narrows the container shape. Caller order and duplicates stay intact.
+    return cast(tuple[str, ...], tuple(cast(Sequence[object], value)))
 
 
 @dataclass(frozen=True)
@@ -287,6 +301,33 @@ class ImageSpec:
         # instead of a sort TypeError; the layer then revalidates the frozen tuple.
         return self._with(layer_cls(tuple(sorted(packages, key=validate_package))))
 
+    def _with_python_packages(
+        self,
+        layer_cls: Callable[..., AnyLayer],
+        packages: tuple[str, ...],
+        *,
+        index_url: str | None,
+        extra_index_url: tuple[str, ...],
+        find_links: tuple[str, ...],
+        no_deps: bool,
+        no_build_isolation: bool,
+        pre: bool,
+    ) -> ImageSpec:
+        # Same validate-then-sort shape as _with_packages; index and find-links
+        # order is preserved verbatim because uv resolves indexes by priority.
+        sorted_packages = tuple(sorted(packages, key=validate_python_requirement))
+        return self._with(
+            layer_cls(
+                sorted_packages,
+                index_url=index_url,
+                extra_index_url=extra_index_url,
+                find_links=find_links,
+                no_deps=no_deps,
+                no_build_isolation=no_build_isolation,
+                pre=pre,
+            )
+        )
+
     def add_python(
         self,
         version: str,
@@ -384,11 +425,73 @@ class ImageSpec:
         """
         return self._with_packages(GoInstall, packages)
 
-    def uv_pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(UvPipInstall, packages)
+    def uv_pip_install(
+        self,
+        *packages: str,
+        index_url: str | None = None,
+        extra_index_url: str | Sequence[str] | None = None,
+        find_links: str | Sequence[str] | None = None,
+        no_deps: bool = False,
+        no_build_isolation: bool = False,
+        pre: bool = False,
+    ) -> ImageSpec:
+        """Install Python requirements with ``uv pip install``.
 
-    def pip_install(self, *packages: str) -> ImageSpec:
-        return self._with_packages(PipInstall, packages)
+        Requirements may be PEP 508 specifiers and markers, local wheel or
+        directory specs (``./app``, ``.[dev]``,
+        ``/app/wheels/pkg-1.0-py3-none-any.whl[extra]``), and direct URL or VCS
+        references. They render as exec-form argv and are sorted within the layer
+        for hash stability.
+
+        ``index_url`` and ``extra_index_url`` select the indexes uv consults;
+        ``extra_index_url`` keeps the caller's order and duplicates because uv
+        resolves indexes by priority. ``find_links`` adds local directories or
+        HTML pages to search. ``no_deps`` and ``no_build_isolation`` map to the
+        pip flags of the same name, and ``pre`` allows prereleases.
+
+        Values that embed credentials are rejected rather than baked into the spec.
+        """
+        return self._with_python_packages(
+            UvPipInstall,
+            packages,
+            index_url=index_url,
+            extra_index_url=_normalize_python_sources(
+                extra_index_url, option="uv_pip_install extra_index_url"
+            ),
+            find_links=_normalize_python_sources(find_links, option="uv_pip_install find_links"),
+            no_deps=no_deps,
+            no_build_isolation=no_build_isolation,
+            pre=pre,
+        )
+
+    def pip_install(
+        self,
+        *packages: str,
+        index_url: str | None = None,
+        extra_index_url: str | Sequence[str] | None = None,
+        find_links: str | Sequence[str] | None = None,
+        no_deps: bool = False,
+        no_build_isolation: bool = False,
+        pre: bool = False,
+    ) -> ImageSpec:
+        """Install Python requirements with ``pip install``.
+
+        Requirements and options behave exactly as in :meth:`uv_pip_install`, with
+        ``pre`` rendering pip's ``--pre`` flag. Values that embed credentials are
+        rejected rather than baked into the spec.
+        """
+        return self._with_python_packages(
+            PipInstall,
+            packages,
+            index_url=index_url,
+            extra_index_url=_normalize_python_sources(
+                extra_index_url, option="pip_install extra_index_url"
+            ),
+            find_links=_normalize_python_sources(find_links, option="pip_install find_links"),
+            no_deps=no_deps,
+            no_build_isolation=no_build_isolation,
+            pre=pre,
+        )
 
     def env(self, vars: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Set environment variables (ENV).

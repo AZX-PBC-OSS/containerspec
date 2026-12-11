@@ -22,6 +22,9 @@ from containerspec.validation import (
     validate_octal_mode,
     validate_package,
     validate_path,
+    validate_python_find_links,
+    validate_python_index_url,
+    validate_python_requirement,
     validate_repo_name,
     validate_secret_mount_id,
     validate_stage_name,
@@ -489,6 +492,258 @@ def test_accepts_valid_package_name_unchanged(name: str) -> None:
 def test_rejects_invalid_package_name(name: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_package(name)
+
+
+_VALID_PYTHON_REQUIREMENTS = [
+    pytest.param("httpx", id="bare-name"),
+    pytest.param("httpx==0.27.0", id="pinned"),
+    pytest.param("httpx>=0.27.0,<1", id="range"),
+    pytest.param("huggingface_hub[hf_transfer]", id="extras"),
+    pytest.param("/app/wheels/pkg-1.0-py3-none-any.whl", id="absolute-wheel"),
+    pytest.param("/app/wheels/pkg-1.0-py3-none-any.whl[extra]", id="wheel-with-extras"),
+    pytest.param("./app", id="relative-directory"),
+    pytest.param(".[dev]", id="current-directory-extras"),
+    pytest.param("../wheels/pkg.whl", id="parent-directory-wheel"),
+    pytest.param('pkg; python_version < "3.13"', id="marker"),
+    pytest.param("pkg @ https://example.test/pkg-1.0.whl", id="direct-url"),
+    pytest.param(
+        'pkg @ https://example.test/pkg-1.0.whl; python_version < "3.13"',
+        id="direct-url-with-marker",
+    ),
+    pytest.param(
+        "pkg @ https://example.test/pkg.whl#sha256=0123456789abcdef", id="direct-url-fragment"
+    ),
+    pytest.param(
+        "pkg @ https://example.test/repo@v1.2.3#subdirectory=lib", id="direct-url-vcs-ref"
+    ),
+    pytest.param("https://example.test/pkg-1.0.tar.gz", id="bare-archive-url"),
+    pytest.param("file:///opt/wheels/pkg.whl", id="file-url"),
+    pytest.param("git+https://example.test/org/repo.git@v1.2.3", id="vcs-https"),
+    pytest.param("git+ssh://git@example.test/org/repo.git@main", id="vcs-ssh-user"),
+    pytest.param("ssh://git@example.test/repo#subdirectory=lib", id="ssh-url-with-fragment"),
+    pytest.param("hg+ssh://hg@example.test/repo@stable", id="hg-ssh-user"),
+    pytest.param("svn+ssh://svn@example.test/repo@123", id="svn-ssh-user"),
+    pytest.param("bzr+ssh://bzr@example.test/repo@main", id="bzr-ssh-user"),
+    pytest.param("bzr+sftp://bzr@example.test/repo@main", id="bzr-sftp-user"),
+]
+
+_INVALID_PYTHON_REQUIREMENTS = [
+    pytest.param(None, "must be a str", id="none"),
+    pytest.param(123, "must be a str", id="int"),
+    pytest.param(b"httpx", "must be a str", id="bytes"),
+    pytest.param("", "cannot be empty or whitespace-only", id="empty"),
+    pytest.param("   ", "cannot be empty or whitespace-only", id="whitespace-only"),
+    pytest.param(" httpx", "leading or trailing whitespace", id="leading-space"),
+    pytest.param("httpx ", "leading or trailing whitespace", id="trailing-space"),
+    pytest.param("httpx\n", "leading or trailing whitespace", id="trailing-newline"),
+    pytest.param("httpx\t", "leading or trailing whitespace", id="trailing-tab"),
+    pytest.param("-r requirements.txt", "cannot start with '-'", id="leading-dash"),
+    pytest.param("--index-url=https://x/y", "cannot start with '-'", id="leading-double-dash"),
+    pytest.param("pkg\x00", "control characters", id="nul"),
+    pytest.param("pkg\x1b[0m", "control characters", id="escape"),
+    pytest.param("pkg\x7f", "control characters", id="delete"),
+    pytest.param("pkg\x85extra", "control characters", id="c1-control"),
+    pytest.param("pkg\u2028extra", "control characters", id="line-separator"),
+    pytest.param("pkg\u2029extra", "control characters", id="paragraph-separator"),
+    pytest.param("pkg\ud800", "lone surrogates", id="lone-surrogate"),
+    pytest.param(
+        "pkg @ https://user:pw@example.test/pkg.whl", "embed credentials", id="url-userinfo"
+    ),
+    pytest.param("https://token@example.test/pkg.whl", "embed credentials", id="url-username-only"),
+    pytest.param(
+        "git+https://user:token@example.test/repo.git", "embed credentials", id="vcs-https-userinfo"
+    ),
+    pytest.param(
+        "pkg @ http:deploy:pw@example.test/pkg-1.0-py3-none-any.whl",
+        "embed credentials",
+        id="http-without-slashes-userinfo",
+    ),
+    pytest.param(
+        r"pkg @ https:\\deploy:pw@example.test\pkg-1.0-py3-none-any.whl",
+        "embed credentials",
+        id="http-backslashes-userinfo",
+    ),
+    pytest.param(
+        "git+https:deploy:pw@example.test/repo.git",
+        "embed credentials",
+        id="vcs-http-without-slashes-userinfo",
+    ),
+    pytest.param(
+        "git+ssh:git:pw@example.test/repo.git",
+        "SSH URL may not embed a password",
+        id="ssh-without-slashes-password",
+    ),
+    pytest.param(
+        "git+ssh://git:token@example.test/repo.git",
+        "SSH URL may not embed a password",
+        id="ssh-password",
+    ),
+]
+
+
+class TestPythonRequirementValidation:
+    @pytest.mark.parametrize("requirement", _VALID_PYTHON_REQUIREMENTS)
+    def test_accepts_a_requirement_verbatim(self, requirement: str) -> None:
+        assert validate_python_requirement(requirement) == requirement
+
+    @pytest.mark.parametrize(("requirement", "match"), _INVALID_PYTHON_REQUIREMENTS)
+    def test_rejects_an_unsafe_requirement(self, requirement: Any, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            validate_python_requirement(requirement)
+
+
+_VALID_PYTHON_INDEX_URLS = [
+    pytest.param("https://pypi.org/simple", id="https"),
+    pytest.param("http://pypi.internal:8080/simple", id="http-with-port"),
+    pytest.param("https://user-free.example.test/a/b", id="https-path"),
+    pytest.param("http://[::1]:8080/simple", id="ipv6-host"),
+    pytest.param("file:///opt/pypi/simple", id="file-empty-host"),
+    pytest.param("file://localhost/opt/pypi/simple", id="file-localhost"),
+]
+
+_INVALID_PYTHON_INDEX_URLS = [
+    pytest.param(None, "must be a str", id="none"),
+    pytest.param(123, "must be a str", id="int"),
+    pytest.param("", "cannot be empty or whitespace-only", id="empty"),
+    pytest.param("  ", "cannot be empty or whitespace-only", id="whitespace-only"),
+    pytest.param(" https://pypi.org/simple", "leading or trailing whitespace", id="leading-space"),
+    pytest.param(
+        "https://pypi.org/simple\n", "leading or trailing whitespace", id="trailing-newline"
+    ),
+    pytest.param("pypi.org/simple", "not index URLs", id="bare-path"),
+    pytest.param("/opt/pypi/simple", "not index URLs", id="absolute-path"),
+    pytest.param("ftp://pypi.internal/simple", "not index URLs", id="ftp-scheme"),
+    pytest.param("git+ssh://git@pypi.internal/repo", "not index URLs", id="vcs-scheme"),
+    pytest.param("https://", "must include a host", id="missing-host"),
+    pytest.param("https://pypi.internal:not-a-port/simple", "not a valid URL", id="bad-port"),
+    pytest.param("https://pypi.internal/simple?token=s3cr3t", "query strings", id="query"),
+    pytest.param("https://pypi.internal/simple#frag", "query strings", id="fragment"),
+    pytest.param("https://pypi.internal/simple?", "query strings", id="empty-query"),
+    pytest.param("https://pypi.internal/simple#", "query strings", id="empty-fragment"),
+    pytest.param("https://user:pw@pypi.internal/simple", "embed credentials", id="userinfo"),
+    pytest.param("https://token@pypi.internal/simple", "embed credentials", id="username-only"),
+    pytest.param("file://otherhost/opt/simple", "localhost", id="file-other-host"),
+    pytest.param("file:///", "absolute path", id="file-root-path"),
+]
+
+
+class TestPythonIndexUrlValidation:
+    @pytest.mark.parametrize("url", _VALID_PYTHON_INDEX_URLS)
+    def test_accepts_an_index_url_verbatim(self, url: str) -> None:
+        assert validate_python_index_url(url, field="index_url") == url
+
+    @pytest.mark.parametrize(("url", "match"), _INVALID_PYTHON_INDEX_URLS)
+    def test_rejects_an_unsafe_index_url(self, url: Any, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            validate_python_index_url(url, field="index_url")
+
+
+_VALID_PYTHON_FIND_LINKS = [
+    pytest.param("/app/wheels", id="absolute-path"),
+    pytest.param("./wheels", id="relative-path"),
+    pytest.param("wheels", id="bare-directory"),
+    pytest.param("../wheels", id="parent-directory"),
+    pytest.param("/app/my wheels", id="internal-space"),
+    pytest.param("https://example.test/wheels", id="https-url"),
+    pytest.param("file:///opt/wheels", id="file-url"),
+]
+
+_INVALID_PYTHON_FIND_LINKS = [
+    pytest.param(None, "must be a str", id="none"),
+    pytest.param(123, "must be a str", id="int"),
+    pytest.param("", "cannot be empty or whitespace-only", id="empty"),
+    pytest.param("  ", "cannot be empty or whitespace-only", id="whitespace-only"),
+    pytest.param(" /app/wheels", "leading or trailing whitespace", id="leading-space"),
+    pytest.param("/app/wheels ", "leading or trailing whitespace", id="trailing-space"),
+    pytest.param("-f", "cannot start with '-'", id="leading-dash"),
+    pytest.param("a\x00b", "control characters", id="nul"),
+    pytest.param("a\u2028b", "control characters", id="line-separator"),
+    pytest.param("a\ud800", "lone surrogates", id="lone-surrogate"),
+    pytest.param("ftp://example.test/wheels", "not index URLs", id="ftp-scheme"),
+    pytest.param("git+ssh://git@example.test/repo", "not index URLs", id="vcs-scheme"),
+    pytest.param("https://token@example.test/wheels", "embed credentials", id="credentials"),
+    pytest.param("https://example.test/wheels?", "query strings", id="empty-query"),
+    pytest.param("https://example.test/wheels#", "query strings", id="empty-fragment"),
+]
+
+
+class TestPythonFindLinksValidation:
+    @pytest.mark.parametrize("value", _VALID_PYTHON_FIND_LINKS)
+    def test_accepts_a_find_links_value_verbatim(self, value: str) -> None:
+        assert validate_python_find_links(value, field="find_links") == value
+
+    @pytest.mark.parametrize(("value", "match"), _INVALID_PYTHON_FIND_LINKS)
+    def test_rejects_an_unsafe_find_links_value(self, value: Any, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            validate_python_find_links(value, field="find_links")
+
+
+@pytest.mark.parametrize(
+    ("validator", "value", "match"),
+    [
+        pytest.param(
+            validate_python_requirement,
+            "pkg @ https://deploy:s3cr3t-token@example.test/pkg.whl",
+            "embed credentials",
+            id="requirement",
+        ),
+        pytest.param(
+            validate_python_requirement,
+            "pkg @ http:deploy:s3cr3t-token@example.test/pkg-1.0-py3-none-any.whl",
+            "embed credentials",
+            id="http-without-slashes",
+        ),
+        pytest.param(
+            validate_python_requirement,
+            r"pkg @ https:\\deploy:s3cr3t-token@example.test\pkg-1.0-py3-none-any.whl",
+            "embed credentials",
+            id="http-backslashes",
+        ),
+        pytest.param(
+            validate_python_requirement,
+            "git+ssh://deploy:s3cr3t-token@example.test/repo",
+            "SSH URL may not embed a password",
+            id="ssh-password",
+        ),
+        pytest.param(
+            validate_python_index_url,
+            "https://deploy:s3cr3t-token@example.test/simple",
+            "embed credentials",
+            id="index-url",
+        ),
+        pytest.param(
+            validate_python_find_links,
+            "https://deploy:s3cr3t-token@example.test/wheels",
+            "embed credentials",
+            id="find-links",
+        ),
+    ],
+)
+def test_credential_errors_name_the_field_without_echoing_the_secret(
+    validator: Callable[..., str], value: str, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match) as exc_info:
+        validator(value, field="package")
+
+    message = str(exc_info.value)
+    assert message.startswith("Invalid package: ")
+    assert "s3cr3t-token" not in message
+    assert "deploy" not in message
+    assert "run_commands(..., mounts=[SecretMount(...)])" in message
+
+
+@pytest.mark.parametrize("validator", [validate_python_index_url, validate_python_find_links])
+@pytest.mark.parametrize("suffix", ["?token=s3cr3t-token", "#token=s3cr3t-token"])
+def test_index_token_errors_guide_to_secret_mounts_without_echoing_tokens(
+    validator: Callable[..., str], suffix: str
+) -> None:
+    with pytest.raises(ValueError, match="query strings and fragments") as exc_info:
+        validator(f"https://example.test/simple{suffix}", field="package")
+
+    message = str(exc_info.value)
+    assert message.startswith("Invalid package: ")
+    assert "s3cr3t-token" not in message
+    assert "run_commands(..., mounts=[SecretMount(...)])" in message
 
 
 @pytest.mark.parametrize(

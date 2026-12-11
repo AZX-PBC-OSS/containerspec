@@ -74,6 +74,56 @@ class TestImageSpecFluentApi:
         assert isinstance(spec.layers[0], PipInstall)
         assert spec.layers[0].packages == ("httpx", "rich")
 
+    def test_pip_install_sorts_pep508_requirements(self) -> None:
+        spec = ImageSpec.from_registry("base").pip_install(
+            "requests", "/app/wheels/pkg-1.0-py3-none-any.whl[extra]", ".[dev]"
+        )
+        assert isinstance(spec.layers[0], PipInstall)
+        assert spec.layers[0].packages == (
+            ".[dev]",
+            "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
+            "requests",
+        )
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    def test_install_options_preserve_order_and_duplicates(self, installer: str) -> None:
+        spec = getattr(ImageSpec.from_registry("base"), installer)(
+            "httpx",
+            index_url="https://pypi.internal/simple",
+            extra_index_url="https://a/simple",
+            find_links=["https://b/simple", "https://a/simple", "https://a/simple"],
+            no_deps=True,
+            no_build_isolation=True,
+            pre=True,
+        )
+        layer = spec.layers[0]
+
+        assert isinstance(layer, PipInstall | UvPipInstall)
+        assert layer.index_url == "https://pypi.internal/simple"
+        assert layer.extra_index_url == ("https://a/simple",)
+        assert layer.find_links == ("https://b/simple", "https://a/simple", "https://a/simple")
+        assert layer.no_deps is True
+        assert layer.no_build_isolation is True
+        assert layer.pre is True
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    @pytest.mark.parametrize("option", ["extra_index_url", "find_links"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(b"https://a/simple", id="bytes"),
+            pytest.param(bytearray(b"https://a/simple"), id="bytearray"),
+            pytest.param(3, id="non-sequence"),
+        ],
+    )
+    def test_install_options_reject_invalid_containers(
+        self, installer: str, option: str, value: object
+    ) -> None:
+        install = getattr(ImageSpec.from_registry("base"), installer)
+
+        with pytest.raises(TypeError, match=rf"{option} must be a str or a sequence"):
+            install("httpx", **{option: value})
+
     def test_env_sorted_by_key(self) -> None:
         spec = ImageSpec.from_registry("base").env({"B": "2", "A": "1"})
         assert isinstance(spec.layers[0], Env)

@@ -562,6 +562,50 @@ airgapped_dockerfile = spec.to_dockerfile(syntax=None)
 pinned_dockerfile = spec.to_dockerfile(syntax="docker/dockerfile:1.10")
 ```
 
+## Python requirements and indexes
+
+`pip_install()` and `uv_pip_install()` pass each requirement to `pip`/`uv` as a
+single exec-form argument, so PEP 508 requirements — specifiers, extras,
+environment markers, local wheels and directories, and direct URL/VCS
+references — need no shell quoting:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .copy("wheels/", "/app/wheels/")
+    .copy("app/", "/app/")
+    .workdir("/app")
+    .uv_pip_install(
+        "/app/wheels/pkg-1.0-py3-none-any.whl[extra]",
+        ".[dev]",
+        'httpx; python_version >= "3.12"',
+        index_url="https://pypi.internal/simple",
+        extra_index_url=["https://mirror-a.internal/simple", "https://mirror-b.internal/simple"],
+        find_links=["/app/wheels"],
+        no_deps=True,
+    )
+)
+
+print(spec.to_dockerfile())
+```
+
+Requirements are sorted within the layer so reordering arguments keeps the
+content hash stable; `extra_index_url` and `find_links` keep the caller's order
+and duplicates because uv resolves indexes by priority. Flags render after the
+cache flag and before the requirements in a fixed order: `--index-url`,
+`--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then
+`--prerelease=allow` (uv) or `--pre` (pip) when `pre=True`.
+
+Index URLs must be absolute `http`, `https`, or `file` URLs and cannot carry
+credentials, query strings, or fragments — a presigned or authenticated URL
+would be baked into the image layer and its metadata. Requirements and
+find-links values that embed credentials are likewise rejected at construction,
+with an error that never repeats the value, rather than baked into the spec. A
+passwordless SSH username such as `git+ssh://git@host/repo` is allowed because
+it selects the remote account, not a secret.
+
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`

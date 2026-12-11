@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,6 +40,57 @@ class TestImageSpecHash:
         a = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
         b = ImageSpec.from_registry("base", pin_digest=False).pip_install("vllm")
         assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("installer", "options"),
+        [
+            pytest.param(
+                "pip_install", {"index_url": "https://pypi.internal/simple"}, id="pip-index-url"
+            ),
+            pytest.param(
+                "uv_pip_install", {"index_url": "https://pypi.internal/simple"}, id="uv-index-url"
+            ),
+            pytest.param(
+                "uv_pip_install", {"extra_index_url": ["https://b/simple"]}, id="extra-index-url"
+            ),
+            pytest.param("uv_pip_install", {"find_links": ["/app/wheels"]}, id="find-links"),
+            pytest.param("uv_pip_install", {"no_deps": True}, id="no-deps"),
+            pytest.param("uv_pip_install", {"no_build_isolation": True}, id="no-build-isolation"),
+            pytest.param("uv_pip_install", {"pre": True}, id="pre"),
+        ],
+    )
+    def test_python_install_option_changes_hash(
+        self, installer: str, options: dict[str, Any]
+    ) -> None:
+        plain = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)("httpx")
+        configured = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)(
+            "httpx", **options
+        )
+
+        assert plain.content_hash(client=None) != configured.content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        ("option", "first", "second"),
+        [
+            pytest.param(
+                "extra_index_url", "https://a/simple", "https://b/simple", id="extra-index-url"
+            ),
+            pytest.param("find_links", "/app/wheels", "wheels", id="find-links"),
+        ],
+    )
+    def test_source_order_and_duplicates_change_hash(
+        self, option: str, first: str, second: str
+    ) -> None:
+        def spec(values: list[str]) -> ImageSpec:
+            options: dict[str, Any] = {option: values}
+            return ImageSpec.from_registry("base", pin_digest=False).pip_install("httpx", **options)
+
+        assert spec([second, first]).content_hash(client=None) != spec(
+            [first, second]
+        ).content_hash(client=None)
+        assert spec([first]).content_hash(client=None) != spec([first, first]).content_hash(
+            client=None
+        )
 
     def test_apt_vs_apk_different_hash(self) -> None:
         a = ImageSpec.from_registry("base", pin_digest=False).apt_install("pkg")

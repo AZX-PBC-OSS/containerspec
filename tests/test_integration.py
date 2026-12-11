@@ -26,6 +26,7 @@ import signal
 import subprocess
 import tarfile
 import uuid
+import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -378,6 +379,44 @@ def _find_debugfs() -> str:
     pytest.fail("debugfs not found on PATH (install e2fsprogs)")
 
 
+def _write_minimal_wheel(directory: Path, *, distribution: str, version: str, module: str) -> Path:
+    """Write a dependency-free pure-Python wheel with stdlib ``zipfile``.
+
+    Building the wheel on the host lets the container install run through pip's
+    and uv's real local-wheel path without network access or a build backend.
+    """
+    dist_info = f"{distribution}-{version}.dist-info"
+    wheel_path = directory / f"{distribution}-{version}-py3-none-any.whl"
+    metadata = (
+        "Metadata-Version: 2.1\n"
+        f"Name: {distribution.replace('_', '-')}\n"
+        f"Version: {version}\n"
+        "Summary: containerspec local wheel install fixture\n"
+    )
+    wheel_metadata = (
+        "Wheel-Version: 1.0\n"
+        "Generator: containerspec-tests\n"
+        "Root-Is-Purelib: true\n"
+        "Tag: py3-none-any\n"
+    )
+    # Hash and size fields may be empty in RECORD; pip and uv accept an
+    # unhashed RECORD for a wheel installed from a local file.
+    record = "\n".join(
+        (
+            f"{module}.py,,",
+            f"{dist_info}/METADATA,,",
+            f"{dist_info}/WHEEL,,",
+            f"{dist_info}/RECORD,,",
+        )
+    )
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        archive.writestr(f"{module}.py", f'__version__ = "{version}"\n')
+        archive.writestr(f"{dist_info}/METADATA", metadata)
+        archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
+        archive.writestr(f"{dist_info}/RECORD", f"{record}\n")
+    return wheel_path
+
+
 class TestDockerTargetBuild:
     @pytest.mark.asyncio
     async def test_python_pip_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:
@@ -421,6 +460,45 @@ class TestDockerTargetBuild:
         result = _docker_run(built.tag, "python", "-c", "import httpx; print('uv-ok')")
         assert result.returncode == 0, result.stderr.decode()
         assert b"uv-ok" in result.stdout
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
+    async def test_pip_installs_a_local_wheel_with_find_links_and_no_deps(
+        self,
+        tmp_path: Path,
+        installer: str,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        wheel_dir = tmp_path / "wheels"
+        wheel_dir.mkdir()
+        wheel = _write_minimal_wheel(
+            wheel_dir,
+            distribution="containerspec_wheel_fixture",
+            version="1.2.3",
+            module="containerspec_wheel_fixture",
+        )
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        if installer == "uv_pip_install":
+            spec = spec.add_python("3.12")
+        install = getattr(spec.copy(str(wheel_dir), "/app/wheels/"), installer)
+        spec = install(
+            f"/app/wheels/{wheel.name}",
+            find_links=["/app/wheels"],
+            no_deps=True,
+        ).entrypoint([])
+
+        built = await spec.build(docker_tag_factory(f"containerspec-test-{installer}-wheel"))
+
+        result = _docker_run(
+            built.tag,
+            "python",
+            "-c",
+            "import containerspec_wheel_fixture as m; print(m.__version__)",
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        assert b"1.2.3" in result.stdout
 
     @pytest.mark.asyncio
     async def test_node_nvm_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:

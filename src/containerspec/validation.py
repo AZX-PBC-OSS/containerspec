@@ -21,6 +21,7 @@ import posixpath
 import re
 from collections.abc import Mapping
 from typing import Final, cast
+from urllib.parse import urlsplit
 
 # Keep numeric user/group identifiers within the signed 32-bit range accepted
 # consistently by the supported Dockerfile and user-management tooling.
@@ -115,6 +116,29 @@ _OCTAL_MODE_PATTERN = re.compile(r"[0-7]{3,4}", re.ASCII)
 # and uses the same allowlist as a user name (``_NAME_PATTERN``).
 _CACHE_MOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9/][A-Za-z0-9._/-]*", re.ASCII)
 
+# Python installs pass each requirement, index URL, and find-links entry as a
+# single exec-form argv element, so shell metacharacters are inert. These checks
+# guard what argv cannot: flag injection from a leading ``-``, control characters
+# and Unicode line separators that would corrupt the emitted Dockerfile, and
+# credentials that would otherwise be baked into image layers and OCI metadata.
+_PYTHON_SSH_SCHEMES: Final[frozenset[str]] = frozenset(
+    {"ssh", "git+ssh", "hg+ssh", "svn+ssh", "bzr+ssh", "bzr+sftp"}
+)
+_PYTHON_INDEX_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https", "file"})
+# uv also accepts HTTP URLs with backslashes or no ``//`` and normalizes them to
+# include an authority. Inspect those forms for credentials without changing the
+# requirement rendered for pip/uv. Other schemes retain RFC 3986 authority rules.
+# A requirement URL starts at a scheme on a token boundary and runs to whitespace.
+# The boundary prevents a local path segment containing ``:`` from becoming a URL.
+_REQUIREMENT_URL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])[A-Za-z][A-Za-z0-9+.\-]*:\S*"
+)
+# ``--find-links`` treats a value as a URL only when it carries a URI scheme.
+_URI_SCHEME_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+_PYTHON_CREDENTIALS_HINT: Final[str] = (
+    "Pass credentials at build time with run_commands(..., mounts=[SecretMount(...)])"
+)
+
 
 def neutralize_lone_surrogates(text: str) -> str:
     """Replace each lone surrogate with U+FFFD for consistent UTF-8 boundaries."""
@@ -134,6 +158,151 @@ def validate_package(name: object) -> str:
             f"Invalid package name: {name!r}. Package names must match {_PKG_PATTERN.pattern}"
         )
     return name
+
+
+def _validate_python_install_value(value: object, *, field: str) -> str:
+    """Require a non-blank, single-line string and never echo the value.
+
+    These values may carry registry tokens, so error messages name the field and
+    the rule only.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field} cannot be empty or whitespace-only")
+    if stripped != value:
+        raise ValueError(f"Invalid {field}: leading or trailing whitespace is not allowed")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+        raise ValueError(
+            f"Invalid {field}: control characters and Unicode line separators are not allowed"
+        )
+    if _LONE_SURROGATE_RE.search(value):
+        raise ValueError(f"Invalid {field}: lone surrogates are not allowed")
+    return value
+
+
+def _reject_python_url_credentials(url: str, *, field: str) -> None:
+    """Reject credentials embedded in a URL found inside an install value.
+
+    A passwordless SSH username (``git+ssh://git@host/repo``) is allowed because
+    it selects the remote account, not a secret; every other userinfo form is
+    rejected.
+    """
+    try:
+        parsed = urlsplit(url.replace("\\", "/"))
+        scheme = parsed.scheme.lower()
+        if not parsed.netloc and (
+            scheme in _PYTHON_SSH_SCHEMES or scheme.endswith(("http", "https"))
+        ):
+            parsed = urlsplit(f"{parsed.scheme}://{parsed.path.lstrip('/')}")
+    except ValueError:
+        raise ValueError(f"Invalid {field}: a URL in this value could not be parsed") from None
+    if parsed.scheme.lower() in _PYTHON_SSH_SCHEMES:
+        if parsed.password is not None:
+            raise ValueError(
+                f"Invalid {field}: an SSH URL may not embed a password. {_PYTHON_CREDENTIALS_HINT}"
+            )
+        return
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
+        )
+
+
+def validate_python_requirement(value: object, *, field: str = "package") -> str:
+    """Validate one ``pip`` / ``uv pip`` requirement at the trust boundary.
+
+    pip and uv stay the semantic PEP 508 parser; this rejects the shapes argv
+    cannot contain safely: a leading ``-`` (read as a flag), control characters
+    or Unicode line separators (which would corrupt the emitted Dockerfile), and
+    credentials baked directly into a requirement URL. PEP 508 markers, local
+    wheel and directory specs, URL fragments, and VCS ``@ref`` suffixes pass
+    through verbatim.
+    """
+    requirement = _validate_python_install_value(value, field=field)
+    if requirement.startswith("-"):
+        raise ValueError(
+            f"Invalid {field}: a requirement cannot start with '-' "
+            "because pip and uv would read it as a flag"
+        )
+    for match in _REQUIREMENT_URL_RE.finditer(requirement):
+        _reject_python_url_credentials(match.group(0), field=field)
+    return requirement
+
+
+def _validate_python_index_url_text(value: str, *, field: str) -> str:
+    """Validate an already shape-checked index URL string."""
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        # ``port`` raises ``ValueError`` on a malformed port; read it eagerly.
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(f"Invalid {field}: the value is not a valid URL") from None
+    scheme = parsed.scheme.lower()
+    if scheme not in _PYTHON_INDEX_SCHEMES:
+        raise ValueError(
+            f"Invalid {field}: must be an absolute http, https, or file URL "
+            "(bare paths and other schemes are not index URLs)"
+        )
+    # Raw delimiters matter too: urlsplit represents trailing ``?``/``#`` as
+    # empty components, which are still forbidden by the index URL contract.
+    if parsed.query or parsed.fragment or "?" in value or "#" in value:
+        raise ValueError(
+            f"Invalid {field}: query strings and fragments are not allowed because "
+            f"presigned tokens and SAS keys would be baked into the image. "
+            f"{_PYTHON_CREDENTIALS_HINT}"
+        )
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
+        )
+    if scheme == "file":
+        if parsed.netloc.lower() not in ("", "localhost"):
+            raise ValueError(
+                f"Invalid {field}: a file URL may only name an empty or 'localhost' host"
+            )
+        if len(parsed.path) <= 1 or not parsed.path.startswith("/"):
+            raise ValueError(
+                f"Invalid {field}: a file URL needs an absolute path such as "
+                "'file:///opt/pypi/simple'"
+            )
+    elif hostname is None:
+        raise ValueError(f"Invalid {field}: the URL must include a host")
+    return value
+
+
+def validate_python_index_url(value: object, *, field: str) -> str:
+    """Validate an ``--index-url`` / ``--extra-index-url`` value at the boundary.
+
+    Only absolute ``http``, ``https``, and ``file`` URLs are accepted, matching
+    the transports pip and uv fetch indexes over. Credentials and query/fragment
+    payloads are rejected so tokens never land in a Dockerfile, OCI label, or
+    build sidecar.
+    """
+    index_url = _validate_python_install_value(value, field=field)
+    return _validate_python_index_url_text(index_url, field=field)
+
+
+def validate_python_find_links(value: object, *, field: str) -> str:
+    """Validate one ``--find-links`` value at the boundary.
+
+    pip and uv read a ``--find-links`` value as a URL when it carries a URI
+    scheme and otherwise as a container-local path (absolute or relative, with
+    internal spaces allowed). Scheme-prefixed values are delegated to
+    :func:`validate_python_index_url`, so ``ftp:``, ``ssh:``, and VCS entries
+    fail cleanly instead of being read as paths.
+    """
+    find_links = _validate_python_install_value(value, field=field)
+    if find_links.startswith("-"):
+        raise ValueError(
+            f"Invalid {field}: a find-links value cannot start with '-' "
+            "because pip and uv would read it as a flag"
+        )
+    if _URI_SCHEME_PREFIX_RE.match(find_links):
+        return _validate_python_index_url_text(find_links, field=field)
+    return find_links
 
 
 def validate_str(value: object, *, field: str) -> str:

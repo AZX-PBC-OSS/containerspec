@@ -1352,6 +1352,95 @@ class TestInstallCacheFlags:
         assert cache_flag in df
 
 
+_CACHED_PYTHON_INSTALLERS = [
+    pytest.param("pip_install", ("pip", "install"), "--no-cache-dir", "--pre", id="pip"),
+    pytest.param(
+        "uv_pip_install",
+        ("uv", "pip", "install"),
+        "--no-cache",
+        "--prerelease=allow",
+        id="uv-pip",
+    ),
+]
+
+
+class TestPythonInstallOptions:
+    @pytest.mark.parametrize(
+        ("installer", "command", "cache_flag", "prerelease_flag"), _CACHED_PYTHON_INSTALLERS
+    )
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_renders_index_and_install_flags_in_deterministic_order(
+        self,
+        installer: str,
+        command: tuple[str, ...],
+        cache_flag: str,
+        prerelease_flag: str,
+        buildkit: bool,
+    ) -> None:
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)(
+            "vllm",
+            "httpx",
+            index_url="https://pypi.internal/simple",
+            extra_index_url=["https://b.internal/simple", "https://a.internal/simple"],
+            find_links=["/app/wheels", "wheels"],
+            no_deps=True,
+            no_build_isolation=True,
+            pre=True,
+        )
+
+        argv = _single_run(spec.to_dockerfile(buildkit=buildkit))
+
+        assert argv == [
+            *command,
+            *([] if buildkit else [cache_flag]),
+            "--index-url",
+            "https://pypi.internal/simple",
+            "--extra-index-url",
+            "https://b.internal/simple",
+            "--extra-index-url",
+            "https://a.internal/simple",
+            "--find-links",
+            "/app/wheels",
+            "--find-links",
+            "wheels",
+            "--no-deps",
+            "--no-build-isolation",
+            prerelease_flag,
+            "httpx",
+            "vllm",
+        ]
+
+    @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"], ids=["pip", "uv-pip"])
+    def test_comment_json_escapes_requirements_without_repeating_options(
+        self,
+        installer: str,
+    ) -> None:
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), installer)(
+            'pkg; python_version < "3.13"', find_links=["/app/wheels"], no_deps=True
+        )
+
+        comment = next(
+            line for line in spec.to_dockerfile().splitlines() if line.startswith(f"# {installer}(")
+        )
+
+        assert comment == f'# {installer}("pkg; python_version < \\"3.13\\"")'
+        assert "--find-links" not in comment
+        assert "--no-deps" not in comment
+
+    def test_optionless_calls_render_the_pre_options_dockerfile(self) -> None:
+        pip_df = ImageSpec.from_registry("base", pin_digest=False).pip_install("httpx")
+        uv_df = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
+
+        assert pip_df.to_dockerfile(buildkit=False) == (
+            'FROM base\n\n# pip_install("httpx")\n'
+            'RUN ["pip", "install", "--no-cache-dir", "httpx"]\n'
+        )
+        assert uv_df.to_dockerfile(buildkit=False) == (
+            'FROM base\n\n# uv_pip_install("vllm")\nENV UV_LINK_MODE=copy\n'
+            'RUN ["uv", "pip", "install", "--no-cache", "vllm"]\n'
+        )
+
+
 class TestNonBuildKitRendering:
     def test_omits_syntax_header_and_leading_blank_lines(self) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).workdir("/app")

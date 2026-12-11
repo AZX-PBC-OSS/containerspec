@@ -660,6 +660,7 @@ class ImageSpec:
         home: str | None = None,
         shell: str | None = None,
         switch: bool = True,
+        system: bool = False,
     ) -> ImageSpec:
         """Create a non-root user and switch to it (or defer with ``switch=False``).
 
@@ -701,6 +702,13 @@ class ImageSpec:
                 ``BuiltImage.hf_home``. After initial root with no user selected, bare
                 ``.chown()`` fails eagerly and names ``switch=False``; an earlier active
                 user remains valid for ownership resolution.
+            system: Create a system account (default False). Renders
+                ``groupadd -r``/``useradd -r`` on shadow-utils distros and
+                ``addgroup -S``/``adduser -S`` on Alpine/BusyBox. ``uid`` and ``gid``
+                are used verbatim, so pass conventional system-range values such as
+                ``999`` yourself; they are never rewritten. Requires a distro profile
+                that defines the pure creation templates (all built-in profiles do);
+                a custom profile without them raises ``SpecValidationError``.
 
         ``home`` and ``shell`` are validated as absolute container paths; they are
         never required to exist on the build host.
@@ -715,6 +723,7 @@ class ImageSpec:
                 home=home,
                 shell=shell,
                 switch=switch,
+                system=system,
             )
         )
 

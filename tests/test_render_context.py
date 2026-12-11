@@ -18,6 +18,28 @@ class TestRenderContextCacheMounts:
         assert "/home/warden/.cache/uv" in df
         assert "/root/.cache/uv" not in df
 
+    def test_system_account_home_drives_cache_mounts_and_hf_home(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True)
+            .uv_pip_install("httpx")
+        )
+
+        assert "/home/app/.cache/uv" in spec.to_dockerfile()
+        assert spec._resolve_hf_home() == "/home/app/.cache/huggingface"
+
+    def test_deferred_system_account_keeps_root_writable_until_switch(self) -> None:
+        deferred = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True, switch=False)
+            .uv_pip_install("httpx")
+        )
+        after_switch = deferred.switch_user("app").uv_pip_install("httpx")
+
+        assert "/root/.cache/uv" in deferred.to_dockerfile()
+        assert "/home/app/.cache/uv" in after_switch.to_dockerfile()
+        assert after_switch._resolve_hf_home() == "/home/app/.cache/huggingface"
+
     def test_pip_cache_follows_user(self) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)

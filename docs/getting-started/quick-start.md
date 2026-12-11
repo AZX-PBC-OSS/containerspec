@@ -531,11 +531,15 @@ Key portable rendering and user-switching behaviors:
   `EACCES` errors), and numeric switches such as `switch_user("1000:1000")`
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
-- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True)`**
+- **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False)`**
   creates the account and sets `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
-  `/usr/sbin/nologin`. Custom options render an idempotent `/etc/passwd` check
+  `/usr/sbin/nologin`. Pass `system=True` to create a system account
+  (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on Alpine/BusyBox);
+  `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile
+  without the pure creation templates raises `SpecValidationError` naming the
+  missing fields. Custom options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
   `switch_user()`. With `create_home=False`, `home` is still recorded in
   `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache

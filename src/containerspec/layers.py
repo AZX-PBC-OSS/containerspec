@@ -461,6 +461,8 @@ class User(Layer):
     home=None, shell=None`` keeps the distro's conventional account creation.
     With ``switch=False`` the account is created and registered for later
     ``switch_user()`` lookups while the previously active user stays active.
+    ``system=True`` creates a system account (``useradd -r``/``adduser -S``) with
+    the caller's numeric ids used verbatim.
     """
 
     uid: int
@@ -471,6 +473,8 @@ class User(Layer):
     home: str | None = None
     shell: str | None = None
     switch: bool = True
+    _: KW_ONLY
+    system: bool = False
 
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0, max_value=MAX_UID_GID)
@@ -479,6 +483,7 @@ class User(Layer):
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
         validate_bool(self.switch, field="user switch")
+        validate_bool(self.system, field="user system")
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -1001,6 +1006,8 @@ def layer_payload(
                 user_payload["shell"] = layer.shell
             if not layer.switch:
                 user_payload["switch"] = False
+            if layer.system:
+                user_payload["system"] = True
             return user_payload
         case SwitchUser():
             switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}

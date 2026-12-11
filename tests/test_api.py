@@ -201,6 +201,12 @@ class TestImageSpecFluentApi:
         assert isinstance(layer, User)
         assert layer.switch is False
 
+    def test_user_system_flag(self) -> None:
+        spec = ImageSpec.from_registry("base").user(uid=999, gid=999, name="app", system=True)
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.system is True
+
     def test_user(self) -> None:
         spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="warden")
         assert isinstance(spec.layers[0], User)
@@ -524,6 +530,17 @@ class TestInputValidation:
         )
         assert '# user(uid=1000, gid=1000, name="app"' in spec.to_dockerfile()
 
+    @pytest.mark.parametrize(("uid", "gid"), [(999, 999), (1001, 1001)])
+    def test_system_accounts_render_numeric_ids_verbatim(self, uid: int, gid: int) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .user(uid=uid, gid=gid, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        assert f"groupadd -r -g {gid} app" in dockerfile
+        assert f"useradd -r -u {uid} -g {gid} -m -d /home/app app" in dockerfile
+
     @pytest.mark.parametrize(
         ("build", "match"),
         [
@@ -536,6 +553,16 @@ class TestInputValidation:
                 lambda base: base.user(uid=1000, gid=1000, name="app", create_home="yes"),  # type: ignore[arg-type]  # runtime type boundary
                 "user create_home must be a bool",
                 id="create-home-str",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=999, gid=999, name="app", system=1),  # type: ignore[arg-type]  # runtime type boundary
+                "user system must be a bool",
+                id="system-int",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=999, gid=999, name="app", system="true"),  # type: ignore[arg-type]  # runtime type boundary
+                "user system must be a bool",
+                id="system-str",
             ),
             pytest.param(
                 lambda base: base.user(uid=1000, gid=1000, name="app", home="home/app"),

@@ -216,7 +216,7 @@ override is scoped to that one `pnpm add` command.
 | `run_commands(*commands, *, mounts=())` | `ImageSpec` | Chains multiple commands in one call into a single `RUN cmd1 && cmd2` layer (preserving order); call `.run_commands(...)` multiple times for separate `RUN` layers. `mounts` attaches typed BuildKit mounts in the order given, rendered before the commands: `CacheMount(target, *, sharing="locked", id=None, uid=None, gid=None, mode=None)` persists a cache directory (omitted from `buildkit=False` output) and `SecretMount(id, *, target=None, required=False, mode=None, uid=None, gid=None)` exposes a caller-supplied build secret at `/run/secrets/<id>` (requires BuildKit; `build()` raises `ValueError` because it does not forward build secrets — render with `to_dockerfile()` and build externally with `--secret`). Both inherit the active non-root user's `uid`/`gid` unless set explicitly; an explicit value wins, and without explicit ownership an unknown non-root user omits cache mounts and rejects non-world-readable secret mounts at render time. Raises `ValueError` if called with no commands or an invalid mount field, and `TypeError` for a value that is not a `CacheMount`/`SecretMount`. See [BuildKit cache and secret mounts](#buildkit-cache-and-secret-mounts). |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
 | `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted; numeric values must not exceed `2_147_483_647`. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage. Raises `ValueError` when `.chown()` is called if no user has been selected — naming `switch=False` when an earlier `.user(..., switch=False)` created an account without activating it — or if the active user's numeric uid/gid is not statically known. Renders a `USER root` sandwich when a non-root user is active. |
-| `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, `home` is still recorded in `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache mounts are omitted, `BuiltImage.hf_home` is `None`, and installers that render the home path raise `ValueError` until the directory is provisioned and opted into via `switch_user(..., home=...)` with matching `home` or explicit `ENV HOME`. Pass `switch=False` to create and register the account without leaving the active user (root stays active, so root-privileged install steps continue): the `RUN` line emits account creation only, and a later `.switch_user(name)` activates it for ownership resolution, cache mounts, and `BuiltImage.uid` / `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()` fails eagerly and names `switch=False`; an earlier active user remains valid for ownership resolution. |
+| `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False)` | `ImageSpec` | Creates group + user and sets `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Pass `system=True` to create a system account (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on BusyBox); `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile without the pure creation templates fails closed with a `SpecValidationError` naming the missing fields. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, `home` is still recorded in `/etc/passwd` (driving runtime `$HOME`), while render-time optional cache mounts are omitted, `BuiltImage.hf_home` is `None`, and installers that render the home path raise `ValueError` until the directory is provisioned and opted into via `switch_user(..., home=...)` with matching `home` or explicit `ENV HOME`. Pass `switch=False` to create and register the account without leaving the active user (root stays active, so root-privileged install steps continue): the `RUN` line emits account creation only, and a later `.switch_user(name)` activates it for ownership resolution, cache mounts, and `BuiltImage.uid` / `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()` fails eagerly and names `switch=False`; an earlier active user remains valid for ownership resolution. |
 | `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account; `home` must be an absolute path and must agree with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches raise `ValueError` at render time because bare `USER` does not change runtime `$HOME`). Passing `home=` for `root` or any zero uid spelling (`root`, `0`, `00`, `root:1000`, `0:1000`) raises `ValueError` at construction. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers need a known home: an explicit `home=` or a preceding `.user(create_home=True)`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
 | `expose(*ports)` | `ImageSpec` | `EXPOSE`. Ports sorted. |
@@ -930,6 +930,30 @@ keeping runtime `$HOME` aligned using either workflow:
 Passing a `switch_user(..., home=...)` path that disagrees with the active
 `ENV HOME` or the account's `/etc/passwd` home raises `ValueError` at render
 time because a bare `USER` directive does not change runtime `$HOME`.
+
+**System accounts.** Pass `system=True` to create a service account with
+`groupadd -r`/`useradd -r` on shadow-utils distros (`debian`, `rhel`, `fedora`,
+`arch`, `opensuse`) or `addgroup -S`/`adduser -S` on Alpine/BusyBox. Your
+numeric `uid`/`gid` are used exactly as given — they are never clamped or
+rewritten — so pass conventional system-range values yourself, and combine with
+`create_home=False` when the service must not own a home directory:
+
+```python
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .user(uid=999, gid=999, name="app", system=True, create_home=False,
+          shell="/usr/sbin/nologin")
+    .uv_pip_install("httpx")
+)
+# RUN ... groupadd -r -g 999 app ... useradd -r -u 999 -g 999 -M -d /home/app ...
+```
+
+System accounts use the same pure-POSIX `/etc/group` and `/etc/passwd` checks as
+hardened accounts, so re-running a layer leaves an exactly matching group and
+account untouched. A custom distro profile must define `group_add_cmd`,
+`user_add_create_home_cmd`/`user_add_no_create_home_cmd`, and `system_flag`, or
+rendering fails with a `SpecValidationError` naming the distro and missing
+fields.
 
 **chown gets a USER root sandwich.** Dockerfile's `USER` directive persists, so
 `RUN chown` fails with `EPERM` under a non-root user. ContainerSpec temporarily

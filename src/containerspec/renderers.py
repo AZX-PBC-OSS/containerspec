@@ -14,7 +14,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
 
-from containerspec.distros import build_user_exists_check, get_profile, infer_distro_from_base
+from containerspec.distros import (
+    DistroProfile,
+    UserCreationCommands,
+    build_group_exists_check,
+    build_user_exists_check,
+    get_profile,
+    infer_distro_from_base,
+    resolve_system_user_commands,
+)
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -1167,22 +1175,8 @@ def _render_switch_user(layer: SwitchUser) -> list[str]:
     return [f'# switch_user("{layer.user}")', f"USER {layer.user}"]
 
 
-def _render_user(layer: User, ctx: RenderContext) -> list[str]:
-    """Render user creation using distro-specific commands from DistroProfile.
-
-    The all-default account keeps the legacy ``user_add`` template byte-for-byte.
-    Any custom option switches to the profile's ``user_add_create_home`` or
-    ``user_add_no_create_home`` template with an exact ``/etc/passwd`` check, and
-    fails closed when the profile cannot express the option set.
-    """
-    distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
-    profile = get_profile(distro)
-    name = layer.name
-    uid = layer.uid
-    gid = layer.gid
-    group_cmd = profile.group_add.format(gid=gid, name=name)
-
-    comment = f'# user(uid={uid}, gid={gid}, name="{name}"'
+def _user_comment(layer: User) -> str:
+    comment = f'# user(uid={layer.uid}, gid={layer.gid}, name="{layer.name}"'
     if not layer.create_home:
         comment += ", create_home=False"
     if layer.home is not None:
@@ -1191,7 +1185,31 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
         comment += f", shell={json.dumps(layer.shell)}"
     if not layer.switch:
         comment += ", switch=False"
-    comment += ")"
+    if layer.system:
+        comment += ", system=True"
+    return comment + ")"
+
+
+def _render_user(layer: User, ctx: RenderContext) -> list[str]:
+    """Render user creation using distro-specific commands from DistroProfile.
+
+    A non-system account keeps the legacy templates byte-for-byte. A system
+    account renders the profile's pure creation commands wrapped in pure-POSIX
+    existence checks, and fails closed when the profile cannot express them.
+    """
+    distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
+    profile = get_profile(distro)
+    if layer.system:
+        return _render_system_user(layer, profile, distro)
+    return _render_legacy_user(layer, profile, distro)
+
+
+def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+    """Render a conventional account through the legacy distro templates."""
+    name = layer.name
+    uid = layer.uid
+    gid = layer.gid
+    group_cmd = profile.group_add.format(gid=gid, name=name)
 
     if layer.create_home and layer.home is None and layer.shell is None:
         user_cmd = profile.user_add.format(uid=uid, gid=gid, name=name)
@@ -1224,7 +1242,54 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    lines = [comment, f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    if layer.switch:
+        lines.append(f"USER {uid}:{gid}")
+    return lines
+
+
+def _render_system_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+    """Render a system account from the profile's pure creation commands."""
+    commands: UserCreationCommands = resolve_system_user_commands(
+        profile, distro=distro or "debian", create_home=layer.create_home
+    )
+    name = layer.name
+    uid = layer.uid
+    gid = layer.gid
+    home = layer.effective_home
+    home_parent = posixpath.dirname(normalize_abs_path(home))
+    shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
+    system_arg = f" {commands.system_flag}"
+
+    group_cmd = (
+        f"if ! {build_group_exists_check(name=name, gid=gid)}; then "
+        f"{commands.group_add.format(system_arg=system_arg, gid=gid, name=name)}; fi"
+    )
+    create_cmd = commands.user_add.format(
+        system_arg=system_arg,
+        uid=uid,
+        gid=gid,
+        name=name,
+        group_name=name,
+        home=home,
+        shell_arg=shell_arg,
+    )
+    user_exists = build_user_exists_check(
+        name=name,
+        uid=uid,
+        gid=gid,
+        home=home,
+        shell=layer.shell,
+        create_home=layer.create_home,
+    )
+    if layer.create_home:
+        user_cmd = (
+            f"if ! {user_exists}; then mkdir -p {home_parent} && {create_cmd} "
+            f"&& [ -d {home} ] && chown {uid}:{gid} {home}; fi"
+        )
+    else:
+        user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
+    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
     return lines

@@ -350,6 +350,13 @@ class TestLayerPayload:
         deferred_payload = layer_payload(User(uid=1000, gid=1000, name="app", switch=False))
         assert deferred_payload["switch"] is False
 
+    def test_user_system_payload_omits_default_and_records_true(self) -> None:
+        default_payload = layer_payload(User(uid=999, gid=999, name="app"))
+        assert "system" not in default_payload
+
+        system_payload = layer_payload(User(uid=999, gid=999, name="app", system=True))
+        assert system_payload["system"] is True
+
     def test_copy_payload_uses_canonical_source_identity(self, tmp_path) -> None:
         """Directory sources copy their contents (``.``); files keep their basename."""
         tree = tmp_path / "run-1" / "pkg"
@@ -1344,6 +1351,17 @@ class TestPathAndUserLayerValidation:
     def test_user_rejects_a_non_bool_switch_flag(self) -> None:
         with pytest.raises(ValueError, match="user switch must be a bool"):
             User(uid=1000, gid=1000, name="app", switch=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("system", [1, "true", None])
+    def test_user_rejects_a_non_bool_system_flag(self, system: object) -> None:
+        with pytest.raises(ValueError, match="user system must be a bool"):
+            User(uid=999, gid=999, name="app", system=system)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_accepts_legacy_fields_positionally(self) -> None:
+        layer = User(1000, 1000, "app", False, True, None, None, True)
+
+        assert layer.switch is True
+        assert layer.system is False
 
     def test_label_rejects_a_non_bool_expand_flag(self) -> None:
         with pytest.raises(ValueError, match="label expand must be a bool"):

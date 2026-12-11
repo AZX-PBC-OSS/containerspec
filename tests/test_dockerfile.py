@@ -9,8 +9,8 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount
-from containerspec.distros import DistroName, build_user_exists_check
+from containerspec import CacheMount, ImageSpec, SecretMount, SpecValidationError
+from containerspec.distros import DistroName, build_group_exists_check, build_user_exists_check
 from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
 from tests.conftest import _sha256_digest
 
@@ -1109,6 +1109,21 @@ def _run_passwd_check(
     )
 
 
+def _run_group_check(
+    group_path: Path, *, name: str = "app", gid: int = 999
+) -> subprocess.CompletedProcess[str]:
+    command = build_group_exists_check(name=name, gid=gid).replace(
+        "/etc/group", shlex.quote(str(group_path))
+    )
+    return subprocess.run(  # noqa: S603  # fixed executable; the generated command is the behavior under test
+        ["/bin/sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
 class TestHardenedUserRendering:
     def test_passwd_check_accepts_exact_final_record_without_newline(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
@@ -1247,6 +1262,312 @@ class TestHardenedUserRendering:
         creation_line = _user_creation_line(spec.to_dockerfile())
 
         assert creation_line.endswith("then adduser -u 1000 -G app -D -H -h /home/app app; fi")
+
+
+class TestSystemUserRendering:
+    @pytest.mark.parametrize(
+        ("distro", "group_command", "user_command"),
+        [
+            pytest.param(
+                "debian",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="debian",
+            ),
+            pytest.param(
+                "rhel",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="rhel",
+            ),
+            pytest.param(
+                "fedora",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="fedora",
+            ),
+            pytest.param(
+                "arch",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="arch",
+            ),
+            pytest.param(
+                "opensuse",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="opensuse",
+            ),
+            pytest.param(
+                "alpine",
+                "addgroup -S -g 999 app",
+                "adduser -S -u 999 -G app -D -h /home/app app",
+                id="alpine",
+            ),
+            pytest.param(
+                "busybox",
+                "addgroup -S -g 999 app",
+                "adduser -S -u 999 -G app -D -h /home/app app",
+                id="busybox",
+            ),
+        ],
+    )
+    def test_system_account_renders_distro_creation_commands(
+        self, distro: DistroName, group_command: str, user_command: str
+    ) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+        creation_line = _user_creation_line(dockerfile)
+
+        assert creation_line.startswith("RUN if ! (while IFS=: read -r n _ g _")
+        assert group_command in creation_line
+        assert user_command in creation_line
+        assert '# user(uid=999, gid=999, name="app", system=True)' in dockerfile
+        assert "USER 999:999" in dockerfile
+        assert "|| true" not in creation_line
+        assert " | " not in creation_line
+
+    @pytest.mark.parametrize(
+        ("create_home", "home", "shell", "shadow_user", "busybox_user"),
+        [
+            pytest.param(
+                True,
+                "/var/lib/app",
+                "/usr/sbin/nologin",
+                "useradd -r -u 999 -g 999 -m -d /var/lib/app -s /usr/sbin/nologin app",
+                "adduser -S -u 999 -G app -D -h /var/lib/app -s /usr/sbin/nologin app",
+                id="custom-home-and-shell",
+            ),
+            pytest.param(
+                False,
+                "/nonexistent",
+                None,
+                "useradd -r -u 999 -g 999 -M -d /nonexistent app",
+                "adduser -S -u 999 -G app -D -H -h /nonexistent app",
+                id="no-create-home",
+            ),
+        ],
+    )
+    def test_system_account_honours_home_and_shell_options(
+        self,
+        create_home: bool,
+        home: str,
+        shell: str | None,
+        shadow_user: str,
+        busybox_user: str,
+    ) -> None:
+        for distro in (*_SHADOW_DISTROS, *_BUSYBOX_DISTROS):
+            dockerfile = (
+                ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+                .user(
+                    uid=999,
+                    gid=999,
+                    name="app",
+                    system=True,
+                    create_home=create_home,
+                    home=home,
+                    shell=shell,
+                )
+                .to_dockerfile()
+            )
+            creation_line = _user_creation_line(dockerfile)
+            create_command = busybox_user if distro in _BUSYBOX_DISTROS else shadow_user
+
+            if create_home:
+                assert (
+                    f"mkdir -p /var/lib && {create_command} "
+                    "&& [ -d /var/lib/app ] && chown 999:999 /var/lib/app; fi" in creation_line
+                ), distro
+            else:
+                assert f"; then {create_command}; fi" in creation_line, distro
+                assert "mkdir -p" not in creation_line, distro
+                assert "chown" not in creation_line, distro
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_deferred_system_account_creation_does_not_switch_user(
+        self, distro: DistroName
+    ) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+            .user(uid=999, gid=999, name="app", system=True, switch=False)
+            .to_dockerfile()
+        )
+
+        assert '# user(uid=999, gid=999, name="app", switch=False, system=True)' in dockerfile
+        assert "USER 999:999" not in dockerfile
+
+    def test_alpine_flag_and_inferred_distro_render_busybox_system_commands(self) -> None:
+        flagged = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=999, gid=999, name="app", alpine=True, system=True
+        )
+        inferred = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("ca-certificates")
+            .user(uid=999, gid=999, name="app", system=True)
+        )
+
+        for spec in (flagged, inferred):
+            creation_line = _user_creation_line(spec.to_dockerfile())
+            assert "addgroup -S -g 999 app" in creation_line
+            assert "adduser -S -u 999 -G app -D -h /home/app app" in creation_line
+            assert "groupadd" not in creation_line
+
+    @pytest.mark.parametrize(
+        ("profile_kwargs", "create_home", "missing_fields"),
+        [
+            pytest.param(
+                {},
+                True,
+                (
+                    "group_add_cmd",
+                    "user_add_create_home_cmd",
+                    "system_flag",
+                ),
+                id="legacy-only-profile-create-home",
+            ),
+            pytest.param(
+                {},
+                False,
+                (
+                    "group_add_cmd",
+                    "user_add_no_create_home_cmd",
+                    "system_flag",
+                ),
+                id="legacy-only-profile-no-create-home",
+            ),
+            pytest.param(
+                {
+                    "group_add_cmd": "custom-groupadd{system_arg} -g {gid} {name}",
+                    "user_add_no_create_home_cmd": (
+                        "custom-useradd{system_arg} -u {uid} -g {gid} -M {name}"
+                    ),
+                },
+                False,
+                ("system_flag",),
+                id="missing-system-flag",
+            ),
+        ],
+    )
+    def test_custom_profile_without_system_templates_fails_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        profile_kwargs: dict[str, str],
+        create_home: bool,
+        missing_fields: tuple[str, ...],
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        monkeypatch.setitem(
+            DISTRO_PROFILES,
+            "customos",
+            DistroProfile(
+                group_add="custom-groupadd {gid} {name}",
+                user_add="custom-useradd {uid} {gid} {name}",
+                ensure_curl=None,
+                **profile_kwargs,
+            ),
+        )
+        base = ImageSpec.from_registry(
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        )
+
+        assert (
+            "custom-useradd 999 999 app" in base.user(uid=999, gid=999, name="app").to_dockerfile()
+        )
+
+        with pytest.raises(SpecValidationError) as excinfo:
+            base.user(
+                uid=999, gid=999, name="app", system=True, create_home=create_home
+            ).to_dockerfile()
+
+        message = str(excinfo.value)
+        assert "'customos'" in message
+        assert "missing" in message
+        for field in missing_fields:
+            assert field in message
+
+    def test_group_existence_check_matches_only_the_same_name_and_gid(self, tmp_path: Path) -> None:
+        group_path = tmp_path / "group"
+
+        group_path.write_text("root:x:0:\napp:x:999:")
+        exact = _run_group_check(group_path)
+
+        group_path.write_text("root:x:0:\napp:x:1000:\n")
+        wrong_gid = _run_group_check(group_path)
+
+        group_path.write_text("root:x:0:\nother:x:999:\n")
+        wrong_name = _run_group_check(group_path)
+
+        assert exact.returncode == 0, exact.stderr
+        assert wrong_gid.returncode == 1, wrong_gid.stderr
+        assert wrong_name.returncode == 1, wrong_name.stderr
+
+    def test_system_account_creation_is_idempotent_when_replayed(self, tmp_path: Path) -> None:
+        group_path = tmp_path / "group"
+        passwd_path = tmp_path / "passwd"
+        calls_path = tmp_path / "calls"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        group_path.write_text("root:x:0:\n")
+        passwd_path.write_text("root:x:0:0::/root:/bin/sh\n")
+
+        for command, record, target_var in (
+            ("groupadd", "app:x:999:", "GROUP_FILE"),
+            ("useradd", "app:x:999:999::/nonexistent:/bin/sh", "PASSWD_FILE"),
+        ):
+            tool = bin_dir / command
+            tool.write_text(
+                "#!/bin/sh\n"
+                f'printf \'%s\\n\' "{command} $*" >> "$ACCOUNT_CALLS"\n'
+                f"printf '%s\\n' '{record}' >> \"${target_var}\"\n"
+            )
+            tool.chmod(0o755)
+
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(
+                uid=999,
+                gid=999,
+                name="app",
+                system=True,
+                create_home=False,
+                home="/nonexistent",
+            )
+            .to_dockerfile()
+        )
+        command = (
+            _user_creation_line(dockerfile)
+            .removeprefix("RUN ")
+            .replace("/etc/group", shlex.quote(str(group_path)))
+            .replace("/etc/passwd", shlex.quote(str(passwd_path)))
+        )
+        env = {
+            "PATH": str(bin_dir),
+            "ACCOUNT_CALLS": str(calls_path),
+            "GROUP_FILE": str(group_path),
+            "PASSWD_FILE": str(passwd_path),
+        }
+
+        for _ in range(2):
+            result = subprocess.run(  # noqa: S603  # fixed executable; the rendered script is under test
+                ["/bin/sh", "-c", command],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                env=env,
+            )
+            assert result.returncode == 0, result.stderr
+
+        assert calls_path.read_text().splitlines() == [
+            "groupadd -r -g 999 app",
+            "useradd -r -u 999 -g 999 -M -d /nonexistent app",
+        ]
 
 
 class TestNativePackageManagerRendering:

@@ -1539,6 +1539,8 @@ class TestLoadDockerignoreSubdir:
             "web/a/b.txt",
             "web/a/c.txt",
             "web/generated/out.txt",
+            "web/!generated/keep.txt",
+            "web/!generated/drop.txt",
             "web/docs/notes.md",
             "other/x.txt",
         )
@@ -1644,6 +1646,10 @@ class TestLoadDockerignoreSubdir:
             pytest.param("*\n!web/\nweb/*\n!web/keep.log\n", id="layered-deny-and-reinclusion"),
             pytest.param("web/a\n!web/a/b.txt\nweb/a\n", id="reexcluded-ancestor"),
             pytest.param("web\n!web/**\n", id="universal-reinclusion-after-exclusion"),
+            pytest.param(
+                "*\n!web/\nweb/!generated\n!web/!generated/keep.txt\n",
+                id="literal-exclamation-residuals",
+            ),
             pytest.param("**\n", id="universal-exclusion"),
             pytest.param("**\n!web/keep.log\n", id="deny-everything-but-one-reincluded-file"),
         ],

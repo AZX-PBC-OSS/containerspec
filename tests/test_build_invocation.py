@@ -1,31 +1,52 @@
-"""Build invocation identity and pull-policy contract tests."""
+"""Build invocation identity, stage targeting, cache-control, and pull-policy contract tests."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
 from containerspec import (
     SPEC_LABEL,
+    BuildahBackend,
+    BuildError,
     BuildKitBackend,
+    BuildTarget,
+    BuiltImage,
     DockerBackend,
     DockerTarget,
     ImageSpec,
     OciTarget,
+    SpecValidationError,
 )
 from tests.conftest import (
+    OCI_ARCHIVE_BYTES,
     FakeBackend,
     FakeDockerClient,
     _sha256_digest,
+    log_records,
     make_proc,
+    write_artifact_sidecar,
     write_oci_archive,
 )
+
+
+def _multi_stage_spec() -> ImageSpec:
+    """A spec whose ``builder`` stage differs from the final runtime stage."""
+    builder = (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        .user(uid=1000, gid=1000, name="app")
+        .with_stage("builder")
+    )
+    return ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+        builder, "/app", "/app"
+    )
 
 
 class TestBuildInvocationIdentity:
@@ -129,8 +150,8 @@ class TestBuildInvocationIdentity:
         await spec.build("warden/test", client=FakeDockerClient(), backend=backend)
 
         call = backend.calls[0]
-        assert "build_args" not in call
-        assert "platform" not in call
+        for key in ("build_args", "platform", "target_stage", "no_cache", "no_cache_filter"):
+            assert key not in call
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -221,6 +242,14 @@ class TestBuildInvocationIdentity:
             pytest.param({"platform": "linux"}, ValueError, id="platform"),
             pytest.param({"syntax": "bad\nsyntax"}, ValueError, id="syntax"),
             pytest.param({"pull": "yes"}, ValueError, id="pull"),
+            pytest.param({"target_stage": "missing"}, ValueError, id="unknown-stage"),
+            pytest.param({"no_cache": "yes"}, ValueError, id="no-cache-not-bool"),
+            pytest.param({"no_cache_filter": "builder"}, TypeError, id="filter-bare-str"),
+            pytest.param(
+                {"no_cache": True, "no_cache_filter": ("builder",)},
+                ValueError,
+                id="whole-build-with-filter",
+            ),
             pytest.param(
                 {"resolved_digests": {"python:3.12-slim": "not-a-digest"}},
                 ValueError,
@@ -406,3 +435,364 @@ class TestBuildPullPolicy:
 
         assert backend.calls[0]["pull"] is expected
         assert result.tag == expected_tag
+
+
+class TestTargetStageBuild:
+    @pytest.mark.asyncio
+    async def test_targeted_build_shares_the_targeted_stage_tag(self) -> None:
+        spec = _multi_stage_spec()
+        client = FakeDockerClient()
+        backend = FakeBackend()
+        expected_tag = spec.tag("warden/test", client=client, target_stage="builder")
+
+        result = await spec.build(
+            "warden/test", client=client, backend=backend, target_stage="BUILDER"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        assert result.tag != spec.tag("warden/test", client=client)
+        # The backend receives the declared spelling, not the caller's casing, and the
+        # whole stage graph still renders because the builder selects the stage itself.
+        assert backend.calls[0]["target_stage"] == "builder"
+        assert "FROM python:3.12-slim AS builder" in backend.calls[0]["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_targeted_filtered_build_reaches_the_buildx_argv(self) -> None:
+        spec = _multi_stage_spec()
+
+        with patch(
+            "containerspec.backends.asyncio.create_subprocess_exec",
+            side_effect=lambda *_args, **_kwargs: make_proc(),
+        ) as execute:
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(),
+                target_stage="builder",
+                no_cache_filter=("builder",),
+            )
+
+        (call,) = execute.call_args_list
+        cmd = list(call.args)
+        assert cmd[:3] == ["docker", "buildx", "build"]
+        assert cmd[cmd.index("--target") + 1] == "builder"
+        assert cmd[cmd.index("--no-cache-filter") + 1] == "builder"
+        assert "--no-cache" not in cmd
+
+    @pytest.mark.asyncio
+    async def test_cache_controls_do_not_change_the_tag(self) -> None:
+        spec = _multi_stage_spec()
+        client = FakeDockerClient()
+        expected_tag = spec.tag("warden/test", client=client, target_stage="builder")
+
+        async def build_with(**controls: Any) -> BuiltImage:
+            result = await spec.build(
+                "warden/test",
+                client=client,
+                backend=FakeBackend(),
+                target_stage="builder",
+                **controls,
+            )
+            assert isinstance(result, BuiltImage)
+            return result
+
+        rebuilt = await build_with(no_cache=True)
+        filtered = await build_with(no_cache_filter=("builder",))
+
+        assert rebuilt.tag == expected_tag
+        assert filtered.tag == expected_tag
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_enriches_from_the_selected_stage(self) -> None:
+        spec = _multi_stage_spec()
+
+        targeted = await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=FakeBackend(), target_stage="builder"
+        )
+        untargeted = await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=FakeBackend()
+        )
+
+        assert isinstance(targeted, BuiltImage)
+        assert isinstance(untargeted, BuiltImage)
+        assert (targeted.uid, targeted.hf_home) == (1000, "/home/app/.cache/huggingface")
+        assert (untargeted.uid, untargeted.hf_home) == (0, "/root/.cache/huggingface")
+
+    @pytest.mark.asyncio
+    async def test_targeted_cache_hit_enriches_from_the_selected_stage(self) -> None:
+        spec = _multi_stage_spec()
+        tag = spec.tag("warden/test", target_stage="builder")
+        client = FakeDockerClient(local_images={tag: "sha256:targeted-image"})
+        backend = FakeBackend()
+
+        result = await spec.build(
+            "warden/test", client=client, backend=backend, target_stage="BUILDER"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert result.digest == "sha256:targeted-image"
+        assert (result.uid, result.hf_home) == (1000, "/home/app/.cache/huggingface")
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_selected_stage_enrichment_follows_its_from_stage_parent(self) -> None:
+        base = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=2000, gid=2000, name="svc")
+            .with_stage("base")
+        )
+        builder = ImageSpec.from_stage(base).with_stage("builder")
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        result = await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=FakeBackend(), target_stage="builder"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.uid == 2000
+        assert result.hf_home == "/home/svc/.cache/huggingface"
+
+    @pytest.mark.asyncio
+    async def test_targeting_the_root_stage_alias_enriches_from_the_root_spec(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="runtime").user(
+            uid=1000, gid=1000, name="app"
+        )
+        client = FakeDockerClient()
+
+        result = await spec.build(
+            "warden/test", client=client, backend=FakeBackend(), target_stage="Runtime"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.uid == 1000
+        assert result.hf_home == "/home/app/.cache/huggingface"
+        assert result.tag == spec.tag("warden/test", client=client, target_stage="runtime")
+
+    @pytest.mark.asyncio
+    async def test_target_stage_is_reported_on_build_start(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = _multi_stage_spec()
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(),
+                target_stage="builder",
+            )
+
+        (start,) = log_records(caplog, "containerspec.build.start")
+        assert getattr(start, "target_stage", None) == "builder"
+
+    @pytest.mark.asyncio
+    async def test_target_stage_is_reported_on_build_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = _multi_stage_spec()
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(BuildError, match="builder export failed"),
+        ):
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(error=RuntimeError("builder export failed")),
+                target_stage="builder",
+            )
+
+        (failed,) = log_records(caplog, "containerspec.build.failed")
+        assert getattr(failed, "target_stage", None) == "builder"
+
+
+class TestBuildCacheBypass:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("controls", "reason"),
+        [
+            pytest.param({"no_cache": True}, "no_cache", id="whole-build"),
+            pytest.param({"no_cache_filter": ("builder",)}, "no_cache_filter", id="stage-filter"),
+        ],
+    )
+    async def test_cache_controls_bypass_the_local_target_cache(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        controls: dict[str, Any],
+        reason: str,
+    ) -> None:
+        spec = _multi_stage_spec()
+        tag = spec.tag("warden/test")
+        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+
+        async def export_fresh(**call: Any) -> None:
+            client.images.local_images[str(call["tag"])] = "sha256:fresh-image"
+
+        backend = FakeBackend(on_export=export_fresh)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build("warden/test", client=client, backend=backend, **controls)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        assert result.digest == "sha256:fresh-image"
+        assert len(backend.calls) == 1
+        # The sole image read is the post-export digest lookup, not a cache probe.
+        assert client.images.get_calls == [tag]
+        if reason == "no_cache":
+            assert backend.calls[0]["no_cache"] is True
+        else:
+            assert backend.calls[0]["no_cache_filter"] == ("builder",)
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "hash", None) == tag.split("sha-")[-1]
+        assert getattr(bypassed, "reason", None) == reason
+        assert log_records(caplog, "containerspec.build.cache_hit") == []
+        assert log_records(caplog, "containerspec.build.cache_miss") == []
+
+    @pytest.mark.asyncio
+    async def test_no_cache_replaces_a_warm_file_artifact_without_reading_its_cache(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _multi_stage_spec()
+        artifact_path = tmp_path / "app.oci.tar"
+        artifact_path.write_bytes(b"stale-artifact")
+        hash_16 = spec.content_hash()[:16]
+        write_artifact_sidecar(
+            Path(f"{artifact_path}.containerspec.json"),
+            artifact_path=artifact_path,
+            hash_16=hash_16,
+        )
+        target = OciTarget(path=str(artifact_path))
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        with patch.object(
+            OciTarget,
+            "lookup_cache",
+            autospec=True,
+            side_effect=AssertionError("cache lookup must not run"),
+        ) as lookup:
+            result = await spec.build(target, backend=backend, no_cache=True)
+
+        assert result.cached is False
+        assert result.hash == hash_16
+        assert artifact_path.read_bytes() == OCI_ARCHIVE_BYTES
+        assert backend.calls[0]["no_cache"] is True
+        lookup.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_cache_skips_a_legacy_target_cache(self) -> None:
+        class LegacyCacheTarget:
+            name = "custom-legacy"
+            needs_client = False
+
+            def __init__(self) -> None:
+                self.exports: list[dict[str, Any]] = []
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                raise AssertionError("exists() must not run on a cache-bypassed build")
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> object:
+                raise AssertionError("result_from_cache() must not run on a bypassed build")
+
+            async def export(self, **kwargs: Any) -> BuiltImage:
+                self.exports.append(kwargs)
+                return BuiltImage(tag=kwargs["tag"])
+
+        spec = _multi_stage_spec()
+        target = LegacyCacheTarget()
+
+        result = await spec.build(cast(BuildTarget, target), backend=FakeBackend(), no_cache=True)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        assert len(target.exports) == 1
+        assert target.exports[0]["no_cache"] is True
+
+
+class TestCacheFilterBackendSupport:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "backend_type", [BuildahBackend, DockerBackend], ids=["buildah", "docker"]
+    )
+    async def test_explicit_backend_is_rejected_before_daemon_or_staging_work(
+        self, backend_type: type[BuildahBackend | DockerBackend]
+    ) -> None:
+        spec = _multi_stage_spec()
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("a backend must not be detected"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="no_cache_filter"),
+        ):
+            await spec.build("warden/test", backend=backend_type(), no_cache_filter=("builder",))
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_docker_backend_rejects_the_filter_and_closes_its_client(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True, stage_name="runtime")
+        client = FakeDockerClient(
+            registry_error=AssertionError("digest resolution must not run"),
+        )
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client),
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=DockerBackend()
+            ) as detect,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="no_cache_filter"),
+        ):
+            await spec.build("warden/test", no_cache_filter=("runtime",))
+
+        assert detect.call_count == 1
+        assert client.images.registry_calls == []
+        assert client.images.get_calls == []
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_buildah_backend_rejects_the_filter_before_staging(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _multi_stage_spec()
+
+        with (
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=BuildahBackend()
+            ) as detect,
+            patch.object(
+                BuildahBackend,
+                "preflight",
+                side_effect=AssertionError("backend preflight must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="no_cache_filter"),
+        ):
+            await spec.build(
+                OciTarget(path=str(tmp_path / "app.oci.tar")), no_cache_filter=("builder",)
+            )
+
+        assert detect.call_count == 1

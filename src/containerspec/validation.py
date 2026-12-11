@@ -823,17 +823,22 @@ def _resolve_stage(value: object, *, field: str, available: Mapping[str, str]) -
     raise SpecValidationError(f"Unknown {field} {stage_name!r}; available stages: {offered}")
 
 
-def validate_target_stage(value: object, *, available: Mapping[str, str]) -> str | None:
+def validate_target_stage(value: object, *, available: Mapping[str, str] | None) -> str | None:
     """Validate a ``--target`` stage name and canonicalize it to its declared spelling.
 
     ``available`` maps case-folded stage names to their declared spelling, so a
     caller may select a stage in any casing while the build emits the name the
     author declared. ``None`` means no stage is selected. A name outside
     BuildKit's stage grammar or absent from the spec raises
-    :class:`SpecValidationError` naming the stages that are available.
+    :class:`SpecValidationError` naming the stages that are available. Passing
+    ``available=None`` checks syntax only, which is what a direct target or
+    backend call does when it has no ``ImageSpec`` to resolve a stage universe
+    from; the argument is required so no caller silently skips stage existence.
     """
     if value is None:
         return None
+    if available is None:
+        return validate_stage_name(value, field="target_stage")
     return _resolve_stage(value, field="target_stage", available=available)
 
 
@@ -878,12 +883,13 @@ def validate_build_cache_controls(
     target_stage: object,
     no_cache: object,
     no_cache_filter: object,
-    available: Mapping[str, str],
+    available: Mapping[str, str] | None,
 ) -> tuple[str | None, bool, tuple[str, ...]]:
     """Validate the build invocation's stage selection and cache controls together.
 
     ``available`` is the spec's selectable-stage mapping (case-folded name to
-    declared spelling). Returns the canonicalized ``(target_stage, no_cache,
+    declared spelling), or ``None`` to check stage syntax only at a boundary that
+    has no ``ImageSpec``. Returns the canonicalized ``(target_stage, no_cache,
     no_cache_filter)`` triple. ``no_cache=True`` combined with a non-empty
     ``no_cache_filter`` is rejected: buildx treats whole-build and per-stage cache
     bypass as mutually exclusive.

@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
@@ -294,7 +294,10 @@ class TestBuildTargetAnnotations:
     def test_export_backend_annotation_resolves_at_runtime(
         self, target_type: type[BuildTarget]
     ) -> None:
-        assert get_type_hints(target_type.export)["backend"] is BuildBackend
+        hints = get_type_hints(target_type.export)
+        assert hints["backend"] is BuildBackend
+        # ``Sequence`` must be imported at runtime, not only for type checking.
+        assert hints["no_cache_filter"] == Sequence[str]
 
 
 class TestDockerTarget:
@@ -603,7 +606,7 @@ class TestDockerTarget:
         execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_export_forwards_build_args_and_platform_when_present(self) -> None:
+    async def test_export_forwards_invocation_options_when_present(self) -> None:
         backend = FakeBackend()
 
         await DockerTarget(name="warden/test").export(
@@ -615,11 +618,50 @@ class TestDockerTarget:
             pull=False,
             build_args={"APP_VERSION": "1.2.3"},
             platform="linux/arm64",
+            no_cache_filter=("builder", "runtime"),
         )
 
         call = backend.calls[0]
         assert call["build_args"] == {"APP_VERSION": "1.2.3"}
         assert call["platform"] == "linux/arm64"
+        assert call["no_cache_filter"] == ("builder", "runtime")
+
+    @pytest.mark.asyncio
+    async def test_export_forwards_target_stage_and_whole_build_cache_bypass(self) -> None:
+        backend = FakeBackend()
+
+        await DockerTarget(name="warden/test").export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+            target_stage="builder",
+            no_cache=True,
+        )
+
+        call = backend.calls[0]
+        assert call["target_stage"] == "builder"
+        assert call["no_cache"] is True
+
+    @pytest.mark.asyncio
+    async def test_export_omits_default_cache_controls_for_a_backend_that_predates_them(
+        self,
+    ) -> None:
+        backend = LegacyShapeBackend()
+
+        result = await DockerTarget(name="warden/test").export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+        )
+
+        assert backend.calls[0]["tag"] == "warden/test:sha-abc123def4567890"
+        assert result == BuiltImage(tag="warden/test:sha-abc123def4567890", digest=None)
 
 
 class TestFirecrackerRootfsTarget:
@@ -752,11 +794,12 @@ class TestFirecrackerRootfsTarget:
         # raised TypeError exactly as a real backend predating them would.
         assert "build_args" not in backend.calls[0]
         assert "platform" not in backend.calls[0]
+        assert "target_stage" not in backend.calls[0]
+        assert "no_cache" not in backend.calls[0]
+        assert "no_cache_filter" not in backend.calls[0]
 
     @pytest.mark.asyncio
-    async def test_export_forwards_build_args_and_platform_to_the_backend(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_export_forwards_invocation_options_to_the_backend(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64)
         backend = FakeBackend()
@@ -774,11 +817,15 @@ class TestFirecrackerRootfsTarget:
                 pull=False,
                 build_args={"APP_VERSION": "1.2.3"},
                 platform="linux/arm64",
+                target_stage="builder",
+                no_cache=True,
             )
 
         call = backend.calls[0]
         assert call["build_args"] == {"APP_VERSION": "1.2.3"}
         assert call["platform"] == "linux/arm64"
+        assert call["target_stage"] == "builder"
+        assert call["no_cache"] is True
 
 
 class TestFirecrackerRootfsConverter:
@@ -1316,7 +1363,7 @@ class TestFirecrackerRootfsExport:
         assert result.size_mb == 128
 
     @pytest.mark.asyncio
-    async def test_oci2rootfs_export_forwards_build_args_and_platform(self, tmp_path: Path) -> None:
+    async def test_oci2rootfs_export_forwards_invocation_options(self, tmp_path: Path) -> None:
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=64, converter="oci2rootfs")
         backend = FakeBackend(on_export=write_oci_archive)
@@ -1335,11 +1382,15 @@ class TestFirecrackerRootfsExport:
                 pull=False,
                 build_args={"APP_VERSION": "1.2.3"},
                 platform="linux/arm64",
+                target_stage="builder",
+                no_cache_filter=("runtime",),
             )
 
         call = backend.calls[0]
         assert call["build_args"] == {"APP_VERSION": "1.2.3"}
         assert call["platform"] == "linux/arm64"
+        assert call["target_stage"] == "builder"
+        assert call["no_cache_filter"] == ("runtime",)
 
     @pytest.mark.asyncio
     async def test_oci2rootfs_export_forwards_custom_context_path(self, tmp_path: Path) -> None:
@@ -1584,9 +1635,7 @@ class TestOciExport:
         assert (tmp_path / "tar.tar.containerspec.json").is_file()
 
     @pytest.mark.asyncio
-    async def test_export_forwards_build_args_and_platform_to_the_backend(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_export_forwards_invocation_options_to_the_backend(self, tmp_path: Path) -> None:
         oci_path = tmp_path / "tar.tar"
         backend = FakeBackend(on_export=write_oci_archive)
 
@@ -1599,11 +1648,37 @@ class TestOciExport:
             pull=False,
             build_args={"APP_VERSION": "1.2.3"},
             platform="linux/arm64",
+            target_stage="builder",
+            no_cache=True,
         )
 
         call = backend.calls[0]
         assert call["build_args"] == {"APP_VERSION": "1.2.3"}
         assert call["platform"] == "linux/arm64"
+        assert call["target_stage"] == "builder"
+        assert call["no_cache"] is True
+
+    @pytest.mark.asyncio
+    async def test_export_rejects_invalid_cache_controls_before_exporting(
+        self, tmp_path: Path
+    ) -> None:
+        oci_path = tmp_path / "tar.tar"
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        with pytest.raises(SpecValidationError, match="no_cache=True cannot be combined"):
+            await OciTarget(path=str(oci_path)).export(
+                dockerfile="FROM base\n",
+                tag="containerspec-oci:sha-abc123def4567890",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+                no_cache=True,
+                no_cache_filter=("builder",),
+            )
+
+        assert backend.calls == []
+        assert not oci_path.exists()
 
     @pytest.mark.asyncio
     async def test_export_omits_empty_build_options_for_a_backend_that_predates_them(
@@ -1623,10 +1698,16 @@ class TestOciExport:
             pull=False,
             build_args={},
             platform=None,
+            target_stage=None,
+            no_cache=False,
+            no_cache_filter=(),
         )
 
         assert "build_args" not in backend.calls[0]
         assert "platform" not in backend.calls[0]
+        assert "target_stage" not in backend.calls[0]
+        assert "no_cache" not in backend.calls[0]
+        assert "no_cache_filter" not in backend.calls[0]
 
 
 def _miss_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:

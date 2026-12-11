@@ -1284,6 +1284,15 @@ class TestTargetStageSelection:
         with pytest.raises(SpecValidationError, match=match):
             validate_target_stage(value, available=_AVAILABLE_STAGES)
 
+    def test_syntax_only_check_accepts_a_stage_the_caller_owns(self) -> None:
+        # Direct target and backend calls have no ImageSpec to resolve a stage
+        # universe from, so an unknown-but-well-formed name passes through.
+        assert validate_target_stage("future-stage", available=None) == "future-stage"
+
+    def test_syntax_only_check_still_rejects_injection(self) -> None:
+        with pytest.raises(SpecValidationError, match="Invalid target_stage"):
+            validate_target_stage("builder\nUSER root", available=None)
+
 
 class TestNoCacheFilterValidation:
     @pytest.mark.parametrize(
@@ -1414,4 +1423,20 @@ class TestBuildCacheControlsValidation:
                 no_cache=False,
                 no_cache_filter=(),
                 available=_AVAILABLE_STAGES,
+            )
+
+    def test_syntax_only_check_skips_stage_existence_but_keeps_the_rules(self) -> None:
+        assert validate_build_cache_controls(
+            target_stage="future-stage",
+            no_cache=False,
+            no_cache_filter=("other-stage", "OTHER-STAGE"),
+            available=None,
+        ) == ("future-stage", False, ("other-stage",))
+
+        with pytest.raises(SpecValidationError, match="no_cache=True cannot be combined"):
+            validate_build_cache_controls(
+                target_stage=None,
+                no_cache=True,
+                no_cache_filter=("builder",),
+                available=None,
             )

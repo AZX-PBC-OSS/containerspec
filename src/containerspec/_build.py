@@ -67,6 +67,7 @@ from containerspec.backends import (
     bind_docker_client_owner,
     close_docker_client,
     ensure_compatible_docker_clients,
+    ensure_no_cache_filter_supported,
     open_docker_client,
 )
 from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
@@ -85,6 +86,7 @@ from containerspec.validation import (
     SpecValidationError,
     parse_buildx_cache_spec_fields,
     validate_bool,
+    validate_build_cache_controls,
     validate_invocation_identity,
 )
 
@@ -529,6 +531,9 @@ async def execute_build(
     syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
     pull: bool | None = None,
+    target_stage: str | None = None,
+    no_cache: bool = False,
+    no_cache_filter: Sequence[str] = (),
 ) -> object:
     """Build the target artifact for ``spec`` and return it unenriched.
 
@@ -537,9 +542,17 @@ async def execute_build(
     pipeline itself.
 
     Every invocation option is validated before a Docker client is opened or a
-    backend is detected. ``resolved_digests`` entries are validated up front;
-    their completeness is checked once the backend's rendering mode is known
-    because the required reference set depends on it.
+    backend is detected, and a selected ``target_stage`` is canonicalized to its
+    declared spelling so the tag matches ``spec.tag(target_stage=...)``.
+    ``resolved_digests`` entries are validated up front; their completeness is
+    checked once the backend's rendering mode is known because the required
+    reference set depends on it.
+
+    ``no_cache`` and ``no_cache_filter`` bypass ContainerSpec's local target
+    cache and force a fresh export. A non-empty ``no_cache_filter`` also fails
+    closed on a backend that cannot honour per-stage cache bypass, both before
+    any Docker I/O when the backend is explicit and right after auto-detection
+    otherwise.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
@@ -559,19 +572,42 @@ async def execute_build(
     validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
         build_args=build_args, platform=platform, syntax=syntax
     )
+    validated_target_stage, validated_no_cache, validated_no_cache_filter = (
+        validate_build_cache_controls(
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
+            available=_graph.selectable_stage_names(spec),
+        )
+    )
     validated_pull = validate_bool(pull, field="pull") if pull is not None else None
+    cache_bypass_reason = (
+        "no_cache"
+        if validated_no_cache
+        else ("no_cache_filter" if validated_no_cache_filter else None)
+    )
+    if backend is not None:
+        # Fail before any Docker I/O when the caller named a backend that cannot
+        # honour per-stage cache bypass.
+        ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
     prevalidated_digests = (
         _digests.validate_resolved_digest_entries(resolved_digests)
         if resolved_digests is not None
         else None
     )
     # Absent options are omitted so custom targets and backends that predate
-    # build_args/platform keep working on default builds.
+    # build_args/platform/target_stage/no_cache keep working on default builds.
     invocation_options: dict[str, Any] = {}
     if validated_build_args is not None:
         invocation_options["build_args"] = validated_build_args
     if validated_platform is not None:
         invocation_options["platform"] = validated_platform
+    if validated_target_stage is not None:
+        invocation_options["target_stage"] = validated_target_stage
+    if validated_no_cache:
+        invocation_options["no_cache"] = True
+    if validated_no_cache_filter:
+        invocation_options["no_cache_filter"] = validated_no_cache_filter
     runtime_labels = resolved_target.labels if isinstance(resolved_target, DockerTarget) else None
     cache_specs: tuple[str, ...] = (
         (*backend.cache_from, *backend.cache_to) if isinstance(backend, BuildKitBackend) else ()
@@ -605,6 +641,10 @@ async def execute_build(
                 )
             if isinstance(backend, DockerBackend):
                 ensure_compatible_docker_clients(backend.client, client)
+            # Auto-detection may have selected a backend without per-stage cache
+            # support; reject before digest resolution or staging. The self-created
+            # client is closed by the outer finally on this exit path.
+            ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
 
             use_buildkit = bool(getattr(backend, "supports_buildkit", True))
             if prevalidated_digests is not None:
@@ -632,6 +672,7 @@ async def execute_build(
                 build_args=validated_build_args,
                 platform=validated_platform,
                 syntax=validated_syntax,
+                target_stage=validated_target_stage,
             )
             hash_str = _graph.hash_canonical_json(canonical)
             hash_16 = hash_str[:16]
@@ -647,6 +688,11 @@ async def execute_build(
                     "backend": type(backend).__name__,
                     "buildkit": use_buildkit,
                     **({"platform": validated_platform} if validated_platform else {}),
+                    **(
+                        {"target_stage": validated_target_stage}
+                        if validated_target_stage is not None
+                        else {}
+                    ),
                 },
             )
 
@@ -686,6 +732,8 @@ async def execute_build(
                     "target": target_name,
                     "error": summary,
                 }
+                if validated_target_stage is not None:
+                    error_extra["target_stage"] = validated_target_stage
                 if dockerfile_debug_path is not None:
                     error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
                 if cmd is not None:
@@ -736,7 +784,16 @@ async def execute_build(
                 )
 
             try:
-                if isinstance(resolved_target, AtomicCacheTarget):
+                if cache_bypass_reason is not None:
+                    logger.info(
+                        "containerspec.build.cache_bypassed",
+                        extra={
+                            "hash": hash_16,
+                            "target": target_name,
+                            "reason": cache_bypass_reason,
+                        },
+                    )
+                elif isinstance(resolved_target, AtomicCacheTarget):
                     cached: object = await run_with_lease(
                         client_owner,
                         functools.partial(
@@ -762,7 +819,9 @@ async def execute_build(
                     )
                     return _mark_cache_hit(cached)
 
-                logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
+                # A bypassed build never consulted the cache, so it is not a miss.
+                if cache_bypass_reason is None:
+                    logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 
                 if isinstance(resolved_target, PreflightTarget):
                     try:

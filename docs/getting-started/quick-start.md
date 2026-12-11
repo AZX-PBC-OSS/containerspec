@@ -29,10 +29,10 @@ digest via the Docker client (unlike daemonless file targets or a bare
 `spec.tag()` without `client`, which hash the tag string), and `build()`
 derives `buildkit` from the selected backend (`DockerBackend` sets
 `buildkit=False`) whereas `tag()` and `content_hash()` default to
-`buildkit=True`. `build_args`, `platform`, and `syntax` also shape the root
-identity in all three methods. When you need an exact tag match, pass the same
-`client`, `buildkit` mode, `build_args`, `platform`, and `syntax` as `build()`,
-or read `BuiltImage.tag` directly.
+`buildkit=True`. `build_args`, `platform`, `syntax`, and `target_stage` also
+shape the root identity in all three methods. When you need an exact tag match,
+pass the same `client`, `buildkit` mode, `build_args`, `platform`, `syntax`, and
+`target_stage` as `build()`, or read `BuiltImage.tag` directly.
 
 ```python
 import asyncio
@@ -524,9 +524,9 @@ Key portable rendering and user-switching behaviors:
   both raises `ValueError`), and omitting both hashes the tag string (matching
   daemonless targets); `buildkit=True` is the default, while `buildkit=False`
   produces a distinct content hash and tag matching `DockerBackend`
-  (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
-  root identity exactly as `build()` forwards them (nested stage hashes stay
-  invocation-independent). `build()` automatically passes the backend's
+  (`supports_buildkit=False`). `build_args`, `platform`, `syntax`, and
+  `target_stage` shape the root identity exactly as `build()` forwards them
+  (nested stage hashes stay invocation-independent). `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read

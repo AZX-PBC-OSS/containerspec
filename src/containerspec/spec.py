@@ -1428,19 +1428,30 @@ class ImageSpec:
             self, buildkit=buildkit, syntax=syntax, resolved_digests=resolved_digests
         )
 
-    def _enrich_result[T](self, result: T) -> T:
+    def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
+        """Attach the built image's metadata, resolved from the stage this build targeted.
+
+        ``target_stage`` is the caller's spelling of an already-validated
+        selectable stage; a targeted build reports the metadata of the stage it
+        built rather than the final runtime stage's.
+        """
         from containerspec.targets import BuiltImage
 
-        if isinstance(result, BuiltImage):
-            return cast(
-                T,
-                replace(
-                    result,
-                    hf_home=self._resolve_hf_home(),
-                    uid=self._resolve_uid(),
-                ),
-            )
-        return result
+        if not isinstance(result, BuiltImage):
+            return result
+        source = (
+            self
+            if target_stage is None
+            else _graph.selectable_stages(self)[target_stage.lower()][1]
+        )
+        return cast(
+            T,
+            replace(
+                result,
+                hf_home=source._resolve_hf_home(),
+                uid=source._resolve_uid(),
+            ),
+        )
 
     def parent_stage(self) -> StageSpec | None:
         """Return the registered build stage this spec builds FROM, when it is stage-derived."""
@@ -1464,6 +1475,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage: ...
 
     @overload
@@ -1478,6 +1492,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> FirecrackerRootfs: ...
 
     @overload
@@ -1492,6 +1509,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> OciArtifact: ...
 
     @overload
@@ -1506,6 +1526,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> object: ...
 
     async def build(
@@ -1519,6 +1542,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> object:
         """Build an artifact for the given target.
 
@@ -1553,6 +1579,28 @@ class ImageSpec:
         hits still return the existing artifact; use ``pin_digest=True`` (or
         ``resolved_digests``) to invalidate caches when a moving base tag
         updates.
+
+        ``target_stage`` builds one named stage of a multi-stage spec, forwarding
+        ``--target`` (or the backend's equivalent) and enriching the returned
+        ``BuiltImage`` from that stage's own spec instead of the final runtime
+        stage. It joins the root identity exactly as in :meth:`tag`, so the
+        returned tag matches ``tag(name, target_stage=...)``: the full stage
+        graph is still rendered and staged, because the builder receives the
+        whole Dockerfile and selects the stage itself.
+
+        ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` forces
+        one per named stage; both bypass ContainerSpec's local target cache (no
+        cache lookup, a fresh export, ``cached=False`` on the result) and neither
+        changes the tag. They are mutually exclusive. A backend that cannot honour
+        ``no_cache_filter`` raises ``ValueError`` rather than silently rebuilding
+        less or more than requested: ``BuildahBackend`` does not enable
+        ``--layers`` and ``DockerBackend``'s classic builder has no per-stage
+        equivalent, so both fail closed and ``BuildKitBackend`` supports it.
+
+        Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
+        unchanged on default builds: ``target_stage``, ``no_cache``, and
+        ``no_cache_filter`` are omitted from both calls when they hold their
+        defaults (``None``, ``False``, and empty).
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:
@@ -1602,7 +1650,11 @@ class ImageSpec:
                 syntax=syntax,
                 resolved_digests=resolved_digests,
                 pull=pull,
-            )
+                target_stage=target_stage,
+                no_cache=no_cache,
+                no_cache_filter=no_cache_filter,
+            ),
+            target_stage=target_stage,
         )
 
     def _resolve_hf_home(self) -> str | None:

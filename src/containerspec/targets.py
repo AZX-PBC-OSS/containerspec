@@ -10,7 +10,7 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args, runtime_checkable
@@ -47,6 +47,7 @@ from containerspec.validation import (
     frozen_mapping,
     validate_artifact_path,
     validate_build_args,
+    validate_build_cache_controls,
     validate_image_ref,
     validate_label_mapping,
     validate_platform,
@@ -131,16 +132,18 @@ class BuildTarget(Protocol):
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> Any:
         """Export the built artifact on a cache miss.
 
-        ``build_args`` and ``platform`` are optional keyword-only invocation
-        inputs. For runtime compatibility, ``ImageSpec.build()`` omits both
-        keyword arguments on default builds (when neither is supplied), so
-        custom targets that predate them keep working at runtime; custom
-        implementers using strict static type checking should add
-        ``build_args: Mapping[str, str] | None = None`` and
-        ``platform: str | None = None`` to match the protocol.
+        ``build_args``, ``platform``, ``target_stage``, ``no_cache``, and
+        ``no_cache_filter`` are optional keyword-only invocation inputs. For
+        runtime compatibility, ``ImageSpec.build()`` omits each of them at its
+        default (``None``, ``False``, or empty), so custom targets that predate
+        them keep working at runtime; custom implementers using strict static
+        type checking should add them to match the protocol.
         """
         ...
 
@@ -527,20 +530,39 @@ def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
 
 
 def _invocation_options(
-    *, build_args: Mapping[str, str] | None, platform: str | None
+    *,
+    build_args: Mapping[str, str] | None,
+    platform: str | None,
+    target_stage: str | None,
+    no_cache: bool,
+    no_cache_filter: Sequence[str],
 ) -> dict[str, Any]:
     """Validate invocation options and omit those with no value.
 
-    Absent options are omitted rather than forwarded as ``None`` so backends that
-    predate ``build_args``/``platform`` keep working on default builds. Validation
+    Defaults are omitted rather than forwarded so backends that predate these
+    options keep working on default builds. Stage names are checked for syntax
+    only, because a target has no ``ImageSpec`` to resolve a stage universe from;
+    ``build()`` owns stage existence and canonicalization. Validation
     distinguishes an empty mapping from a falsey invalid container.
     """
+    validated_target, validated_no_cache, validated_filter = validate_build_cache_controls(
+        target_stage=target_stage,
+        no_cache=no_cache,
+        no_cache_filter=no_cache_filter,
+        available=None,
+    )
     options: dict[str, Any] = {}
     validated_build_args = validate_build_args(build_args)
     if validated_build_args is not None:
         options["build_args"] = validated_build_args
     if platform is not None:
         options["platform"] = validate_platform(platform)
+    if validated_target is not None:
+        options["target_stage"] = validated_target
+    if validated_no_cache:
+        options["no_cache"] = True
+    if validated_filter:
+        options["no_cache_filter"] = validated_filter
     return options
 
 
@@ -606,6 +628,9 @@ class DockerTarget:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage:
         solve_kwargs: dict[str, Any] = {
             "dockerfile": dockerfile,
@@ -616,7 +641,13 @@ class DockerTarget:
             "labels": {**(self.labels or {}), SPEC_LABEL: canonical_json},
             "pull": pull,
             "context_path": context_path,
-            **_invocation_options(build_args=build_args, platform=platform),
+            **_invocation_options(
+                build_args=build_args,
+                platform=platform,
+                target_stage=target_stage,
+                no_cache=no_cache,
+                no_cache_filter=no_cache_filter,
+            ),
         }
         from containerspec.backends import DockerBackend, docker_client_lease
 
@@ -715,9 +746,18 @@ class FirecrackerRootfsTarget:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> FirecrackerRootfs:
         hash_16 = tag.split("sha-")[-1]
-        invocation_options = _invocation_options(build_args=build_args, platform=platform)
+        invocation_options = _invocation_options(
+            build_args=build_args,
+            platform=platform,
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
+        )
 
         async def produce(staged: Path) -> None:
             labels = {SPEC_LABEL: canonical_json}
@@ -849,9 +889,18 @@ class OciTarget:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> OciArtifact:
         hash_16 = tag.split("sha-")[-1]
-        invocation_options = _invocation_options(build_args=build_args, platform=platform)
+        invocation_options = _invocation_options(
+            build_args=build_args,
+            platform=platform,
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
+        )
 
         async def produce(staged: Path) -> None:
             await backend.solve_and_export(

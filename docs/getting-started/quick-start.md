@@ -515,9 +515,9 @@ Key portable rendering and user-switching behaviors:
   without activating it), or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
-- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
-  and `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
-  depend on digest pinning, `buildkit`, and the build-invocation inputs. With
+- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)`
+  and `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)`
+  depend on digest pinning, `buildkit`, and the build-invocation inputs, including `target_stage`. With
   default `pin_digest=True`, passing a Docker `client` resolves registry digests
   (matching `DockerTarget`), passing `resolved_digests=` uses pre-resolved
   digests directly with no network I/O (matching `client=` byte-for-byte; passing

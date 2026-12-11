@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount
+from containerspec import CacheMount, ImageSpec, SecretMount, SpecValidationError
 from containerspec.layers import Chown
 from tests.conftest import _sha256_digest
 
@@ -976,6 +976,140 @@ class TestRootInvocationIdentity:
             )
         with pytest.raises(ValueError, match="syntax"):
             spec.tag("app", client=None, buildkit=buildkit, syntax="  ")
+
+
+class TestTargetStageIdentity:
+    """Selecting a named stage adds one root identity entry and nothing else."""
+
+    @staticmethod
+    def _multistage() -> ImageSpec:
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("curl")
+            .with_stage("tools")
+        )
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy_from_stage(tools, "/usr/bin/curl", "/usr/local/bin/curl")
+            .with_stage("builder")
+        )
+        return (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, stage_name="runtime")
+            .copy_from_stage(builder, "/build/app", "/app/app")
+            .workdir("/app")
+        )
+
+    def test_default_target_stage_keeps_payload_hash_and_tag_byte_identical(self) -> None:
+        spec = self._multistage()
+
+        assert spec._canonical_payload(client=None, target_stage=None) == (
+            spec._canonical_payload(client=None)
+        )
+        assert "target_stage" not in spec._canonical_payload(client=None)
+        assert spec.content_hash(client=None, target_stage=None) == spec.content_hash(client=None)
+        assert spec.tag("app", client=None, target_stage=None) == spec.tag("app", client=None)
+
+    def test_target_stage_adds_only_a_root_payload_entry(self) -> None:
+        spec = self._multistage()
+        baseline = spec._canonical_payload(client=None)
+
+        targeted = spec._canonical_payload(client=None, target_stage="builder")
+
+        assert targeted.pop("target_stage") == "builder"
+        assert targeted == baseline
+
+    def test_every_selectable_stage_and_the_untargeted_build_hash_distinctly(self) -> None:
+        spec = self._multistage()
+
+        hashes = {
+            stage: spec.content_hash(client=None, target_stage=stage)
+            for stage in (None, "tools", "builder", "runtime")
+        }
+
+        assert len(set(hashes.values())) == len(hashes)
+
+    @pytest.mark.parametrize(
+        ("stage", "spelling"),
+        [
+            pytest.param("builder", "builder", id="transitive-stage"),
+            pytest.param("tools", "tools", id="deep-transitive-stage"),
+            pytest.param("runtime", "runtime", id="root-stage-name"),
+        ],
+    )
+    def test_hash_and_tag_ignore_caller_casing(self, stage: str, spelling: str) -> None:
+        spec = self._multistage()
+        declared = spec.content_hash(client=None, target_stage=spelling)
+        expected_tag = spec.tag("app", client=None, target_stage=spelling)
+
+        for variant in (stage.upper(), stage.title(), stage.swapcase()):
+            assert spec.content_hash(client=None, target_stage=variant) == declared
+            assert spec.tag("app", client=None, target_stage=variant) == expected_tag
+
+    def test_payload_keeps_a_mixed_case_declared_stage_name(self) -> None:
+        spec_registry = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        builder = spec_registry.with_stage("Builder")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy_from_stage(
+            builder, "/build", "/build"
+        )
+        declared_json = spec._canonical_json(client=None, target_stage="Builder")
+        expected_hash = hashlib.sha256(declared_json.encode()).hexdigest()
+
+        assert spec.content_hash(client=None, target_stage="BUILDER") == expected_hash
+        assert spec.content_hash(client=None, target_stage="Builder") == expected_hash
+        assert (
+            spec._canonical_payload(client=None, target_stage="Builder")["target_stage"]
+            == "Builder"
+        )
+
+    def test_targeting_the_root_stage_name_differs_from_the_untargeted_build(self) -> None:
+        spec = self._multistage()
+
+        assert spec.content_hash(client=None, target_stage="runtime") != spec.content_hash(
+            client=None
+        )
+
+    def test_tag_uses_the_selected_stage_hash(self) -> None:
+        spec = self._multistage()
+        targeted_hash = spec.content_hash(client=None, target_stage="builder")
+
+        targeted_tag = spec.tag("app", client=None, target_stage="builder")
+
+        assert targeted_tag == f"app:sha-{targeted_hash[:16]}"
+        assert targeted_tag != spec.tag("app", client=None)
+
+    def test_unknown_stage_is_rejected_by_hash_and_tag(self) -> None:
+        spec = self._multistage()
+
+        with pytest.raises(
+            SpecValidationError,
+            match="Unknown target_stage 'missing'; available stages: builder, runtime, tools",
+        ):
+            spec.content_hash(client=None, target_stage="missing")
+        with pytest.raises(SpecValidationError, match="Unknown target_stage 'missing'"):
+            spec.tag("app", client=None, target_stage="missing")
+
+    def test_targeting_a_spec_with_no_named_stages_is_rejected(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        with pytest.raises(SpecValidationError, match="defines no named stages"):
+            spec.content_hash(client=None, target_stage="builder")
+
+    def test_invalid_stage_syntax_is_rejected(self) -> None:
+        spec = self._multistage()
+
+        with pytest.raises(SpecValidationError, match="Invalid target_stage"):
+            spec.content_hash(client=None, target_stage="1builder")
+
+    def test_cache_controls_are_not_content_inputs(self) -> None:
+        spec = self._multistage()
+
+        # ``content_hash()``/``tag()`` deliberately expose no cache-control
+        # parameters, so a caller passing one must fail loudly instead of being
+        # silently ignored.
+        with pytest.raises(TypeError):
+            spec.content_hash(client=None, no_cache=True)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            spec.tag("app", client=None, no_cache_filter=("builder",))  # type: ignore[call-arg]
 
 
 class TestGoldenHash:

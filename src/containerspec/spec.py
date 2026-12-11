@@ -68,6 +68,7 @@ from containerspec.validation import (
     validate_repo_name,
     validate_stage_name,
     validate_str,
+    validate_target_stage,
     validate_tuple,
     validate_volume_path,
 )
@@ -1145,6 +1146,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> dict[str, Any]:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1159,6 +1161,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
 
     def _canonical_json(
@@ -1170,6 +1173,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1184,6 +1188,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
 
     def _content_hash(
@@ -1195,6 +1200,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         return _graph.hash_canonical_json(
             self._canonical_json(
@@ -1204,6 +1210,7 @@ class ImageSpec:
                 build_args=build_args,
                 platform=platform,
                 syntax=syntax,
+                target_stage=target_stage,
             )
         )
 
@@ -1216,6 +1223,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         """Return the SHA-256 content hash for this spec.
 
@@ -1247,6 +1255,12 @@ class ImageSpec:
         directive; ``buildkit=False`` omits the directive, so portable hashes stay
         syntax-neutral even though a non-``None`` ``syntax`` is still validated.
 
+        ``target_stage`` selects one named stage of a multi-stage spec for the
+        identity: the declared stage name (canonicalized case-insensitively) joins
+        the root identity, so each stage and the untargeted full build get distinct
+        hashes. The full stage graph still renders, so nested stage hashes stay
+        target-independent. Invalid or unknown stage names raise ``ValueError``.
+
         A layer portable rendering cannot express — an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
         or ``COPY --chmod`` — requires ``buildkit=True`` and raises
@@ -1254,8 +1268,8 @@ class ImageSpec:
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
-        and ``syntax`` that ``build()`` will use, or consume the hash/tag on the
-        artifact returned by ``build()`` (for example ``BuiltImage.tag``)
+        ``syntax``, and ``target_stage`` that ``build()`` will use, or consume the
+        hash/tag on the artifact returned by ``build()`` (for example ``BuiltImage.tag``)
         directly.
         """
         if client is not None and resolved_digests is not None:
@@ -1270,6 +1284,11 @@ class ImageSpec:
         validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
             build_args=build_args, platform=platform, syntax=syntax
         )
+        validated_target = (
+            None
+            if target_stage is None
+            else validate_target_stage(target_stage, available=_graph.selectable_stage_names(self))
+        )
         return self._content_hash(
             client=client,
             resolved_digests=digests,
@@ -1277,6 +1296,7 @@ class ImageSpec:
             build_args=validated_build_args,
             platform=validated_platform,
             syntax=validated_syntax,
+            target_stage=validated_target,
         )
 
     def tag(
@@ -1289,11 +1309,12 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
 
         Accepts the same ``client``, ``buildkit``, ``resolved_digests``,
-        ``build_args``, ``platform``, and ``syntax`` inputs as
+        ``build_args``, ``platform``, ``syntax``, and ``target_stage`` inputs as
         :meth:`content_hash` (``client`` and ``resolved_digests`` are mutually
         exclusive), so ``tag(name, ...)`` matches ``build(target, ...).tag`` when
         given the same invocation inputs. ``name`` must be an untagged repository
@@ -1312,6 +1333,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
         return f"{validated_name}:sha-{content_hash[:16]}"
 

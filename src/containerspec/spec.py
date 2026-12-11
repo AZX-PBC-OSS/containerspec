@@ -378,7 +378,7 @@ class ImageSpec:
         return self._with_packages(AptInstall, packages)
 
     def apt_update(self) -> ImageSpec:
-        """Bring the base image's packages up to date with apt-get dist-upgrade."""
+        """Bring the base image's packages up to date with apt-get upgrade."""
         return self._with(SystemUpdate(manager="apt"))
 
     def apk_install(self, *packages: str) -> ImageSpec:

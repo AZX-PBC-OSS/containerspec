@@ -28,6 +28,7 @@ from containerspec import (
     ImageSpec,
     load_dockerignore,
 )
+from containerspec.distros import DistroName
 from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
@@ -249,7 +250,7 @@ class TestHardenedImageWorkflow:
     ]
 
     def _spec(
-        self, root: Path, *, base: str, distro: str, nologin_shell: str = "/usr/sbin/nologin"
+        self, root: Path, *, base: str, distro: DistroName, nologin_shell: str = "/usr/sbin/nologin"
     ) -> ImageSpec:
         spec = (
             ImageSpec.from_registry(base, pin_digest=False, distro=distro)
@@ -281,7 +282,7 @@ class TestHardenedImageWorkflow:
         self,
         tmp_path: Path,
         base: str,
-        distro: str,
+        distro: DistroName,
         nologin_shell: str,
         group_add: str,
         user_add: str,
@@ -343,7 +344,7 @@ class TestHardenedImageWorkflow:
         ],
     )
     async def test_built_image_reports_hardened_uid_and_no_home_cache(
-        self, tmp_path: Path, base: str, distro: str, nologin_shell: str
+        self, tmp_path: Path, base: str, distro: DistroName, nologin_shell: str
     ) -> None:
         """build() resolves the hardened account's uid, omits hf_home unless ENV
         overrides it, and tags the image with the offline content hash."""

@@ -8,7 +8,7 @@ Convenience methods (``nvm_install``, ``npm_install``, ``brew_install``, ``rust_
 ``cargo_install``, ``uvx_install``) generate the correct bootstrap + install + PATH setup.
 For custom tooling, use ``run_commands()`` directly.
 
-``docker`` is a lazy import inside ``build()`` — ``to_dockerfile()``,
+``docker`` is imported lazily during ``build()`` — ``to_dockerfile()``,
 ``content_hash()``, and ``tag()`` work without Docker installed.
 """
 

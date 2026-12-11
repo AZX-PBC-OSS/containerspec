@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import pytest
 import tors
 
-from containerspec import BuildError, ImageSpec
+from containerspec import BuildError, ImageSpec, _build
 from containerspec._process import (
     TERMINATE_GRACE_SECONDS,
     BoundedRedactingTail,
@@ -647,7 +647,7 @@ class TestOutputRedaction:
                 "WORKERS": "2" * 16,
             }
         )
-        with bind_output_redaction(spec._collect_output_redactions()):
+        with bind_output_redaction(_build.collect_output_redactions(spec)):
             assert redact_text("abc") == "abc"
             assert redact_text("abcd") == "<redacted>"
             assert redact_text("1" * 15) == "1" * 15
@@ -798,7 +798,7 @@ class TestOutputRedaction:
         proc = make_proc(returncode=1, stderr=b"step failed with ENV PASSWORD=redacted")
 
         with (
-            bind_output_redaction(spec._collect_output_redactions()),
+            bind_output_redaction(_build.collect_output_redactions(spec)),
             pytest.raises(BuildError) as exc_info,
         ):
             await communicate_and_check(proc, cmd=["demo"], label="demo")

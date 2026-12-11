@@ -608,7 +608,7 @@ def layer_payload(
 
     Renderer-derived output (constants, distro profiles, cache mounts, and
     expanded directives) is captured systematically by the top-level
-    ``render_sha256`` field added in ``ImageSpec._build_canonical_payload``.
+    ``render_sha256`` field of the canonical payload.
     """
     match layer:
         case AddPython():

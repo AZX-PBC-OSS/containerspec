@@ -53,6 +53,9 @@ packages = ["src/containerspec"]
 
 [dependency-groups]
 dev = [
+    # Lazy `import docker` in backends.py/targets.py must resolve for pyright;
+    # kept out of [project.dependencies] so wheel METADATA pins it to the build extra.
+    "docker>=7.2.0",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=1.0.8",

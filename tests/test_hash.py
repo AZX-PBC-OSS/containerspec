@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -201,7 +202,11 @@ class TestImageSpecHash:
 
     def test_distro_invalid_raises(self) -> None:
         with pytest.raises(ValueError, match="distro must be one of"):
-            ImageSpec.from_registry("base", pin_digest=False, distro="solaris")
+            ImageSpec.from_registry(
+                "base",
+                pin_digest=False,
+                distro="solaris",  # type: ignore[arg-type]  # rejected at runtime
+            )
 
     def test_stage_name_omitted_when_none_and_affects_hash_when_set(self) -> None:
         unnamed = ImageSpec.from_registry("base", pin_digest=False)
@@ -733,6 +738,71 @@ class TestGoldenHash:
 
     _GOLDEN_HASH = "4ac34ef90d4af489"
 
+    _MULTISTAGE_TOOLS = (
+        ImageSpec.from_registry("alpine:3.20", pin_digest=True)
+        .apk_install("curl")
+        .with_stage("tools")
+    )
+    _MULTISTAGE_BASE = (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+        .apt_install("git")
+        .with_stage("base")
+    )
+    _MULTISTAGE_BUILDER = (
+        ImageSpec.from_stage(_MULTISTAGE_BASE)
+        .copy_from_stage(_MULTISTAGE_TOOLS, "/usr/bin/curl", "/usr/local/bin/curl")
+        .workdir("/build")
+        .with_stage("builder")
+    )
+    _MULTISTAGE_GOLDEN_SPEC = (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=True, stage_name="runtime")
+        .copy_from_stage(_MULTISTAGE_BUILDER, "/build/app", "/app/app")
+        .copy_from_stage(_MULTISTAGE_TOOLS, "/usr/bin/curl", "/usr/local/bin/curl")
+        .workdir("/app")
+    )
+
+    _MULTISTAGE_GOLDEN_CANONICAL_JSON = (
+        '{"base": {"ref": "python:3.12-slim"}, '
+        '"layers": ['
+        '{"dest": "/app/app", "src": "/build/app", "stage_name": "builder", "type": "copy_from_stage"}, '
+        '{"dest": "/usr/local/bin/curl", "src": "/usr/bin/curl", "stage_name": "tools", "type": "copy_from_stage"}, '
+        '{"path": "/app", "type": "workdir"}'
+        '], "pin_digest": true, '
+        '"render_sha256": "738134311a5409dde8fabea825fe4509386216c85e496c2b112f3d43647eaab6", '
+        '"stage_name": "runtime", '
+        '"stages": ['
+        '{"hash": "08d7a22411b0b02d709de32f4538e6fcde9ff2fe84274525b7b8477520216294", "name": "base"}, '
+        '{"hash": "97ea0f229ae19ae431a09455145314c25c9fde6c405128d993e342a5175fd281", "name": "tools"}, '
+        '{"hash": "ae02a391da5e98bf63e4d79a2b5a4456887512e3de0f56eef37da083d983f416", "name": "builder"}'
+        "]}"
+    )
+
+    _MULTISTAGE_GOLDEN_HASH = "1db964d697b07dc5"
+
+    _MULTISTAGE_RESOLVED_DIGESTS: ClassVar[dict[str, str]] = {
+        "alpine:3.20": _sha256_digest("11"),
+        "python:3.12-slim": _sha256_digest("22"),
+    }
+
+    _MULTISTAGE_PINNED_GOLDEN_CANONICAL_JSON = (
+        '{"base": {"digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", '
+        '"ref": "python:3.12-slim"}, '
+        '"layers": ['
+        '{"dest": "/app/app", "src": "/build/app", "stage_name": "builder", "type": "copy_from_stage"}, '
+        '{"dest": "/usr/local/bin/curl", "src": "/usr/bin/curl", "stage_name": "tools", "type": "copy_from_stage"}, '
+        '{"path": "/app", "type": "workdir"}'
+        '], "pin_digest": true, '
+        '"render_sha256": "49c85d5cc39a6a0f175ac8428ebe46a3025305a84427cf14faab038b565dedfe", '
+        '"stage_name": "runtime", '
+        '"stages": ['
+        '{"hash": "687190dec510ed6cd0852ec4e5361aef469216cc7762e603e218707dde787dd9", "name": "base"}, '
+        '{"hash": "351cb48ac40c7f0c63bf1830546288472fc7cdcdd365dead6aab605e1298bb49", "name": "tools"}, '
+        '{"hash": "f505c183859392733fdd75e27a91ae2b3af96ef0819ac646d1160da9296fcd29", "name": "builder"}'
+        "]}"
+    )
+
+    _MULTISTAGE_PINNED_GOLDEN_HASH = "f74f0f18774f5e56"
+
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)
         assert actual == self._GOLDEN_CANONICAL_JSON, (
@@ -743,4 +813,35 @@ class TestGoldenHash:
         actual = self._GOLDEN_SPEC.content_hash(client=None)[:16]
         assert actual == self._GOLDEN_HASH, (
             f"Hash drift. Expected: {self._GOLDEN_HASH}, Actual: {actual}"
+        )
+
+    def test_multistage_golden_canonical_payload(self) -> None:
+        actual = self._MULTISTAGE_GOLDEN_SPEC._canonical_json(client=None)
+        assert actual == self._MULTISTAGE_GOLDEN_CANONICAL_JSON, (
+            "Multi-stage canonical payload drift.\n"
+            f"Expected: {self._MULTISTAGE_GOLDEN_CANONICAL_JSON}\nActual:   {actual}"
+        )
+
+    def test_multistage_golden_hash_stable(self) -> None:
+        actual = self._MULTISTAGE_GOLDEN_SPEC.content_hash(client=None)[:16]
+        assert actual == self._MULTISTAGE_GOLDEN_HASH, (
+            f"Multi-stage hash drift. Expected: {self._MULTISTAGE_GOLDEN_HASH}, Actual: {actual}"
+        )
+
+    def test_multistage_pinned_golden_canonical_payload(self) -> None:
+        actual = self._MULTISTAGE_GOLDEN_SPEC._canonical_json(
+            client=None, resolved_digests=self._MULTISTAGE_RESOLVED_DIGESTS
+        )
+        assert actual == self._MULTISTAGE_PINNED_GOLDEN_CANONICAL_JSON, (
+            "Pinned multi-stage canonical payload drift.\n"
+            f"Expected: {self._MULTISTAGE_PINNED_GOLDEN_CANONICAL_JSON}\nActual:   {actual}"
+        )
+
+    def test_multistage_pinned_golden_hash_stable(self) -> None:
+        actual = self._MULTISTAGE_GOLDEN_SPEC.content_hash(
+            resolved_digests=self._MULTISTAGE_RESOLVED_DIGESTS
+        )[:16]
+        assert actual == self._MULTISTAGE_PINNED_GOLDEN_HASH, (
+            "Pinned multi-stage hash drift. "
+            f"Expected: {self._MULTISTAGE_PINNED_GOLDEN_HASH}, Actual: {actual}"
         )

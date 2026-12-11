@@ -36,6 +36,7 @@ from tests.conftest import assert_no_secret_in_logs, export_staging_dirs, log_re
 
 if TYPE_CHECKING:
     from containerspec import BuildBackend, BuiltImage
+    from containerspec.distros import DistroName
 
 pytestmark = pytest.mark.e2e
 
@@ -1290,7 +1291,7 @@ class TestPortableAndExpressiveBuilds:
         ],
     )
     async def test_user_creation_is_idempotent_and_fails_loudly_on_uid_conflict(
-        self, base: str, distro: str, docker_tag_factory: Callable[[str], str]
+        self, base: str, distro: DistroName, docker_tag_factory: Callable[[str], str]
     ) -> None:
         from containerspec import BuildError, ImageSpec
 
@@ -1392,7 +1393,7 @@ class TestPortableAndExpressiveBuilds:
     async def test_hardened_user_idempotency_and_conflict_detection(
         self,
         base: str,
-        distro: str,
+        distro: DistroName,
         nologin_shell: str,
         conflict_stderr: str,
         docker_tag_factory: Callable[[str], str],
@@ -1469,7 +1470,7 @@ class TestPortableAndExpressiveBuilds:
         ],
     )
     async def test_custom_home_create_home_nested_and_preexisting_dir(
-        self, base: str, distro: str, docker_tag_factory: Callable[[str], str]
+        self, base: str, distro: DistroName, docker_tag_factory: Callable[[str], str]
     ) -> None:
         from containerspec import ImageSpec
 

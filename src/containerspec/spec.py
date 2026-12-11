@@ -2,43 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import functools
-import hashlib
-import inspect
-import json
-import logging
-import os
-import shutil
-import stat
-import tempfile
-import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
-import tors
-
-from containerspec._process import RedactedText, bind_output_redaction, redact_cmd, redact_text
+from containerspec import _build, _digests, _graph
 from containerspec._staging import (
-    StagingHandoff,
-    bind_staging_handoff,
     compile_glob_pattern,
     ensure_ignore_has_directory,
     hash_copy_sources,
-    hash_staged_copy_sources,
-    remove_tree,
-    remove_tree_async,
-    require_ignore_directory,
-    run_with_lease,
-    stage_directory_tree,
-    staged_name,
-    symlinked_source_error,
 )
-from containerspec.backends import BuildError
-from containerspec.distros import validate_distro
+from containerspec.distros import DistroName, validate_distro
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -77,23 +51,13 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
-    layer_payload,
-    uv_image_ref,
 )
-from containerspec.renderers import (
-    build_render_context,
-    format_directive_value,
-    render_layer,
-    resolve_chown_uid_gid,
-)
-from containerspec.rootfs import MissingToolError
+from containerspec.renderers import build_render_context, resolve_chown_uid_gid
 from containerspec.validation import (
-    require_buildkit_for_uv_version,
     validate_bool,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
-    validate_oci_digest,
     validate_package,
     validate_repo_name,
     validate_stage_name,
@@ -114,46 +78,6 @@ if TYPE_CHECKING:
         OciTarget,
     )
 
-logger = logging.getLogger("containerspec")
-
-# Credential markers matched as ASCII case-insensitive substrings of an
-# ``ENV``, ``ARG``, or ``LABEL`` name, so compound spellings such as
-# ``PGPASSWORD``, ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare
-# values redacted.
-_SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
-    [
-        "secret",
-        "token",
-        "key",
-        "pass",
-        "pwd",
-        "cred",
-        "auth",
-        "private",
-        "cert",
-        "dsn",
-        "cookie",
-    ],
-    match_mode="substring",
-    case_insensitive=True,
-)
-_BARE_REDACTION_MIN_LENGTH: Final[int] = 16
-# Standard OCI metadata keys whose names happen to contain a credential marker
-# (``org.opencontainers.image.authors`` contains ``auth``) and must never be
-# scrubbed from build diagnostics.
-_NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
-
-# BuildKit Dockerfile frontend directive emitted by ``to_dockerfile()`` unless
-# the caller overrides it (or omits the directive entirely) via ``syntax=``.
-# ``content_hash()``, ``tag()``, and ``build()`` always hash and build against
-# this default so rendered-output hashes stay stable across ``syntax=`` overrides.
-_DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
-
-# Memoization key for staged content hashes: the (source, staged name) pairs plus
-# the layer's ignore patterns. The same sources staged to several destinations
-# hash once.
-type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
-
 
 def _require_image_spec(spec: object) -> None:
     """Reject a non-``ImageSpec`` stage body at the construction boundary."""
@@ -166,16 +90,6 @@ def _require_stage_spec(stage: object) -> StageSpec:
     if not isinstance(stage, StageSpec):
         raise TypeError(f"stage must be a StageSpec, got {type(stage).__name__}")
     return stage
-
-
-def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[str]) -> None:
-    """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
-    for layer in spec.layers:
-        if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
-            raise ValueError(
-                f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
-                "use copy_from_stage() to copy from a stage"
-            )
 
 
 @dataclass(frozen=True)
@@ -192,16 +106,6 @@ class StageSpec:
     def __post_init__(self) -> None:
         validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
-
-
-def _serialize_canonical_payload(payload: dict[str, Any]) -> str:
-    """Serialize a canonical payload dict deterministically for hashing and metadata."""
-    return json.dumps(payload, sort_keys=True)
-
-
-def _hash_canonical_json(canonical_json: str) -> str:
-    """Return the SHA-256 hex digest of a canonical JSON payload string."""
-    return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
 def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
@@ -234,58 +138,6 @@ def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple
     return tuple(commands)
 
 
-def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
-    """Return the tag-only image reference this layer wants pinned, if any.
-
-    Drives both digest resolution and the ``pin_digest_skipped`` warning so the
-    two never disagree about which layers need a registry lookup. uv images only
-    exist when BuildKit rendering copies them from the registry.
-    """
-    if isinstance(layer, CopyFromImage):
-        return None if "@" in layer.image else layer.image
-    if (
-        isinstance(layer, AddPython)
-        and buildkit
-        and layer.uv_version is not None
-        and layer.uv_digest is None
-    ):
-        return uv_image_ref(layer.uv_version)
-    return None
-
-
-def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
-    """Validate a digest returned by a registry client or resolver, failing closed."""
-    try:
-        return validate_oci_digest(digest, field=f"resolved digest for {ref!r}")
-    except ValueError as err:
-        raise RuntimeError(f"Digest resolution failed for {ref!r}: {err}") from err
-
-
-def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
-    """Save the Dockerfile of a failed build so an operator can reproduce it.
-
-    Returns ``(path, write_error)``. A partially written file is removed on a
-    best-effort basis.
-    """
-    candidate_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            suffix=".Dockerfile",
-            prefix=f"containerspec-failed-{hash_16}-",
-            delete=False,
-        ) as f:
-            candidate_path = f.name
-            f.write(dockerfile)
-        return candidate_path, None
-    except OSError as err:
-        if candidate_path is not None:
-            with contextlib.suppress(OSError):
-                Path(candidate_path).unlink(missing_ok=True)
-        return None, err
-
-
 @dataclass(frozen=True)
 class ImageSpec:
     """Fluent, immutable image specification.
@@ -305,7 +157,7 @@ class ImageSpec:
     pin_digest: bool = True
     layers: tuple[AnyLayer, ...] = ()
     stages: tuple[StageSpec, ...] = ()
-    distro: str | None = None
+    distro: DistroName | None = None
     stage_name: str | None = None
     # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
     # sets it, so a registry base can never be mistaken for a stage by name.
@@ -327,7 +179,7 @@ class ImageSpec:
         base: str,
         *,
         pin_digest: bool = True,
-        distro: str | None = None,
+        distro: DistroName | None = None,
         stage_name: str | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
@@ -368,7 +220,7 @@ class ImageSpec:
         stage: StageSpec,
         *,
         stage_name: str | None = None,
-        distro: str | None = None,
+        distro: DistroName | None = None,
         pin_digest: bool | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
@@ -953,285 +805,9 @@ class ImageSpec:
     def uvx_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(UvxInstall, packages)
 
-    def _validate_final_stage_name(self, stage_names: set[str]) -> None:
-        if self.stage_name is None:
-            return
-        if self.stage_name.lower() in {name.lower() for name in stage_names}:
-            raise ValueError(
-                f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
-            )
-
-    def _pinned_from_ref(self, resolved_digests: Mapping[str, str]) -> str:
-        if (
-            self.pin_digest
-            and not self._base_is_stage
-            and "@" not in self.base
-            and self.base in resolved_digests
-        ):
-            return f"{self.base}@{resolved_digests[self.base]}"
-        return self.base
-
-    def _build_canonical_payload(
-        self,
-        *,
-        client: Any,
-        resolved_digests: Mapping[str, str],
-        buildkit: bool,
-        stages_with_hashes: tuple[tuple[StageSpec, str], ...],
-        warned_pin: list[bool],
-        include_stage_name: bool = True,
-    ) -> dict[str, Any]:
-        # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
-        # never its own ``stage_name``, so that alias is invisible in the emitted
-        # Dockerfile and must not reach validation, rendering, or the payload.
-        effective_stage_name = self.stage_name if include_stage_name else None
-        stage_names = {s.name for s, _ in stages_with_hashes}
-        if include_stage_name:
-            self._validate_final_stage_name(stage_names)
-
-        base_is_unpinned = self.pin_digest and not self._base_is_stage and "@" not in self.base
-        if base_is_unpinned and self.base in resolved_digests:
-            base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
-        else:
-            if base_is_unpinned and client is None and not warned_pin[0]:
-                warned_pin[0] = True
-                logger.warning(
-                    "containerspec.hash.pin_digest_skipped",
-                    extra={"reason": "no client available for daemonless target, using tag string"},
-                )
-            base_entry = {"ref": self.base}
-
-        if (
-            self.pin_digest
-            and client is None
-            and not warned_pin[0]
-            and any(
-                (ref := _unpinned_image_ref(layer, buildkit=buildkit)) is not None
-                and ref not in resolved_digests
-                for layer in self.layers
-            )
-        ):
-            warned_pin[0] = True
-            logger.warning(
-                "containerspec.hash.pin_digest_skipped",
-                extra={"reason": "no client available for daemonless target, using tag string"},
-            )
-
-        from_ref = self._pinned_from_ref(resolved_digests)
-
-        layers = [
-            layer_payload(
-                layer,
-                resolved_digests=resolved_digests,
-                pin_digest=self.pin_digest,
-            )
-            for layer in self.layers
-        ]
-        rendered_lines = self._render_stage_body(
-            from_ref=from_ref,
-            buildkit=buildkit,
-            include_header=True,
-            stage_as=effective_stage_name,
-            resolved_digests=resolved_digests,
-            # Copy sources render canonically so this identity survives a fresh
-            # scratch parent per run; every other directive renders verbatim.
-            canonical_copy_sources=True,
-        )
-        render_sha256 = hashlib.sha256(
-            ("\n".join(rendered_lines) + "\n").encode("utf-8")
-        ).hexdigest()
-
-        payload: dict[str, Any] = {
-            "base": base_entry,
-            "pin_digest": self.pin_digest,
-            "layers": layers,
-            "render_sha256": render_sha256,
-        }
-        if not buildkit:
-            payload["buildkit"] = False
-        if self.distro:
-            payload["distro"] = self.distro
-        if effective_stage_name:
-            payload["stage_name"] = effective_stage_name
-        if stages_with_hashes:
-            payload["stages"] = [
-                {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
-            ]
-        return payload
-
     def _collect_stages(self) -> tuple[StageSpec, ...]:
         """Collect transitive stages in dependency order and validate the stage graph."""
-        stages = self._collect_stages_unvalidated()
-        self._validate_stage_graph(stages)
-        return stages
-
-    def _collect_stages_unvalidated(
-        self,
-        *,
-        _memo: dict[int, tuple[StageSpec, ...]] | None = None,
-    ) -> tuple[StageSpec, ...]:
-        """Collect all stages transitively in dependency order, deduplicating identical stages.
-
-        Raises ``ValueError`` when two stages share a name (case-insensitively) with
-        different specs, or when identical specs are spelled with different casing.
-        """
-        memo = _memo if _memo is not None else {}
-        ordered: list[StageSpec] = []
-        seen: dict[str, tuple[str, ImageSpec]] = {}
-
-        def _add(stage: StageSpec) -> None:
-            key = stage.name.lower()
-            existing = seen.get(key)
-            if existing is not None:
-                existing_name, existing_spec = existing
-                if existing_name != stage.name:
-                    raise ValueError(
-                        f"Conflicting stage names {existing_name!r} and {stage.name!r} "
-                        "differ only in case; BuildKit stage names are case-insensitive"
-                    )
-                if existing_spec is not stage.spec and existing_spec != stage.spec:
-                    raise ValueError(
-                        f"Conflicting duplicate stage name {stage.name!r}: "
-                        f"two stages share the name {stage.name!r} with different specs"
-                    )
-                return
-            seen[key] = (stage.name, stage.spec)
-            ordered.append(stage)
-
-        def _visit(stage: StageSpec) -> None:
-            spec_id = id(stage.spec)
-            deps = memo.get(spec_id)
-            if deps is None:
-                deps = stage.spec._collect_stages_unvalidated(_memo=memo)
-                memo[spec_id] = deps
-            for dep in deps:
-                _add(dep)
-            _add(stage)
-
-        for stage in self.stages:
-            _visit(stage)
-
-        return tuple(ordered)
-
-    def _validate_stage_graph(self, stages: tuple[StageSpec, ...]) -> None:
-        """Reject ambiguous stage references before any network or staging I/O."""
-        self._validate_final_stage_name({s.name for s in stages})
-        defined_names = {s.name.lower() for s in stages}
-        if self.stage_name is not None:
-            defined_names.add(self.stage_name.lower())
-
-        prior_names: set[str] = set()
-        for stage in stages:
-            spec = stage.spec
-            if not spec._base_is_stage and spec.base.lower() in prior_names:
-                raise ValueError(
-                    f"Stage {stage.name!r} has FROM {spec.base!r}, which shadows an earlier "
-                    "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
-                )
-            _reject_stage_shadowing_copy_from_images(spec, defined_names)
-            prior_names.add(stage.name.lower())
-
-        if not self._base_is_stage and self.base.lower() in prior_names:
-            raise ValueError(
-                f"FROM {self.base!r} shadows an earlier build stage of the same name; "
-                "use ImageSpec.from_stage() to build on a stage"
-            )
-        _reject_stage_shadowing_copy_from_images(self, defined_names)
-
-    def _hash_collected_stages(
-        self,
-        *,
-        client: Any,
-        resolved_digests: Mapping[str, str],
-        buildkit: bool,
-        warned_pin: list[bool],
-    ) -> tuple[tuple[StageSpec, str], ...]:
-        """Collect transitive stages in topological order and hash each stage once."""
-        stage_memo: dict[int, tuple[StageSpec, ...]] = {}
-        ordered_stages = self._collect_stages_unvalidated(_memo=stage_memo)
-        self._validate_stage_graph(ordered_stages)
-        if not ordered_stages:
-            return ()
-
-        hashes_by_name: dict[str, str] = {}
-        result: list[tuple[StageSpec, str]] = []
-        for stage in ordered_stages:
-            dep_entries = tuple(
-                (dep, hashes_by_name[dep.name]) for dep in stage_memo[id(stage.spec)]
-            )
-            payload = stage.spec._build_canonical_payload(
-                client=client,
-                resolved_digests=resolved_digests,
-                buildkit=buildkit,
-                stages_with_hashes=dep_entries,
-                warned_pin=warned_pin,
-                include_stage_name=False,
-            )
-            stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
-            hashes_by_name[stage.name] = stage_hash
-            result.append((stage, stage_hash))
-        return tuple(result)
-
-    def _has_unpinned_external_refs(
-        self,
-        *,
-        resolved_digests: Mapping[str, str] | None,
-        buildkit: bool,
-    ) -> bool:
-        """Whether the rendered Dockerfile carries a tag-only external image reference.
-
-        Derived from the references rendering actually emits rather than from the
-        caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
-        a daemonless build resolves no digests, leaving a floating tag tag-only,
-        while an already-pinned parent stage leaves nothing to refresh.
-        """
-        digests = resolved_digests or {}
-        for spec in (*(stage.spec for stage in self._collect_stages()), self):
-            if not spec._base_is_stage and "@" not in spec._pinned_from_ref(digests):
-                return True
-            for layer in spec.layers:
-                ref = _unpinned_image_ref(layer, buildkit=buildkit)
-                if ref is not None and not (spec.pin_digest and ref in digests):
-                    return True
-        return False
-
-    def _collect_unpinned_refs(self, *, buildkit: bool) -> tuple[str, ...]:
-        """Collect deduplicated unpinned image refs eligible for digest pinning.
-
-        Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
-        layers across all collected stages and ``self`` before returning.
-        """
-        stages = self._collect_stages()
-        specs = (*(s.spec for s in stages), self)
-        if not buildkit:
-            # A portable custom uv pin is known to be invalid. Reject it before
-            # registry work so a registry failure cannot mask the actionable error.
-            for spec in specs:
-                for layer in spec.layers:
-                    if isinstance(layer, AddPython):
-                        require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
-
-        seen: set[str] = set()
-        ordered: list[str] = []
-
-        def _add(ref: str, *, eligible: bool) -> None:
-            if eligible and "@" not in ref and ref not in seen:
-                seen.add(ref)
-                ordered.append(ref)
-
-        def _collect_from_spec(spec: ImageSpec) -> None:
-            if not spec._base_is_stage:
-                _add(spec.base, eligible=spec.pin_digest)
-            for layer in spec.layers:
-                ref = _unpinned_image_ref(layer, buildkit=buildkit)
-                if ref is not None:
-                    _add(ref, eligible=spec.pin_digest)
-
-        for stage in stages:
-            _collect_from_spec(stage.spec)
-        _collect_from_spec(self)
-
-        return tuple(ordered)
+        return _graph.collect_stages(self)
 
     def _validate_resolved_digests(
         self,
@@ -1240,33 +816,7 @@ class ImageSpec:
         buildkit: bool,
     ) -> dict[str, str]:
         """Validate caller-supplied ``resolved_digests`` and verify completeness."""
-        if not isinstance(resolved_digests, Mapping):
-            raise ValueError(
-                "resolved_digests must be a mapping of image ref to digest, "
-                f"got {type(resolved_digests).__name__}"
-            )
-        mapping = cast(Mapping[object, object], resolved_digests)
-        validated: dict[str, str] = {}
-        for ref, digest in mapping.items():
-            if not isinstance(ref, str):
-                raise ValueError(
-                    f"resolved_digests keys must be str, got {type(ref).__name__}: {ref!r}"
-                )
-            validated_ref = validate_image_ref(ref, field="resolved_digests image ref")
-            validated_digest = validate_oci_digest(
-                digest, field=f"resolved_digests digest for {validated_ref!r}"
-            )
-            validated[validated_ref] = validated_digest
-
-        required_refs = self._collect_unpinned_refs(buildkit=buildkit)
-        missing = [ref for ref in required_refs if ref not in validated]
-        if missing:
-            missing_str = ", ".join(repr(ref) for ref in missing)
-            raise ValueError(
-                f"resolved_digests is missing digest(s) for unpinned image reference(s): "
-                f"{missing_str}"
-            )
-        return validated
+        return _digests.validate_resolved_digests(self, resolved_digests, buildkit=buildkit)
 
     async def resolve_digests(
         self,
@@ -1312,48 +862,13 @@ class ImageSpec:
                 ``blake3`` must carry their exact lowercase hex payload). Provider
                 exceptions propagate unchanged.
         """
-        if (client is None) == (resolver is None):
-            raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
-        if resolver is not None and not callable(resolver):
-            raise TypeError(
-                f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"
-            )
-
-        refs = self._collect_unpinned_refs(buildkit=buildkit)
-        if not refs:
-            return {}
-
-        resolved: dict[str, str] = {}
-        if resolver is not None:
-            is_async = inspect.iscoroutinefunction(resolver)
-            for ref in refs:
-                raw: object
-                if is_async:
-                    raw = resolver(ref)
-                else:
-                    raw = await asyncio.to_thread(resolver, ref)
-                if inspect.isawaitable(raw):
-                    raw = await raw
-                resolved[ref] = _validate_resolved_provider_digest(ref, raw)
-        else:
-            for ref in refs:
-                registry_data = await asyncio.to_thread(client.images.get_registry_data, ref)
-                raw_digest: object = getattr(registry_data, "id", None)
-                resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
-
-        return resolved
+        return await _digests.resolve_digests(
+            self, client=client, resolver=resolver, buildkit=buildkit
+        )
 
     def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
-        if client is None:
-            return {}
-        refs = self._collect_unpinned_refs(buildkit=buildkit)
-        resolved: dict[str, str] = {}
-        for ref in refs:
-            registry_data = client.images.get_registry_data(ref)
-            raw_digest: object = getattr(registry_data, "id", None)
-            resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
-        return resolved
+        return _digests.resolve_all_digests(self, client=client, buildkit=buildkit)
 
     def _canonical_payload(
         self,
@@ -1367,19 +882,8 @@ class ImageSpec:
             if resolved_digests is not None
             else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
-        warned_pin = [False]
-        stages_with_hashes = self._hash_collected_stages(
-            client=client,
-            resolved_digests=digests,
-            buildkit=buildkit,
-            warned_pin=warned_pin,
-        )
-        return self._build_canonical_payload(
-            client=client,
-            resolved_digests=digests,
-            buildkit=buildkit,
-            stages_with_hashes=stages_with_hashes,
-            warned_pin=warned_pin,
+        return _graph.canonical_payload(
+            self, client_present=client is not None, resolved_digests=digests, buildkit=buildkit
         )
 
     def _canonical_json(
@@ -1389,10 +893,16 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return _serialize_canonical_payload(
-            self._canonical_payload(
-                client=client, resolved_digests=resolved_digests, buildkit=buildkit
-            )
+        digests: Mapping[str, str] = (
+            resolved_digests
+            if resolved_digests is not None
+            else self._resolve_all_digests(client=client, buildkit=buildkit)
+        )
+        return _graph.canonical_json(
+            self,
+            client_present=client is not None,
+            resolved_digests=digests,
+            buildkit=buildkit,
         )
 
     def _content_hash(
@@ -1402,7 +912,7 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return _hash_canonical_json(
+        return _graph.hash_canonical_json(
             self._canonical_json(
                 client=client, resolved_digests=resolved_digests, buildkit=buildkit
             )
@@ -1504,7 +1014,7 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
@@ -1557,168 +1067,21 @@ class ImageSpec:
         )
         return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
 
-    def _render_stage_body(
-        self,
-        *,
-        from_ref: str,
-        buildkit: bool,
-        include_header: bool,
-        stage_as: str | None,
-        resolved_digests: Mapping[str, str],
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
-        canonical_copy_sources: bool = False,
-        staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
-    ) -> list[str]:
-        """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
-        lines: list[str] = []
-        if include_header and buildkit and syntax is not None:
-            lines.append(f"# syntax={syntax}")
-
-        validated_from = validate_image_ref(from_ref, field="base image")
-        if stage_as is not None:
-            lines.append(f"FROM {validated_from} AS {stage_as}")
-        else:
-            lines.append(f"FROM {validated_from}")
-
-        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
-        for i, layer in enumerate(self.layers):
-            lines.append("")
-            lines.extend(
-                render_layer(
-                    self,
-                    layer,
-                    ctx,
-                    resolved_digests=resolved_digests,
-                    canonical_copy_sources=canonical_copy_sources,
-                    staged_copy_sources=(
-                        staged_copy_sources.get(i) if staged_copy_sources is not None else None
-                    ),
-                )
-            )
-            ctx.update(layer)
-        return lines
-
     def _render_dockerfile(
         self,
         *,
         buildkit: bool = True,
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
-        digests: Mapping[str, str] = resolved_digests or {}
-        collected_stages = self._collect_stages()
-        from_ref = self._pinned_from_ref(digests)
-
-        if not collected_stages:
-            final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
-            lines = self._render_stage_body(
-                from_ref=from_ref,
-                buildkit=buildkit,
-                include_header=True,
-                stage_as=self.stage_name,
-                resolved_digests=digests,
-                syntax=syntax,
-                staged_copy_sources=final_staged,
-            )
-            return "\n".join(lines) + "\n"
-
-        lines: list[str] = []
-        for stage_idx, stage in enumerate(collected_stages):
-            stage_from = stage.spec._pinned_from_ref(digests)
-            stage_staged = (
-                staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
-            )
-            lines.extend(
-                stage.spec._render_stage_body(
-                    from_ref=stage_from,
-                    buildkit=buildkit,
-                    # The first stage carries the (single) syntax header so the
-                    # directive is emitted through the same path as single-stage specs.
-                    include_header=stage_idx == 0,
-                    stage_as=stage.name,
-                    resolved_digests=digests,
-                    syntax=syntax,
-                    staged_copy_sources=stage_staged,
-                )
-            )
-            lines.append("")
-
-        final_staged = (
-            staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
+        return _graph.render_dockerfile(
+            self,
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=resolved_digests,
+            staged_copy_sources=staged_copy_sources,
         )
-        lines.extend(
-            self._render_stage_body(
-                from_ref=from_ref,
-                buildkit=buildkit,
-                include_header=False,
-                stage_as=self.stage_name,
-                resolved_digests=digests,
-                syntax=syntax,
-                staged_copy_sources=final_staged,
-            )
-        )
-        return "\n".join(lines) + "\n"
-
-    def _collect_output_redactions(self) -> dict[str, str]:
-        """Collect build-scoped output redaction rules from ``ENV``, ``ARG``, and sensitive ``LABEL`` directives."""
-        replacements: dict[str, str] = {}
-
-        def _should_redact_bare(key: str, raw: str) -> bool:
-            if len(raw) >= _BARE_REDACTION_MIN_LENGTH:
-                return True
-            return len(raw) >= 4 and _SENSITIVE_KEY_MATCHER.is_sensitive(key)
-
-        def _add_bare_value(raw: str, *, formatted: str) -> None:
-            replacements[raw] = "<redacted>"
-            if len(formatted) >= 2 and formatted.startswith('"') and formatted.endswith('"'):
-                unquoted_escaped = formatted[1:-1]
-                if unquoted_escaped != raw:
-                    replacements[unquoted_escaped] = "<redacted>"
-
-        def _add_value(directive: str, key: str, raw: str, *, formatted: str) -> None:
-            replacements[f"{directive} {key}={formatted}"] = f"{directive} {key}=<redacted>"
-            if _should_redact_bare(key, raw):
-                _add_bare_value(raw, formatted=formatted)
-
-        def _add_json_pair(key: str, raw: str) -> None:
-            key_json = json.dumps(key)
-            replacements[f"{key_json}: {json.dumps(raw)}"] = f'{key_json}: "<redacted>"'
-
-        for spec in (*(s.spec for s in self._collect_stages()), self):
-            for layer in spec.layers:
-                if isinstance(layer, Env):
-                    for k, v in layer.vars.items():
-                        if v:
-                            formatted = format_directive_value(v, expand=layer.expand)
-                            _add_value("ENV", k, v, formatted=formatted)
-                            if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
-                                _add_json_pair(k, v)
-                elif isinstance(layer, Arg) and layer.default:
-                    formatted = format_directive_value(
-                        layer.default, expand=layer.expand, quote_empty=True
-                    )
-                    _add_value("ARG", layer.name, layer.default, formatted=formatted)
-                    if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
-                        layer.name, layer.default
-                    ):
-                        replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
-                            f'# arg("{layer.name}", "<redacted>")'
-                        )
-                        _add_json_pair("default", layer.default)
-                elif isinstance(layer, Label):
-                    for k, v in layer.labels.items():
-                        if (
-                            v
-                            and k.lower() not in _NON_SENSITIVE_LABEL_KEYS
-                            and _SENSITIVE_KEY_MATCHER.is_sensitive(k)
-                        ):
-                            formatted = format_directive_value(v, expand=False, always_quote=True)
-                            replacements[f"LABEL {k}={formatted}"] = f"LABEL {k}=<redacted>"
-                            _add_json_pair(k, v)
-                            if len(v) >= 4:
-                                _add_bare_value(v, formatted=formatted)
-        return replacements
 
     def _prepare_build_context(
         self,
@@ -1728,166 +1091,11 @@ class ImageSpec:
     ) -> tuple[str, str]:
         """Stage local ``Copy`` sources into a temp context and render the build Dockerfile.
 
-        Collects ``Copy`` layers from all transitive stage specs and the main
-        spec, copies their local sources into a temp context directory
-        (preserving intra-tree symlinks so staged bytes match what was hashed),
-        verifies auto-hashed sources have not changed since spec construction,
-        and renders the build Dockerfile directly from the domain model with
-        those staged context-relative source paths.
-
-        A build context can only be staged from real local paths, so every source
-        must exist on disk — an explicit ``content_hash=`` skips construction-time
-        hashing, never build-time staging.
-
-        A spec with no ``Copy`` layers still receives an isolated empty temporary
-        context directory: the host working directory may hold unrelated files and
-        must never be sent to the builder.
-
         Returns ``(context_path, effective_dockerfile)``.
         """
-        collected_stages = self._collect_stages()
-        all_specs = (*(stage.spec for stage in collected_stages), self)
-        copy_entries: list[tuple[int, int, Copy]] = [
-            (spec_idx, layer_idx, layer)
-            for spec_idx, spec in enumerate(all_specs)
-            for layer_idx, layer in enumerate(spec.layers)
-            if isinstance(layer, Copy)
-        ]
-
-        if not copy_entries:
-            # Zero-Copy builds still hand the builders an isolated context: the
-            # host working directory may contain unrelated and sensitive files,
-            # and ``.`` would expose all of them to BuildKit/Buildah.
-            dockerfile = self._render_dockerfile(
-                buildkit=buildkit,
-                resolved_digests=resolved_digests,
-            )
-            return tempfile.mkdtemp(prefix="containerspec-context-"), dockerfile
-
-        started = time.monotonic()
-        logger.debug(
-            "containerspec.staging.start",
-            extra={
-                "layer_count": len(copy_entries),
-                "source_count": sum(len(layer.src_paths) for _, _, layer in copy_entries),
-            },
+        return _build.prepare_build_context(
+            self, buildkit=buildkit, resolved_digests=resolved_digests
         )
-
-        context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-        staged: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
-        staged_names: dict[tuple[str, bool, tuple[str, ...]], str] = {}
-        staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
-        staged_hashes: dict[_StagedHashKey, str] = {}
-
-        try:
-            for spec_idx, layer_idx, layer in copy_entries:
-                src_stats: list[tuple[str, Path, os.stat_result]] = []
-                for src in layer.src_paths:
-                    src_path = Path(src)
-                    try:
-                        st = os.lstat(src_path)
-                    except (FileNotFoundError, NotADirectoryError):
-                        raise FileNotFoundError(
-                            f"copy() source {src!r} does not exist at build time. "
-                            "build() stages every copy() source into the build context, so "
-                            "each one must exist locally; only ignore= accepts glob "
-                            "patterns. Use content_hash= to render a Dockerfile without "
-                            "local sources."
-                        ) from None
-                    if stat.S_ISLNK(st.st_mode):
-                        raise symlinked_source_error(src)
-                    src_stats.append((src, src_path, st))
-
-                if layer.ignore:
-                    require_ignore_directory([st for _, _, st in src_stats])
-
-                layer_staged: list[str] = []
-                for source_idx, (src, src_path, st) in enumerate(src_stats):
-                    is_dir = stat.S_ISDIR(st.st_mode)
-                    if not is_dir and not stat.S_ISREG(st.st_mode):
-                        raise ValueError(f"Unsupported file type for copy() staging: {src_path}")
-                    source_key = (src, is_dir, layer.ignore)
-                    dest_name = staged_names.get(source_key)
-                    if dest_name is None:
-                        src_hash = (
-                            layer.src_hashes[source_idx]
-                            if layer.auto_hashed and source_idx < len(layer.src_hashes)
-                            else None
-                        )
-                        for duplicate_index in range(len(staged) + 1):
-                            candidate = staged_name(
-                                src,
-                                basename=src_path.name,
-                                is_dir=is_dir,
-                                src_hash=src_hash,
-                                content_hash=layer.content_hash,
-                                ignore=layer.ignore,
-                                duplicate_index=duplicate_index,
-                            )
-                            if candidate not in staged:
-                                dest_name = candidate
-                                break
-                        if dest_name is None:  # pragma: no cover - pigeonhole bound guarantees slot
-                            raise RuntimeError(f"Failed to allocate staged path for {src!r}")
-                        # The same source copied to several destinations (even across
-                        # auto-hashed and explicit-hash layers) stages once; distinct
-                        # host sources with equal keys get distinct slots so each keeps
-                        # its own metadata and mutation re-hash.
-                        staged[dest_name] = source_key
-                        staged_names[source_key] = dest_name
-                        ctx_dest = Path(context_dir) / dest_name
-                        ctx_dest.parent.mkdir(parents=True, exist_ok=True)
-                        if is_dir:
-                            # Staging and hashing share one ordered selection, so a
-                            # denied-by-default tree stages exactly what it hashed.
-                            stage_directory_tree(src_path, ctx_dest, layer.ignore)
-                        else:
-                            shutil.copy2(src_path, ctx_dest)
-                    layer_staged.append(dest_name)
-
-                if layer.auto_hashed:
-                    hash_key = (
-                        tuple(zip(layer.src_paths, layer_staged, strict=True)),
-                        layer.ignore,
-                    )
-                    staged_hash = staged_hashes.get(hash_key)
-                    if staged_hash is None:
-                        staged_pairs = [
-                            (src, Path(context_dir) / dest_name)
-                            for src, dest_name in zip(layer.src_paths, layer_staged, strict=True)
-                        ]
-                        # Hash every staged byte without re-filtering so any over-staged excluded file fails verification.
-                        staged_hash = hash_staged_copy_sources(staged_pairs)
-                        staged_hashes[hash_key] = staged_hash
-                    if staged_hash != layer.content_hash:
-                        raise ValueError(
-                            f"copy() source {layer.src!r} changed after spec construction "
-                            f"(expected {layer.content_hash[:16]}, got {staged_hash[:16]}). "
-                            "Reconstruct the ImageSpec to include the updated files."
-                        )
-
-                staged_by_spec[spec_idx][layer_idx] = tuple(layer_staged)
-
-            dockerfile = self._render_dockerfile(
-                buildkit=buildkit,
-                resolved_digests=resolved_digests,
-                staged_copy_sources=staged_by_spec,
-            )
-            df_path = Path(context_dir) / "Dockerfile"
-            df_path.write_text(dockerfile, encoding="utf-8")
-        except BaseException:
-            remove_tree(context_dir)
-            raise
-
-        logger.debug(
-            "containerspec.staging.complete",
-            extra={
-                "layer_count": len(copy_entries),
-                "staged_count": len(staged),
-                "elapsed_seconds": round(time.monotonic() - started, 3),
-            },
-        )
-        return context_dir, dockerfile
 
     def _enrich_result[T](self, result: T) -> T:
         from containerspec.targets import BuiltImage
@@ -1991,285 +1199,9 @@ class ImageSpec:
         connection, and a conflicting ``client`` plus ``DockerBackend(client=...)``
         raises ``ValueError``.
         """
-        from containerspec.backends import (
-            BuildahBackend,
-            DockerBackend,
-            DockerClientOwner,
-            auto_detect_backend,
-            bind_docker_client_owner,
-            close_docker_client,
-            ensure_compatible_docker_clients,
-            open_docker_client,
+        return self._enrich_result(
+            await _build.execute_build(self, target, client=client, backend=backend)
         )
-        from containerspec.targets import AtomicCacheTarget, DockerTarget, PreflightTarget
-
-        resolved_target: BuildTarget = (
-            DockerTarget(name=target) if isinstance(target, str) else target
-        )
-
-        # Redaction must be active before the Docker client is created so teardown
-        # diagnostics are scrubbed like every other build message.
-        with bind_output_redaction(self._collect_output_redactions()):
-            client_owner: DockerClientOwner | None = None
-            primary_failed = False
-            try:
-                if client is None and resolved_target.needs_client:
-                    if isinstance(backend, DockerBackend) and backend.client is not None:
-                        # Reuse the backend's daemon connection rather than opening a second one.
-                        client = backend.client
-                    else:
-                        client = await open_docker_client()
-                        client_owner = DockerClientOwner(client)
-                if backend is None:
-                    backend = await run_with_lease(
-                        None,
-                        functools.partial(
-                            auto_detect_backend, target=resolved_target, client=client
-                        ),
-                        abandoned_extra={"operation": "detect_backend"},
-                    )
-                if isinstance(backend, DockerBackend):
-                    ensure_compatible_docker_clients(backend.client, client)
-
-                use_buildkit = bool(getattr(backend, "supports_buildkit", True))
-                resolved_digests: dict[str, str] | None = (
-                    await run_with_lease(
-                        client_owner,
-                        functools.partial(
-                            self._resolve_all_digests, client=client, buildkit=use_buildkit
-                        ),
-                        abandoned_extra={"operation": "resolve_digests"},
-                    )
-                    if client is not None
-                    else None
-                )
-                canonical = self._canonical_json(
-                    client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
-                )
-                hash_str = _hash_canonical_json(canonical)
-                hash_16 = hash_str[:16]
-                tag = f"{resolved_target.name}:sha-{hash_16}"
-                target_name = type(resolved_target).__name__
-
-                logger.info(
-                    "containerspec.build.start",
-                    extra={
-                        "target": target_name,
-                        "hash": hash_16,
-                        "base": self.base,
-                        "backend": type(backend).__name__,
-                        "buildkit": use_buildkit,
-                    },
-                )
-
-                failed_logged = False
-
-                def _summarize_error(exc: Exception) -> str:
-                    """Return the one-line cause summary used in logs and the outer error."""
-                    raw_summary = (
-                        exc.reason
-                        if isinstance(exc, BuildError)
-                        else (f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
-                    )
-                    # Idempotent: an already-redacted summary is returned unchanged, while a
-                    # summary from a ``BuildError`` built outside the redaction context is
-                    # redacted exactly once here.
-                    return redact_text(raw_summary)
-
-                def _emit_build_failed(
-                    exc: Exception,
-                    *,
-                    cause_summary: str | None = None,
-                    dockerfile_debug_path: str | None = None,
-                    stderr: str | None = None,
-                ) -> None:
-                    """Emit ``containerspec.build.failed`` once per build."""
-                    nonlocal failed_logged
-                    if failed_logged:
-                        return
-                    summary = cause_summary if cause_summary is not None else _summarize_error(exc)
-                    cmd = exc.cmd if isinstance(exc, BuildError) else None
-                    returncode = exc.returncode if isinstance(exc, BuildError) else None
-                    if stderr is None and isinstance(exc, BuildError):
-                        stderr = exc.stderr
-                    error_extra: dict[str, Any] = {
-                        "hash": hash_16,
-                        "tag": redact_text(tag),
-                        "target": target_name,
-                        "error": summary,
-                    }
-                    if dockerfile_debug_path is not None:
-                        error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
-                    if cmd is not None:
-                        error_extra["cmd"] = redact_cmd(cmd)
-                    if returncode is not None:
-                        error_extra["rc"] = returncode
-                    if stderr is not None:
-                        error_extra["stderr"] = redact_text(stderr)
-                    logger.error("containerspec.build.failed", extra=error_extra)
-                    failed_logged = True
-
-                def _build_error(
-                    exc: Exception,
-                    *,
-                    dockerfile_debug_path: str | None = None,
-                    dockerfile_write_error: OSError | None = None,
-                ) -> BuildError:
-                    """Log a failed preflight or export and wrap its cause for the caller."""
-                    cause_summary = _summarize_error(exc)
-                    cmd = exc.cmd if isinstance(exc, BuildError) else None
-                    stderr = exc.stderr if isinstance(exc, BuildError) else None
-                    returncode = exc.returncode if isinstance(exc, BuildError) else None
-                    _emit_build_failed(
-                        exc,
-                        cause_summary=cause_summary,
-                        dockerfile_debug_path=dockerfile_debug_path,
-                        stderr=stderr,
-                    )
-                    # Redact each not-yet-safe dynamic part before marking the composition.
-                    # The summary is already marked, so redacting the whole message would
-                    # transform it twice; leaving these parts unprocessed could leak paths.
-                    safe_target_name = redact_text(resolved_target.name)
-                    message = f"Build failed for {safe_target_name}:sha-{hash_16}: {cause_summary}"
-                    if dockerfile_write_error is not None:
-                        safe_write_error = redact_text(str(dockerfile_write_error))
-                        message += f". Failed to save debug Dockerfile ({safe_write_error})"
-                    elif dockerfile_debug_path is not None:
-                        safe_debug_path = redact_text(dockerfile_debug_path)
-                        message += f". Failed Dockerfile saved to {safe_debug_path}"
-                    # Every dynamic part was sanitized above; mark the composed message to
-                    # keep BuildError from running a second pass over the cause summary.
-                    return BuildError(
-                        RedactedText(message),
-                        cmd=cmd,
-                        stderr=stderr,
-                        returncode=returncode,
-                        dockerfile_path=dockerfile_debug_path,
-                    )
-
-                try:
-                    if isinstance(resolved_target, AtomicCacheTarget):
-                        cached: object = await run_with_lease(
-                            client_owner,
-                            functools.partial(
-                                resolved_target.lookup_cache, hash=hash_16, client=client
-                            ),
-                            abandoned_extra={"operation": "lookup_cache"},
-                        )
-                        if cached is not None:
-                            logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                            return self._enrich_result(cached)
-                    elif await run_with_lease(
-                        client_owner,
-                        functools.partial(resolved_target.exists, hash=hash_16, client=client),
-                        abandoned_extra={"operation": "check_cache"},
-                    ):
-                        logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                        cached = await run_with_lease(
-                            client_owner,
-                            functools.partial(
-                                resolved_target.result_from_cache, hash=hash_16, client=client
-                            ),
-                            abandoned_extra={"operation": "read_cache"},
-                        )
-                        return self._enrich_result(cached)
-
-                    logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
-
-                    if isinstance(resolved_target, PreflightTarget):
-                        try:
-                            resolved_target.preflight_export()
-                        except MissingToolError as e:
-                            _emit_build_failed(e)
-                            raise
-                        except Exception as e:
-                            raise _build_error(e) from e
-
-                    if isinstance(backend, BuildahBackend):
-                        try:
-                            backend.preflight()
-                        except MissingToolError as e:
-                            _emit_build_failed(e)
-                            raise
-
-                    pull = self._has_unpinned_external_refs(
-                        resolved_digests=resolved_digests, buildkit=use_buildkit
-                    )
-
-                    staging = StagingHandoff()
-                    try:
-                        context_path, dockerfile = await run_with_lease(
-                            None,
-                            functools.partial(
-                                staging.stage,
-                                functools.partial(
-                                    self._prepare_build_context,
-                                    buildkit=use_buildkit,
-                                    resolved_digests=resolved_digests,
-                                ),
-                            ),
-                            abandoned_extra={"operation": "stage_build_context"},
-                        )
-                        try:
-                            with (
-                                bind_staging_handoff(staging),
-                                bind_docker_client_owner(client_owner),
-                            ):
-                                result: object = await resolved_target.export(
-                                    dockerfile=dockerfile,
-                                    tag=tag,
-                                    canonical_json=canonical,
-                                    client=client,
-                                    backend=backend,
-                                    pull=pull,
-                                    context_path=context_path,
-                                )
-                        except MissingToolError as e:
-                            _emit_build_failed(e)
-                            raise
-                        except Exception as e:
-                            debug_path, write_err = await asyncio.to_thread(
-                                _save_failed_dockerfile, dockerfile, hash_16=hash_16
-                            )
-                            raise _build_error(
-                                e,
-                                dockerfile_debug_path=debug_path,
-                                dockerfile_write_error=write_err,
-                            ) from e
-                    finally:
-                        # The staged context holds a full copy of the user's sources; it must
-                        # not survive the build, success or failure. When a staging or export
-                        # worker still holds a lease, that worker owns removal instead (see
-                        # StagingHandoff). Removal runs off the event loop shielded against
-                        # repeat cancellation so large trees neither stall nor leak.
-                        staged_dir = staging.release()
-                        if staged_dir is not None:
-                            await remove_tree_async(staged_dir)
-                except asyncio.CancelledError:
-                    if not failed_logged:
-                        logger.info(
-                            "containerspec.build.cancelled",
-                            extra={
-                                "hash": hash_16,
-                                "tag": redact_text(tag),
-                                "target": target_name,
-                            },
-                        )
-                    raise
-                except Exception as e:
-                    _emit_build_failed(e)
-                    raise
-            except BaseException:
-                primary_failed = True
-                raise
-            finally:
-                if client_owner is not None:
-                    deferred_client = client_owner.release_owner()
-                    if deferred_client is not None:
-                        await close_docker_client(deferred_client, primary_failed=primary_failed)
-
-        logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": tag})
-        return self._enrich_result(result)
 
     def _resolve_hf_home(self) -> str | None:
         """Resolve HF_HOME from env layers (last one wins) or the active user's home.

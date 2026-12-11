@@ -206,6 +206,36 @@ class TestMultiStageBuild:
         assert df.index("AS base") < df.index("AS assets")
         assert df.index("AS deps") < df.rindex("FROM deps")
 
+    def test_equal_independent_specs_under_same_stage_name_are_deduplicated(self) -> None:
+        shared_a = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .workdir("/shared")
+            .run_commands("echo shared")
+        )
+        shared_b = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .workdir("/shared")
+            .run_commands("echo shared")
+        )
+        assert shared_a is not shared_b
+        assert shared_a == shared_b
+
+        stage_one = ImageSpec.from_stage(shared_a.with_stage("shared")).with_stage("one")
+        stage_two = ImageSpec.from_stage(shared_b.with_stage("shared")).with_stage("two")
+        runtime = (
+            ImageSpec.from_stage(stage_one)
+            .copy_from_stage(stage_two, "/out", "/out")
+            .copy_from_stage(shared_b.with_stage("shared"), "/shared/file", "/app/file")
+        )
+
+        df = runtime.to_dockerfile()
+        assert df.count("AS shared") == 1
+        assert df.index("AS shared") < df.index("AS one")
+        assert df.index("AS shared") < df.index("AS two")
+
+        payload = runtime._canonical_payload(client=None)
+        assert [stage["name"] for stage in payload["stages"]] == ["shared", "one", "two"]
+
     def test_conflicting_duplicate_stage_name_raises_in_copy_from_stage(self) -> None:
         builder_a = (
             ImageSpec.from_registry("node:22", pin_digest=False).workdir("/a").with_stage("builder")
@@ -458,6 +488,9 @@ class TestMultiStageBuild:
 
 
 class TestStageProvenanceAndDigests:
+    def test_stage_provenance_does_not_expand_the_public_model_surface(self) -> None:
+        assert "base_is_stage" not in ImageSpec.__dict__
+
     def test_from_stage_records_its_parent_stage(self) -> None:
         stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
             "builder"

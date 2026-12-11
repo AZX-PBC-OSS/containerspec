@@ -9,7 +9,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
@@ -19,6 +19,7 @@ from containerspec import (
     BuildBackend,
     BuildError,
     BuildKitBackend,
+    BuildTarget,
     DockerBackend,
     DockerTarget,
     FirecrackerRootfsTarget,
@@ -2376,6 +2377,13 @@ class TestCloseDockerClient:
 
 
 class TestAutoDetect:
+    def test_target_annotation_resolves_at_runtime(self) -> None:
+        from containerspec.backends import auto_detect_backend
+
+        # Keep runtime introspection resolvable without importing targets;
+        # Any is the runtime stand-in for the statically narrowed protocol.
+        assert get_type_hints(auto_detect_backend)["target"] == Any | None
+
     @patch("containerspec.backends.subprocess.run")
     @patch("containerspec.backends.shutil.which")
     def test_docker_target_uses_buildkit_when_buildx_available(
@@ -2447,7 +2455,7 @@ class TestAutoDetect:
         self,
         exc: Exception,
         expected_match: str,
-        target: object,
+        target: BuildTarget,
     ) -> None:
         from containerspec.backends import auto_detect_backend
 

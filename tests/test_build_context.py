@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +20,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from docker.errors import ImageNotFound
 
-import containerspec.spec as spec_mod
 from containerspec import BuildError, ImageSpec, MissingToolError
 from tests.conftest import cleanup_build_context
 
@@ -1125,7 +1125,7 @@ class TestStagedContextIgnore:
         )
 
         ticks = iter([10.0, 10.025])
-        monkeypatch.setattr(spec_mod.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
 
         with caplog.at_level(logging.DEBUG, logger="containerspec"):
             context_dir, _ = spec._prepare_build_context()

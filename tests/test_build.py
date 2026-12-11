@@ -674,7 +674,7 @@ class TestBuildStagingCancellation:
             with (
                 caplog.at_level(logging.INFO, logger="containerspec"),
                 patch(
-                    "containerspec.spec.remove_tree_async",
+                    "containerspec._build.remove_tree_async",
                     autospec=True,
                     side_effect=tracking_remove,
                 ),
@@ -959,7 +959,7 @@ class TestBuildClientAndBackendResolution:
         with (
             patch.dict(sys.modules, {"docker": fake_docker}),
             patch(
-                "containerspec.backends.auto_detect_backend",
+                "containerspec._build.auto_detect_backend",
                 autospec=True,
                 return_value=backend,
             ) as detect,
@@ -1010,7 +1010,7 @@ class TestBuildClientAndBackendResolution:
             with (
                 caplog.at_level(logging.WARNING, logger="containerspec"),
                 patch(
-                    "containerspec.backends.auto_detect_backend",
+                    "containerspec._build.auto_detect_backend",
                     autospec=True,
                     side_effect=failing_detect,
                 ),
@@ -1749,6 +1749,50 @@ class TestBuildErrorHandling:
         assert exc_info.value.dockerfile_path is None
         assert "docker build failed" in str(exc_info.value)
         assert "read-only filesystem" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_partial_debug_dockerfile_write_is_cleaned_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        real_ntf = tempfile.NamedTemporaryFile
+        created_paths: list[Path] = []
+
+        def failing_ntf(*args: Any, **kwargs: Any) -> Any:
+            handle = real_ntf(*args, **kwargs)
+            created_paths.append(Path(handle.name))
+
+            class _FailingWriter:
+                name = handle.name
+
+                def __enter__(self) -> _FailingWriter:
+                    return self
+
+                def __exit__(self, *exc: object) -> None:
+                    handle.close()
+
+                def write(self, data: str) -> int:
+                    handle.write(data[:16])
+                    handle.flush()
+                    raise OSError(28, "No space left on device", handle.name)
+
+            return _FailingWriter()
+
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", failing_ntf)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).workdir("/app")
+        cause = BuildError("docker build failed")
+
+        with pytest.raises(BuildError, match="Failed to save debug Dockerfile") as exc_info:
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(error=cause),
+            )
+
+        assert exc_info.value.__cause__ is cause
+        assert exc_info.value.dockerfile_path is None
+        assert len(created_paths) == 1
+        assert not created_paths[0].exists()
 
     @pytest.mark.asyncio
     async def test_mke2fs_failure_surfaces_subprocess_diagnostics_on_outer_build_error(

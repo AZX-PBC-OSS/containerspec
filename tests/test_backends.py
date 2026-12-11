@@ -2661,7 +2661,7 @@ class TestAutoDetect:
             ["docker", "buildx", "version"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=5,
+            timeout=30.0,
             check=False,
         )
         assert not log_records(caplog, "containerspec.backend.buildx_unavailable")
@@ -2700,8 +2700,8 @@ class TestAutoDetect:
         ("exc", "expected_match"),
         [
             (
-                subprocess.TimeoutExpired(cmd=["docker", "buildx", "version"], timeout=5),
-                "timed out after 5s",
+                subprocess.TimeoutExpired(cmd=["docker", "buildx", "version"], timeout=30.0),
+                "timed out after 30s",
             ),
             (OSError("exec failed"), "failed"),
         ],

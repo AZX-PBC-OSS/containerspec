@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 from containerspec._process import (
     MAX_CAPTURED_OUTPUT_BYTES,
@@ -53,6 +53,9 @@ logger = logging.getLogger("containerspec")
 
 _BUILDAH_CLEANUP_TIMEOUT_SECONDS: float = 30.0
 _DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS: float = 30.0
+# Go CLI cold start plus docker-buildx plugin discovery can exceed 5s on cold
+# CI runners; match the module's other operational bounds.
+_DOCKER_BUILDX_PROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 _BUILDAH_MISSING_CONTAINER_MARKERS = (
     "container not known",
     "no such container",
@@ -889,12 +892,12 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
             probe_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=5,
+            timeout=_DOCKER_BUILDX_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise BuildError(
-            "docker buildx version probe timed out after 5s; "
+            f"docker buildx version probe timed out after {_DOCKER_BUILDX_PROBE_TIMEOUT_SECONDS:g}s; "
             "pass backend=DockerBackend() to opt into the classic builder explicitly",
             cmd=probe_cmd,
         ) from exc

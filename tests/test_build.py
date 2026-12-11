@@ -3113,7 +3113,7 @@ class TestBuildSecretRedaction:
     ) -> None:
         sensitive_value = "build-arg-secret-value-1234"
         short_value = "abc"
-        short_secret = "xy"
+        short_secret = "x!"
         unicode_secret = "é"
         html_secret = "<>&"
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
@@ -3280,6 +3280,118 @@ class TestBuildSecretRedaction:
             "--cache-from type=gha,url=https://<redacted>.example,token=<redacted>\n"
         )
         assert_no_secret_in_logs(caplog, (url_secret, "s3cr3t"))
+
+    @pytest.mark.asyncio
+    async def test_azblob_sas_url_cache_credentials_are_redacted_across_argv_stderr_json_and_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        sas_sig_encoded = "SAS%2BSECRET%2F123"
+        sas_sig_decoded = "SAS+SECRET/123"
+        account_url = f"https://acct.blob.core.windows.net/?sv=2022&sig={sas_sig_encoded}"
+        cache_from = f"type=azblob,mode=max,account_url={account_url}"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        stderr_payload = (
+            f"--cache-from {cache_from}\n"
+            f"POST {account_url} failed\n"
+            f'{{"account_url": "{account_url}"}}\n'
+            f'{{"account_url":"https://acct.blob.core.windows.net/?sv=2022\\u0026sig={sas_sig_encoded}"}}\n'
+            f"decoded signature {sas_sig_decoded} and raw {sas_sig_encoded}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(
+                "myapp",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(cache_from=(cache_from,)),
+            )
+
+        err = exc_info.value
+        expected_masked_url = "https://acct.blob.core.windows.net/?<redacted>"
+        assert err.cmd is not None
+        assert err.stderr is not None
+        assert f"type=azblob,mode=max,account_url={expected_masked_url}" in err.cmd
+        assert err.stderr == (
+            f"--cache-from type=azblob,mode=max,account_url={expected_masked_url}\n"
+            f"POST {expected_masked_url} failed\n"
+            '{"account_url": "<redacted>"}\n'
+            '{"account_url":"<redacted>"}\n'
+            "decoded signature <redacted> and raw <redacted>\n"
+        )
+        forbidden = (sas_sig_encoded, sas_sig_decoded, f"sig={sas_sig_encoded}")
+        for text in (err.stderr, str(err), " ".join(err.cmd)):
+            for secret in forbidden:
+                assert secret not in text
+        assert_no_secret_in_logs(caplog, forbidden)
+
+    @pytest.mark.asyncio
+    async def test_url_userinfo_fragment_and_malformed_cache_urls_are_redacted_in_build_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s3_url = "https://cacheuser:s3cr3tpass@s3.example.com:9000/bucket#fragtoken99"
+        malformed_url = "https://[::1/bad-host-secret"
+        benign_url = "https://acct.blob.core.windows.net/cache"
+        cache_from = (
+            f"type=s3,endpoint_url={s3_url}",
+            f"type=azblob,account_url={malformed_url}",
+            f"type=azblob,account_url={benign_url}",
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        stderr_payload = (
+            f"connecting to {s3_url} as cacheuser with s3cr3tpass and fragtoken99\n"
+            f"bad url {malformed_url}\n"
+            f"ok url {benign_url}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(
+                "myapp",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(cache_from=cache_from),
+            )
+
+        err = exc_info.value
+        assert err.cmd is not None
+        assert err.stderr is not None
+        assert "type=s3,endpoint_url=https://<redacted>@s3.example.com:9000/bucket#<redacted>" in (
+            err.cmd
+        )
+        assert "type=azblob,account_url=<redacted>" in err.cmd
+        assert f"type=azblob,account_url={benign_url}" in err.cmd
+        assert err.stderr == (
+            "connecting to https://<redacted>@s3.example.com:9000/bucket#<redacted> "
+            "as <redacted> with <redacted> and <redacted>\n"
+            "bad url <redacted>\n"
+            f"ok url {benign_url}\n"
+        )
+        forbidden = ("cacheuser", "s3cr3tpass", "fragtoken99", malformed_url)
+        for text in (err.stderr, str(err), " ".join(err.cmd)):
+            for secret in forbidden:
+                assert secret not in text
+        assert_no_secret_in_logs(caplog, forbidden)
+
+    def test_collect_output_redactions_fails_closed_on_malformed_cache_spec(self) -> None:
+        from containerspec import _build
+        from containerspec._process import bind_output_redaction, redact_text
+
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        malformed = 'type=azblob,"account_url=https://acct/?sig=unclosed-secret'
+
+        rules = _build.collect_output_redactions(spec, cache_specs=(malformed,))
+        with bind_output_redaction(rules):
+            redacted = redact_text(f"--cache-from {malformed}")
+
+        assert redacted == "--cache-from <redacted>"
+        assert "unclosed-secret" not in redacted
 
 
 class TestBuildDaemonlessPinDigestDefault:

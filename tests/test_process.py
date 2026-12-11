@@ -578,6 +578,47 @@ class TestOutputRedaction:
         assert f"len={len(payload.encode('utf-8'))}" in separate[4]
         assert unrelated == ["docker", "buildx", "build", "--label", "env=prod", "."]
 
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            pytest.param(
+                ["docker", "buildx", "build", "--label", "PASSWORD=hunter2"],
+                ["docker", "buildx", "build", "--label", "PASSWORD=<redacted>"],
+                id="separate-sensitive",
+            ),
+            pytest.param(
+                ["docker", "buildx", "build", "--label=PASSWORD=hunter2"],
+                ["docker", "buildx", "build", "--label=PASSWORD=<redacted>"],
+                id="joined-sensitive",
+            ),
+            pytest.param(
+                ["docker", "buildx", "build", "--label=com.example.env=prod"],
+                ["docker", "buildx", "build", "--label=com.example.env=prod"],
+                id="joined-benign",
+            ),
+            pytest.param(
+                ["docker", "buildx", "build", "--label=org.opencontainers.image.authors=Ada"],
+                ["docker", "buildx", "build", "--label=org.opencontainers.image.authors=Ada"],
+                id="joined-non-sensitive-oci-authors",
+            ),
+            pytest.param(
+                ["docker", "buildx", "build", "--label=PASSWORD="],
+                ["docker", "buildx", "build", "--label=PASSWORD="],
+                id="joined-empty-sensitive",
+            ),
+        ],
+    )
+    def test_redact_cmd_handles_sensitive_and_benign_labels_in_separate_and_joined_forms(
+        self, argv: list[str], expected: list[str]
+    ) -> None:
+        with bind_output_redaction({"redacted": "<redacted>"}):
+            once = redact_cmd(argv)
+            twice = redact_cmd(once)
+
+        assert once == expected
+        assert twice == once
+        assert "hunter2" not in " ".join(once)
+
     def test_redact_cmd_is_idempotent(self) -> None:
         payload = '{"layers":[{"type":"env","vars":{"TOKEN":"top-secret-xyz"}}]}'
         separate_cmd = [
@@ -722,6 +763,84 @@ class TestOutputRedaction:
         redacted = redact_cmd(["--cache-to", "type=local,s3cr3t"])
 
         assert redacted == ["--cache-to", "<redacted>"]
+
+    def test_redact_cmd_preserves_empty_sensitive_cache_option(self) -> None:
+        cmd = ["--cache-from", "type=gha,token="]
+
+        assert redact_cmd(cmd) == cmd
+
+    @pytest.mark.parametrize(
+        ("cache_value", "expected_value", "forbidden"),
+        [
+            pytest.param(
+                "type=azblob,mode=max,account_url=https://acct.blob.core.windows.net/?sig=SASSECRET123",
+                "type=azblob,mode=max,account_url=https://acct.blob.core.windows.net/?<redacted>",
+                ("SASSECRET123",),
+                id="azblob-sas-query",
+            ),
+            pytest.param(
+                "type=s3,endpoint_url=https://user:pass@s3.example.com:9000/bucket",
+                "type=s3,endpoint_url=https://<redacted>@s3.example.com:9000/bucket",
+                ("user:pass", "pass"),
+                id="url-userinfo",
+            ),
+            pytest.param(
+                "type=azblob,account_url=https://acct.blob.core.windows.net/cache#frag-token-99",
+                "type=azblob,account_url=https://acct.blob.core.windows.net/cache#<redacted>",
+                ("frag-token-99",),
+                id="url-fragment",
+            ),
+            pytest.param(
+                "type=azblob,account_url=https://user:pass@acct.blob.core.windows.net/cache?sig=SAS%2BSECRET#frag99",
+                "type=azblob,account_url=https://<redacted>@acct.blob.core.windows.net/cache?<redacted>#<redacted>",
+                ("user:pass", "SAS%2BSECRET", "frag99"),
+                id="url-userinfo-query-fragment",
+            ),
+            pytest.param(
+                "type=azblob,account_url=https://[::1/bad?sig=SASSECRET123",
+                "type=azblob,account_url=<redacted>",
+                ("SASSECRET123", "[::1/bad"),
+                id="malformed-url-fails-closed",
+            ),
+            pytest.param(
+                "type=azblob,account_url=https://acct.blob.core.windows.net/cache",
+                "type=azblob,account_url=https://acct.blob.core.windows.net/cache",
+                (),
+                id="benign-url-preserved",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("joined", [False, True], ids=["separate", "joined"])
+    def test_redact_cmd_masks_url_credentials_in_cache_options_idempotently(
+        self,
+        cache_value: str,
+        expected_value: str,
+        forbidden: tuple[str, ...],
+        joined: bool,
+    ) -> None:
+        cmd = [f"--cache-from={cache_value}"] if joined else ["--cache-from", cache_value]
+        expected = (
+            [f"--cache-from={expected_value}"] if joined else ["--cache-from", expected_value]
+        )
+
+        once = redact_cmd(cmd)
+        twice = redact_cmd(once)
+
+        assert once == expected
+        assert twice == once
+        for secret in forbidden:
+            assert secret not in " ".join(once)
+
+        # Active rules that match the placeholder word must not double-redact URLs or fail-closed fields.
+        with bind_output_redaction({"redacted": "<redacted>"}):
+            active_once = redact_cmd(cmd)
+            active_twice = redact_cmd(active_once)
+            late_repass = redact_cmd(once)
+
+        assert active_once == expected
+        assert active_twice == expected
+        assert late_repass == expected
+        assert "<<redacted>>" not in " ".join(active_once)
 
     def test_redact_cmd_is_idempotent_for_build_args_and_cache_values(self) -> None:
         cmd = [

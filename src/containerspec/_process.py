@@ -18,10 +18,15 @@ from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, overload
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 import tors
 
-from containerspec.validation import SPEC_LABEL, neutralize_lone_surrogates
+from containerspec.validation import (
+    SPEC_LABEL,
+    neutralize_lone_surrogates,
+    parse_buildx_cache_spec_fields,
+)
 
 logger = logging.getLogger("containerspec")
 
@@ -35,7 +40,6 @@ _OUTPUT_TRUNCATED_PREFIX_STR: Final[str] = "... (output truncated)\n"
 _OUTPUT_TRUNCATED_PREFIX: Final[bytes] = _OUTPUT_TRUNCATED_PREFIX_STR.encode("utf-8")
 
 _SPEC_LABEL_PREFIX = f"{SPEC_LABEL}="
-_SPEC_LABEL_FLAG_PREFIX = f"--label={SPEC_LABEL}="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
 
 # Credential markers matched as ASCII case-insensitive substrings of an ENV, ARG,
@@ -456,33 +460,143 @@ def _redact_build_arg_value(value: str) -> str:
     return f"{key}=<redacted>"
 
 
+def _redact_label_arg(value: str) -> tuple[str, bool]:
+    """Redact one ``--label`` payload, returning ``(redacted_value, was_redacted)``.
+
+    Handles both the canonical ``SPEC_LABEL`` JSON payload and sensitive
+    ``KEY=VALUE`` runtime labels (excluding ``NON_SENSITIVE_LABEL_KEYS``).
+    Empty values stay verbatim because they carry no secret.
+    """
+    if value.startswith(_SPEC_LABEL_PREFIX):
+        payload = value[len(_SPEC_LABEL_PREFIX) :]
+        return f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}", True
+    key, separator, raw = value.partition("=")
+    if (
+        separator
+        and raw
+        and key.lower() not in NON_SENSITIVE_LABEL_KEYS
+        and SENSITIVE_KEY_MATCHER.is_sensitive(key)
+    ):
+        return f"{key}=<redacted>", True
+    return value, False
+
+
+def _redact_url_value(value: str, *, apply_active: bool) -> str:
+    """Mask userinfo, query, and fragment on a URL while preserving host/path context.
+
+    Fails closed to ``<redacted>`` when ``value`` cannot be parsed as a URL with
+    a scheme. Active output redaction runs only on ``hostport`` and ``path`` so
+    it can never rewrite generated ``<redacted>`` placeholders.
+    """
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return "<redacted>"
+    if not parsed.scheme:
+        return "<redacted>"
+    has_userinfo = "@" in parsed.netloc
+    has_query = bool(parsed.query)
+    has_fragment = bool(parsed.fragment)
+    if not (has_userinfo or has_query or has_fragment):
+        return redact_text(value) if apply_active else value
+    _, _, hostport = parsed.netloc.rpartition("@")
+    safe_hostport = redact_text(hostport) if apply_active else hostport
+    safe_path = redact_text(parsed.path) if apply_active else parsed.path
+    masked_netloc = f"<redacted>@{safe_hostport}" if has_userinfo else safe_hostport
+    masked_query = "<redacted>" if has_query else ""
+    masked_fragment = "<redacted>" if has_fragment else ""
+    return urlunsplit((parsed.scheme, masked_netloc, safe_path, masked_query, masked_fragment))
+
+
+def extract_url_redactions(value: str) -> tuple[str, tuple[str, ...]] | None:
+    """Return ``(masked_url, secret_substrings)`` for a credential-bearing URL, else ``None``.
+
+    Inspects structural credential carriers (userinfo, query, fragment) via
+    ``urllib.parse.urlsplit`` rather than a query-parameter denylist. Malformed
+    ``://`` values fail closed to ``("<redacted>", (value,))`` so output
+    redaction scrubs the raw value everywhere.
+    """
+    if "://" not in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return "<redacted>", (value,)
+    if not parsed.scheme:
+        return "<redacted>", (value,)
+    has_userinfo = "@" in parsed.netloc
+    has_query = bool(parsed.query)
+    has_fragment = bool(parsed.fragment)
+    if not (has_userinfo or has_query or has_fragment):
+        return None
+
+    _, _, hostport = parsed.netloc.rpartition("@")
+    masked_netloc = f"<redacted>@{hostport}" if has_userinfo else hostport
+    masked_query = "<redacted>" if has_query else ""
+    masked_fragment = "<redacted>" if has_fragment else ""
+    masked_url = urlunsplit(
+        (parsed.scheme, masked_netloc, parsed.path, masked_query, masked_fragment)
+    )
+
+    secrets: list[str] = []
+
+    def _collect(candidate: str) -> None:
+        for variant in (candidate, unquote(candidate)):
+            if len(variant) >= 4:
+                secrets.append(variant)
+
+    if has_userinfo:
+        userinfo, _, _ = parsed.netloc.rpartition("@")
+        _collect(userinfo)
+        username, has_colon, password = userinfo.partition(":")
+        if has_colon:
+            _collect(username)
+            _collect(password)
+
+    if has_query:
+        _collect(parsed.query)
+        for part in parsed.query.split("&"):
+            _, sep, raw_val = part.partition("=")
+            if sep and raw_val:
+                _collect(raw_val)
+        for _, decoded_val in parse_qsl(parsed.query, keep_blank_values=False):
+            if len(decoded_val) >= 4:
+                secrets.append(decoded_val)
+
+    if has_fragment:
+        _collect(parsed.fragment)
+
+    return masked_url, tuple(dict.fromkeys(secrets))
+
+
 def redact_cache_spec_value(value: str, *, apply_active: bool) -> str:
     """Mask sensitive option values in one Buildx ``--cache-from``/``--cache-to`` value.
 
     Non-sensitive context such as ``type``, ``ref``, ``src``, ``dest``, ``scope``,
-    and ``mode`` is preserved so operators can debug the build, while values under
-    credential-shaped keys (``token``, ``secret_access_key``, ``password``) are
-    masked. Retained values also pass through active output redaction on the first
-    pass, without letting those rules rewrite keys, field structure, or generated
-    placeholders.
-    A value that is not one parseable CSV record of ``key=value`` fields is masked
-    whole: leaking a cache credential is worse than losing debug context.
+    and ``mode`` is preserved so operators can debug the build, while non-empty
+    values under credential-shaped keys (``token``, ``secret_access_key``,
+    ``password``) and credential-bearing URLs (userinfo, query, or fragment) are
+    masked. Retained values also pass through active output redaction on the
+    first pass, without letting those rules rewrite keys, field structure, or
+    generated placeholders.
+    A value that is not one parseable CSV record of ``key=value`` fields is
+    masked whole: leaking a cache credential is worse than losing debug context.
     """
+    if value == "<redacted>":
+        return value
     if not value or "=" not in value:
         return redact_text(value) if apply_active else value
-    try:
-        records = list(csv.reader([value], strict=True))
-    except csv.Error:
-        return "<redacted>"
-    if len(records) != 1:
+    parsed_fields = parse_buildx_cache_spec_fields(value)
+    if parsed_fields is None:
         return "<redacted>"
     fields: list[str] = []
-    for field in records[0]:
-        key, separator, option_value = field.partition("=")
-        if not separator or not key:
-            return "<redacted>"
-        if SENSITIVE_KEY_MATCHER.is_sensitive(key):
+    for key, option_value in parsed_fields:
+        if (option_value and SENSITIVE_KEY_MATCHER.is_sensitive(key)) or (
+            option_value == "<redacted>"
+        ):
             fields.append(f"{key}=<redacted>")
+        elif "://" in option_value:
+            fields.append(f"{key}={_redact_url_value(option_value, apply_active=apply_active)}")
         else:
             retained_value = redact_text(option_value) if apply_active else option_value
             fields.append(f"{key}={retained_value}")
@@ -506,22 +620,8 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
     for arg in cmd:
         if pending == "label":
             pending = None
-            if arg.startswith(_SPEC_LABEL_PREFIX):
-                payload = arg[len(_SPEC_LABEL_PREFIX) :]
-                redacted.append(
-                    RedactedText(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
-                )
-            else:
-                key, separator, value = arg.partition("=")
-                if (
-                    separator
-                    and value
-                    and key.lower() not in NON_SENSITIVE_LABEL_KEYS
-                    and SENSITIVE_KEY_MATCHER.is_sensitive(key)
-                ):
-                    redacted.append(RedactedText(f"{key}=<redacted>"))
-                else:
-                    redacted.append(arg)
+            masked, was_redacted = _redact_label_arg(arg)
+            redacted.append(RedactedText(masked) if was_redacted else arg)
             continue
         if pending == "build-arg":
             pending = None
@@ -541,11 +641,10 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
         if arg == "--label":
             pending = "label"
             redacted.append(arg)
-        elif arg.startswith(_SPEC_LABEL_FLAG_PREFIX):
-            payload = arg[len(_SPEC_LABEL_FLAG_PREFIX) :]
-            redacted.append(
-                RedactedText(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
-            )
+        elif arg.startswith("--label="):
+            payload = arg[len("--label=") :]
+            masked, was_redacted = _redact_label_arg(payload)
+            redacted.append(RedactedText(f"--label={masked}") if was_redacted else arg)
         elif arg == "--build-arg":
             pending = "build-arg"
             redacted.append(arg)

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import csv
 import functools
 import json
 import logging
@@ -39,6 +38,7 @@ from containerspec._process import (
     SENSITIVE_KEY_MATCHER,
     RedactedText,
     bind_output_redaction,
+    extract_url_redactions,
     redact_cache_spec_value,
     redact_cmd,
     redact_text,
@@ -83,6 +83,7 @@ from containerspec.targets import (
 )
 from containerspec.validation import (
     SpecValidationError,
+    parse_buildx_cache_spec_fields,
     validate_bool,
     validate_invocation_identity,
 )
@@ -214,27 +215,46 @@ def collect_output_redactions(
         token = f"{key}={raw}"
         masked = f"{key}=<redacted>"
         replacements[f"--label {token}"] = f"--label {masked}"
+        replacements[f"--label={token}"] = f"--label={masked}"
         replacements[token] = masked
         _add_json_pair(key, raw)
         if len(raw) >= 4:
             _add_bare_value(raw)
 
     def _add_cache_spec(entry: str) -> None:
-        # Cache specifications are validated when the backend is constructed, so
-        # a ``=``-bearing entry always parses as one CSV record of key=value fields.
         if "=" not in entry:
             return
-        (fields,) = csv.reader([entry], strict=True)
+        fields = parse_buildx_cache_spec_fields(entry)
+        if fields is None:
+            replacements[entry] = "<redacted>"
+            return
         has_sensitive_field = False
-        for field in fields:
-            key, separator, raw = field.partition("=")
-            if not separator or not raw or not SENSITIVE_KEY_MATCHER.is_sensitive(key):
+        for key, raw in fields:
+            if not raw:
                 continue
-            has_sensitive_field = True
-            replacements[field] = f"{key}=<redacted>"
-            _add_json_pair(key, raw)
-            if _should_redact_bare(key, raw):
-                _add_bare_value(raw)
+            if SENSITIVE_KEY_MATCHER.is_sensitive(key):
+                has_sensitive_field = True
+                replacements[f"{key}={raw}"] = f"{key}=<redacted>"
+                _add_json_pair(key, raw)
+                if _should_redact_bare(key, raw):
+                    _add_bare_value(raw)
+                if "://" in raw:
+                    url_redaction = extract_url_redactions(raw)
+                    if url_redaction is not None:
+                        _, url_secrets = url_redaction
+                        for secret in url_secrets:
+                            _add_bare_value(secret)
+            elif "://" in raw:
+                url_redaction = extract_url_redactions(raw)
+                if url_redaction is None:
+                    continue
+                masked_url, url_secrets = url_redaction
+                has_sensitive_field = True
+                replacements[f"{key}={raw}"] = f"{key}={masked_url}"
+                replacements[raw] = masked_url
+                _add_json_pair(key, raw)
+                for secret in url_secrets:
+                    _add_bare_value(secret)
         if has_sensitive_field:
             # Defer the whole-entry mask until every rule is known. Retained
             # non-sensitive fields can contain a secret from another source.

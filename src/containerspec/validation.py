@@ -804,6 +804,29 @@ def validate_invocation_identity(
     return validated_build_args, validated_platform, validated_syntax
 
 
+def parse_buildx_cache_spec_fields(value: str) -> tuple[tuple[str, str], ...] | None:
+    """Parse one Buildx CSV cache specification into ``(key, value)`` pairs.
+
+    Returns ``None`` when ``value`` is malformed CSV, spans more than one
+    record, has no fields, or contains any field missing ``=`` or with an empty
+    key. Shared by validation and redaction so every consumer agrees on CSV
+    field boundaries.
+    """
+    try:
+        records = list(csv.reader([value], strict=True))
+    except csv.Error:
+        return None
+    if len(records) != 1 or not records[0]:
+        return None
+    fields: list[tuple[str, str]] = []
+    for record in records[0]:
+        key, separator, option_value = record.partition("=")
+        if not separator or not key:
+            return None
+        fields.append((key, option_value))
+    return tuple(fields)
+
+
 def validate_buildx_cache_spec(value: object, *, field: str) -> str:
     """Validate one ``--cache-from`` / ``--cache-to`` entry and preserve it verbatim.
 
@@ -837,22 +860,17 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
                 f"{field} is not a valid BuildKit cache shorthand image reference"
             ) from None
 
-    try:
-        records = list(csv.reader([value], strict=True))
-    except csv.Error:
+    fields = parse_buildx_cache_spec_fields(value)
+    if fields is None:
         raise SpecValidationError(
-            f"{field} is not a valid BuildKit cache specification: malformed quoted CSV"
-        ) from None
-    if len(records) != 1:
-        raise SpecValidationError(
-            f"{field} is not a valid BuildKit cache specification: expected one CSV record"
+            f"{field} is not a valid BuildKit cache specification: expected one CSV record of "
+            "key=value pairs"
         )
 
     seen_keys: set[str] = set()
     has_type = False
-    for record in records[0]:
-        key, separator, option_value = record.partition("=")
-        if not separator or not _CACHE_SPEC_KEY_PATTERN.fullmatch(key):
+    for key, option_value in fields:
+        if not _CACHE_SPEC_KEY_PATTERN.fullmatch(key):
             raise SpecValidationError(
                 f"{field} is not a valid BuildKit cache specification: every field must be "
                 "a key=value pair with an ASCII key"

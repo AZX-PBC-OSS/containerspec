@@ -1588,10 +1588,10 @@ class ImageSpec:
         graph is still rendered and staged, because the builder receives the
         whole Dockerfile and selects the stage itself.
 
-        ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` forces
-        one per named stage; both bypass ContainerSpec's local target cache (no
-        cache lookup, a fresh export, ``cached=False`` on the result) and neither
-        changes the tag. They are mutually exclusive. A backend that cannot honour
+        ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` ignores
+        cached layers for each named stage; both bypass ContainerSpec's local
+        target cache (no cache lookup, a fresh export, ``cached=False`` on the
+        result) and neither changes the tag. They are mutually exclusive. A backend that cannot honour
         ``no_cache_filter`` raises ``ValueError`` rather than silently rebuilding
         less or more than requested: ``BuildahBackend`` does not enable
         ``--layers`` and ``DockerBackend``'s classic builder has no per-stage

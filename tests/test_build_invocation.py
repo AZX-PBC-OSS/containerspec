@@ -684,7 +684,16 @@ class TestBuildCacheBypass:
         lookup.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_no_cache_skips_a_legacy_target_cache(self) -> None:
+    @pytest.mark.parametrize(
+        "controls",
+        [
+            pytest.param({"no_cache": True}, id="whole-build"),
+            pytest.param({"no_cache_filter": ("builder",)}, id="stage-filter"),
+        ],
+    )
+    async def test_cache_controls_skip_a_legacy_target_cache(
+        self, controls: dict[str, Any]
+    ) -> None:
         class LegacyCacheTarget:
             name = "custom-legacy"
             needs_client = False
@@ -705,12 +714,15 @@ class TestBuildCacheBypass:
         spec = _multi_stage_spec()
         target = LegacyCacheTarget()
 
-        result = await spec.build(cast(BuildTarget, target), backend=FakeBackend(), no_cache=True)
+        result = await spec.build(cast(BuildTarget, target), backend=FakeBackend(), **controls)
 
         assert isinstance(result, BuiltImage)
         assert result.cached is False
         assert len(target.exports) == 1
-        assert target.exports[0]["no_cache"] is True
+        if "no_cache" in controls:
+            assert target.exports[0]["no_cache"] is True
+        else:
+            assert target.exports[0]["no_cache_filter"] == ("builder",)
 
 
 class TestCacheFilterBackendSupport:

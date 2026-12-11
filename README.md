@@ -435,6 +435,75 @@ assert built.tag == spec.tag(
   a tag-only external image reference. Because `pull` never affects the content
   hash, cache hits still return the existing artifact — use `pin_digest=True`
   (or `resolved_digests`) to invalidate caches when a moving base tag updates.
+- **`target_stage=`** builds one named stage of a multi-stage spec, forwarding
+  `--target` (or docker-py's `target=`) and enriching `BuiltImage.uid` /
+  `BuiltImage.hf_home` from that stage. The stage joins the root identity, so a
+  targeted build gets its own tag. See [Stage targeting and cache
+  bypass](#stage-targeting-and-cache-bypass).
+- **`no_cache=True`** and **`no_cache_filter=(...)`** force a fresh export
+  instead of serving ContainerSpec's cached artifact. Neither changes
+  `content_hash()`/`tag()`. See [Stage targeting and cache
+  bypass](#stage-targeting-and-cache-bypass).
+
+### Stage targeting and cache bypass
+
+`build()` can stop at a named stage and can force layers to rebuild:
+
+```python
+import asyncio
+from containerspec import ImageSpec
+
+builder = (
+    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+    .run_commands("mkdir -p /out && printf 'compiled\\n' > /out/app")
+    .with_stage("builder")
+)
+runtime = (
+    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+    .copy_from_stage(builder, "/out/app", "/usr/local/bin/app")
+)
+
+# Build only the builder stage; the runtime stage is not built.
+built = asyncio.run(runtime.build("myapp-builder", target_stage="BUILDER"))
+assert built.tag == runtime.tag("myapp-builder", client=None, target_stage="builder")
+
+# Rebuild every layer while keeping the same tag.
+rebuilt = asyncio.run(runtime.build("myapp", no_cache=True))
+assert rebuilt.cached is False
+```
+
+`target_stage` selects any stage reachable from the spec through `with_stage()`
+and `copy_from_stage()` / `from_stage()` references (transitively), plus the root
+spec's own `stage_name`. Names are matched case-insensitively and canonicalized
+to the declared spelling before the flag is emitted, so a targeted build's tag
+matches `tag(name, target_stage=...)` given the same client/digest and rendering
+inputs, and differs from the untargeted tag. The selected stage, not the final
+runtime stage, sources `BuiltImage.uid` and `BuiltImage.hf_home`.
+
+`no_cache=True` rebuilds every layer. `no_cache_filter=(...)` ignores cached
+layers for the named stages, using the same case-insensitive lookup and
+declared-spelling canonicalization as `target_stage`; unlisted upstream stages
+keep their cached layers. Both bypass ContainerSpec's local target cache — no
+cache lookup runs, the artifact is exported fresh, `BuiltImage.cached` is
+`False`, and `containerspec.build.cache_bypassed` is logged with the reason. Neither enters
+the content hash or tag. They are mutually exclusive, matching buildx, which
+rejects whole-build and per-stage cache bypass together.
+
+| Backend | `target_stage` | `no_cache` | `no_cache_filter` |
+|---------|----------------|------------|-------------------|
+| `BuildKitBackend` | `--target` | `--no-cache` | repeated `--no-cache-filter` |
+| `BuildahBackend` | `--target` | `--no-cache` | rejected with `SpecValidationError` |
+| `DockerBackend` | `target=` | `nocache=True` | rejected with `SpecValidationError` |
+
+`BuildahBackend` does not enable `--layers` and docker-py's classic builder has
+no per-stage equivalent, so both fail closed rather than rebuilding more or less
+than the caller asked for. That rejection happens before any daemon work when a
+backend is passed explicitly, immediately after auto-detection otherwise, and
+again at a direct `solve_and_export()` call. Custom `BuildTarget` and
+`BuildBackend` implementations receive the new inputs as optional keyword-only
+arguments and ContainerSpec omits them at their defaults, so existing
+implementations keep working on default builds (see [Build
+targets](#build-targets) and [Build backends](#build-backends)).
 
 Runtime `DockerTarget.labels` are non-hashing: a labels-only change returns the
 cached image unchanged, because the tag is unchanged and the image is not
@@ -535,6 +604,10 @@ runtime_b = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_
 
 assert runtime_a.content_hash(client=None) != runtime_b.content_hash(client=None)
 ```
+
+To build one named stage instead of the full runtime image, pass `target_stage=`
+to `build()`; see [Stage targeting and cache
+bypass](#stage-targeting-and-cache-bypass).
 
 ## copy() with content hashing
 

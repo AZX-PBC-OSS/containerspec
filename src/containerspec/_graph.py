@@ -41,6 +41,11 @@ def hash_canonical_json(canonical_json: str) -> str:
     return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
+def is_stage_base(spec: ImageSpec) -> bool:
+    """Read model-owned stage provenance without expanding its public API."""
+    return spec._base_is_stage  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+
+
 def unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
     """Return the tag-only image reference this layer wants pinned, if any.
 
@@ -145,7 +150,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     prior_names: set[str] = set()
     for stage in stages:
         stage_spec = stage.spec
-        if not stage_spec.base_is_stage and stage_spec.base.lower() in prior_names:
+        if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
             raise ValueError(
                 f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
                 "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
@@ -153,7 +158,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
         _reject_stage_shadowing_copy_from_images(stage_spec, defined_names)
         prior_names.add(stage.name.lower())
 
-    if not spec.base_is_stage and spec.base.lower() in prior_names:
+    if not is_stage_base(spec) and spec.base.lower() in prior_names:
         raise ValueError(
             f"FROM {spec.base!r} shadows an earlier build stage of the same name; "
             "use ImageSpec.from_stage() to build on a stage"
@@ -165,7 +170,7 @@ def pinned_from_ref(spec: ImageSpec, resolved_digests: Mapping[str, str]) -> str
     """Return ``spec.base`` pinned to its resolved digest when it is eligible for pinning."""
     if (
         spec.pin_digest
-        and not spec.base_is_stage
+        and not is_stage_base(spec)
         and "@" not in spec.base
         and spec.base in resolved_digests
     ):
@@ -298,7 +303,7 @@ def _build_canonical_payload(
     if include_stage_name:
         _validate_final_stage_name(spec, stage_names)
 
-    base_is_unpinned = spec.pin_digest and not spec.base_is_stage and "@" not in spec.base
+    base_is_unpinned = spec.pin_digest and not is_stage_base(spec) and "@" not in spec.base
     if base_is_unpinned and spec.base in resolved_digests:
         base_entry: dict[str, Any] = {"ref": spec.base, "digest": resolved_digests[spec.base]}
     else:

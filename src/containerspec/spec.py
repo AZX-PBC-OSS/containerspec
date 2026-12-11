@@ -1109,11 +1109,6 @@ class ImageSpec:
             )
         return result
 
-    @property
-    def base_is_stage(self) -> bool:
-        """Whether ``base`` names an earlier build stage rather than a registry image."""
-        return self._base_is_stage
-
     def parent_stage(self) -> StageSpec | None:
         """Return the registered build stage this spec builds FROM, when it is stage-derived."""
         if not self._base_is_stage:

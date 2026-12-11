@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     # Annotation-only: backends.py imports this module's targets lazily, so a
     # runtime import here would close the cycle.
     from containerspec.backends import BuildBackend
+else:
+    # Keep the previously resolvable runtime Any annotation without a cycle.
+    BuildBackend = Any
 
 logger = logging.getLogger("containerspec")
 

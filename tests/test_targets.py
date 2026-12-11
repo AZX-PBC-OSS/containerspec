@@ -11,7 +11,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
@@ -22,6 +22,7 @@ from containerspec import (
     AtomicCacheTarget,
     BuildahBackend,
     BuildError,
+    BuildTarget,
     BuiltImage,
     DockerTarget,
     FirecrackerRootfs,
@@ -276,6 +277,20 @@ def _assert_static_tampering_emits_integrity_failed(
 
     assert integrity_reasons(caplog) == ["artifact_sha256_mismatch", "artifact_size_mismatch"]
     assert _miss_reasons(caplog) == []
+
+
+class TestBuildTargetAnnotations:
+    @pytest.mark.parametrize(
+        "target_type",
+        [BuildTarget, DockerTarget, FirecrackerRootfsTarget, OciTarget],
+        ids=["protocol", "docker", "rootfs", "oci"],
+    )
+    def test_export_backend_annotation_resolves_at_runtime(
+        self, target_type: type[BuildTarget]
+    ) -> None:
+        # Static narrowing must not turn the previously resolvable Any annotation
+        # into a NameError for runtime callers or require a reciprocal import.
+        assert get_type_hints(target_type.export)["backend"] is Any
 
 
 class TestDockerTarget:

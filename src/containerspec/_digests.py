@@ -13,7 +13,12 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from containerspec._graph import collect_stages, pinned_from_ref, unpinned_image_ref
+from containerspec._graph import (
+    collect_stages,
+    is_stage_base,
+    pinned_from_ref,
+    unpinned_image_ref,
+)
 from containerspec.layers import AddPython
 from containerspec.validation import (
     require_buildkit_for_uv_version,
@@ -58,7 +63,7 @@ def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]
             ordered.append(ref)
 
     def _collect_from_spec(candidate: ImageSpec) -> None:
-        if not candidate.base_is_stage:
+        if not is_stage_base(candidate):
             _add(candidate.base, eligible=candidate.pin_digest)
         for layer in candidate.layers:
             ref = unpinned_image_ref(layer, buildkit=buildkit)
@@ -175,7 +180,7 @@ def has_unpinned_external_refs(
     """
     digests = resolved_digests or {}
     for candidate in (*(stage.spec for stage in collect_stages(spec)), spec):
-        if not candidate.base_is_stage and "@" not in pinned_from_ref(candidate, digests):
+        if not is_stage_base(candidate) and "@" not in pinned_from_ref(candidate, digests):
             return True
         for layer in candidate.layers:
             ref = unpinned_image_ref(layer, buildkit=buildkit)

@@ -458,6 +458,9 @@ class TestMultiStageBuild:
 
 
 class TestStageProvenanceAndDigests:
+    def test_stage_provenance_does_not_expand_the_public_model_surface(self) -> None:
+        assert "base_is_stage" not in ImageSpec.__dict__
+
     def test_from_stage_records_its_parent_stage(self) -> None:
         stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
             "builder"
@@ -466,10 +469,6 @@ class TestStageProvenanceAndDigests:
         assert ImageSpec.from_stage(stage).parent_stage() is stage
         assert ImageSpec.from_registry("base").parent_stage() is None
         assert ImageSpec(base="base").parent_stage() is None
-
-        assert ImageSpec.from_stage(stage).base_is_stage is True
-        assert ImageSpec.from_registry("base").base_is_stage is False
-        assert ImageSpec(base="base").base_is_stage is False
 
     @pytest.mark.parametrize(
         ("parent_pin_digest", "child_pin_digest"),

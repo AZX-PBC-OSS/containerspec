@@ -873,7 +873,7 @@ class TestBuildClientAndBackendResolution:
                 started.set()
                 assert release.wait(timeout=5)
                 raise BuildError(
-                    "docker buildx version probe timed out after 5s; "
+                    "docker buildx version probe timed out after 30s; "
                     "pass backend=DockerBackend() to opt into the classic builder explicitly"
                 )
             finally:

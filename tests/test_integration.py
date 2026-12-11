@@ -2853,6 +2853,73 @@ class TestReusableAndSystemUserAccounts:
         assert expected_error in error.stderr
 
 
+class TestStopsignalAndShell:
+    """Real builds verifying STOPSIGNAL/SHELL config and built-in POSIX insulation."""
+
+    @pytest.mark.asyncio
+    async def test_stopsignal_and_shell_are_recorded_in_the_image_config(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .stopsignal("SIGQUIT")
+            .shell(["/bin/false"])
+            .entrypoint([])
+        )
+        built = await spec.build(docker_tag_factory("containerspec-test-stopsignal-shell"))
+
+        config = _docker_inspect(built.tag, timeout=30)[0]["Config"]
+        assert isinstance(config, dict)
+        assert config["StopSignal"] == "SIGQUIT"
+        assert config["Shell"] == ["/bin/false"]
+
+    @pytest.mark.asyncio
+    async def test_built_in_posix_layers_run_after_a_non_posix_shell(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            .stopsignal(9)
+            .shell(["/bin/false"])
+            .user(uid=1000, gid=1000, name="app")
+            .chown("/data")
+            .entrypoint([])
+        )
+        built = await spec.build(docker_tag_factory("containerspec-test-shell-insulation"))
+
+        config = _docker_inspect(built.tag, timeout=30)[0]["Config"]
+        assert isinstance(config, dict)
+        assert config["StopSignal"] == "9"
+        result = _docker_run(
+            built.tag, "sh", "-c", 'id -u && id -g && stat -c "%u:%g" /data', timeout=30
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().splitlines() == ["1000", "1000", "1000:1000"]
+
+    @pytest.mark.asyncio
+    async def test_inherited_shell_still_insulates_child_stage_layers(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        parent = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            .shell(["/bin/false"])
+            .user(uid=1000, gid=1000, name="app")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(parent).chown("/data").entrypoint([])
+        built = await child.build(docker_tag_factory("containerspec-test-inherited-shell"))
+
+        result = _docker_run(built.tag, "sh", "-c", 'id -u && stat -c "%u:%g" /data', timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().splitlines() == ["1000", "1000:1000"]
+
+
 class TestBuildkitCopyChmodAndMounts:
     """Real BuildKit builds for ``COPY --chmod``, cache mounts, and secret mounts.
 

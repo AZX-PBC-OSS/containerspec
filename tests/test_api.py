@@ -30,6 +30,8 @@ from containerspec import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    Shell,
+    Stopsignal,
     SwitchUser,
     User,
     UvPipInstall,
@@ -370,6 +372,27 @@ class TestImageSpecFluentApi:
         spec = ImageSpec.from_registry("base").dnf_install("git", "curl")
         assert isinstance(spec.layers[0], DnfInstall)
         assert spec.layers[0].packages == ("curl", "git")
+
+    def test_stopsignal_appends_a_canonical_layer(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).stopsignal("quit")
+
+        assert isinstance(spec.layers[0], Stopsignal)
+        assert spec.layers[0].signal == "SIGQUIT"
+
+    def test_shell_appends_a_layer_and_keeps_argv_order(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).shell(
+            ["/bin/bash", "-euo", "pipefail", "-c"]
+        )
+
+        assert isinstance(spec.layers[0], Shell)
+        assert spec.layers[0].commands == ("/bin/bash", "-euo", "pipefail", "-c")
+
+    def test_stopsignal_and_shell_chain_without_mutating_the_original(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        updated = base.stopsignal(9).shell(["/bin/sh", "-c"])
+
+        assert base.layers == ()
+        assert [type(layer) for layer in updated.layers] == [Stopsignal, Shell]
 
 
 class TestInputValidation:
@@ -1052,6 +1075,40 @@ class TestFluentEagerValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match="expose port must be an int"):
             base.expose(8080, "8000")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "signal",
+        [
+            pytest.param(True, id="bool"),
+            pytest.param(0, id="zero"),
+            pytest.param(65, id="too-high"),
+            pytest.param("SIG", id="sig-alone"),
+            pytest.param("RTMIN+16", id="realtime-overflow"),
+        ],
+    )
+    def test_stopsignal_rejects_invalid_input_before_appending(self, signal: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="stopsignal"):
+            base.stopsignal(signal)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("commands", ["/bin/sh", b"/bin/sh"], ids=["str", "bytes"])
+    def test_shell_rejects_a_bare_string(self, commands: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="sequence of str"):
+            base.shell(commands)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    @pytest.mark.parametrize(
+        "commands",
+        [[], [""], ["/bin/sh", "a\nb"]],
+        ids=["empty", "blank-executable", "newline"],
+    )
+    def test_shell_rejects_invalid_argv_before_appending(self, commands: list[str]) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="shell"):
+            base.shell(commands)
+        assert base.layers == ()
 
     @pytest.mark.parametrize("content_hash", [0, False], ids=["int", "bool"])
     def test_copy_rejects_a_non_str_content_hash_before_disk_access(

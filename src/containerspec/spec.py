@@ -44,6 +44,8 @@ from containerspec.layers import (
     RunCommands,
     RunMount,
     RustInstall,
+    Shell,
+    Stopsignal,
     SwitchUser,
     SystemUpdate,
     User,
@@ -67,7 +69,9 @@ from containerspec.validation import (
     validate_package,
     validate_python_requirement,
     validate_repo_name,
+    validate_shell_commands,
     validate_stage_name,
+    validate_stopsignal,
     validate_str,
     validate_target_stage,
     validate_tuple,
@@ -800,6 +804,55 @@ class ImageSpec:
     def volume(self, *paths: str) -> ImageSpec:
         validated = tuple(sorted(validate_volume_path(path, field="volume path") for path in paths))
         return self._with(Volume(paths=validated))
+
+    def stopsignal(self, signal: str | int) -> ImageSpec:
+        """Set the signal the runtime sends to stop the container (``STOPSIGNAL``).
+
+        Docker and Podman send this signal first when stopping the container and
+        only escalate to ``SIGKILL`` after the grace period, so it must match the
+        signal the wrapped process handles for a graceful shutdown (``SIGQUIT``
+        for nginx, ``SIGINT`` for JVM and Python applications).
+
+        Args:
+            signal: A Linux signal name such as ``"SIGTERM"`` or ``"term"``, or a
+                signal number between 1 and 64. Names are case-insensitive, an
+                optional single ``SIG`` prefix is normalized, and the real-time
+                spellings ``"RTMIN"``, ``"RTMIN+1"`` through ``"RTMIN+15"``,
+                ``"RTMAX-14"`` through ``"RTMAX-1"``, and ``"RTMAX"`` are
+                accepted. Names and numbers are never cross-mapped, so ``9``
+                renders ``STOPSIGNAL 9`` while ``"KILL"`` renders
+                ``STOPSIGNAL SIGKILL``.
+
+        Raises:
+            ValueError: If ``signal`` is a boolean, an out-of-range number, or not
+                a known Linux signal name (including ``"SIG"`` alone, a
+                ``"SIGSIGTERM"`` double prefix, or a non-ASCII lookalike).
+        """
+        return self._with(Stopsignal(signal=validate_stopsignal(signal)))
+
+    def shell(self, commands: Sequence[str]) -> ImageSpec:
+        """Override the shell for later shell-form instructions (``SHELL``).
+
+        The directive applies to every subsequent shell-form ``RUN``, ``CMD``,
+        and ``ENTRYPOINT``, including commands emitted by :meth:`run_commands`.
+        The built-in layers that emit POSIX shell syntax (:meth:`add_python`,
+        :meth:`chown`, and :meth:`user`) are insulated: they keep running under
+        ``/bin/sh`` so a non-POSIX shell cannot break them.
+
+        Args:
+            commands: The shell argv, for example
+                ``["/bin/bash", "-euo", "pipefail", "-c"]`` or
+                ``["cmd.exe", "/S", "/C"]``. It renders as a JSON exec-form
+                array, so element content needs no quoting.
+
+        Raises:
+            TypeError: If ``commands`` is ``None``, a bare
+                ``str``/``bytes``/``bytearray``, or not a sequence.
+            ValueError: If ``commands`` is empty, an element is not a ``str``,
+                the executable is blank, or an element contains a control
+                character, a Unicode line separator, or a lone surrogate.
+        """
+        return self._with(Shell(commands=validate_shell_commands(commands)))
 
     def healthcheck(
         self,

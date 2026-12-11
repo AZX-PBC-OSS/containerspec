@@ -43,7 +43,9 @@ from containerspec.validation import (
     validate_python_index_url,
     validate_python_requirement,
     validate_secret_mount_id,
+    validate_shell_commands,
     validate_stage_name,
+    validate_stopsignal,
     validate_str,
     validate_tuple,
     validate_user_spec,
@@ -574,6 +576,37 @@ class Volume(Layer):
 
 
 @dataclass(frozen=True)
+class Stopsignal(Layer):
+    """Set the signal the runtime sends to stop the container (``STOPSIGNAL``).
+
+    ``signal`` is stored in canonical form: a numeric signal (``"9"``) or a
+    ``SIG``-prefixed Linux signal name (``"SIGTERM"``). Construction rejects a
+    boolean, an out-of-range number, an unknown name, and any value that would
+    break out of the directive.
+    """
+
+    signal: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "signal", validate_stopsignal(self.signal))
+
+
+@dataclass(frozen=True)
+class Shell(Layer):
+    """Override the shell for later shell-form instructions (``SHELL``).
+
+    ``commands`` is the interpreter argv, rendered as a JSON exec-form array. It
+    applies to every later shell-form ``RUN``, ``CMD``, and ``ENTRYPOINT``; the
+    built-in POSIX layers insulate themselves by running under ``/bin/sh``.
+    """
+
+    commands: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "commands", validate_shell_commands(self.commands))
+
+
+@dataclass(frozen=True)
 class Healthcheck(Layer):
     cmd: str | tuple[str, ...] | None
     interval: str | None = None
@@ -838,6 +871,8 @@ type AnyLayer = (
     | Expose
     | Cmd
     | Volume
+    | Stopsignal
+    | Shell
     | Healthcheck
     | Copy
     | NvmInstall
@@ -1045,6 +1080,10 @@ def layer_payload(
             }
         case Volume():
             return {"type": "volume", "paths": list(layer.paths)}
+        case Stopsignal():
+            return {"type": "stopsignal", "signal": layer.signal}
+        case Shell():
+            return {"type": "shell", "commands": list(layer.commands)}
         case Healthcheck():
             hc_payload: dict[str, Any] = {
                 "type": "healthcheck",

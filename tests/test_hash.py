@@ -712,6 +712,34 @@ class TestCopyCanonicalRenderSha256:
         assert first.tag("app", client=None) == second.tag("app", client=None)
 
 
+class TestStopsignalAndShellHash:
+    def test_named_and_numbered_signals_are_distinct_images(self) -> None:
+        named = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGTERM")
+        numbered = ImageSpec.from_registry("base", pin_digest=False).stopsignal(15)
+
+        assert named.content_hash(client=None) != numbered.content_hash(client=None)
+        assert (
+            named._canonical_payload(client=None)["render_sha256"]
+            != numbered._canonical_payload(client=None)["render_sha256"]
+        )
+
+    def test_shell_joins_the_canonical_payload_and_rendered_identity(self) -> None:
+        plain = ImageSpec.from_registry("base", pin_digest=False).add_python("3.12")
+        custom = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/false"])
+            .add_python("3.12")
+        )
+
+        custom_payload = custom._canonical_payload(client=None)
+        assert custom_payload["layers"][0] == {"type": "shell", "commands": ["/bin/false"]}
+        assert custom_payload["layers"][1] == {"type": "add_python", "version": "3.12"}
+        assert (
+            custom_payload["render_sha256"]
+            != plain._canonical_payload(client=None)["render_sha256"]
+        )
+
+
 class TestRunCommandsMountHash:
     def test_mount_order_is_semantic(self) -> None:
         cache = CacheMount("/var/cache/app")

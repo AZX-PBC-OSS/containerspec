@@ -63,7 +63,9 @@ _PUBLIC_EXPORTS = frozenset(
         "PnpmInstall",
         "RustInstall",
         "SecretMount",
+        "Shell",
         "StageSpec",
+        "Stopsignal",
         "UvxInstall",
         "YarnInstall",
         "ZypperInstall",
@@ -191,6 +193,14 @@ class TestPublicApi:
                 id="digest",
             ),
             pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").stopsignal("SIGSIGTERM"),
+                id="stopsignal",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").shell(["sh", "a\nb"]),
+                id="shell",
+            ),
             pytest.param(
                 lambda: ImageSpec.from_registry("base", pin_digest=1),  # type: ignore[arg-type]  # runtime type boundary
                 id="option",

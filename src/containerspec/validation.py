@@ -136,6 +136,59 @@ _UV_VERSION_PATTERN = re.compile(
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
 _LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
+# Linux signal names for STOPSIGNAL, mirroring moby/sys/signal's non-MIPS
+# ``SignalMap``: 34 standard names plus the 31 real-time spellings. ``UNUSED``
+# is intentionally absent; the historical ``CLD``, ``IOT``, ``IO``, and ``POLL``
+# aliases are included. ``RTMIN+0``/``RTMIN+16`` are absent by construction.
+_STANDARD_SIGNAL_NAMES: Final[tuple[str, ...]] = (
+    "ABRT",
+    "ALRM",
+    "BUS",
+    "CHLD",
+    "CLD",
+    "CONT",
+    "FPE",
+    "HUP",
+    "ILL",
+    "INT",
+    "IO",
+    "IOT",
+    "KILL",
+    "PIPE",
+    "POLL",
+    "PROF",
+    "PWR",
+    "QUIT",
+    "SEGV",
+    "STKFLT",
+    "STOP",
+    "SYS",
+    "TERM",
+    "TRAP",
+    "TSTP",
+    "TTIN",
+    "TTOU",
+    "URG",
+    "USR1",
+    "USR2",
+    "VTALRM",
+    "WINCH",
+    "XCPU",
+    "XFSZ",
+)
+_REALTIME_SIGNAL_NAMES: Final[tuple[str, ...]] = (
+    "RTMIN",
+    *(f"RTMIN+{offset}" for offset in range(1, 16)),
+    *(f"RTMAX-{offset}" for offset in range(14, 0, -1)),
+    "RTMAX",
+)
+_SIGNAL_NAMES: Final[frozenset[str]] = frozenset((*_STANDARD_SIGNAL_NAMES, *_REALTIME_SIGNAL_NAMES))
+# Linux real-time signals are 32..64, so 64 is the highest number STOPSIGNAL may carry.
+_MAX_SIGNAL_NUMBER: Final[int] = 64
+# Canonical numeric spelling: no sign, no whitespace, no leading zeros (which
+# would let ``09`` and ``9`` render differently for one signal).
+_SIGNAL_NUMBER_PATTERN = re.compile(r"[1-9][0-9]*", re.ASCII)
+
 # File modes (``COPY --chmod``, BuildKit ``mode=``): three or four octal digits,
 # canonicalized to the four-digit form so ``755`` and ``0755`` are one value.
 # ``fullmatch`` (never a trailing-``$``) and ``re.ASCII`` keep a trailing newline
@@ -191,6 +244,18 @@ def neutralize_lone_surrogates(text: str) -> str:
     return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
+def _has_forbidden_control_character(value: str) -> bool:
+    """Whether ``value`` carries a C0/C1 control or a Unicode line separator.
+
+    Every one of these characters would corrupt or split a single Dockerfile
+    directive when interpolated, so validators reject them uniformly.
+    """
+    return any(
+        ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F or character in ("\u2028", "\u2029")
+        for character in value
+    )
+
+
 def validate_package(name: object) -> str:
     """Validate a package name against a safe pattern to prevent shell injection."""
     if not isinstance(name, str):
@@ -239,7 +304,7 @@ def _validate_python_install_value(value: object, *, field: str) -> str:
         raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
     if stripped != value:
         raise SpecValidationError(f"Invalid {field}: leading or trailing whitespace is not allowed")
-    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+    if _has_forbidden_control_character(value):
         raise SpecValidationError(
             f"Invalid {field}: control characters and Unicode line separators are not allowed"
         )
@@ -944,7 +1009,7 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
         raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
     if value != value.strip():
         raise SpecValidationError(f"{field} cannot start or end with whitespace")
-    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+    if _has_forbidden_control_character(value):
         raise SpecValidationError(
             f"{field} cannot contain control characters or Unicode line separators"
         )
@@ -1074,6 +1139,91 @@ def validate_duration(value: str, *, field: str) -> str:
     return _validate(value, field=field, pattern=_DURATION_PATTERN)
 
 
+def validate_stopsignal(value: object) -> str:
+    """Validate and canonicalize a ``STOPSIGNAL`` value.
+
+    Integers in ``1..64`` and canonical ASCII numbers stay numbers; a Linux
+    signal name is matched case-insensitively against the non-MIPS signal table
+    and rendered with exactly one ``SIG`` prefix. Names and numbers are never
+    cross-mapped: ``9`` renders ``9`` and ``KILL`` renders ``SIGKILL``, because
+    the signal table is kernel-version dependent and only the caller knows which
+    spelling the runtime process expects.
+    """
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        raise SpecValidationError(
+            f"stopsignal must be a signal name or number, got {type(value).__name__}"
+        )
+    if isinstance(value, int):
+        if not 1 <= value <= _MAX_SIGNAL_NUMBER:
+            raise SpecValidationError(
+                f"Invalid stopsignal: integer must be between 1 and {_MAX_SIGNAL_NUMBER}"
+            )
+        return str(value)
+    if not value.isascii():
+        raise SpecValidationError(
+            f"Invalid stopsignal: {value!r}. Must be an ASCII Linux signal name or a "
+            f"number between 1 and {_MAX_SIGNAL_NUMBER}"
+        )
+    if _SIGNAL_NUMBER_PATTERN.fullmatch(value) is not None:
+        # Canonical digit strings can be compared lexically, avoiding Python's
+        # integer-string conversion limit on arbitrarily large invalid input.
+        max_number = str(_MAX_SIGNAL_NUMBER)
+        if len(value) > len(max_number) or (len(value) == len(max_number) and value > max_number):
+            raise SpecValidationError(
+                f"Invalid stopsignal: number must be between 1 and {_MAX_SIGNAL_NUMBER}"
+            )
+        return value
+    name = value.upper()
+    if name.startswith("SIG"):
+        name = name[3:]
+    if name in _SIGNAL_NAMES:
+        return f"SIG{name}"
+    raise SpecValidationError(
+        f"Invalid stopsignal: {value!r}. Must be a Linux signal name such as 'SIGTERM', "
+        f"'term', or a number between 1 and {_MAX_SIGNAL_NUMBER}"
+    )
+
+
+def validate_shell_commands(value: object) -> tuple[str, ...]:
+    """Validate a ``SHELL`` argv at the construction boundary.
+
+    ``SHELL`` renders as a JSON exec-form array, so element content is inert;
+    the boundary still rejects the shapes that would corrupt the Dockerfile (an
+    empty argv, non-``str`` elements, a blank executable, control characters,
+    Unicode line separators, and lone surrogates). A bare
+    ``str``/``bytes``/``bytearray`` is a container-shape error rather than a
+    one-argument shell.
+    """
+    if isinstance(value, str | bytes | bytearray):
+        raise TypeError(
+            f"shell commands must be a sequence of str, not a bare {type(value).__name__}"
+        )
+    if not isinstance(value, Sequence):
+        raise TypeError(f"shell commands must be a sequence of str, got {type(value).__name__}")
+    commands = tuple(cast(Sequence[object], value))
+    if not commands:
+        raise SpecValidationError("shell requires at least one command")
+    validated: list[str] = []
+    for index, command in enumerate(commands):
+        if not isinstance(command, str):
+            raise SpecValidationError(
+                f"shell commands[{index}] must be a str, got {type(command).__name__}"
+            )
+        if _has_forbidden_control_character(command):
+            raise SpecValidationError(
+                f"Invalid shell commands[{index}]: control characters and Unicode line "
+                "separators are not allowed"
+            )
+        if _LONE_SURROGATE_RE.search(command):
+            raise SpecValidationError(
+                f"Invalid shell commands[{index}]: lone surrogates are not allowed"
+            )
+        validated.append(command)
+    if not validated[0].strip():
+        raise SpecValidationError("shell executable cannot be blank")
+    return tuple(validated)
+
+
 def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:
     """Validate an explicit uv release version such as ``0.14.0`` or ``0.14.0-rc.1``.
 
@@ -1143,7 +1293,7 @@ def validate_directive_value(value: object, *, field: str) -> str:
     """Validate a directive value and normalize it for strict UTF-8 rendering."""
     if not isinstance(value, str):
         raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
-    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+    if _has_forbidden_control_character(value):
         raise SpecValidationError(
             f"Invalid {field}: control characters and Unicode line separators are not allowed"
         )

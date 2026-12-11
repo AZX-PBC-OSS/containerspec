@@ -3019,6 +3019,143 @@ class TestDockerfileExpressiveness:
             ImageSpec.from_registry("base", pin_digest=False, stage_name="bad\nUSER root")
 
 
+class TestStopsignalAndShellRendering:
+    def test_renders_a_signal_name_with_its_comment(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGQUIT").to_dockerfile()
+
+        assert '# stopsignal("SIGQUIT")\nSTOPSIGNAL SIGQUIT\n' in df
+
+    def test_renders_a_numeric_signal_verbatim(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).stopsignal(9).to_dockerfile()
+
+        assert '# stopsignal("9")\nSTOPSIGNAL 9\n' in df
+
+    def test_renders_shell_as_a_json_array(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .to_dockerfile()
+        )
+
+        assert (
+            '# shell(["/bin/bash", "-euo", "pipefail", "-c"])\n'
+            'SHELL ["/bin/bash", "-euo", "pipefail", "-c"]\n'
+        ) in df
+
+
+class TestPosixLayerInsulationFromCustomShell:
+    """Built-in POSIX shell-form layers keep running under ``/bin/sh``.
+
+    A custom ``SHELL`` applies to later shell-form instructions, so these layers
+    switch to an explicit ``/bin/sh -c`` exec form once one is active while
+    keeping their legacy shell form byte-for-byte when it is not.
+    """
+
+    def test_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["cmd.exe", "/S", "/C"])
+            .user(uid=1000, gid=1000, name="app")
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "groupadd -g 1000 app" in argv[2]
+        assert "useradd -u 1000 -g 1000" in argv[2]
+
+    def test_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .to_dockerfile()
+        )
+
+        assert "RUN if ! (while IFS=: read -r n" in df
+        assert "useradd -u 1000 -g 1000" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_chown_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .shell(["cmd.exe", "/S", "/C"])
+            .chown("/data")
+            .to_dockerfile()
+        )
+
+        assert (
+            'USER root\nRUN ["/bin/sh", "-c", "mkdir -p /data && chown -R 2000:2000 /data"]\n'
+            "USER 2000:2000"
+        ) in df
+
+    def test_chown_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .chown("/data")
+            .to_dockerfile()
+        )
+
+        assert "RUN mkdir -p /data && chown -R 2000:2000 /data" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_runs_every_shell_form_step_under_posix_sh(self, buildkit: bool) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .shell(["/bin/false"])
+            .add_python("3.12")
+            .to_dockerfile(buildkit=buildkit)
+        )
+
+        run_argvs = [_exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        # BuildKit only runs the shared venv step; portable mode also downloads uv.
+        assert len(run_argvs) == (1 if buildkit else 2)
+        for argv in run_argvs:
+            assert argv[:2] == ["/bin/sh", "-c"]
+            assert argv[2].strip()
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_keeps_shell_form_without_a_custom_shell(self, buildkit: bool) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .to_dockerfile(buildkit=buildkit)
+        )
+
+        assert "RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_non_root_portable_add_python_install_is_insulated(self) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, distro="debian")
+            .shell(["/bin/false"])
+            .user(uid=1000, gid=1000, name="app")
+            .add_python("3.12")
+            .to_dockerfile(buildkit=False)
+        )
+
+        run_argvs = [_exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        # User creation, the portable uv download into the non-root bin directory,
+        # and the shared venv step.
+        assert len(run_argvs) == 3
+        for argv in run_argvs:
+            assert argv[:2] == ["/bin/sh", "-c"]
+        assert "/home/app/.local/bin" in run_argvs[1][2]
+
+    def test_run_commands_still_honors_the_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_commands("echo $0")
+            .to_dockerfile()
+        )
+
+        assert "RUN echo $0" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+
 class TestHealthcheckRendering:
     def test_healthcheck_none(self) -> None:
         df = ImageSpec.from_registry("base", pin_digest=False).healthcheck(None).to_dockerfile()

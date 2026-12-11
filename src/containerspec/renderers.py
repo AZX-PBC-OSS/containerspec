@@ -57,6 +57,8 @@ from containerspec.layers import (
     RunMount,
     RustInstall,
     SecretMount,
+    Shell,
+    Stopsignal,
     SwitchUser,
     SystemUpdate,
     User,
@@ -205,6 +207,20 @@ def _exec_run(mounts: list[str], args: list[str]) -> str:
     """
     active_mounts = [m for m in mounts if m]
     return " ".join(["RUN", *active_mounts, json.dumps(args)])
+
+
+def _posix_run(command: str, ctx: RenderContext) -> str:
+    """Render a built-in POSIX ``RUN`` line, insulated from a custom ``SHELL``.
+
+    Docker applies an earlier ``SHELL`` directive to every later shell-form
+    ``RUN``, so a stage that selects a non-POSIX shell would break the built-in
+    layers that emit POSIX shell syntax. Without a custom shell these keep the
+    legacy shell form byte-for-byte; with one active they run explicitly under
+    ``/bin/sh -c``, which is the interpreter their syntax was written for.
+    """
+    if ctx.shell is not None:
+        return _exec_run([], ["/bin/sh", "-c", command])
+    return f"RUN {command}"
 
 
 def _inherited_owner_params(ctx: RenderContext) -> list[str] | None:
@@ -378,6 +394,9 @@ class RenderContext:
     # known, or None when expand=True and the value references a variable ($).
     env_home_set: bool = False
     env_home: str | None = None
+    # Active SHELL layer argv. Built-in POSIX layers switch to an explicit
+    # ``/bin/sh -c`` when set; ``None`` keeps their legacy shell-form output.
+    shell: tuple[str, ...] | None = None
     known_users: dict[str, _KnownUser] = field(default_factory=_empty_known_users)
     known_uids: dict[int, _KnownUser] = field(default_factory=_empty_known_uids)
     # Names requested by ``on_conflict="reuse"``. The account that actually owns
@@ -694,6 +713,8 @@ class RenderContext:
                 self.current_user = None
                 self.switched_user = layer.user
                 self.switched_home = layer.home
+        elif isinstance(layer, Shell):
+            self.shell = layer.commands
         elif isinstance(layer, RustInstall):
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
         elif isinstance(layer, SystemUpdate):
@@ -791,6 +812,10 @@ def render_layer(
             return _render_cmd(layer)
         case Volume():
             return _render_volume(layer)
+        case Stopsignal():
+            return _render_stopsignal(layer)
+        case Shell():
+            return _render_shell(layer)
         case Healthcheck():
             return _render_healthcheck(layer)
         case Copy():
@@ -903,17 +928,19 @@ def _render_add_python(
             else _generic_ensure_curl()
         )
         install_cmd = _uv_portable_install_cmd("/bin", ensure_downloader=ensure_downloader)
-        lines.append(f"RUN {install_cmd}")
+        lines.append(_posix_run(install_cmd, ctx))
     else:
         uv_bin_dir = f"{ctx.home}/.local/bin"
         install_cmd = _uv_portable_install_cmd(uv_bin_dir, ensure_downloader=None)
-        lines.append(f"RUN {install_cmd}")
+        lines.append(_posix_run(install_cmd, ctx))
         lines.append(f"ENV PATH={uv_bin_dir}:$PATH")
 
     lines.extend(
         [
             f"ENV UV_PYTHON_INSTALL_DIR={python_dir}",
-            f"RUN uv python install {version} && uv venv --python {version} {venv_dir}",
+            _posix_run(
+                f"uv python install {version} && uv venv --python {version} {venv_dir}", ctx
+            ),
             f"ENV PATH={venv_dir}/bin:$PATH",
             f"ENV VIRTUAL_ENV={venv_dir}",
         ]
@@ -1264,10 +1291,10 @@ def _render_chown(layer: Chown, ctx: RenderContext) -> list[str]:
 
     if not ctx.is_root:
         lines.append("USER root")
-        lines.append(f"RUN mkdir -p {path} && chown -R {uid}:{gid} {path}")
+        lines.append(_posix_run(f"mkdir -p {path} && chown -R {uid}:{gid} {path}", ctx))
         lines.append(f"USER {ctx.user_directive}")
     else:
-        lines.append(f"RUN mkdir -p {path} && chown -R {uid}:{gid} {path}")
+        lines.append(_posix_run(f"mkdir -p {path} && chown -R {uid}:{gid} {path}", ctx))
     return lines
 
 
@@ -1311,11 +1338,13 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
     if layer.on_conflict == "reuse":
         return _render_reuse_user(layer, ctx, profile, distro)
     if layer.system:
-        return _render_system_user(layer, profile, distro)
-    return _render_legacy_user(layer, profile, distro)
+        return _render_system_user(layer, ctx, profile, distro)
+    return _render_legacy_user(layer, ctx, profile, distro)
 
 
-def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+def _render_legacy_user(
+    layer: User, ctx: RenderContext, profile: DistroProfile, distro: str | None
+) -> list[str]:
     """Render a conventional account through the legacy distro templates."""
     name = layer.name
     uid = layer.uid
@@ -1353,13 +1382,15 @@ def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None)
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
     return lines
 
 
-def _render_system_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+def _render_system_user(
+    layer: User, ctx: RenderContext, profile: DistroProfile, distro: str | None
+) -> list[str]:
     """Render a system account from the profile's pure creation commands."""
     commands: UserCreationCommands = resolve_user_creation_commands(
         profile,
@@ -1403,7 +1434,7 @@ def _render_system_user(layer: User, profile: DistroProfile, distro: str | None)
         )
     else:
         user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
-    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
     return lines
@@ -1424,7 +1455,7 @@ def _render_reuse_user(
         create_home=layer.create_home,
         system=layer.system,
     )
-    lines = [_user_comment(layer), f"RUN {setup}"]
+    lines = [_user_comment(layer), _posix_run(setup, ctx)]
     if layer.switch:
         lines.append(f"USER {layer.uid}:{layer.gid}")
         if _reuse_emits_env_home(layer, ctx):
@@ -1457,6 +1488,15 @@ def _render_cmd(layer: Cmd) -> list[str]:
 def _render_volume(layer: Volume) -> list[str]:
     paths_repr = ", ".join(json.dumps(p) for p in layer.paths)
     return [f"# volume({paths_repr})", f"VOLUME {json.dumps(list(layer.paths))}"]
+
+
+def _render_stopsignal(layer: Stopsignal) -> list[str]:
+    return [f"# stopsignal({json.dumps(layer.signal)})", f"STOPSIGNAL {layer.signal}"]
+
+
+def _render_shell(layer: Shell) -> list[str]:
+    commands = json.dumps(list(layer.commands))
+    return [f"# shell({commands})", f"SHELL {commands}"]
 
 
 def _render_healthcheck(layer: Healthcheck) -> list[str]:

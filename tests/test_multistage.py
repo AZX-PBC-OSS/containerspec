@@ -944,3 +944,22 @@ class TestMultiStageSyntaxDirective:
 
         assert df.startswith(f"# syntax={syntax}\nFROM python:3.12-slim AS builder\n")
         assert df.count("# syntax=") == 1
+
+
+class TestStageInheritedShell:
+    def test_a_parent_stage_shell_insulates_built_in_layers_in_both_stages(self) -> None:
+        parent = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .shell(["cmd.exe", "/S", "/C"])
+            .user(uid=1000, gid=1000, name="app")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(parent).chown("/data")
+
+        df = child.to_dockerfile()
+
+        parent_body, child_body = df.split("FROM base\n", 1)
+        assert 'RUN ["/bin/sh", "-c", ' in parent_body
+        assert "RUN if ! (while IFS=: read -r n" not in parent_body
+        assert 'RUN ["/bin/sh", "-c", ' in child_body
+        assert '"mkdir -p /data && chown -R 1000:1000 /data"' in child_body

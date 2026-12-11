@@ -310,6 +310,39 @@ def _default_buildkit_backend() -> BuildBackend:
     return BuildKitBackend(builder=os.environ.get("BUILDX_BUILDER") or None)
 
 
+@contextlib.contextmanager
+def _temporary_buildx_container_builder() -> Iterator[str]:
+    """Create and bootstrap an isolated ``docker-container`` buildx builder."""
+    name = f"containerspec-e2e-{uuid.uuid4().hex[:8]}"
+    try:
+        created = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker",
+                "buildx",
+                "create",
+                "--driver",
+                "docker-container",
+                "--bootstrap",
+                "--name",
+                name,
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if created.returncode != 0:
+            detail = created.stderr.decode(errors="replace").strip()
+            pytest.fail(f"`docker buildx create` exited {created.returncode}: {detail}")
+        yield name
+    finally:
+        subprocess.run(  # noqa: S603
+            ["docker", "buildx", "rm", "--force", name],  # noqa: S607
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+
+
 def _make_backend(backend_name: str) -> BuildBackend:
     from containerspec import DockerBackend
 
@@ -1121,29 +1154,44 @@ class TestBuildInvocationOptions:
         cache_dir.mkdir()
         spec = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .run_commands("echo cache-ok > /etc/cache-marker")
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
+            )
             .entrypoint([])
         )
 
-        await spec.build(
-            docker_tag_factory("containerspec-test-local-cache-out"),
-            backend=BuildKitBackend(
-                builder=os.environ.get("BUILDX_BUILDER") or None,
-                cache_to=(f"type=local,dest={cache_dir},mode=max",),
-            ),
-        )
+        configured_builder = os.environ.get("BUILDX_BUILDER") or None
+        with (
+            contextlib.nullcontext(configured_builder)
+            if configured_builder is not None
+            else _temporary_buildx_container_builder()
+        ) as export_builder:
+            cold = await spec.build(
+                docker_tag_factory("containerspec-test-local-cache-out"),
+                backend=BuildKitBackend(
+                    builder=export_builder,
+                    cache_to=(f"type=local,dest={cache_dir},mode=max",),
+                ),
+            )
         assert any(cache_dir.iterdir()), "BuildKit wrote no external local cache entries"
+        cold_result = _docker_run(cold.tag, "cat", "/etc/cache-marker")
+        assert cold_result.returncode == 0, cold_result.stderr.decode()
+        cold_marker = cold_result.stdout.strip()
+        assert len(cold_marker) == 32
 
-        warm = await spec.build(
-            docker_tag_factory("containerspec-test-local-cache-in"),
-            backend=BuildKitBackend(
-                builder=os.environ.get("BUILDX_BUILDER") or None,
-                cache_from=(f"type=local,src={cache_dir}",),
-            ),
-        )
-        result = _docker_run(warm.tag, "cat", "/etc/cache-marker")
-        assert result.returncode == 0, result.stderr.decode()
-        assert result.stdout.strip() == b"cache-ok"
+        # Build on a fresh builder with an empty internal cache so only the
+        # exported local cache can reproduce the nondeterministic marker.
+        with _temporary_buildx_container_builder() as import_builder:
+            warm = await spec.build(
+                docker_tag_factory("containerspec-test-local-cache-in"),
+                backend=BuildKitBackend(
+                    builder=import_builder,
+                    cache_from=(f"type=local,src={cache_dir}",),
+                ),
+            )
+        warm_result = _docker_run(warm.tag, "cat", "/etc/cache-marker")
+        assert warm_result.returncode == 0, warm_result.stderr.decode()
+        assert warm_result.stdout.strip() == cold_marker
 
     @pytest.mark.asyncio
     async def test_native_platform_changes_the_tag_and_builds(

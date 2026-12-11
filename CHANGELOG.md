@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.5.0...v0.5.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* harden build lifecycle, package-manager rendering, and stage-graph cache identity ([#66](https://github.com/AZX-PBC-OSS/containerspec/issues/66)) ([ee8e871](https://github.com/AZX-PBC-OSS/containerspec/commit/ee8e871cd6a4e7b9d1893603704d6c07d3eb7df6))
+
 ## [0.5.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.4.0...v0.5.0) (2026-12-10)
 
 

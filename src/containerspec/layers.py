@@ -451,6 +451,13 @@ class Chown(Layer):
             validate_int(self.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID)
 
 
+# How ``.user()`` reacts when the base image already occupies the requested
+# uid/gid. ``error`` keeps the fail-closed default; ``reuse`` opts into the
+# pure-POSIX preflight that reuses (or completes) the existing account.
+type UserConflictPolicy = Literal["error", "reuse"]
+_USER_CONFLICT_POLICIES: Final[tuple[str, ...]] = get_args(UserConflictPolicy.__value__)
+
+
 @dataclass(frozen=True)
 class User(Layer):
     """Create a non-root account and switch to it (or defer with ``switch=False``).
@@ -459,8 +466,12 @@ class User(Layer):
     no home directory, a service directory (``/var/lib/app``), or a login shell
     that cannot start an interactive session. The default ``create_home=True,
     home=None, shell=None`` keeps the distro's conventional account creation.
-    With ``switch=False`` the account is created and registered for later
-    ``switch_user()`` lookups while the previously active user stays active.
+    With ``switch=False`` the account is registered for later ``switch_user()``
+    lookups (by numeric ``uid:gid`` for reuse) while the previous user stays active.
+    ``system=True`` creates a system account (``useradd -r``/``adduser -S``) with
+    the caller's numeric ids used verbatim. ``on_conflict="reuse"`` accepts a
+    uid/gid the base image already occupies and reuses that account instead of
+    failing closed.
     """
 
     uid: int
@@ -471,6 +482,9 @@ class User(Layer):
     home: str | None = None
     shell: str | None = None
     switch: bool = True
+    _: KW_ONLY
+    system: bool = False
+    on_conflict: UserConflictPolicy = "error"
 
     def __post_init__(self) -> None:
         validate_int(self.uid, field="user uid", min_value=0, max_value=MAX_UID_GID)
@@ -479,6 +493,12 @@ class User(Layer):
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
         validate_bool(self.switch, field="user switch")
+        validate_bool(self.system, field="user system")
+        if self.on_conflict not in _USER_CONFLICT_POLICIES:
+            valid = ", ".join(repr(policy) for policy in _USER_CONFLICT_POLICIES)
+            raise SpecValidationError(
+                f"user on_conflict must be one of {valid} — got {self.on_conflict!r}"
+            )
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -491,7 +511,7 @@ class User(Layer):
 
     @property
     def effective_home(self) -> str:
-        """The home directory this account records in ``/etc/passwd``."""
+        """The home used for account creation and direct-reuse ``ENV HOME``."""
         return self.home if self.home is not None else f"/home/{self.name}"
 
 
@@ -1001,6 +1021,10 @@ def layer_payload(
                 user_payload["shell"] = layer.shell
             if not layer.switch:
                 user_payload["switch"] = False
+            if layer.system:
+                user_payload["system"] = True
+            if layer.on_conflict != "error":
+                user_payload["on_conflict"] = layer.on_conflict
             return user_payload
         case SwitchUser():
             switch_payload: dict[str, Any] = {"type": "switch_user", "user": layer.user}

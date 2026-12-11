@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 from dataclasses import dataclass, replace
@@ -9,8 +10,8 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount
-from containerspec.distros import DistroName, build_user_exists_check
+from containerspec import CacheMount, ImageSpec, SecretMount, SpecValidationError
+from containerspec.distros import DistroName, build_group_exists_check, build_user_exists_check
 from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
 from tests.conftest import _sha256_digest
 
@@ -1109,6 +1110,30 @@ def _run_passwd_check(
     )
 
 
+def _run_group_check(
+    group_path: Path, *, name: str = "app", gid: int = 999
+) -> subprocess.CompletedProcess[str]:
+    command = build_group_exists_check(name=name, gid=gid).replace(
+        "/etc/group", shlex.quote(str(group_path))
+    )
+    return subprocess.run(  # noqa: S603  # fixed executable; the generated command is the behavior under test
+        ["/bin/sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+def _localize_account_files(command: str, *, group_path: Path, passwd_path: Path) -> str:
+    """Redirect ``/etc/group`` and ``/etc/passwd`` reads to test fixtures, failing loudly if absent."""
+    assert "/etc/group" in command
+    assert "/etc/passwd" in command
+    return command.replace("/etc/group", shlex.quote(str(group_path))).replace(
+        "/etc/passwd", shlex.quote(str(passwd_path))
+    )
+
+
 class TestHardenedUserRendering:
     def test_passwd_check_accepts_exact_final_record_without_newline(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
@@ -1247,6 +1272,946 @@ class TestHardenedUserRendering:
         creation_line = _user_creation_line(spec.to_dockerfile())
 
         assert creation_line.endswith("then adduser -u 1000 -G app -D -H -h /home/app app; fi")
+
+
+class TestSystemUserRendering:
+    @pytest.mark.parametrize(
+        ("distro", "group_command", "user_command"),
+        [
+            pytest.param(
+                "debian",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="debian",
+            ),
+            pytest.param(
+                "rhel",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="rhel",
+            ),
+            pytest.param(
+                "fedora",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="fedora",
+            ),
+            pytest.param(
+                "arch",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="arch",
+            ),
+            pytest.param(
+                "opensuse",
+                "groupadd -r -g 999 app",
+                "useradd -r -u 999 -g 999 -m -d /home/app app",
+                id="opensuse",
+            ),
+            pytest.param(
+                "alpine",
+                "addgroup -S -g 999 app",
+                "adduser -S -u 999 -G app -D -h /home/app app",
+                id="alpine",
+            ),
+            pytest.param(
+                "busybox",
+                "addgroup -S -g 999 app",
+                "adduser -S -u 999 -G app -D -h /home/app app",
+                id="busybox",
+            ),
+        ],
+    )
+    def test_system_account_renders_distro_creation_commands(
+        self, distro: DistroName, group_command: str, user_command: str
+    ) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+        creation_line = _user_creation_line(dockerfile)
+
+        assert creation_line.startswith("RUN if ! (while IFS=: read -r n _ g _")
+        assert group_command in creation_line
+        assert user_command in creation_line
+        assert '# user(uid=999, gid=999, name="app", system=True)' in dockerfile
+        assert "USER 999:999" in dockerfile
+        assert "|| true" not in creation_line
+        assert " | " not in creation_line
+
+    @pytest.mark.parametrize(
+        ("create_home", "home", "shell", "shadow_user", "busybox_user"),
+        [
+            pytest.param(
+                True,
+                "/var/lib/app",
+                "/usr/sbin/nologin",
+                "useradd -r -u 999 -g 999 -m -d /var/lib/app -s /usr/sbin/nologin app",
+                "adduser -S -u 999 -G app -D -h /var/lib/app -s /usr/sbin/nologin app",
+                id="custom-home-and-shell",
+            ),
+            pytest.param(
+                False,
+                "/nonexistent",
+                None,
+                "useradd -r -u 999 -g 999 -M -d /nonexistent app",
+                "adduser -S -u 999 -G app -D -H -h /nonexistent app",
+                id="no-create-home",
+            ),
+        ],
+    )
+    def test_system_account_honours_home_and_shell_options(
+        self,
+        create_home: bool,
+        home: str,
+        shell: str | None,
+        shadow_user: str,
+        busybox_user: str,
+    ) -> None:
+        for distro in (*_SHADOW_DISTROS, *_BUSYBOX_DISTROS):
+            dockerfile = (
+                ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+                .user(
+                    uid=999,
+                    gid=999,
+                    name="app",
+                    system=True,
+                    create_home=create_home,
+                    home=home,
+                    shell=shell,
+                )
+                .to_dockerfile()
+            )
+            creation_line = _user_creation_line(dockerfile)
+            create_command = busybox_user if distro in _BUSYBOX_DISTROS else shadow_user
+
+            if create_home:
+                assert (
+                    f"mkdir -p /var/lib && {create_command} "
+                    "&& [ -d /var/lib/app ] && chown 999:999 /var/lib/app; fi" in creation_line
+                ), distro
+            else:
+                assert f"; then {create_command}; fi" in creation_line, distro
+                assert "mkdir -p" not in creation_line, distro
+                assert "chown" not in creation_line, distro
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_deferred_system_account_creation_does_not_switch_user(
+        self, distro: DistroName
+    ) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+            .user(uid=999, gid=999, name="app", system=True, switch=False)
+            .to_dockerfile()
+        )
+
+        assert '# user(uid=999, gid=999, name="app", switch=False, system=True)' in dockerfile
+        assert "USER 999:999" not in dockerfile
+
+    def test_alpine_flag_and_inferred_distro_render_busybox_system_commands(self) -> None:
+        flagged = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=999, gid=999, name="app", alpine=True, system=True
+        )
+        inferred = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("ca-certificates")
+            .user(uid=999, gid=999, name="app", system=True)
+        )
+
+        for spec in (flagged, inferred):
+            creation_line = _user_creation_line(spec.to_dockerfile())
+            assert "addgroup -S -g 999 app" in creation_line
+            assert "adduser -S -u 999 -G app -D -h /home/app app" in creation_line
+            assert "groupadd" not in creation_line
+
+    def test_alpine_base_without_alpine_selection_renders_shadow_utils(self) -> None:
+        """The BusyBox spelling needs an explicit or inferred Alpine profile, not the image name."""
+        dockerfile = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        creation_line = _user_creation_line(dockerfile)
+        assert "groupadd -r -g 999 app" in creation_line
+        assert "useradd -r -u 999 -g 999 -m -d /home/app app" in creation_line
+        assert "addgroup" not in creation_line
+
+    @pytest.mark.parametrize(
+        ("profile_kwargs", "create_home", "missing_fields"),
+        [
+            pytest.param(
+                {},
+                True,
+                (
+                    "group_add_cmd",
+                    "user_add_create_home_cmd",
+                    "system_flag",
+                ),
+                id="legacy-only-profile-create-home",
+            ),
+            pytest.param(
+                {},
+                False,
+                (
+                    "group_add_cmd",
+                    "user_add_no_create_home_cmd",
+                    "system_flag",
+                ),
+                id="legacy-only-profile-no-create-home",
+            ),
+            pytest.param(
+                {
+                    "group_add_cmd": "custom-groupadd{system_arg} -g {gid} {name}",
+                    "user_add_no_create_home_cmd": (
+                        "custom-useradd{system_arg} -u {uid} -g {gid} -M {name}"
+                    ),
+                },
+                False,
+                ("system_flag",),
+                id="missing-system-flag",
+            ),
+        ],
+    )
+    def test_custom_profile_without_system_templates_fails_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        profile_kwargs: dict[str, str],
+        create_home: bool,
+        missing_fields: tuple[str, ...],
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        monkeypatch.setitem(
+            DISTRO_PROFILES,
+            "customos",
+            DistroProfile(
+                group_add="custom-groupadd {gid} {name}",
+                user_add="custom-useradd {uid} {gid} {name}",
+                ensure_curl=None,
+                **profile_kwargs,
+            ),
+        )
+        base = ImageSpec.from_registry(
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        )
+
+        assert (
+            "custom-useradd 999 999 app" in base.user(uid=999, gid=999, name="app").to_dockerfile()
+        )
+
+        with pytest.raises(SpecValidationError) as excinfo:
+            base.user(
+                uid=999, gid=999, name="app", system=True, create_home=create_home
+            ).to_dockerfile()
+
+        message = str(excinfo.value)
+        assert "'customos'" in message
+        assert "missing" in message
+        for field in missing_fields:
+            assert field in message
+
+    def test_group_existence_check_matches_only_the_same_name_and_gid(self, tmp_path: Path) -> None:
+        group_path = tmp_path / "group"
+
+        group_path.write_text("root:x:0:\napp:x:999:")
+        exact = _run_group_check(group_path)
+
+        group_path.write_text("root:x:0:\napp:x:1000:\n")
+        wrong_gid = _run_group_check(group_path)
+
+        group_path.write_text("root:x:0:\nother:x:999:\n")
+        wrong_name = _run_group_check(group_path)
+
+        assert exact.returncode == 0, exact.stderr
+        assert wrong_gid.returncode == 1, wrong_gid.stderr
+        assert wrong_name.returncode == 1, wrong_name.stderr
+
+    def test_system_account_creation_is_idempotent_when_replayed(self, tmp_path: Path) -> None:
+        group_path = tmp_path / "group"
+        passwd_path = tmp_path / "passwd"
+        calls_path = tmp_path / "calls"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        group_path.write_text("root:x:0:\n")
+        passwd_path.write_text("root:x:0:0::/root:/bin/sh\n")
+
+        for command, record, target_var in (
+            ("groupadd", "app:x:999:", "GROUP_FILE"),
+            ("useradd", "app:x:999:999::/nonexistent:/bin/sh", "PASSWD_FILE"),
+        ):
+            tool = bin_dir / command
+            tool.write_text(
+                "#!/bin/sh\n"
+                f'printf \'%s\\n\' "{command} $*" >> "$ACCOUNT_CALLS"\n'
+                f"printf '%s\\n' '{record}' >> \"${target_var}\"\n"
+            )
+            tool.chmod(0o755)
+
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(
+                uid=999,
+                gid=999,
+                name="app",
+                system=True,
+                create_home=False,
+                home="/nonexistent",
+            )
+            .to_dockerfile()
+        )
+        command = _localize_account_files(
+            _user_creation_line(dockerfile).removeprefix("RUN "),
+            group_path=group_path,
+            passwd_path=passwd_path,
+        )
+        env = {
+            "PATH": str(bin_dir),
+            "ACCOUNT_CALLS": str(calls_path),
+            "GROUP_FILE": str(group_path),
+            "PASSWD_FILE": str(passwd_path),
+        }
+
+        for _ in range(2):
+            result = subprocess.run(  # noqa: S603  # fixed executable; the rendered script is under test
+                ["/bin/sh", "-c", command],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                env=env,
+            )
+            assert result.returncode == 0, result.stderr
+
+        assert calls_path.read_text().splitlines() == [
+            "groupadd -r -g 999 app",
+            "useradd -r -u 999 -g 999 -M -d /nonexistent app",
+        ]
+
+    def test_system_account_creation_failure_aborts_before_home_chown(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(tmp_path)
+        spec = ImageSpec.from_registry("base", pin_digest=False, distro="debian").user(
+            uid=1000, gid=1000, name="app", home=str(harness.account_home), system=True
+        )
+        harness = replace(harness, script=_user_creation_line(spec.to_dockerfile()))
+        tool = harness.workdir / "bin" / "useradd"
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' "${0##*/} $*" >> "$ACCOUNT_CALLS"\n'
+            "printf 'account tool failed\\n' >&2\nexit 23\n"
+        )
+        tool.chmod(0o755)
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        assert result.returncode == 23
+        assert "account tool failed" in result.stderr
+        assert result.calls == (
+            "groupadd -r -g 1000 app",
+            f"useradd -r -u 1000 -g 1000 -m -d {harness.account_home} app",
+        )
+        assert not harness.account_home.exists()
+
+
+_REUSE_USERADD_SHIM = """
+home=""
+create=0
+previous=""
+for argument in "$@"; do
+    if [ "$previous" = "-d" ]; then home="$argument"; fi
+    if [ "$argument" = "-m" ]; then create=1; fi
+    if [ "$argument" = "-M" ]; then create=0; fi
+    previous="$argument"
+done
+if [ "$create" = "1" ] && [ -n "$home" ]; then mkdir -p "$home" || exit 1; fi
+exit 0
+"""
+
+_REUSE_ADDUSER_SHIM = """
+home=""
+create=1
+previous=""
+for argument in "$@"; do
+    if [ "$previous" = "-h" ]; then home="$argument"; fi
+    if [ "$argument" = "-H" ]; then create=0; fi
+    previous="$argument"
+done
+if [ "$create" = "1" ] && [ -n "$home" ]; then mkdir -p "$home" || exit 1; fi
+exit 0
+"""
+
+
+def _write_reuse_account_shims(bin_dir: Path) -> None:
+    """Fake account tools that record argv and create the home their flags request."""
+    record = 'printf \'%s\\n\' "${0##*/} $*" >> "$ACCOUNT_CALLS"\n'
+    shims = {
+        "groupadd": "exit 0\n",
+        "addgroup": "exit 0\n",
+        "chown": "exit 0\n",
+        "useradd": _REUSE_USERADD_SHIM,
+        "adduser": _REUSE_ADDUSER_SHIM,
+    }
+    bin_dir.mkdir()
+    for name, body in shims.items():
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\n{record}{body}")
+        tool.chmod(0o755)
+
+
+class _ReuseRun(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+    calls: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ReuseHarness:
+    """A rendered reuse ``RUN`` line plus fake account tools and writable home."""
+
+    script: str
+    workdir: Path
+    calls_path: Path
+    env: dict[str, str]
+    account_home: Path
+
+    def run(
+        self,
+        *,
+        passwd: str | None,
+        group: str | None,
+        runner: tuple[str, ...] = ("/bin/sh", "-c"),
+    ) -> _ReuseRun:
+        passwd_path = self.workdir / "passwd"
+        group_path = self.workdir / "group"
+        if passwd is None:
+            passwd_path.unlink(missing_ok=True)
+        else:
+            passwd_path.write_text(passwd)
+        if group is None:
+            group_path.unlink(missing_ok=True)
+        else:
+            group_path.write_text(group)
+        self.calls_path.unlink(missing_ok=True)
+        command = _localize_account_files(
+            self.script.removeprefix("RUN "),
+            group_path=group_path,
+            passwd_path=passwd_path,
+        )
+        completed = subprocess.run(  # noqa: S603  # fixed executable; the rendered script is under test
+            (*runner, command),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=self.env,
+        )
+        calls = self.calls_path.read_text().splitlines() if self.calls_path.exists() else []
+        return _ReuseRun(completed.returncode, completed.stdout, completed.stderr, tuple(calls))
+
+
+def _reuse_harness(
+    tmp_path: Path,
+    *,
+    distro: DistroName = "debian",
+    uid: int = 1000,
+    gid: int = 1000,
+    name: str = "app",
+    home: str | None = None,
+    shell: str | None = None,
+    create_home: bool = True,
+    system: bool = False,
+) -> _ReuseHarness:
+    """Render a reuse spec and prepare fake account tools around a writable home."""
+    workdir = tmp_path / "reuse"
+    workdir.mkdir()
+    account_home = Path(home) if home is not None else workdir / "srv" / "app"
+    bin_dir = workdir / "bin"
+    _write_reuse_account_shims(bin_dir)
+    calls_path = workdir / "calls"
+    spec = ImageSpec.from_registry("base", pin_digest=False, distro=distro).user(
+        uid=uid,
+        gid=gid,
+        name=name,
+        home=str(account_home),
+        shell=shell,
+        create_home=create_home,
+        system=system,
+        on_conflict="reuse",
+    )
+    script = _user_creation_line(spec.to_dockerfile())
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "ACCOUNT_CALLS": str(calls_path),
+    }
+    return _ReuseHarness(script, workdir, calls_path, env, account_home)
+
+
+_ROOT_PASSWD = "root:x:0:0::/root:/bin/sh\n"
+_ROOT_GROUP = "root:x:0:\n"
+
+
+class TestReusableUserRendering:
+    """``on_conflict="reuse"`` renders a fail-closed dual-namespace preflight."""
+
+    def test_direct_reuse_renders_comment_user_directive_and_home(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        run_line = _user_creation_line(dockerfile)
+        assert '# user(uid=1000, gid=1000, name="app", on_conflict="reuse")' in dockerfile
+        assert "USER 1000:1000" in dockerfile
+        assert "ENV HOME=/home/app" in dockerfile
+        assert "useradd -u 1000 -g 1000 -m -d /home/app app" in run_line
+        assert "|| true" not in run_line
+        assert "getent" not in run_line
+        assert " | " not in run_line
+
+    def test_active_env_home_is_not_overridden(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .env({"HOME": "/srv/app"})
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        assert dockerfile.count("ENV HOME=") == 1
+        assert "ENV HOME=/srv/app" in dockerfile
+
+    def test_deferred_reuse_emits_no_user_or_home(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .to_dockerfile()
+        )
+
+        assert "# user(" in dockerfile
+        assert 'switch=False, on_conflict="reuse")' in dockerfile
+        assert "USER 1000:1000" not in dockerfile
+        assert "ENV HOME" not in dockerfile
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    @pytest.mark.parametrize(
+        ("system", "create_home"),
+        [(False, True), (False, False), (True, True), (True, False)],
+        ids=["regular-home", "regular-nohome", "system-home", "system-nohome"],
+    )
+    def test_creates_the_missing_account(
+        self, tmp_path: Path, distro: DistroName, system: bool, create_home: bool
+    ) -> None:
+        harness = _reuse_harness(tmp_path, distro=distro, system=system, create_home=create_home)
+        shadow = distro in _SHADOW_DISTROS
+        system_arg = (" -r" if shadow else " -S") if system else ""
+        group_cmd = f"{'groupadd' if shadow else 'addgroup'}{system_arg} -g 1000 app"
+        if shadow:
+            home_flag = "-m" if create_home else "-M"
+            user_cmd = (
+                f"useradd{system_arg} -u 1000 -g 1000 {home_flag} -d {harness.account_home} app"
+            )
+        else:
+            no_home_flag = "" if create_home else " -H"
+            user_cmd = (
+                f"adduser{system_arg} -u 1000 -G app -D{no_home_flag} -h {harness.account_home} app"
+            )
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        assert result.returncode == 0, result.stderr
+        expected_calls = [group_cmd, user_cmd]
+        if create_home:
+            expected_calls.append(f"chown 1000:1000 {harness.account_home}")
+        assert list(result.calls) == expected_calls
+        assert harness.account_home.is_dir() == create_home
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_creates_the_missing_account_with_a_custom_shell(
+        self, tmp_path: Path, distro: DistroName
+    ) -> None:
+        harness = _reuse_harness(  # noqa: S604  # login-shell path, not a subprocess shell
+            tmp_path,
+            distro=distro,
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        assert result.returncode == 0, result.stderr
+        assert len(result.calls) == 2
+        assert " -s /usr/sbin/nologin " in result.calls[1]
+
+    @pytest.mark.parametrize("failing_tool", ["groupadd", "useradd"])
+    def test_account_creation_tool_failure_aborts_the_setup(
+        self, tmp_path: Path, failing_tool: str
+    ) -> None:
+        harness = _reuse_harness(tmp_path)
+        tool = harness.workdir / "bin" / failing_tool
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' "${0##*/} $*" >> "$ACCOUNT_CALLS"\n'
+            "printf 'account tool failed\\n' >&2\nexit 23\n"
+        )
+        tool.chmod(0o755)
+
+        result = harness.run(passwd=_ROOT_PASSWD, group=_ROOT_GROUP)
+
+        expected_calls = ("groupadd -g 1000 app",)
+        if failing_tool == "useradd":
+            expected_calls += (f"useradd -u 1000 -g 1000 -m -d {harness.account_home} app",)
+        assert result.returncode == 23
+        assert "account tool failed" in result.stderr
+        assert result.calls == expected_calls
+        assert not harness.account_home.exists()
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_reuses_a_group_by_id_and_captures_its_actual_name(
+        self, tmp_path: Path, distro: DistroName
+    ) -> None:
+        harness = _reuse_harness(tmp_path, distro=distro, create_home=False)
+
+        result = harness.run(
+            passwd=_ROOT_PASSWD,
+            group="root:x:0:\nusers:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert len(result.calls) == 1, result.calls
+        if distro in _BUSYBOX_DISTROS:
+            assert result.calls[0] == (
+                f"adduser -u 1000 -G users -D -H -h {harness.account_home} app"
+            )
+        else:
+            assert result.calls[0] == (f"useradd -u 1000 -g 1000 -M -d {harness.account_home} app")
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    @pytest.mark.parametrize("existing_name", ["app", "ubuntu"])
+    @pytest.mark.parametrize("create_home", [True, False], ids=["home", "nohome"])
+    def test_reuses_an_existing_account_without_mutating_it(
+        self, tmp_path: Path, distro: DistroName, existing_name: str, create_home: bool
+    ) -> None:
+        harness = _reuse_harness(tmp_path, distro=distro, create_home=create_home)
+
+        result = harness.run(
+            passwd=(f"{_ROOT_PASSWD}{existing_name}:x:1000:1000::{harness.account_home}:/bin/sh\n"),
+            group=f"root:x:0:\n{existing_name}:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        if create_home:
+            assert list(result.calls) == [f"chown 1000:1000 {harness.account_home}"]
+        else:
+            assert result.calls == ()
+
+    def test_reuse_home_side_effect_is_a_non_recursive_chown(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(tmp_path)
+        (harness.account_home / "cache").mkdir(parents=True)
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::{harness.account_home}:/bin/sh\n",
+            group="root:x:0:\napp:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert list(result.calls) == [f"chown 1000:1000 {harness.account_home}"]
+
+    def test_existing_shell_is_preserved_when_none_is_requested(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(tmp_path, create_home=False)
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/bin/bash\n",
+            group="root:x:0:\napp:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.calls == ()
+
+    def test_explicit_matching_shell_reuses_the_account(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(  # noqa: S604  # login-shell path, not a subprocess shell
+            tmp_path,
+            shell="/usr/sbin/nologin",
+            create_home=False,
+        )
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/usr/sbin/nologin\n",
+            group="root:x:0:\napp:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.calls == ()
+
+    def test_shell_mismatch_fails_closed_naming_both_shells(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(  # noqa: S604  # login-shell path, not a subprocess shell
+            tmp_path,
+            shell="/usr/sbin/nologin",
+        )
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/bin/bash\n",
+            group="root:x:0:\napp:x:1000:\n",
+        )
+
+        assert result.returncode != 0
+        assert "/bin/bash" in result.stderr
+        assert "/usr/sbin/nologin" in result.stderr
+        assert result.calls == ()
+        assert not harness.account_home.exists()
+
+    def test_shell_mismatch_does_not_create_a_missing_group(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(  # noqa: S604  # login-shell path, not a subprocess shell
+            tmp_path,
+            shell="/usr/sbin/nologin",
+        )
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/bin/bash\n",
+            group=_ROOT_GROUP,
+        )
+
+        assert result.returncode != 0
+        assert "/bin/bash" in result.stderr
+        assert "/usr/sbin/nologin" in result.stderr
+        assert result.calls == ()
+        assert not harness.account_home.exists()
+
+    def test_system_reuse_accepts_an_existing_regular_account(self, tmp_path: Path) -> None:
+        harness = _reuse_harness(tmp_path, system=True, create_home=False)
+
+        result = harness.run(
+            passwd=f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/bin/bash\n",
+            group="root:x:0:\napp:x:1000:\n",
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.calls == ()
+
+    @pytest.mark.parametrize(
+        ("passwd", "group", "diagnostic"),
+        [
+            pytest.param(
+                _ROOT_PASSWD,
+                "root:x:0:\nother:x:1000:\napp:x:2000:\n",
+                "group app already exists with gid 2000",
+                id="group-name-wrong-gid",
+            ),
+            pytest.param(
+                f"{_ROOT_PASSWD}app:x:2000:1000::/home/app:/bin/sh\n",
+                "root:x:0:\napp:x:1000:\n",
+                "user app already exists with uid 2000",
+                id="user-name-wrong-uid",
+            ),
+            pytest.param(
+                f"{_ROOT_PASSWD}other:x:1000:2000::/home/other:/bin/sh\n",
+                _ROOT_GROUP,
+                "user other already owns uid 1000 with gid 2000",
+                id="uid-wrong-gid",
+            ),
+        ],
+    )
+    def test_conflicts_fail_closed_before_any_mutation(
+        self, tmp_path: Path, passwd: str, group: str, diagnostic: str
+    ) -> None:
+        harness = _reuse_harness(tmp_path)
+
+        result = harness.run(passwd=passwd, group=group)
+
+        assert result.returncode != 0
+        assert diagnostic in result.stderr
+        assert result.calls == ()
+        assert not harness.account_home.exists()
+
+    @pytest.mark.parametrize(
+        ("passwd", "group"),
+        [
+            pytest.param(None, _ROOT_GROUP, id="missing-passwd"),
+            pytest.param(_ROOT_PASSWD, None, id="missing-group"),
+        ],
+    )
+    def test_missing_account_files_fail_before_any_mutation(
+        self, tmp_path: Path, passwd: str | None, group: str | None
+    ) -> None:
+        harness = _reuse_harness(tmp_path, create_home=False)
+
+        result = harness.run(passwd=passwd, group=group)
+
+        assert result.returncode != 0
+        assert result.calls == ()
+
+    @pytest.mark.parametrize(
+        ("passwd", "group", "exit_ok", "expect_calls"),
+        [
+            pytest.param(
+                "root:x:0:0::/root:/bin/sh",
+                "root:x:0:",
+                True,
+                True,
+                id="create",
+            ),
+            pytest.param(
+                f"{_ROOT_PASSWD}app:x:1000:1000::/home/app:/bin/sh",
+                "root:x:0:\napp:x:1000:",
+                True,
+                False,
+                id="reuse",
+            ),
+            pytest.param(
+                f"{_ROOT_PASSWD}app:x:2000:1000::/home/app:/bin/sh",
+                "root:x:0:\napp:x:1000:",
+                False,
+                False,
+                id="conflict",
+            ),
+        ],
+    )
+    def test_scans_a_final_line_without_a_trailing_newline(
+        self, tmp_path: Path, passwd: str, group: str, exit_ok: bool, expect_calls: bool
+    ) -> None:
+        harness = _reuse_harness(tmp_path, create_home=False)
+
+        result = harness.run(passwd=passwd, group=group)
+
+        assert (result.returncode == 0) is exit_ok, result.stderr
+        assert (result.calls != ()) is expect_calls
+
+    @pytest.mark.parametrize(
+        ("passwd", "group", "succeeds"),
+        [
+            pytest.param(_ROOT_PASSWD, _ROOT_GROUP, True, id="create"),
+            pytest.param(
+                f"{_ROOT_PASSWD}other:x:1000:2000::/home/other:/bin/sh\n",
+                _ROOT_GROUP,
+                False,
+                id="conflict",
+            ),
+        ],
+    )
+    def test_runs_unchanged_under_bash_pipefail(
+        self, tmp_path: Path, passwd: str, group: str, succeeds: bool
+    ) -> None:
+        harness = _reuse_harness(tmp_path, create_home=False)
+
+        result = harness.run(passwd=passwd, group=group, runner=("bash", "-o", "pipefail", "-c"))
+
+        assert (result.returncode == 0) is succeeds, result.stderr
+        assert (result.calls != ()) is succeeds
+
+    @pytest.mark.parametrize(
+        ("profile_kwargs", "system", "missing_fields"),
+        [
+            pytest.param(
+                {},
+                False,
+                ("group_add_cmd", "user_add_no_create_home_cmd"),
+                id="legacy-only-profile",
+            ),
+            pytest.param(
+                {},
+                True,
+                ("group_add_cmd", "user_add_no_create_home_cmd", "system_flag"),
+                id="legacy-only-profile-system",
+            ),
+            pytest.param(
+                {
+                    "group_add_cmd": "custom-groupadd{system_arg} -g {gid} {name}",
+                    "user_add_no_create_home_cmd": (
+                        "custom-useradd{system_arg} -u {uid} -g {gid} -M {name}"
+                    ),
+                },
+                True,
+                ("system_flag",),
+                id="missing-system-flag",
+            ),
+        ],
+    )
+    def test_custom_profile_without_creation_commands_fails_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        profile_kwargs: dict[str, str],
+        system: bool,
+        missing_fields: tuple[str, ...],
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        monkeypatch.setitem(
+            DISTRO_PROFILES,
+            "customos",
+            DistroProfile(
+                group_add="custom-groupadd {gid} {name}",
+                user_add="custom-useradd {uid} {gid} {name}",
+                ensure_curl=None,
+                **profile_kwargs,
+            ),
+        )
+        spec = ImageSpec.from_registry(
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        )
+
+        with pytest.raises(SpecValidationError) as excinfo:
+            spec.user(
+                uid=999,
+                gid=999,
+                name="app",
+                create_home=False,
+                system=system,
+                on_conflict="reuse",
+            ).to_dockerfile()
+
+        message = str(excinfo.value)
+        assert "'customos'" in message
+        assert "missing" in message
+        for field_name in missing_fields:
+            assert field_name in message
+
+    def test_custom_profile_reuse_does_not_require_a_system_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec.distros import DISTRO_PROFILES, DistroProfile
+
+        monkeypatch.setitem(
+            DISTRO_PROFILES,
+            "customos",
+            DistroProfile(
+                group_add="custom-groupadd {gid} {name}",
+                user_add="custom-useradd {uid} {gid} {name}",
+                ensure_curl=None,
+                group_add_cmd="custom-groupadd{system_arg} -g {gid} {name}",
+                user_add_create_home_cmd=(
+                    "custom-useradd{system_arg} -u {uid} -g {gid} -m -d {home} {name}"
+                ),
+            ),
+        )
+        spec = ImageSpec.from_registry(
+            "customos:1.0",
+            pin_digest=False,
+            distro="customos",  # type: ignore[arg-type]  # profile registered at runtime
+        )
+
+        dockerfile = spec.user(uid=1000, gid=1000, name="app", on_conflict="reuse").to_dockerfile()
+
+        run_line = _user_creation_line(dockerfile)
+        assert "custom-groupadd -g 1000 app" in run_line
+        assert "custom-useradd -u 1000 -g 1000 -m -d /home/app app" in run_line
+
+    def test_alpine_flag_renders_busybox_reuse_commands(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .user(uid=999, gid=999, name="app", alpine=True, on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        run_line = _user_creation_line(dockerfile)
+        assert "addgroup -g 999 app" in run_line
+        assert 'adduser -u 999 -G "$cs_g" -D -h /home/app app' in run_line
+        assert "groupadd" not in run_line
 
 
 class TestNativePackageManagerRendering:

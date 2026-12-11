@@ -468,6 +468,20 @@ class TestImageSpecHash:
         deferred = base.user(uid=1000, gid=1000, name="app", switch=False)
         assert switching.content_hash(client=None) != deferred.content_hash(client=None)
 
+    def test_system_user_creation_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        regular = base.user(uid=999, gid=999, name="app")
+        system = base.user(uid=999, gid=999, name="app", system=True)
+
+        assert regular.content_hash(client=None) != system.content_hash(client=None)
+
+    def test_reuse_conflict_policy_changes_content_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        fail_closed = base.user(uid=1000, gid=1000, name="app")
+        reused = base.user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+
+        assert fail_closed.content_hash(client=None) != reused.content_hash(client=None)
+
     def test_user_render_profile_change_updates_dockerfile_and_content_hash(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

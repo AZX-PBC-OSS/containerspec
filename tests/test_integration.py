@@ -37,7 +37,7 @@ import pytest
 from tests.conftest import assert_no_secret_in_logs, export_staging_dirs, log_records
 
 if TYPE_CHECKING:
-    from containerspec import BuildBackend, BuiltImage
+    from containerspec import BuildBackend, BuildError, BuiltImage, ImageSpec
     from containerspec.distros import DistroName
 
 pytestmark = pytest.mark.e2e
@@ -351,6 +351,20 @@ def _make_backend(backend_name: str) -> BuildBackend:
     if backend_name == "docker":
         return DockerBackend()
     raise ValueError(f"Unknown backend_name: {backend_name!r}")
+
+
+async def _build_failing(spec: ImageSpec, tag: str) -> BuildError:
+    """Build ``spec`` through BuildKit expecting ``BuildError``, removing its Dockerfile."""
+    from containerspec import BuildError
+
+    saved_path: str | None = None
+    try:
+        with pytest.raises(BuildError) as exc_info:
+            await spec.build(tag, backend=_default_buildkit_backend())
+        saved_path = exc_info.value.dockerfile_path
+        return exc_info.value
+    finally:
+        _unlink_if_present(saved_path)
 
 
 def _normalize_tar_path(name: str) -> str:
@@ -2210,6 +2224,424 @@ class TestPortableAndExpressiveBuilds:
         run_result = _docker_run(tag, "jq", "--version", timeout=30)
         assert run_result.returncode == 0, run_result.stderr.decode()
         assert b"jq-" in run_result.stdout
+
+
+class TestReusableAndSystemUserAccounts:
+    """Real-Docker checks for reused (``on_conflict="reuse"``) and system accounts.
+
+    Every case builds through ``ImageSpec.build()`` and the default BuildKit
+    backend, then inspects the running image, so real shadow-utils and BusyBox
+    behaviour, the emitted ``USER``/``ENV HOME`` directives, and ``BuiltImage``
+    metadata are verified instead of the rendered Dockerfile.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "base",
+        [
+            pytest.param("node:22-slim", id="node"),
+            pytest.param("ubuntu:24.04", id="ubuntu"),
+        ],
+    )
+    async def test_default_user_creation_fails_closed_on_a_preoccupied_uid_gid(
+        self, base: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .entrypoint([])
+        )
+        error = await _build_failing(
+            spec, docker_tag_factory("containerspec-test-user-uid-conflict")
+        )
+
+        assert error.stderr is not None
+        assert "GID '1000' already exists" in error.stderr
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "existing_name", "existing_home"),
+        [
+            pytest.param("node:22-slim", "node", "/home/node", id="node"),
+            pytest.param("ubuntu:24.04", "ubuntu", "/home/ubuntu", id="ubuntu"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "create_home",
+        [
+            pytest.param(True, id="create-home"),
+            pytest.param(False, id="no-create-home"),
+        ],
+    )
+    async def test_reusing_a_preoccupied_uid_gid_builds_a_runnable_account(
+        self,
+        base: str,
+        existing_name: str,
+        existing_home: str,
+        create_home: bool,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False)
+            .user(
+                uid=1000,
+                gid=1000,
+                name="app",
+                create_home=create_home,
+                on_conflict="reuse",
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-user-reuse"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 1000
+        assert built.hf_home == ("/home/app/.cache/huggingface" if create_home else None)
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; printf "%s\\n" "$HOME"; getent passwd 1000; getent group 1000',
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        lines = identity.stdout.decode().splitlines()
+        assert lines[0] == "1000"
+        assert lines[1] == "1000"
+        assert lines[2] == "/home/app"
+        passwd_fields = lines[3].split(":")
+        assert passwd_fields[0] == existing_name
+        assert passwd_fields[2:4] == ["1000", "1000"]
+        assert passwd_fields[5] == existing_home
+        group_fields = lines[4].split(":")
+        assert group_fields[0] == existing_name
+        assert group_fields[2] == "1000"
+
+        if create_home:
+            home_check = _docker_run(
+                built.tag,
+                "sh",
+                "-c",
+                "stat -c %u:%g /home/app && touch /home/app/writable "
+                "&& ! getent passwd app && ! getent group app",
+            )
+            assert home_check.returncode == 0, home_check.stderr.decode()
+            assert home_check.stdout.decode().strip() == "1000:1000"
+        else:
+            home_check = _docker_run(
+                built.tag,
+                "sh",
+                "-c",
+                "test ! -e /home/app && ! getent passwd app && ! getent group app",
+            )
+            assert home_check.returncode == 0, home_check.stderr.decode()
+            assert home_check.stdout == b""
+
+    @pytest.mark.asyncio
+    async def test_busybox_reuses_an_existing_gid_under_its_group_name(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            .user(uid=10001, gid=100, name="app", on_conflict="reuse")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-user-reuse-gid"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 10001
+        assert built.hf_home == "/home/app/.cache/huggingface"
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; id -gn; printf "%s\\n" "$HOME"; getent passwd app; getent group 100',
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        lines = identity.stdout.decode().splitlines()
+        assert lines[0] == "10001"
+        assert lines[1] == "100"
+        assert lines[2] == "users"
+        assert lines[3] == "/home/app"
+        passwd_fields = lines[4].split(":")
+        assert passwd_fields[0] == "app"
+        assert passwd_fields[2:4] == ["10001", "100"]
+        assert passwd_fields[5] == "/home/app"
+        group_fields = lines[5].split(":")
+        assert group_fields[0] == "users"
+        assert group_fields[2] == "100"
+
+        home_check = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "stat -c %u:%g /home/app && touch /home/app/writable && ! getent group app",
+        )
+        assert home_check.returncode == 0, home_check.stderr.decode()
+        assert home_check.stdout.decode().strip() == "10001:100"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro", "create_home", "home"),
+        [
+            pytest.param("python:3.12-slim", "debian", True, "/home/app", id="debian-create-home"),
+            pytest.param(
+                "python:3.12-slim", "debian", False, "/nonexistent", id="debian-no-create-home"
+            ),
+            pytest.param("alpine:3.20", "alpine", True, "/home/app", id="alpine-create-home"),
+            pytest.param(
+                "alpine:3.20", "alpine", False, "/nonexistent", id="alpine-no-create-home"
+            ),
+        ],
+    )
+    async def test_system_account_builds_with_real_system_tools(
+        self,
+        base: str,
+        distro: DistroName,
+        create_home: bool,
+        home: str,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .user(uid=999, gid=998, name="app", system=True, create_home=create_home, home=home)
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-system-user"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 999
+        assert built.hf_home == (f"{home}/.cache/huggingface" if create_home else None)
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; printf "%s\\n" "$HOME"; getent passwd app; getent group app',
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        lines = identity.stdout.decode().splitlines()
+        assert lines[0] == "999"
+        assert lines[1] == "998"
+        assert lines[2] == home
+        passwd_fields = lines[3].split(":")
+        assert passwd_fields[0] == "app"
+        assert passwd_fields[2:4] == ["999", "998"]
+        assert passwd_fields[5] == home
+        group_fields = lines[4].split(":")
+        assert group_fields[0] == "app"
+        assert group_fields[2] == "998"
+
+        if create_home:
+            home_check = _docker_run(
+                built.tag, "sh", "-c", f"stat -c %u:%g {home} && touch {home}/writable"
+            )
+            assert home_check.returncode == 0, home_check.stderr.decode()
+            assert home_check.stdout.decode().strip() == "999:998"
+        else:
+            home_check = _docker_run(built.tag, "sh", "-c", f"test ! -e {home}")
+            assert home_check.returncode == 0, home_check.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_system_reuse_creates_a_fresh_system_account(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=999, gid=998, name="app", system=True, on_conflict="reuse")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-system-reuse-new"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 999
+        assert built.hf_home == "/home/app/.cache/huggingface"
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; printf "%s\\n" "$HOME"; getent passwd app; getent group app',
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        lines = identity.stdout.decode().splitlines()
+        assert lines[0] == "999"
+        assert lines[1] == "998"
+        assert lines[2] == "/home/app"
+        assert lines[3].split(":")[0] == "app"
+        assert lines[3].split(":")[2:4] == ["999", "998"]
+        assert lines[4].split(":")[0] == "app"
+        assert lines[4].split(":")[2] == "998"
+
+        home_check = _docker_run(
+            built.tag, "sh", "-c", "stat -c %u:%g /home/app && touch /home/app/writable"
+        )
+        assert home_check.returncode == 0, home_check.stderr.decode()
+        assert home_check.stdout.decode().strip() == "999:998"
+
+    @pytest.mark.asyncio
+    async def test_system_reuse_accepts_an_existing_regular_account(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", system=True, on_conflict="reuse")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-system-reuse-existing"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 1000
+        assert built.hf_home == "/home/app/.cache/huggingface"
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; printf "%s\\n" "$HOME"; getent passwd 1000; ! getent passwd app',
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        lines = identity.stdout.decode().splitlines()
+        assert lines[0] == "1000"
+        assert lines[1] == "1000"
+        assert lines[2] == "/home/app"
+        assert lines[3].split(":")[0] == "node"
+        assert lines[3].split(":")[5] == "/home/node"
+
+        home_check = _docker_run(
+            built.tag, "sh", "-c", "stat -c %u:%g /home/app && touch /home/app/writable"
+        )
+        assert home_check.returncode == 0, home_check.stderr.decode()
+        assert home_check.stdout.decode().strip() == "1000:1000"
+
+    @pytest.mark.asyncio
+    async def test_deferred_reuse_activates_the_account_by_numeric_id(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .env({"HOME": "/home/app"})
+            .switch_user("1000:1000")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-user-reuse-deferred"),
+            backend=_default_buildkit_backend(),
+        )
+
+        assert built.uid == 1000
+        assert built.hf_home == "/home/app/.cache/huggingface"
+
+        result = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; printf "%s\\n" "$HOME"; stat -c %u:%g /home/app; '
+            "touch /home/app/writable && echo writable && ! getent passwd app",
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().splitlines() == [
+            "1000",
+            "1000",
+            "/home/app",
+            "1000:1000",
+            "writable",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro", "uid", "gid", "name", "shell", "expected_error"),
+        [
+            pytest.param(
+                "node:22-slim",
+                None,
+                1000,
+                2000,
+                "app",
+                None,
+                "user node already owns uid 1000 with gid 1000, but this spec requires gid 2000",
+                id="uid-with-wrong-gid",
+            ),
+            pytest.param(
+                "alpine:3.20",
+                "alpine",
+                406,
+                100,
+                "guest",
+                None,
+                "user guest already exists with uid 405, but this spec requires uid 406",
+                id="name-with-wrong-uid",
+            ),
+            pytest.param(
+                "node:22-slim",
+                None,
+                2000,
+                2000,
+                "node",
+                None,
+                "group node already exists with gid 1000, but this spec requires gid 2000",
+                id="name-with-wrong-gid",
+            ),
+            pytest.param(
+                "ubuntu:24.04",
+                None,
+                1000,
+                1000,
+                "app",
+                "/bin/sh",
+                "already owns uid 1000 with shell /bin/bash, but this spec requires shell /bin/sh",
+                id="shell-mismatch",
+            ),
+        ],
+    )
+    async def test_reuse_fails_closed_on_an_existing_identity_conflict(
+        self,
+        base: str,
+        distro: DistroName | None,
+        uid: int,
+        gid: int,
+        name: str,
+        shell: str | None,
+        expected_error: str,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            .user(uid=uid, gid=gid, name=name, shell=shell, on_conflict="reuse")
+            .entrypoint([])
+        )
+        error = await _build_failing(spec, docker_tag_factory("containerspec-test-user-mismatch"))
+
+        assert error.stderr is not None
+        assert expected_error in error.stderr
 
 
 class TestBuildkitCopyChmodAndMounts:

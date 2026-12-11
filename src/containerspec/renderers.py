@@ -14,7 +14,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
 
-from containerspec.distros import build_user_exists_check, get_profile, infer_distro_from_base
+from containerspec.distros import (
+    DistroProfile,
+    UserCreationCommands,
+    build_group_exists_check,
+    build_reuse_user_setup,
+    build_user_exists_check,
+    get_profile,
+    infer_distro_from_base,
+    resolve_user_creation_commands,
+)
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -328,8 +337,14 @@ def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
 class _KnownUser(NamedTuple):
     uid: int
     gid: int
+    # Render-time home when the account was created by ``.user()`` with
+    # ``create_home=True``; ``None`` when no home is owned or the reused
+    # account's home is unknown at render time.
     home: str | None
-    passwd_home: str
+    # The ``/etc/passwd`` home this spec created. ``None`` for an account reused
+    # via ``on_conflict="reuse"``: the existing entry's home is unknown here.
+    passwd_home: str | None
+    create_home: bool
 
 
 def _empty_known_users() -> dict[str, _KnownUser]:
@@ -337,6 +352,10 @@ def _empty_known_users() -> dict[str, _KnownUser]:
 
 
 def _empty_known_uids() -> dict[int, _KnownUser]:
+    return {}
+
+
+def _empty_reuse_aliases() -> dict[str, tuple[int, int]]:
     return {}
 
 
@@ -361,6 +380,10 @@ class RenderContext:
     env_home: str | None = None
     known_users: dict[str, _KnownUser] = field(default_factory=_empty_known_users)
     known_uids: dict[int, _KnownUser] = field(default_factory=_empty_known_uids)
+    # Names requested by ``on_conflict="reuse"``. The account that actually owns
+    # the uid/gid may carry a different name, so these are only used to fail
+    # ``switch_user()`` fast with the unambiguous numeric spelling.
+    reuse_aliases: dict[str, tuple[int, int]] = field(default_factory=_empty_reuse_aliases)
 
     @property
     def _safe_env_home(self) -> str | None:
@@ -379,7 +402,7 @@ class RenderContext:
             return False
         if self.switched_user is not None:
             identity = self._switched_identity()
-            return identity is not None and identity.home is None
+            return identity is not None and not identity.create_home
         if self.current_user is not None:
             return not self.current_user.create_home
         return False
@@ -392,8 +415,9 @@ class RenderContext:
         rendering, except while a ``create_home=False`` account has not opted
         back in via ``switch_user(..., home=...)``. Returns ``None`` when the
         active account has ``create_home=False`` without opt-in, when an active
-        ``ENV HOME`` cannot be resolved safely, or when ``switch_user()``
-        targets an unknown user without ``home=``.
+        ``ENV HOME`` cannot be resolved safely, when ``switch_user()`` targets an
+        unknown user without ``home=``, or when a reused account's home is
+        otherwise unknown and no ``ENV HOME`` pins it.
         """
         if self._has_disabled_home:
             return None
@@ -423,6 +447,22 @@ class RenderContext:
             return None
         return self._lookup_identity(self.switched_user)
 
+    def _reject_reuse_aliases(self, user: str) -> None:
+        """Reject switching by a name whose reused account is only known by its id."""
+        user_part, _, group_part = user.partition(":")
+        for part in (user_part, group_part):
+            if not part or part.isdigit() or part in self.known_users:
+                continue
+            reused = self.reuse_aliases.get(part)
+            if reused is None:
+                continue
+            uid, gid = reused
+            raise SpecValidationError(
+                f'switch_user({user!r}) is ambiguous: .user(..., on_conflict="reuse") '
+                f"reuses whichever account already owns uid {uid}, gid {gid}, which may "
+                f'not be named {part!r}. Call .switch_user("{uid}:{gid}").'
+            )
+
     @property
     def home(self) -> str:
         """The active user's home directory.
@@ -435,7 +475,8 @@ class RenderContext:
         ``.user()`` and without an active ``ENV HOME`` keep the conventional
         ``/home/<name>`` assumption, and ``switch_user(..., home=...)`` restores
         home-based operations when ``home`` agrees with the account's runtime
-        ``$HOME``.
+        ``$HOME``. A reused account's ``/etc/passwd`` home is unknown at render
+        time, so pair ``home=`` with a matching ``ENV HOME`` for those accounts.
         """
         resolved = self.known_home
         if resolved is not None:
@@ -463,6 +504,16 @@ class RenderContext:
         user_part = (self.switched_user or "").partition(":")[0]
         if user_part and not user_part.isdigit():
             return f"/home/{user_part}"
+        if self.switched_user is not None:
+            identity = self._switched_identity()
+            if identity is not None and identity.passwd_home is None:
+                raise SpecValidationError(
+                    f"Cannot determine home directory for reused account "
+                    f'{self.switched_user!r}: .user(..., on_conflict="reuse") does not '
+                    "know its /etc/passwd home at render time. Set "
+                    '.env({"HOME": "/absolute/path"}) before the home-dependent layer '
+                    "(and pass the matching home= to switch_user())."
+                )
         raise SpecValidationError(
             f"Cannot determine home directory for numeric USER {self.switched_user!r}; "
             "pass home= to switch_user() or create the user with .user() first"
@@ -546,29 +597,79 @@ class RenderContext:
             return
 
         identity = self._lookup_identity(user)
-        if identity is not None and norm_home != normalize_abs_path(identity.passwd_home):
-            raise SpecValidationError(
-                f"switch_user({user!r}, home={home!r}) conflicts with the account's "
-                f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
-                f"not change runtime $HOME from {identity.passwd_home!r}. Create the home "
-                f"via .user(..., home={home!r}), record matching home={home!r} on "
-                f".user(..., create_home=False, home={home!r}) when provisioning it "
-                f'outside .user(), or set .env({{"HOME": {home!r}}}) before switch_user().'
-            )
+        if identity is not None:
+            if identity.passwd_home is None:
+                raise SpecValidationError(
+                    f"switch_user({user!r}, home={home!r}) cannot be verified against "
+                    'runtime $HOME because .user(..., on_conflict="reuse") does not '
+                    "know the reused account's /etc/passwd home at render time. Set "
+                    f'.env({{"HOME": {home!r}}}) before switch_user() so runtime $HOME '
+                    "and the render-time home agree."
+                )
+            if norm_home != normalize_abs_path(identity.passwd_home):
+                raise SpecValidationError(
+                    f"switch_user({user!r}, home={home!r}) conflicts with the account's "
+                    f"/etc/passwd home {identity.passwd_home!r}: a bare USER directive does "
+                    f"not change runtime $HOME from {identity.passwd_home!r}. Create the home "
+                    f"via .user(..., home={home!r}), record matching home={home!r} on "
+                    f".user(..., create_home=False, home={home!r}) when provisioning it "
+                    f'outside .user(), or set .env({{"HOME": {home!r}}}) before switch_user().'
+                )
 
     def update(self, layer: AnyLayer) -> None:
         """Update context state after a layer has been rendered."""
         if isinstance(layer, User):
-            identity = _KnownUser(
-                uid=layer.uid,
-                gid=layer.gid,
-                home=layer.effective_home if layer.create_home else None,
-                passwd_home=layer.effective_home,
-            )
-            # The account is always registered for later .switch_user() lookups;
-            # with switch=False the previously active user stays active.
-            self.known_users[layer.name] = identity
-            self.known_uids[layer.uid] = identity
+            if layer.on_conflict == "reuse":
+                identity = _KnownUser(
+                    uid=layer.uid,
+                    gid=layer.gid,
+                    home=None,
+                    passwd_home=None,
+                    create_home=layer.create_home,
+                )
+                # The requested name is not necessarily the reused account's name,
+                # so only the uid is registered for a new identity. When the spec
+                # created the account, retain its known passwd/home paths while the
+                # latest layer's create_home controls home-based operations. Keep the
+                # named and numeric lookups on that same merged identity.
+                existing = self.known_uids.get(layer.uid)
+                if existing is None or existing.passwd_home is None:
+                    self.known_uids[layer.uid] = identity
+                else:
+                    # Reuse leaves passwd unchanged. Its create_home=True only makes
+                    # the known passwd home usable when that path was already enabled
+                    # or is the path this layer creates.
+                    same_home = normalize_abs_path(layer.effective_home) == normalize_abs_path(
+                        existing.passwd_home
+                    )
+                    merged = existing._replace(
+                        home=(
+                            existing.passwd_home
+                            if layer.create_home and (existing.home is not None or same_home)
+                            else None
+                        ),
+                        create_home=layer.create_home,
+                    )
+                    self.known_uids[layer.uid] = merged
+                    for name, known in self.known_users.items():
+                        if known is existing:
+                            self.known_users[name] = merged
+                self.reuse_aliases[layer.name] = (layer.uid, layer.gid)
+                if _reuse_emits_env_home(layer, self):
+                    self.env_home_set = True
+                    self.env_home = layer.effective_home
+            else:
+                identity = _KnownUser(
+                    uid=layer.uid,
+                    gid=layer.gid,
+                    home=layer.effective_home if layer.create_home else None,
+                    passwd_home=layer.effective_home,
+                    create_home=layer.create_home,
+                )
+                # The account is always registered for later .switch_user() lookups;
+                # with switch=False the previously active user stays active.
+                self.known_users[layer.name] = identity
+                self.known_uids[layer.uid] = identity
             if layer.switch:
                 self.current_user = layer
                 self.switched_user = None
@@ -580,6 +681,7 @@ class RenderContext:
                 self.env_home_set = True
                 self.env_home = None if (layer.expand and "$" in raw_home) else raw_home
         elif isinstance(layer, SwitchUser):
+            self._reject_reuse_aliases(layer.user)
             self.has_selected_user = True
             user_part, _, group_part = layer.user.partition(":")
             if is_root_user_part(user_part) and (not group_part or is_root_user_part(group_part)):
@@ -1114,11 +1216,17 @@ def resolve_chown_uid_gid(layer: Chown, ctx: RenderContext) -> tuple[int, int]:
             validate_int(layer.gid, field="chown gid", min_value=0, max_value=MAX_UID_GID),
         )
     if not ctx.has_selected_user:
-        if ctx.known_users:
+        if ctx.known_users or ctx.known_uids:
+            reuse_hint = (
+                ' An account created with on_conflict="reuse" must use its numeric uid:gid.'
+                if ctx.reuse_aliases
+                else ""
+            )
             raise SpecValidationError(
                 f'chown("{layer.path}"): root is still active because the preceding .user() '
-                "call used switch=False. Call .switch_user(<name or uid>) to activate the "
-                "account before .chown(), or pass uid= and gid= explicitly."
+                "call used switch=False. Call .switch_user(<name or numeric uid:gid>) to "
+                "activate the account before .chown(), or pass uid= and gid= explicitly."
+                f"{reuse_hint}"
             )
         raise SpecValidationError(
             f'chown("{layer.path}"): no preceding .user() or .switch_user() layer. '
@@ -1167,22 +1275,8 @@ def _render_switch_user(layer: SwitchUser) -> list[str]:
     return [f'# switch_user("{layer.user}")', f"USER {layer.user}"]
 
 
-def _render_user(layer: User, ctx: RenderContext) -> list[str]:
-    """Render user creation using distro-specific commands from DistroProfile.
-
-    The all-default account keeps the legacy ``user_add`` template byte-for-byte.
-    Any custom option switches to the profile's ``user_add_create_home`` or
-    ``user_add_no_create_home`` template with an exact ``/etc/passwd`` check, and
-    fails closed when the profile cannot express the option set.
-    """
-    distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
-    profile = get_profile(distro)
-    name = layer.name
-    uid = layer.uid
-    gid = layer.gid
-    group_cmd = profile.group_add.format(gid=gid, name=name)
-
-    comment = f'# user(uid={uid}, gid={gid}, name="{name}"'
+def _user_comment(layer: User) -> str:
+    comment = f'# user(uid={layer.uid}, gid={layer.gid}, name="{layer.name}"'
     if not layer.create_home:
         comment += ", create_home=False"
     if layer.home is not None:
@@ -1191,7 +1285,42 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
         comment += f", shell={json.dumps(layer.shell)}"
     if not layer.switch:
         comment += ", switch=False"
-    comment += ")"
+    if layer.system:
+        comment += ", system=True"
+    if layer.on_conflict != "error":
+        comment += f", on_conflict={json.dumps(layer.on_conflict)}"
+    return comment + ")"
+
+
+def _reuse_emits_env_home(layer: User, ctx: RenderContext) -> bool:
+    """A direct reuse emits ``ENV HOME`` only when no ``ENV HOME`` is active."""
+    return layer.on_conflict == "reuse" and layer.switch and not ctx.env_home_set
+
+
+def _render_user(layer: User, ctx: RenderContext) -> list[str]:
+    """Render user creation using distro-specific commands from DistroProfile.
+
+    A non-system account keeps the legacy templates byte-for-byte. A system
+    account renders the profile's pure creation commands wrapped in pure-POSIX
+    existence checks, and fails closed when the profile cannot express them.
+    ``on_conflict="reuse"`` renders the fail-closed collision preflight instead
+    of the unconditional creation templates.
+    """
+    distro = "alpine" if layer.alpine else (ctx.distro or ctx.inferred_distro)
+    profile = get_profile(distro)
+    if layer.on_conflict == "reuse":
+        return _render_reuse_user(layer, ctx, profile, distro)
+    if layer.system:
+        return _render_system_user(layer, profile, distro)
+    return _render_legacy_user(layer, profile, distro)
+
+
+def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+    """Render a conventional account through the legacy distro templates."""
+    name = layer.name
+    uid = layer.uid
+    gid = layer.gid
+    group_cmd = profile.group_add.format(gid=gid, name=name)
 
     if layer.create_home and layer.home is None and layer.shell is None:
         user_cmd = profile.user_add.format(uid=uid, gid=gid, name=name)
@@ -1224,9 +1353,83 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    lines = [comment, f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
+    return lines
+
+
+def _render_system_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+    """Render a system account from the profile's pure creation commands."""
+    commands: UserCreationCommands = resolve_user_creation_commands(
+        profile,
+        distro=distro or "debian",
+        create_home=layer.create_home,
+        system=True,
+    )
+    name = layer.name
+    uid = layer.uid
+    gid = layer.gid
+    home = layer.effective_home
+    home_parent = posixpath.dirname(normalize_abs_path(home))
+    shell_arg = f" -s {layer.shell}" if layer.shell is not None else ""
+    system_arg = commands.system_arg
+
+    group_cmd = (
+        f"if ! {build_group_exists_check(name=name, gid=gid)}; then "
+        f"{commands.group_add.format(system_arg=system_arg, gid=gid, name=name)}; fi"
+    )
+    create_cmd = commands.user_add.format(
+        system_arg=system_arg,
+        uid=uid,
+        gid=gid,
+        name=name,
+        group_name=name,
+        home=home,
+        shell_arg=shell_arg,
+    )
+    user_exists = build_user_exists_check(
+        name=name,
+        uid=uid,
+        gid=gid,
+        home=home,
+        shell=layer.shell,
+        create_home=layer.create_home,
+    )
+    if layer.create_home:
+        user_cmd = (
+            f"if ! {user_exists}; then mkdir -p {home_parent} && {create_cmd} "
+            f"&& [ -d {home} ] && chown {uid}:{gid} {home}; fi"
+        )
+    else:
+        user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
+    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    if layer.switch:
+        lines.append(f"USER {uid}:{gid}")
+    return lines
+
+
+def _render_reuse_user(
+    layer: User, ctx: RenderContext, profile: DistroProfile, distro: str | None
+) -> list[str]:
+    """Render an existing-account reuse through the pure-POSIX collision preflight."""
+    setup = build_reuse_user_setup(
+        profile,
+        distro=distro or "debian",
+        name=layer.name,
+        uid=layer.uid,
+        gid=layer.gid,
+        home=layer.effective_home,
+        shell=layer.shell,
+        create_home=layer.create_home,
+        system=layer.system,
+    )
+    lines = [_user_comment(layer), f"RUN {setup}"]
+    if layer.switch:
+        lines.append(f"USER {layer.uid}:{layer.gid}")
+        if _reuse_emits_env_home(layer, ctx):
+            home = format_directive_value(layer.effective_home, expand=False)
+            lines.append(f"ENV HOME={home}")
     return lines
 
 

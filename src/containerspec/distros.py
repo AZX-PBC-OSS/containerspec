@@ -7,11 +7,12 @@ data entry, not code changes across renderers.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, NamedTuple
 
-from containerspec.validation import SpecValidationError
+from containerspec.validation import SpecValidationError, normalize_abs_path
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,60 @@ class DistroProfile:
     # express those options, so rendering fails closed instead of guessing.
     user_add_create_home: str | None = None
     user_add_no_create_home: str | None = None
+    # Pure single-command templates the system-account and uid/gid-reuse paths
+    # compose with their own existence checks and home side effects.
+    # ``{system_arg}`` is the profile's ``system_flag`` with a leading space when
+    # the account is a system account. ``None`` means the profile cannot express
+    # those account shapes, so rendering fails closed.
+    group_add_cmd: str | None = None
+    user_add_create_home_cmd: str | None = None
+    user_add_no_create_home_cmd: str | None = None
+    system_flag: str | None = None
+
+
+class UserCreationCommands(NamedTuple):
+    """Validated pure creation commands for one account shape."""
+
+    group_add: str
+    user_add: str
+    # Leading-space system flag (``" -r"``/``" -S"``), or ``""`` for a regular account.
+    system_arg: str
+
+
+def resolve_user_creation_commands(
+    profile: DistroProfile, *, distro: str, create_home: bool, system: bool
+) -> UserCreationCommands:
+    """Return the commands that create one account, failing closed when absent.
+
+    The renderer composes these single commands with its own pure-POSIX existence
+    checks, home side effects, and collision preflight. A custom profile that only
+    defines the legacy templates cannot express the account shape, so name the
+    distro and every missing field instead of rendering a broken shell command.
+    """
+    group_add = profile.group_add_cmd
+    user_add_field = "user_add_create_home_cmd" if create_home else "user_add_no_create_home_cmd"
+    user_add = (
+        profile.user_add_create_home_cmd if create_home else profile.user_add_no_create_home_cmd
+    )
+    system_flag = profile.system_flag
+    missing = [
+        field_name
+        for field_name, value in (("group_add_cmd", group_add), (user_add_field, user_add))
+        if value is None
+    ]
+    if system and system_flag is None:
+        missing.append("system_flag")
+    if group_add is None or user_add is None or missing:
+        capability = "system accounts" if system else "reusing an existing uid/gid"
+        raise SpecValidationError(
+            f"distro {distro!r} does not support {capability}: its DistroProfile is "
+            f"missing {', '.join(missing)}"
+        )
+    return UserCreationCommands(
+        group_add=group_add,
+        user_add=user_add,
+        system_arg=f" {system_flag}" if system and system_flag is not None else "",
+    )
 
 
 # Pure-POSIX, zero-pipe, zero-regex idempotency checks (safe under
@@ -40,6 +95,7 @@ _GROUP_EXISTS_CHECK = (
     '[ "$n" = "{name}" ] && [ "$g" = "{gid}" ] && exit 0; '
     "done < /etc/group; exit 1)"
 )
+
 # Retained byte-for-byte for all-default .user(); custom options use build_user_exists_check.
 _USER_EXISTS_CHECK = (
     '{{ [ "$(id -u {name} 2>/dev/null)" = "{uid}" ] '
@@ -68,6 +124,33 @@ _BUSYBOX_USER_ADD_CREATE_HOME = (
 _BUSYBOX_USER_ADD_NO_CREATE_HOME = (
     "if ! {user_exists}; then adduser -u {uid} -G {name} -D -H -h {home}{shell_arg} {name}; fi"
 )
+
+_SHADOW_GROUP_ADD_CMD = "groupadd{system_arg} -g {gid} {name}"
+_SHADOW_USER_ADD_CREATE_HOME_CMD = (
+    "useradd{system_arg} -u {uid} -g {gid} -m -d {home}{shell_arg} {name}"
+)
+_SHADOW_USER_ADD_NO_CREATE_HOME_CMD = (
+    "useradd{system_arg} -u {uid} -g {gid} -M -d {home}{shell_arg} {name}"
+)
+_BUSYBOX_GROUP_ADD_CMD = "addgroup{system_arg} -g {gid} {name}"
+_BUSYBOX_USER_ADD_CREATE_HOME_CMD = (
+    "adduser{system_arg} -u {uid} -G {group_name} -D -h {home}{shell_arg} {name}"
+)
+_BUSYBOX_USER_ADD_NO_CREATE_HOME_CMD = (
+    "adduser{system_arg} -u {uid} -G {group_name} -D -H -h {home}{shell_arg} {name}"
+)
+_SHADOW_SYSTEM_FLAG = "-r"
+_BUSYBOX_SYSTEM_FLAG = "-S"
+
+
+def build_group_exists_check(*, name: str, gid: int) -> str:
+    """Build an exact ``/etc/group`` existence check for a group account.
+
+    Pure POSIX: a ``while read`` loop over the colon-delimited group fields, so it
+    runs unchanged under ``bash -o pipefail`` and BusyBox ``ash`` without spawning
+    ``getent`` or ``grep`` subprocesses, pipelines, or regexes.
+    """
+    return _GROUP_EXISTS_CHECK.format(name=name, gid=gid)
 
 
 def build_user_exists_check(
@@ -106,6 +189,93 @@ def build_user_exists_check(
     )
 
 
+def build_reuse_user_setup(
+    profile: DistroProfile,
+    *,
+    distro: str,
+    name: str,
+    uid: int,
+    gid: int,
+    home: str,
+    shell: str | None,
+    create_home: bool,
+    system: bool,
+) -> str:
+    """Build the pure-POSIX script that reuses or creates the account at ``uid:gid``.
+
+    Both namespaces are scanned completely before the group is created, so a
+    conflict in ``/etc/passwd`` fails closed without leaving a freshly created
+    group behind. Group resolution captures an existing group that owns ``gid``
+    (in ``cs_g``, so BusyBox ``adduser -G`` targets the real name), while a group
+    or user carrying the requested ``name`` with a different id is a hard
+    conflict. A user that already owns ``uid`` must also own ``gid`` and, when the
+    caller requested one, the same shell; otherwise the account is reused as-is
+    (``system=True`` only affects creation, never conversion).
+
+    The script uses only POSIX ``sh`` builtins and ``[ ]`` tests: no pipelines,
+    no ``|| true``, no ``getent``/``awk``/``sed``/``usermod``, and loops that
+    handle a final line without a trailing newline, so it behaves identically
+    under ``dash``, ``bash -o pipefail``, and BusyBox ``ash``.
+    """
+    commands = resolve_user_creation_commands(
+        profile, distro=distro, create_home=create_home, system=system
+    )
+    normalized_home = normalize_abs_path(home)
+    shell_arg = f" -s {shell}" if shell is not None else ""
+    group_add = commands.group_add.format(system_arg=commands.system_arg, gid=gid, name=name)
+    user_add = commands.user_add.format(
+        system_arg=commands.system_arg,
+        uid=uid,
+        gid=gid,
+        name=name,
+        group_name='"$cs_g"',
+        home=normalized_home,
+        shell_arg=shell_arg,
+    )
+
+    shell_conflict = ""
+    if shell is not None:
+        shell_conflict = (
+            f'if [ "$s" != "{shell}" ]; then '
+            f'echo "containerspec: user $n already owns uid {uid} with shell $s, '
+            f'but this spec requires shell {shell}" >&2; exit 1; fi; '
+        )
+    group_scan = (
+        'while IFS=: read -r n _ g _ || [ -n "$n" ]; do '
+        f'if [ "$n" = "{name}" ] && [ "$g" != "{gid}" ]; then '
+        f'echo "containerspec: group $n already exists with gid $g, but this spec '
+        f'requires gid {gid}" >&2; exit 1; fi; '
+        f'if [ "$g" = "{gid}" ]; then cs_g="$n"; fi; '
+        "done < /etc/group"
+    )
+    user_scan = (
+        'while IFS=: read -r n _ u g _ h s || [ -n "$n" ]; do '
+        f'if [ "$n" = "{name}" ] && [ "$u" != "{uid}" ]; then '
+        f'echo "containerspec: user $n already exists with uid $u, but this spec '
+        f'requires uid {uid}" >&2; exit 1; fi; '
+        f'if [ "$u" = "{uid}" ]; then '
+        f'if [ "$g" != "{gid}" ]; then '
+        f'echo "containerspec: user $n already owns uid {uid} with gid $g, but this '
+        f'spec requires gid {gid}" >&2; exit 1; fi; '
+        f"{shell_conflict}"
+        'cs_u="$n"; fi; '
+        "done < /etc/passwd"
+    )
+    group_resolution = f'if [ -z "$cs_g" ]; then {group_add} && cs_g="{name}"; fi'
+    if create_home:
+        home_parent = posixpath.dirname(normalized_home)
+        user_resolution = (
+            f'if [ -z "$cs_u" ]; then mkdir -p {home_parent} && {user_add} '
+            f"&& [ -d {normalized_home} ] && chown {uid}:{gid} {normalized_home}; "
+            f"else mkdir -p {normalized_home} && chown {uid}:{gid} {normalized_home}; fi"
+        )
+    else:
+        user_resolution = f'if [ -z "$cs_u" ]; then {user_add}; fi'
+    return (
+        f'cs_g=""; cs_u=""; {group_scan} && {user_scan} && {group_resolution} && {user_resolution}'
+    )
+
+
 # Closed set of built-in distro names. It types the public ``distro=`` boundaries
 # so a misspelling fails static analysis, while runtime validation keeps reading
 # ``DISTRO_PROFILES`` so a profile registered at runtime is still accepted.
@@ -129,6 +299,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ),
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_SHADOW_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_SHADOW_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_SHADOW_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_SHADOW_SYSTEM_FLAG,
     ),
     "alpine": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
@@ -136,6 +310,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl="apk add --no-cache curl ca-certificates",
         user_add_create_home=_BUSYBOX_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_BUSYBOX_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_BUSYBOX_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_BUSYBOX_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_BUSYBOX_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_BUSYBOX_SYSTEM_FLAG,
     ),
     "rhel": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
@@ -143,6 +321,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_SHADOW_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_SHADOW_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_SHADOW_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_SHADOW_SYSTEM_FLAG,
     ),
     "fedora": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
@@ -150,6 +332,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl="dnf install -y curl ca-certificates && dnf clean all",
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_SHADOW_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_SHADOW_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_SHADOW_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_SHADOW_SYSTEM_FLAG,
     ),
     "arch": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
@@ -157,6 +343,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl="pacman -Syu --needed --noconfirm curl ca-certificates && pacman -Scc --noconfirm",
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_SHADOW_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_SHADOW_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_SHADOW_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_SHADOW_SYSTEM_FLAG,
     ),
     "opensuse": DistroProfile(
         group_add=_SHADOW_GROUP_ADD,
@@ -164,6 +354,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl="zypper install -y curl ca-certificates && zypper clean -a",
         user_add_create_home=_SHADOW_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_SHADOW_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_SHADOW_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_SHADOW_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_SHADOW_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_SHADOW_SYSTEM_FLAG,
     ),
     "busybox": DistroProfile(
         group_add=_BUSYBOX_GROUP_ADD,
@@ -171,6 +365,10 @@ DISTRO_PROFILES: dict[str, DistroProfile] = {
         ensure_curl=None,
         user_add_create_home=_BUSYBOX_USER_ADD_CREATE_HOME,
         user_add_no_create_home=_BUSYBOX_USER_ADD_NO_CREATE_HOME,
+        group_add_cmd=_BUSYBOX_GROUP_ADD_CMD,
+        user_add_create_home_cmd=_BUSYBOX_USER_ADD_CREATE_HOME_CMD,
+        user_add_no_create_home_cmd=_BUSYBOX_USER_ADD_NO_CREATE_HOME_CMD,
+        system_flag=_BUSYBOX_SYSTEM_FLAG,
     ),
 }
 

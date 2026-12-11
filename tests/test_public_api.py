@@ -109,6 +109,7 @@ class TestPublicApi:
         assert set(containerspec.__all__) == _PUBLIC_EXPORTS
         for name in sorted(_PUBLIC_EXPORTS):
             assert hasattr(containerspec, name), f"Missing export: {name}"
+        assert "UserConflictPolicy" not in containerspec.__all__
 
     def test_no_validator_helpers_leak_into_the_public_api(self) -> None:
         assert [name for name in containerspec.__all__ if name.startswith("validate_")] == []

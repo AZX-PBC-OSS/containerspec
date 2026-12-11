@@ -110,14 +110,61 @@ class TestRunCommandsMountOwnership:
         assert "RUN make" in df
         assert "type=cache" not in df
 
-    def test_secret_mount_still_renders_for_an_unknown_non_root_user(self) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "expected_mode"),
+        [
+            pytest.param(None, "0400", id="default-mode"),
+            pytest.param("0440", "0440", id="group-only-mode"),
+        ],
+    )
+    def test_secret_mount_fails_fast_for_an_unknown_non_root_user_without_read_access(
+        self, mode: str | None, expected_mode: str
+    ) -> None:
         spec = (
             ImageSpec.from_registry("base", pin_digest=False)
             .switch_user("nobody")
-            .run_commands("make", mounts=[SecretMount("build_token")])
+            .run_commands("make", mounts=[SecretMount("build_token", mode=mode)])
         )
 
-        assert "RUN --mount=type=secret,id=build_token make" in spec.to_dockerfile()
+        for call in (spec.to_dockerfile, lambda: spec.content_hash(client=None)):
+            with pytest.raises(ValueError) as exc_info:
+                call()
+            msg = str(exc_info.value)
+            assert "build_token" in msg
+            assert "nobody" in msg
+            assert expected_mode in msg
+
+    @pytest.mark.parametrize(
+        ("mount", "expected_flag"),
+        [
+            pytest.param(
+                SecretMount("build_token", uid=65534),
+                "--mount=type=secret,id=build_token,uid=65534",
+                id="explicit-uid",
+            ),
+            pytest.param(
+                SecretMount("build_token", gid=65534),
+                "--mount=type=secret,id=build_token,gid=65534",
+                id="explicit-gid",
+            ),
+            pytest.param(
+                SecretMount("build_token", mode="0444"),
+                "--mount=type=secret,id=build_token,mode=0444",
+                id="world-readable-mode",
+            ),
+        ],
+    )
+    def test_secret_mount_escape_hatches_render_for_an_unknown_non_root_user(
+        self, mount: SecretMount, expected_flag: str
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_commands("make", mounts=[mount])
+        )
+
+        assert f"RUN {expected_flag} make" in spec.to_dockerfile()
+        assert len(spec.content_hash(client=None)) == 64
 
     def test_explicit_cache_ownership_survives_an_unknown_non_root_user(self) -> None:
         spec = (

@@ -11,7 +11,7 @@ import posixpath
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from types import MappingProxyType
-from typing import Any, ClassVar, Final, Literal, assert_never, cast
+from typing import Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
@@ -233,7 +233,10 @@ class Label(Layer):
     so values survive build-time substitution as literals. ``expand=True``
     leaves ``$VAR`` / ``${VAR}`` references intact for ``ARG``-backed metadata
     such as ``GIT_SHA`` or ``BUILD_VERSION``; ``\\`` and ``"`` are still
-    escaped and the value stays double-quoted either way.
+    escaped and the value stays double-quoted either way. ``build()`` does not
+    forward ``--build-arg``, so ``expand=True`` references resolve from an
+    ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
+    external builder via ``to_dockerfile()``.
     """
 
     labels: Mapping[str, str]
@@ -248,7 +251,7 @@ class Label(Layer):
 # BuildKit cache sharing modes; ``locked`` serialises concurrent builds writing
 # the same cache and is the safe default.
 type CacheSharing = Literal["shared", "private", "locked"]
-_CACHE_SHARING_MODES: Final[tuple[CacheSharing, ...]] = ("shared", "private", "locked")
+_CACHE_SHARING_MODES: Final[tuple[str, ...]] = get_args(CacheSharing.__value__)
 
 
 def _validate_mount_ownership(uid: object, gid: object, *, kind: str) -> None:
@@ -310,7 +313,9 @@ class SecretMount:
 
     Secret mounts are BuildKit-only: rendering portable (``buildkit=False``)
     output raises ``ValueError`` because that build has no way to pass the
-    secret.
+    secret. ``ImageSpec.build()`` also raises ``ValueError`` because it does not
+    forward build secrets; render with ``to_dockerfile()`` and build externally
+    with ``--secret``.
     """
 
     id: str
@@ -783,8 +788,9 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
             if any(isinstance(mount, SecretMount) for mount in layer.mounts):
                 raise ValueError(
                     "run_commands(mounts=[SecretMount(...)]) requires BuildKit: portable "
-                    "(buildkit=False) rendering has no way to pass the secret. Build with a "
-                    "BuildKit-capable backend (BuildKit or Buildah), or omit the secret mount."
+                    "(buildkit=False) rendering has no way to pass the secret. Render with "
+                    "buildkit=True and build externally with docker buildx build --secret or "
+                    "buildah build --secret, or omit the secret mount."
                 )
         case Copy() | CopyFromStage() | CopyFromImage():
             if layer.chmod is not None:

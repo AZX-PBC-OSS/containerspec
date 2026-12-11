@@ -643,7 +643,12 @@ class TestMonorepoContextWorkflow:
         )
         return root
 
-    def _spec(self, root: Path) -> ImageSpec:
+    def _spec(self, root: Path, *, include_secret: bool = True) -> ImageSpec:
+        mounts: list[CacheMount | SecretMount] = [
+            CacheMount("/home/app/.cache", sharing="shared"),
+        ]
+        if include_secret:
+            mounts.append(SecretMount("deploy-key", required=True, mode="400"))
         return (
             ImageSpec.from_registry(
                 "python:3.12-slim", pin_digest=False, distro="debian", context_dir=root
@@ -661,13 +666,7 @@ class TestMonorepoContextWorkflow:
             .copy("scripts/deploy.sh", "/usr/local/bin/deploy.sh", chmod="0700")
             .switch_user("app")
             .chown("/srv/web")
-            .run_commands(
-                "deploy.sh --prepare",
-                mounts=[
-                    CacheMount("/home/app/.cache", sharing="shared"),
-                    SecretMount("deploy-key", required=True, mode="400"),
-                ],
-            )
+            .run_commands("deploy.sh --prepare", mounts=mounts)
             .workdir("/srv/web")
             .cmd(["python", "-m", "http.server"])
         )
@@ -741,9 +740,15 @@ class TestMonorepoContextWorkflow:
         self, tmp_path: Path
     ) -> None:
         root = self._write_monorepo(tmp_path / "repo")
-        spec = self._spec(root)
         backend = FakeBackend()
 
+        with pytest.raises(ValueError, match=r"deploy-key.*to_dockerfile\(\).*--secret"):
+            await self._spec(root, include_secret=True).build(
+                "monorepo/app", client=FakeDockerClient(), backend=backend
+            )
+        assert backend.calls == []
+
+        spec = self._spec(root, include_secret=False)
         built = await spec.build("monorepo/app", client=FakeDockerClient(), backend=backend)
 
         assert isinstance(built, BuiltImage)

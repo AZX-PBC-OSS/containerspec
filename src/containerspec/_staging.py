@@ -653,7 +653,7 @@ def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
 
     A missing source returns its intended path: the caller's own ``lstat`` reports
     it with the diagnostic that fits construction-time hashing or build-time
-    staging, naming the source the caller wrote.
+    staging.
     """
     if context_dir is None:
         return Path(src)

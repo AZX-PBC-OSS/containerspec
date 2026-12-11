@@ -133,12 +133,19 @@ spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).run_com
 
 Mounts render in the order given, before the commands, on the single chained
 `RUN`, and inherit the active non-root user's `uid`/`gid` so the cache is
-writable by that user. Under `buildkit=False` a cache mount is omitted (without
-cross-build persistence); a secret mount instead raises `ValueError`, because the
-classic builder has no way to pass it. Pass secrets to the builder itself:
+writable and secrets are readable by that user (for an unknown non-root user
+without explicit `uid=`/`gid=`, cache mounts are omitted and secret mounts
+raise `ValueError` unless a world-readable `mode=` such as `"0444"` is set).
+Under `buildkit=False` a cache mount is omitted (without cross-build
+persistence); a secret mount instead raises `ValueError`, because the classic
+builder has no way to pass it. `ImageSpec.build()` does not forward build
+secrets and raises `ValueError` for any spec containing a `SecretMount` (on any
+backend, including in transitive stages) — render with `to_dockerfile()` and
+pass secrets to the builder yourself:
 
 ```bash
 docker buildx build --secret id=build_token,src=./build_token.txt -f Dockerfile .
+buildah build --secret id=build_token,src=./build_token.txt -f Dockerfile .
 ```
 
 `copy()`, `copy_from_stage()`, and `copy_from_image()` also accept `chmod=`
@@ -319,9 +326,9 @@ strip), so ancestor rules, `!` re-inclusions, and rules such as `**/web/dist`
 keep their meaning inside `web/`; a rule that already matched `web` becomes the
 universal `**`, and a rule that cannot match inside is dropped. `None`, `"."`,
 and `"./"` return the unchanged root translation, every rule is still validated
-with `{path}:{lineno}` diagnostics even when dropped, and an empty, absolute,
-backslash-separated, control-character, or `..`-containing `subdir` raises
-`ValueError`.
+with `{path}:{lineno}` diagnostics even when dropped, and an empty,
+whitespace-only, absolute, backslash-separated, control-character, or
+`..`-containing `subdir` raises `ValueError`.
 
 ## Render a Dockerfile without Docker
 
@@ -358,6 +365,9 @@ OCI-compatible allowlist (rejecting the reserved `containerspec` /
 double-quoted values. By default `$` in values is escaped so values survive
 build-time substitution intact; pass `expand=True` to leave `$VAR` / `${VAR}`
 references intact for `ARG`-backed metadata such as a `GIT_SHA` build arg.
+`build()` does not forward `--build-arg`, so `expand=True` references resolve
+from an `ARG` default, a preceding `ENV`, or `--build-arg` passed to an
+external builder via `to_dockerfile()`.
 Because labels participate in `content_hash()`, compute
 the hash on the unlabeled spec first when stamping a version label:
 

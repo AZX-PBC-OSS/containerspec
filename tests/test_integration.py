@@ -1854,15 +1854,26 @@ class TestBuildahIntegration:
 
     @pytest.mark.asyncio
     async def test_buildah_oci_tarball_builds_and_caches(self, tmp_path: Path) -> None:
-        from containerspec import BuildahBackend, ImageSpec, OciTarget
+        from containerspec import BuildahBackend, CacheMount, ImageSpec, OciTarget
 
         marker = tmp_path / "buildah-oci-marker.txt"
         marker_bytes = b"containerspec-buildah-oci-ok\n"
         marker.write_bytes(marker_bytes)
 
+        script = tmp_path / "run.sh"
+        script.write_text("#!/bin/sh\necho buildah-chmod-ok\n")
+        script.chmod(0o644)
+
         spec = (
             ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
             .copy(str(marker), "/etc/containerspec-buildah-oci-marker.txt")
+            .copy(str(script), "/usr/local/bin/run.sh", chmod="755")
+            .run_commands(
+                "echo cached > /var/cache/app/marker",
+                "test -s /var/cache/app/marker",
+                "stat -c %a /usr/local/bin/run.sh > /etc/chmod-mode.txt",
+                mounts=[CacheMount("/var/cache/app")],
+            )
             .entrypoint([])
         )
         oci_path = tmp_path / "image.tar"
@@ -1878,6 +1889,8 @@ class TestBuildahIntegration:
                 _read_file_from_oci_tar(oci_path, "/etc/containerspec-buildah-oci-marker.txt")
                 == marker_bytes
             )
+            assert _read_file_from_oci_tar(oci_path, "/etc/chmod-mode.txt") == b"755\n"
+            assert _read_file_from_oci_tar(oci_path, "/var/cache/app/marker") is None
 
             leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
             assert not leaked_temp_images, (

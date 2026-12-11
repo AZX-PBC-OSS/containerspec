@@ -201,9 +201,9 @@ def _inherited_owner_params(ctx: RenderContext) -> list[str] | None:
     """Ownership params a mount inherits from the active build user.
 
     Returns ``None`` when the active user is non-root with no statically known
-    numeric uid: BuildKit would then create a root-owned volume that user cannot
-    write to, so a cache mount is omitted (a secret mount still renders with
-    BuildKit's ``0:0`` default).
+    numeric uid: BuildKit would then create a root-owned mount that user cannot
+    access, so a cache mount is omitted and a non-world-readable secret mount
+    raises ``ValueError``.
     """
     if ctx.is_root:
         return []
@@ -282,9 +282,10 @@ def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
 
     An explicit ``uid``/``gid`` on the mount wins verbatim. Otherwise the mount
     inherits the active non-root user's ownership, which is what makes a cache
-    or secret writable by that user; with no statically known owner, a cache
-    mount is omitted (a root-owned volume it cannot write to is worse than no
-    cache) while a secret mount still renders with BuildKit's ``0:0`` default.
+    writable or a secret readable by that user; with no statically known owner,
+    a cache mount is omitted (a root-owned volume it cannot write to is worse
+    than no cache), while a secret mount raises ``ValueError`` unless it sets
+    a world-readable ``mode`` (other-read bit set, such as ``"0444"``).
     """
     match mount:
         case CacheMount():
@@ -299,7 +300,18 @@ def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
             if mount.mode is not None:
                 params.append(f"mode={mount.mode}")
         case SecretMount():
-            owner = _mount_owner_params(mount.uid, mount.gid, ctx) or []
+            owner = _mount_owner_params(mount.uid, mount.gid, ctx)
+            if owner is None:
+                effective_mode = mount.mode or "0400"
+                if (int(effective_mode, 8) & 0o004) == 0:
+                    raise ValueError(
+                        f"SecretMount({mount.id!r}) cannot be read by active user "
+                        f"{ctx.user_directive!r}: its numeric uid is not statically known, "
+                        f"so BuildKit would mount the secret as root with mode {effective_mode}. "
+                        "Pass explicit uid=/gid=, a world-readable mode= (for example "
+                        'mode="0444"), or switch to a numeric UID or .user()-created account.'
+                    )
+                owner = []
             params = [f"type=secret,id={mount.id}"]
             if mount.target is not None:
                 params.append(f"target={mount.target}")

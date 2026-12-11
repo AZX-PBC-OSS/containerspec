@@ -417,7 +417,10 @@ class ImageSpec:
         By default (``expand=False``), ``$`` characters in ``default`` are
         escaped so literal values survive Docker build-time substitution intact.
         Pass ``expand=True`` to allow intentional build-time variable expansion
-        such as ``arg("SUB", "$BASE/app", expand=True)``.
+        such as ``arg("SUB", "$BASE/app", expand=True)``. ``build()`` does not
+        forward ``--build-arg``, so ``expand=True`` references resolve from an
+        ``ARG`` default, a preceding ``ENV``, or ``--build-arg`` passed to an
+        external builder via :meth:`to_dockerfile`.
         """
         return self._with(Arg(name=name, default=default, expand=expand))
 
@@ -433,6 +436,9 @@ class ImageSpec:
         escaped so values survive build-time substitution intact; pass
         ``expand=True`` to leave ``$VAR`` / ``${VAR}`` references intact for
         ``ARG``-backed metadata such as ``GIT_SHA`` or ``BUILD_VERSION``.
+        ``build()`` does not forward ``--build-arg``, so ``expand=True``
+        references resolve from an ``ARG`` default, a preceding ``ENV``, or
+        ``--build-arg`` passed to an external builder via :meth:`to_dockerfile`.
 
         Labels participate in ``content_hash()``. To embed a spec's hash as a
         version label without recursion, compute the hash on the unlabeled spec
@@ -460,13 +466,17 @@ class ImageSpec:
                 directory across builds and is omitted from portable
                 (``buildkit=False``) output; a :class:`SecretMount` makes a
                 caller-supplied build secret available at ``/run/secrets/<id>``
-                and makes portable rendering raise ``ValueError`` (pass the
-                secret with ``docker buildx build --secret id=<id>,src=<file>``
-                or ``buildah build --secret id=<id>,src=<file>``). Both inherit
-                the active non-root user's ownership when its numeric identity is
-                known, unless ``uid``/``gid`` is set explicitly. Without explicit
-                ownership, an unknown non-root user omits a cache mount while a
-                secret mount keeps BuildKit's default ownership.
+                and makes portable rendering raise ``ValueError``.
+                :meth:`build` does not forward build secrets and raises
+                ``ValueError`` for any spec containing a :class:`SecretMount`;
+                render with :meth:`to_dockerfile` and pass the secret externally
+                with ``docker buildx build --secret id=<id>,src=<file>`` or
+                ``buildah build --secret id=<id>,src=<file>``. Both mount types
+                inherit the active non-root user's ownership when its numeric
+                identity is known, unless ``uid``/``gid`` is set explicitly.
+                Without explicit ownership, an unknown non-root user omits a
+                cache mount, while a secret mount raises ``ValueError`` at render
+                time unless a world-readable ``mode`` (such as ``"0444"``) is set.
 
         Raises:
             ValueError: If called with no commands, or with an invalid mount field.
@@ -1291,10 +1301,14 @@ class ImageSpec:
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
 
-        A spec with an explicit ``add_python(uv_version=...)``, a ``SecretMount``
-        on ``run_commands()``, or ``COPY --chmod`` requires a BuildKit-capable
-        backend and raises ``ValueError`` before staging or backend execution
-        otherwise.
+        A spec containing a ``SecretMount`` raises ``ValueError`` immediately
+        (on any backend, including in transitive stages) because ``build()``
+        does not forward build secrets; render with :meth:`to_dockerfile` and
+        build externally with ``docker buildx build --secret ...`` or
+        ``buildah build --secret ...``. A spec with an explicit
+        ``add_python(uv_version=...)`` or ``COPY --chmod`` requires a
+        BuildKit-capable backend and raises ``ValueError`` before staging or
+        backend execution otherwise.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same ``client`` and ``buildkit`` mode to ``tag()`` /

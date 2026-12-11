@@ -59,7 +59,7 @@ from containerspec.backends import (
     ensure_compatible_docker_clients,
     open_docker_client,
 )
-from containerspec.layers import Arg, Copy, Env, Label
+from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
 from containerspec.targets import AtomicCacheTarget, BuildTarget, DockerTarget, PreflightTarget
@@ -367,6 +367,21 @@ def prepare_build_context(
     return context_dir, dockerfile
 
 
+def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
+    """Reject specs containing ``SecretMount`` before ``build()`` opens clients or stages."""
+    for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
+        for layer in candidate.layers:
+            if isinstance(layer, RunCommands):
+                for mount in layer.mounts:
+                    if isinstance(mount, SecretMount):
+                        raise ValueError(
+                            f"SecretMount({mount.id!r}) is not supported by ImageSpec.build(): "
+                            "build() does not forward build secrets. Render with to_dockerfile() "
+                            "and build externally with `docker buildx build --secret ...` or "
+                            "`buildah build --secret ...`."
+                        )
+
+
 async def execute_build(
     spec: ImageSpec,
     target: str | BuildTarget,
@@ -394,6 +409,7 @@ async def execute_build(
     ``client`` plus ``DockerBackend(client=...)`` raises ``ValueError``.
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
+    _reject_secret_mounts_in_build(spec)
 
     # Redaction must be active before the Docker client is created so teardown
     # diagnostics are scrubbed like every other build message.

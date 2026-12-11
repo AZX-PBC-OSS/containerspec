@@ -232,6 +232,7 @@ build = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "docker" },
     { name = "mkdocs" },
     { name = "mkdocs-material" },
     { name = "mkdocstrings", extra = ["python"] },
@@ -258,6 +259,7 @@ provides-extras = ["build"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "docker", specifier = ">=7.2.0" },
     { name = "mkdocs", specifier = ">=1.6.1" },
     { name = "mkdocs-material", specifier = ">=9.8.2" },
     { name = "mkdocstrings", extras = ["python"], specifier = ">=1.0.8" },

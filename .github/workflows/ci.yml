@@ -43,7 +43,7 @@ jobs:
         run: uv run --no-sync ruff format --check .
 
       - name: Type check with pyright
-        run: uv run --no-sync pyright
+        run: uv run --no-sync pyright --warnings
 
       - name: Build docs (strict)
         run: |

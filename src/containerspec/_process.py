@@ -25,7 +25,7 @@ import tors
 from containerspec.validation import (
     SPEC_LABEL,
     neutralize_lone_surrogates,
-    parse_buildx_cache_spec_fields,
+    parse_buildx_csv_fields,
 )
 
 logger = logging.getLogger("containerspec")
@@ -70,8 +70,17 @@ BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 # (``org.opencontainers.image.authors`` contains ``auth``) and must never be
 # scrubbed from build diagnostics.
 NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
-_CACHE_FLAGS: Final[frozenset[str]] = frozenset({"--cache-from", "--cache-to"})
-_CACHE_FLAG_PREFIXES: Final[tuple[str, ...]] = ("--cache-from=", "--cache-to=")
+# Buildx flags whose value is one CSV option record. All of them can carry
+# credential-shaped attributes or credential-bearing URLs, so argv redaction
+# treats them identically.
+_BUILDX_CSV_FLAGS: Final[tuple[str, ...]] = (
+    "--cache-from",
+    "--cache-to",
+    "--output",
+    "--provenance",
+    "--sbom",
+)
+_BUILDX_CSV_FLAG_PREFIXES: Final[tuple[str, ...]] = tuple(f"{flag}=" for flag in _BUILDX_CSV_FLAGS)
 
 # ``tors`` refuses to materialize an expanded ``replace_many`` output above
 # 32 MiB, so the whole-text fast path is capped by a worst-case expansion bound.
@@ -569,24 +578,25 @@ def extract_url_redactions(value: str) -> tuple[str, tuple[str, ...]] | None:
     return masked_url, tuple(dict.fromkeys(secrets))
 
 
-def redact_cache_spec_value(value: str, *, apply_active: bool) -> str:
-    """Mask sensitive option values in one Buildx ``--cache-from``/``--cache-to`` value.
+def redact_buildx_csv_value(value: str, *, apply_active: bool) -> str:
+    """Mask sensitive option values in one Buildx CSV flag value.
 
-    Non-sensitive context such as ``type``, ``ref``, ``src``, ``dest``, ``scope``,
-    and ``mode`` is preserved so operators can debug the build, while non-empty
-    values under credential-shaped keys (``token``, ``secret_access_key``,
-    ``password``) and credential-bearing URLs (userinfo, query, or fragment) are
-    masked. Retained values also pass through active output redaction on the
-    first pass, without letting those rules rewrite keys, field structure, or
-    generated placeholders.
+    Applies to ``--cache-from``, ``--cache-to``, ``--output``, ``--provenance``,
+    and ``--sbom``, which Buildx parses the same way. Non-sensitive context such
+    as ``type``, ``ref``, ``src``, ``dest``, ``scope``, and ``mode`` is preserved
+    so operators can debug the build, while non-empty values under
+    credential-shaped keys (``token``, ``secret_access_key``, ``password``) and
+    credential-bearing URLs (userinfo, query, or fragment) are masked. Retained
+    values also pass through active output redaction on the first pass, without
+    letting those rules rewrite keys, field structure, or generated placeholders.
     A value that is not one parseable CSV record of ``key=value`` fields is
-    masked whole: leaking a cache credential is worse than losing debug context.
+    masked whole: leaking a credential is worse than losing debug context.
     """
     if value == "<redacted>":
         return value
     if not value or "=" not in value:
         return redact_text(value) if apply_active else value
-    parsed_fields = parse_buildx_cache_spec_fields(value)
+    parsed_fields = parse_buildx_csv_fields(value)
     if parsed_fields is None:
         return "<redacted>"
     fields: list[str] = []
@@ -609,11 +619,12 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
     """Return a copy of ``cmd`` with label payloads and credentials redacted.
 
     The canonical spec JSON includes ``ENV`` values and ``ARG`` defaults, build
-    arguments commonly carry credentials, and Buildx cache flags accept provider
-    tokens, so emitting argv verbatim in INFO logs or exception messages risks
-    leaking secrets and producing oversized log records. Substitution is stateless
-    and idempotent, and remaining arguments pass through the active output
-    redactor so credentials in other flags cannot bypass the build's boundary.
+    arguments commonly carry credentials, and Buildx CSV flags (external caches,
+    output, and attestations) accept provider tokens, so emitting argv verbatim
+    in INFO logs or exception messages risks leaking secrets and producing
+    oversized log records. Substitution is stateless and idempotent, and remaining
+    arguments pass through the active output redactor so credentials in other
+    flags cannot bypass the build's boundary.
     """
     redacted: list[str] = []
     pending: str | None = None
@@ -628,9 +639,9 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             masked = _redact_build_arg_value(arg)
             redacted.append(RedactedText(masked) if masked != arg else arg)
             continue
-        if pending == "cache":
+        if pending == "buildx-csv":
             pending = None
-            masked = redact_cache_spec_value(arg, apply_active=not isinstance(arg, RedactedText))
+            masked = redact_buildx_csv_value(arg, apply_active=not isinstance(arg, RedactedText))
             redacted.append(
                 RedactedText(masked)
                 if isinstance(arg, RedactedText) or _output_redactor.get() is not None
@@ -652,12 +663,12 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             payload = arg[len("--build-arg=") :]
             masked = _redact_build_arg_value(payload)
             redacted.append(RedactedText(f"--build-arg={masked}") if masked != payload else arg)
-        elif arg in _CACHE_FLAGS:
-            pending = "cache"
+        elif arg in _BUILDX_CSV_FLAGS:
+            pending = "buildx-csv"
             redacted.append(arg)
-        elif arg.startswith(_CACHE_FLAG_PREFIXES):
+        elif arg.startswith(_BUILDX_CSV_FLAG_PREFIXES):
             flag, _, payload = arg.partition("=")
-            masked = redact_cache_spec_value(
+            masked = redact_buildx_csv_value(
                 payload, apply_active=not isinstance(arg, RedactedText)
             )
             redacted.append(

@@ -574,6 +574,411 @@ class TestBuildxOutputEncoding:
         assert cmd[cmd.index("--output") + 1] == 'type=local,"dest=/tmp/with,comma/rootfs"'
 
 
+class TestBuildKitAttestations:
+    @pytest.mark.parametrize(
+        ("backend_factory", "expected_flag"),
+        [
+            pytest.param(
+                lambda: BuildKitBackend(provenance=True),
+                "--provenance=true",
+                id="provenance-enabled",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(provenance=False),
+                "--provenance=false",
+                id="provenance-disabled",
+            ),
+            pytest.param(lambda: BuildKitBackend(sbom=True), "--sbom=true", id="sbom-enabled"),
+            pytest.param(
+                lambda: BuildKitBackend(sbom="mode=max"),
+                "--sbom=mode=max",
+                id="sbom-attributes",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(provenance="mode=min,builder-id=https://builder.example"),
+                "--provenance=mode=min,builder-id=https://builder.example",
+                id="provenance-attributes",
+            ),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_attestation_flags_are_emitted_as_single_tokens(
+        self,
+        mock_exec: MagicMock,
+        backend_factory: Callable[[], BuildKitBackend],
+        expected_flag: str,
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        await backend_factory().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert expected_flag in cmd
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_unset_attestations_emit_no_flags(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert not any(argument.startswith(("--provenance", "--sbom")) for argument in cmd)
+
+    @pytest.mark.parametrize(
+        ("backend_factory", "match"),
+        [
+            pytest.param(lambda: BuildKitBackend(provenance="true"), "provenance", id="bare-true"),
+            pytest.param(lambda: BuildKitBackend(sbom="FALSE"), "sbom", id="bare-false"),
+            pytest.param(
+                lambda: BuildKitBackend(provenance="mode=max,type=provenance"),
+                "provenance",
+                id="type-attribute",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(sbom="disabled=true"),
+                "sbom",
+                id="disabled-attribute",
+            ),
+            pytest.param(lambda: BuildKitBackend(sbom="mode="), "sbom", id="empty-attribute-value"),
+            pytest.param(
+                lambda: BuildKitBackend(provenance="mode=max,mode=min"),
+                "provenance",
+                id="duplicate-attribute",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(provenance=1),  # type: ignore[arg-type]
+                "provenance",
+                id="non-bool-int",
+            ),
+        ],
+    )
+    def test_rejects_invalid_attestation_values(
+        self, backend_factory: Callable[[], BuildKitBackend], match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            backend_factory()
+
+
+class TestBuildKitImageExport:
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_names_the_tag_and_omits_the_tag_flag(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="ghcr.io/acme/app:v1",
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == "type=image,name=ghcr.io/acme/app:v1"
+        assert "--tag" not in cmd
+
+    @pytest.mark.parametrize(
+        ("push", "oci_mediatypes", "expected_attributes"),
+        [
+            pytest.param(False, None, "", id="defaults"),
+            pytest.param(True, None, ",push=true", id="push"),
+            pytest.param(True, True, ",push=true,oci-mediatypes=true", id="push-oci"),
+            pytest.param(True, False, ",push=true,oci-mediatypes=false", id="push-docker-v2"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_emits_only_requested_export_attributes(
+        self,
+        mock_exec: MagicMock,
+        push: bool,
+        oci_mediatypes: bool | None,
+        expected_attributes: str,
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        backend = (
+            BuildKitBackend(provenance=False, sbom=False)
+            if oci_mediatypes is False
+            else BuildKitBackend()
+        )
+
+        await backend.solve_and_export(
+            dockerfile="FROM base\n",
+            tag="ghcr.io/acme/app:v1",
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+            push=push,
+            oci_mediatypes=oci_mediatypes,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == (
+            f"type=image,name=ghcr.io/acme/app:v1{expected_attributes}"
+        )
+
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            pytest.param("ghcr.io/acme/app", id="untagged"),
+            pytest.param("ghcr.io/acme/app@sha256:" + "a" * 64, id="digest"),
+            pytest.param("ghcr.io/acme/app:v1,other/app:v2", id="multiple-names"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_rejects_a_malformed_reference(
+        self, mock_exec: MagicMock, tag: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match="tag"):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+            )
+
+        mock_exec.assert_not_called()
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_rejects_an_output_path(self, mock_exec: MagicMock) -> None:
+        with pytest.raises(SpecValidationError, match="output_path"):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path="/tmp/image.tar",
+                labels={},
+                pull=False,
+            )
+
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            pytest.param(BuildKitBackend(), id="default-provenance"),
+            pytest.param(BuildKitBackend(provenance=True), id="provenance-enabled"),
+            pytest.param(BuildKitBackend(sbom=True), id="sbom-enabled"),
+            pytest.param(BuildKitBackend(sbom="mode=max"), id="sbom-attributes"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_single_manifest_export_requires_disabled_attestations(
+        self, mock_exec: MagicMock, backend: BuildKitBackend
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=r"provenance=False, sbom=False"):
+            await backend.solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+                oci_mediatypes=False,
+            )
+
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("options", "match"),
+        [
+            pytest.param({"push": True}, "push", id="push"),
+            pytest.param({"oci_mediatypes": True}, "oci_mediatypes", id="oci-true"),
+            pytest.param({"oci_mediatypes": False}, "oci_mediatypes", id="oci-false"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_non_image_output_rejects_image_export_options(
+        self, mock_exec: MagicMock, options: dict[str, Any], match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                **options,
+            )
+
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("options", "match"),
+        [
+            pytest.param({"push": "yes"}, "push", id="string-push"),
+            pytest.param({"push": 1}, "push", id="int-push"),
+            pytest.param({"oci_mediatypes": "false"}, "oci_mediatypes", id="string-oci"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_runtime_types_are_validated_for_export_options(
+        self, mock_exec: MagicMock, options: dict[str, Any], match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+                **options,
+            )
+
+        mock_exec.assert_not_called()
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_metadata_file_is_emitted_after_validation(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        metadata_file = str(tmp_path / "metadata.json")
+
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="ghcr.io/acme/app:v1",
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+            metadata_file=metadata_file,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert _flag_values(cmd, "--metadata-file") == [metadata_file]
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_metadata_file_is_emitted_for_a_non_image_output(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        metadata_file = str(tmp_path / "metadata.json")
+
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            metadata_file=metadata_file,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == "type=docker"
+        assert _flag_values(cmd, "--tag") == ["x:sha-abc"]
+        assert _flag_values(cmd, "--metadata-file") == [metadata_file]
+
+    @pytest.mark.parametrize(
+        ("metadata_file", "match"),
+        [
+            pytest.param("-metadata.json", "metadata_file", id="flag-like"),
+            pytest.param("metadata/", "metadata_file", id="directory"),
+            pytest.param("metadata.json\n", "metadata_file", id="newline"),
+            pytest.param(123, "metadata_file", id="non-string"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_metadata_file_is_validated(
+        self, mock_exec: MagicMock, metadata_file: object, match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+                metadata_file=metadata_file,  # type: ignore[arg-type]
+            )
+
+        mock_exec.assert_not_called()
+
+
+class TestImageExportOptionsOnLocalBackends:
+    @pytest.mark.parametrize(
+        ("backend", "output_type", "output_path"),
+        [
+            pytest.param(BuildahBackend(), "oci", "/tmp/image.tar", id="buildah"),
+            pytest.param(DockerBackend(), "docker", None, id="docker"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("options", "match"),
+        [
+            pytest.param({"push": True}, "push", id="push"),
+            pytest.param({"oci_mediatypes": True}, "oci_mediatypes", id="oci-true"),
+            pytest.param({"oci_mediatypes": False}, "oci_mediatypes", id="oci-false"),
+            pytest.param({"metadata_file": "/tmp/metadata.json"}, "metadata_file", id="metadata"),
+            pytest.param({"push": 1}, "push", id="push-not-bool"),
+            pytest.param({"oci_mediatypes": "false"}, "oci_mediatypes", id="oci-not-bool"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_rejects_image_export_options_before_touching_the_host(
+        self,
+        backend: BuildahBackend | DockerBackend,
+        output_type: str,
+        output_path: str | None,
+        options: dict[str, Any],
+        match: str,
+    ) -> None:
+        with (
+            patch(
+                "containerspec.rootfs.check_buildah",
+                side_effect=AssertionError("buildah must not be probed"),
+            ),
+            patch(
+                "containerspec.backends.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=AssertionError("no subprocess may run"),
+            ),
+            pytest.raises(SpecValidationError, match=match),
+        ):
+            await backend.solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type=output_type,
+                output_path=output_path,
+                labels={},
+                pull=False,
+                **options,
+            )
+
+
 class TestWriteDockerfileTemp:
     def test_writes_non_ascii_utf8_content(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

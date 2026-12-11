@@ -31,6 +31,14 @@ def _is_file(path: str | Path) -> bool:
     return Path(path).is_file()
 
 
+_ATTESTATION_VALUE = (
+    "mode=max,builder-id=https://builderuser:builderpass@builder.example,token=attestation-secret"
+)
+_MASKED_ATTESTATION_VALUE = (
+    "mode=max,builder-id=https://<redacted>@builder.example,token=<redacted>"
+)
+
+
 class TestBuildSecretRedaction:
     @pytest.mark.asyncio
     async def test_build_error_redaction_is_single_pass_from_capture_to_outer_error(
@@ -961,6 +969,42 @@ class TestBuildSecretRedaction:
                 assert secret not in text
         assert_no_secret_in_logs(caplog, forbidden)
 
+    @pytest.mark.parametrize(
+        ("backend", "flag"),
+        [
+            pytest.param(
+                BuildKitBackend(provenance=_ATTESTATION_VALUE), "--provenance", id="provenance"
+            ),
+            pytest.param(BuildKitBackend(sbom=_ATTESTATION_VALUE), "--sbom", id="sbom"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_attestation_string_credentials_are_redacted_from_stderr_and_logs(
+        self, caplog: pytest.LogCaptureFixture, backend: BuildKitBackend, flag: str
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        proc_fail = make_proc(returncode=1, stderr=f"{flag} {_ATTESTATION_VALUE}\n".encode())
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=FakeDockerClient(), backend=backend)
+
+        err = exc_info.value
+        cmd = err.cmd
+        stderr = err.stderr
+        assert cmd is not None
+        assert stderr is not None
+        assert f"{flag}={_MASKED_ATTESTATION_VALUE}" in cmd
+        assert stderr == f"{flag} {_MASKED_ATTESTATION_VALUE}\n"
+        forbidden = ("builderuser", "builderpass", "attestation-secret")
+        for text in (stderr, str(err), " ".join(cmd)):
+            for secret in forbidden:
+                assert secret not in text
+        assert_no_secret_in_logs(caplog, forbidden)
+
     def test_collect_output_redactions_fails_closed_on_malformed_cache_spec(self) -> None:
         from containerspec import _build
         from containerspec._process import bind_output_redaction, redact_text
@@ -968,7 +1012,7 @@ class TestBuildSecretRedaction:
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
         malformed = 'type=azblob,"account_url=https://acct/?sig=unclosed-secret'
 
-        rules = _build.collect_output_redactions(spec, cache_specs=(malformed,))
+        rules = _build.collect_output_redactions(spec, buildx_csv_values=(malformed,))
         with bind_output_redaction(rules):
             redacted = redact_text(f"--cache-from {malformed}")
 

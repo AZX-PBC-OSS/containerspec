@@ -151,6 +151,9 @@ class FakeBackend:
         target_stage: str | None = None,
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
     ) -> None:
         call: dict[str, Any] = {
             "dockerfile": dockerfile,
@@ -172,6 +175,12 @@ class FakeBackend:
             call["no_cache"] = True
         if no_cache_filter:
             call["no_cache_filter"] = tuple(no_cache_filter)
+        if push:
+            call["push"] = True
+        if oci_mediatypes is not None:
+            call["oci_mediatypes"] = oci_mediatypes
+        if metadata_file is not None:
+            call["metadata_file"] = metadata_file
         self.calls.append(call)
         if self._error is not None:
             raise self._error

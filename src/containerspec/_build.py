@@ -39,7 +39,7 @@ from containerspec._process import (
     RedactedText,
     bind_output_redaction,
     extract_url_redactions,
-    redact_cache_spec_value,
+    redact_buildx_csv_value,
     redact_cmd,
     redact_text,
 )
@@ -84,7 +84,7 @@ from containerspec.targets import (
 )
 from containerspec.validation import (
     SpecValidationError,
-    parse_buildx_cache_spec_fields,
+    parse_buildx_csv_fields,
     validate_bool,
     validate_build_cache_controls,
     validate_invocation_identity,
@@ -136,14 +136,15 @@ def collect_output_redactions(
     *,
     build_args: Mapping[str, str] | None = None,
     runtime_labels: Mapping[str, str] | None = None,
-    cache_specs: Sequence[str] = (),
+    buildx_csv_values: Sequence[str] = (),
 ) -> dict[str, str]:
     """Collect build-scoped output redaction rules from the spec and its invocation.
 
     Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
     its transitive stages, every ``build_args`` value, sensitive runtime
-    ``DockerTarget.labels``, and credential-shaped values in the BuildKit
-    ``--cache-from`` / ``--cache-to`` specifications this build passes.
+    ``DockerTarget.labels``, and credential-shaped values in the Buildx CSV
+    values this build passes: external cache specifications and string
+    ``provenance`` / ``sbom`` attestation attributes.
 
     Diagnostics are redacted through both recognized directive/flag forms and
     the bare value where the key is credential-shaped or the value is long
@@ -151,7 +152,7 @@ def collect_output_redactions(
     in the canonical payload, but builders may echo them in failure output.
     """
     replacements: dict[str, str] = {}
-    whole_cache_entries: list[str] = []
+    whole_csv_values: list[str] = []
 
     def _should_redact_bare(key: str, raw: str) -> bool:
         if len(raw) >= BARE_REDACTION_MIN_LENGTH:
@@ -223,10 +224,10 @@ def collect_output_redactions(
         if len(raw) >= 4:
             _add_bare_value(raw)
 
-    def _add_cache_spec(entry: str) -> None:
+    def _add_buildx_csv_value(entry: str) -> None:
         if "=" not in entry:
             return
-        fields = parse_buildx_cache_spec_fields(entry)
+        fields = parse_buildx_csv_fields(entry)
         if fields is None:
             replacements[entry] = "<redacted>"
             return
@@ -260,7 +261,7 @@ def collect_output_redactions(
         if has_sensitive_field:
             # Defer the whole-entry mask until every rule is known. Retained
             # non-sensitive fields can contain a secret from another source.
-            whole_cache_entries.append(entry)
+            whole_csv_values.append(entry)
 
     for candidate in (*(s.spec for s in _graph.collect_stages(spec)), spec):
         for layer in candidate.layers:
@@ -302,17 +303,17 @@ def collect_output_redactions(
         _add_build_arg(key, raw)
     for key, raw in (runtime_labels or {}).items():
         _add_runtime_label(key, raw)
-    for entry in cache_specs:
-        _add_cache_spec(entry)
+    for entry in buildx_csv_values:
+        _add_buildx_csv_value(entry)
 
-    if whole_cache_entries:
-        # Mask each complete entry as BuildKit echoes it, covering quoted CSV
-        # escaping. Apply the other rules to retained fields independently, so
+    if whole_csv_values:
+        # Mask each complete Buildx value as the builder echoes it, covering quoted
+        # CSV escaping. Apply the other rules to retained fields independently, so
         # those fields are scrubbed without reprocessing structural placeholders.
         with bind_output_redaction(replacements):
             masked_entries = {
-                entry: redact_cache_spec_value(entry, apply_active=True)
-                for entry in whole_cache_entries
+                entry: redact_buildx_csv_value(entry, apply_active=True)
+                for entry in whole_csv_values
             }
         replacements.update(masked_entries)
     return replacements
@@ -552,7 +553,10 @@ async def execute_build(
     cache and force a fresh export. A non-empty ``no_cache_filter`` also fails
     closed on a backend that cannot honour per-stage cache bypass, both before
     any Docker I/O when the backend is explicit and right after auto-detection
-    otherwise.
+    otherwise. A ``BuildKitBackend`` with ``provenance`` or ``sbom`` configured
+    bypasses the same target cache because attestations change the exported
+    artifact, although the content hash and tag still describe only image
+    content.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
@@ -581,11 +585,11 @@ async def execute_build(
         )
     )
     validated_pull = validate_bool(pull, field="pull") if pull is not None else None
-    cache_bypass_reason = (
-        "no_cache"
-        if validated_no_cache
-        else ("no_cache_filter" if validated_no_cache_filter else None)
-    )
+    cache_bypass_reasons: list[str] = []
+    if validated_no_cache:
+        cache_bypass_reasons.append("no_cache")
+    elif validated_no_cache_filter:
+        cache_bypass_reasons.append("no_cache_filter")
     if backend is not None:
         # Fail before any Docker I/O when the caller named a backend that cannot
         # honour per-stage cache bypass.
@@ -609,9 +613,13 @@ async def execute_build(
     if validated_no_cache_filter:
         invocation_options["no_cache_filter"] = validated_no_cache_filter
     runtime_labels = resolved_target.labels if isinstance(resolved_target, DockerTarget) else None
-    cache_specs: tuple[str, ...] = (
-        (*backend.cache_from, *backend.cache_to) if isinstance(backend, BuildKitBackend) else ()
-    )
+    buildx_csv_values: tuple[str, ...] = ()
+    if isinstance(backend, BuildKitBackend):
+        buildx_csv_values = (
+            *backend.cache_from,
+            *backend.cache_to,
+            *(value for value in (backend.provenance, backend.sbom) if isinstance(value, str)),
+        )
 
     # Redaction must be active before the Docker client is created so teardown
     # diagnostics are scrubbed like every other build message.
@@ -620,7 +628,7 @@ async def execute_build(
             spec,
             build_args=validated_build_args,
             runtime_labels=runtime_labels,
-            cache_specs=cache_specs,
+            buildx_csv_values=buildx_csv_values,
         )
     ):
         client_owner: DockerClientOwner | None = None
@@ -645,6 +653,14 @@ async def execute_build(
             # support; reject before digest resolution or staging. The self-created
             # client is closed by the outer finally on this exit path.
             ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
+
+            if isinstance(backend, BuildKitBackend) and (
+                backend.provenance is not None or backend.sbom is not None
+            ):
+                # Attestations change the exported artifact, so a local artifact cached
+                # under this content hash must not be returned for this build.
+                cache_bypass_reasons.append("attestations")
+            cache_bypass_reason = "+".join(cache_bypass_reasons) or None
 
             use_buildkit = bool(getattr(backend, "supports_buildkit", True))
             if prevalidated_digests is not None:

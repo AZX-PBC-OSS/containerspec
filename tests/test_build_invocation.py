@@ -751,6 +751,106 @@ class TestBuildCacheBypass:
             assert target.exports[0]["no_cache_filter"] == ("builder",)
 
 
+class TestAttestationCacheBypass:
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            pytest.param(BuildKitBackend(provenance=True), id="provenance"),
+            pytest.param(BuildKitBackend(provenance=False), id="provenance-disabled"),
+            pytest.param(BuildKitBackend(sbom=False), id="sbom-disabled"),
+            pytest.param(BuildKitBackend(sbom="mode=max"), id="sbom-attributes"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_attestation_backend_bypasses_the_local_target_cache(
+        self, caplog: pytest.LogCaptureFixture, backend: BuildKitBackend
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        tag = spec.tag("warden/test")
+        content_hash = spec.content_hash()
+        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ) as execute,
+        ):
+            result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        assert result.tag == tag
+        assert execute.await_count == 1
+        cmd = list(execute.call_args.args)
+        assert "--no-cache" not in cmd
+        assert "--no-cache-filter" not in cmd
+        # Backend transport policy never enters the content identity.
+        assert spec.content_hash() == content_hash
+        assert spec.tag("warden/test") == tag
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == "attestations"
+        assert log_records(caplog, "containerspec.build.cache_hit") == []
+
+    @pytest.mark.parametrize(
+        ("controls", "reason"),
+        [
+            pytest.param({"no_cache": True}, "no_cache+attestations", id="whole-build"),
+            pytest.param(
+                {"no_cache_filter": ("builder",)},
+                "no_cache_filter+attestations",
+                id="stage-filter",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_attestation_bypass_combines_with_cache_controls(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        controls: dict[str, Any],
+        reason: str,
+    ) -> None:
+        spec = _multi_stage_spec()
+        tag = spec.tag("warden/test")
+        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ),
+        ):
+            result = await spec.build(
+                "warden/test",
+                client=client,
+                backend=BuildKitBackend(provenance=True),
+                **controls,
+            )
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == reason
+
+    @pytest.mark.asyncio
+    async def test_unset_attestations_keep_the_local_target_cache(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        tag = spec.tag("warden/test")
+        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+
+        with patch(
+            "containerspec.backends.asyncio.create_subprocess_exec",
+            side_effect=AssertionError("a cached build must not invoke buildx"),
+        ) as execute:
+            result = await spec.build("warden/test", client=client, backend=BuildKitBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        execute.assert_not_called()
+
+
 class TestCacheFilterBackendSupport:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

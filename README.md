@@ -352,7 +352,7 @@ when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Notes |
 |---------|---------------|-------------|-------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=())`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`, `image`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=(), provenance=None, sbom=None)`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. `provenance`/`sbom` are Buildx attestation policies: `None` keeps Buildx's default, a `bool` toggles the attestation, and a string is a CSV record of attestation attributes; a build that requests them bypasses the local target cache without changing the tag. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`; `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 
@@ -369,13 +369,16 @@ subordinate-UID files and directories. `FirecrackerRootfsTarget` performs that c
 `build()` selects `buildkit` rendering and content-hash identity from the
 backend's `supports_buildkit` setting (`True` by default for third-party
 `BuildBackend` implementations). Built-in targets omit `build_args`,
-`platform`, `target_stage`, `no_cache`, and `no_cache_filter` when calling
+`platform`, `target_stage`, `no_cache`, `no_cache_filter`, `push`,
+`oci_mediatypes`, and `metadata_file` when calling
 `BuildBackend.solve_and_export()` on default builds so existing custom backends
 remain runtime-compatible; custom `BuildBackend` implementers under strict
 static type checking should add optional keyword-only
 `build_args: Mapping[str, str] | None = None`,
 `platform: str | None = None`, `target_stage: str | None = None`,
-`no_cache: bool = False`, and `no_cache_filter: Sequence[str] = ()`.
+`no_cache: bool = False`, `no_cache_filter: Sequence[str] = ()`,
+`push: bool = False`, `oci_mediatypes: bool | None = None`, and
+`metadata_file: str | None = None`.
 For non-Docker targets, `auto_detect_backend()`
 prefers `BuildahBackend`, then `BuildKitBackend` (when `docker buildx version`
 succeeds), then `DockerBackend` (which will error for non-Docker output types —

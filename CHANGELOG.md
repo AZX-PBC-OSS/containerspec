@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.5.1...v0.6.0) (2026-12-11)
+
+
+### Features
+
+* **build,backends:** support build_args, platform, resolved_digests, syntax, pull, external caches, and cache-hit reporting ([#73](https://github.com/AZX-PBC-OSS/containerspec/issues/73)) ([a0bffac](https://github.com/AZX-PBC-OSS/containerspec/commit/a0bffac84fa99a031df6990e030288e0d545cc58))
+* **packages:** support PEP 508 / local wheel specs, index and install flags on uv_pip_install()/pip_install(), and pinned JS package managers ([#71](https://github.com/AZX-PBC-OSS/containerspec/issues/71)) ([7df16cd](https://github.com/AZX-PBC-OSS/containerspec/commit/7df16cd5bd28e62af0469df4d211ca9a9c77d04b)), closes [#63](https://github.com/AZX-PBC-OSS/containerspec/issues/63)
+* **spec,renderers:** add BuildKit mounts on run_commands(), copy chmod=, label(expand=True), user(switch=False), and copy context options ([#70](https://github.com/AZX-PBC-OSS/containerspec/issues/70)) ([465532f](https://github.com/AZX-PBC-OSS/containerspec/commit/465532fe9fa927b62dc7c2a2ff9ef345eab0c84f)), closes [#62](https://github.com/AZX-PBC-OSS/containerspec/issues/62)
+
+
+### Bug Fixes
+
+* **backends:** raise docker buildx probe timeout from 5s to 30s ([#74](https://github.com/AZX-PBC-OSS/containerspec/issues/74)) ([c5ab12a](https://github.com/AZX-PBC-OSS/containerspec/commit/c5ab12af26895c96ecb696d967304829636fbdee))
+
+
+### Code Refactoring
+
+* **core:** decompose spec.py into focused internal modules and tighten static typing ([#68](https://github.com/AZX-PBC-OSS/containerspec/issues/68)) ([06c687f](https://github.com/AZX-PBC-OSS/containerspec/commit/06c687fd7aec262601f639979fa58b42ae3bd25c)), closes [#65](https://github.com/AZX-PBC-OSS/containerspec/issues/65)
+
 ## [0.5.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.5.0...v0.5.1) (2026-12-11)
 
 

@@ -7,7 +7,7 @@ import heapq
 import logging
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -148,6 +148,9 @@ class FakeBackend:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> None:
         call: dict[str, Any] = {
             "dockerfile": dockerfile,
@@ -163,6 +166,12 @@ class FakeBackend:
             call["build_args"] = build_args
         if platform is not None:
             call["platform"] = platform
+        if target_stage is not None:
+            call["target_stage"] = target_stage
+        if no_cache:
+            call["no_cache"] = True
+        if no_cache_filter:
+            call["no_cache_filter"] = tuple(no_cache_filter)
         self.calls.append(call)
         if self._error is not None:
             raise self._error
@@ -179,9 +188,10 @@ def fake_backend() -> FakeBackend:
 class LegacyShapeBackend:
     """A backend double with the pre-``build_args``/``platform`` protocol shape.
 
-    It deliberately omits the later optional keyword arguments, so a target or
-    build that forwarded them on a default build would raise ``TypeError``, just
-    as a real custom backend written before the options would.
+    It deliberately omits the later optional keyword arguments (``build_args``,
+    ``platform``, ``target_stage``, ``no_cache``, ``no_cache_filter``), so a
+    target or build that forwarded any of them on a default build would raise
+    ``TypeError``, just as a real custom backend written before the options would.
     """
 
     supports_buildkit = True

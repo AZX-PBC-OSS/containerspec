@@ -21,7 +21,7 @@ import csv
 import os
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, cast
 from urllib.parse import urlsplit
@@ -802,6 +802,107 @@ def validate_invocation_identity(
     validated_platform = validate_platform(platform) if platform is not None else None
     validated_syntax = validate_image_ref(syntax, field="syntax") if syntax is not None else None
     return validated_build_args, validated_platform, validated_syntax
+
+
+def _resolve_stage(value: object, *, field: str, available: Mapping[str, str]) -> str:
+    """Validate one stage name and canonicalize it against the spec's stage universe.
+
+    ``available`` maps case-folded stage names to their declared spelling. An
+    unknown name raises :class:`SpecValidationError` naming every stage the spec
+    offers, or noting that it defines none.
+    """
+    stage_name = validate_stage_name(value, field=field)
+    declared = available.get(stage_name.lower())
+    if declared is not None:
+        return declared
+    if not available:
+        raise SpecValidationError(
+            f"Unknown {field} {stage_name!r}; the image spec defines no named stages"
+        )
+    offered = ", ".join(sorted(available.values(), key=str.lower))
+    raise SpecValidationError(f"Unknown {field} {stage_name!r}; available stages: {offered}")
+
+
+def validate_target_stage(value: object, *, available: Mapping[str, str] | None) -> str | None:
+    """Validate a ``--target`` stage name and canonicalize it to its declared spelling.
+
+    ``available`` maps case-folded stage names to their declared spelling, so a
+    caller may select a stage in any casing while the build emits the name the
+    author declared. ``None`` means no stage is selected. A name outside
+    BuildKit's stage grammar or absent from the spec raises
+    :class:`SpecValidationError` naming the stages that are available. Passing
+    ``available=None`` checks syntax only, which is what a direct target or
+    backend call does when it has no ``ImageSpec`` to resolve a stage universe
+    from; the argument is required so no caller silently skips stage existence.
+    """
+    if value is None:
+        return None
+    if available is None:
+        return validate_stage_name(value, field="target_stage")
+    return _resolve_stage(value, field="target_stage", available=available)
+
+
+def validate_no_cache_filter(
+    value: object, *, available: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    """Validate ``--no-cache-filter`` stage names and deduplicate them.
+
+    Returns a tuple in first-seen order with no sorting, so the emitted flags
+    match the caller's order while a stage repeated in another casing appears
+    once (BuildKit stage identity is case-insensitive). ``available`` maps
+    case-folded stage names to their declared spelling; when supplied, each entry
+    must name a selectable stage and is canonicalized. ``available=None`` checks
+    syntax only, for direct target or backend calls that have no ``ImageSpec``.
+
+    A wrong container shape (``None``, a bare ``str``/``bytes``/``bytearray``, or
+    any non-``Sequence``) raises :class:`TypeError`; invalid element types or
+    syntax and unknown stages raise :class:`SpecValidationError`.
+    """
+    if isinstance(value, str | bytes | bytearray) or not isinstance(value, Sequence):
+        raise TypeError(
+            f"no_cache_filter must be a sequence of stage names, got {type(value).__name__}"
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for element in cast(Sequence[object], value):
+        stage_name = (
+            validate_stage_name(element, field="no_cache_filter stage")
+            if available is None
+            else _resolve_stage(element, field="no_cache_filter stage", available=available)
+        )
+        key = stage_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        validated.append(stage_name)
+    return tuple(validated)
+
+
+def validate_build_cache_controls(
+    *,
+    target_stage: object,
+    no_cache: object,
+    no_cache_filter: object,
+    available: Mapping[str, str] | None,
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    """Validate the build invocation's stage selection and cache controls together.
+
+    ``available`` is the spec's selectable-stage mapping (case-folded name to
+    declared spelling), or ``None`` to check stage syntax only at a boundary that
+    has no ``ImageSpec``. Returns the canonicalized ``(target_stage, no_cache,
+    no_cache_filter)`` triple. ``no_cache=True`` combined with a non-empty
+    ``no_cache_filter`` is rejected: buildx treats whole-build and per-stage cache
+    bypass as mutually exclusive.
+    """
+    validated_target = validate_target_stage(target_stage, available=available)
+    validated_no_cache = validate_bool(no_cache, field="no_cache")
+    validated_filter = validate_no_cache_filter(no_cache_filter, available=available)
+    if validated_no_cache and validated_filter:
+        raise SpecValidationError(
+            "no_cache=True cannot be combined with no_cache_filter; "
+            "buildx rejects whole-build and per-stage cache bypass together"
+        )
+    return validated_target, validated_no_cache, validated_filter
 
 
 def parse_buildx_cache_spec_fields(value: str) -> tuple[tuple[str, str], ...] | None:

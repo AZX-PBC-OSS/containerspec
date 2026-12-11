@@ -1214,6 +1214,145 @@ class TestBuildInvocationOptions:
         (config,) = _docker_inspect(built.tag)
         assert config["Architecture"] == native_platform.split("/")[1]
 
+    @pytest.mark.asyncio
+    async def test_target_stage_builds_the_named_stage_and_enriches_from_it(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        builder_stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands(
+                "printf 'intermediate-stage\\n' > /etc/builder-marker",
+                "mkdir -p /srv && printf 'intermediate-artifact\\n' > /srv/artifact",
+            )
+            .user(uid=1100, gid=1100, name="builder", alpine=True)
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder_stage, "/srv/artifact", "/srv/artifact")
+            .env({"HF_HOME": "/var/lib/runtime-hf"})
+            .run_commands("printf 'runtime-stage\\n' > /etc/runtime-marker")
+            .user(uid=1200, gid=1200, name="runtime", alpine=True)
+            .entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-target-stage")
+
+        untargeted = await runtime.build(name, backend=_default_buildkit_backend())
+        targeted = await runtime.build(
+            name,
+            backend=_default_buildkit_backend(),
+            target_stage="BUILDER",
+        )
+
+        assert targeted.cached is False
+        # Case-insensitive input is canonicalized to the declared spelling.
+        assert targeted.tag == runtime.tag(name, client=None, target_stage="BUILDER")
+        assert targeted.tag == runtime.tag(name, client=None, target_stage="builder")
+        assert targeted.tag != untargeted.tag
+        # Enrichment comes from the targeted stage, not the final runtime stage.
+        assert (targeted.uid, targeted.hf_home) == (1100, "/home/builder/.cache/huggingface")
+        assert (untargeted.uid, untargeted.hf_home) == (1200, "/var/lib/runtime-hf")
+
+        intermediate_check = _docker_run_with_entrypoint(
+            targeted.tag,
+            "",
+            "sh",
+            "-c",
+            "test ! -e /etc/runtime-marker && cat /etc/builder-marker && cat /srv/artifact",
+        )
+        assert intermediate_check.returncode == 0, intermediate_check.stderr.decode()
+        assert intermediate_check.stdout == b"intermediate-stage\nintermediate-artifact\n"
+
+        runtime_check = _docker_run(
+            untargeted.tag,
+            "sh",
+            "-c",
+            "test ! -e /etc/builder-marker && cat /etc/runtime-marker && cat /srv/artifact",
+        )
+        assert runtime_check.returncode == 0, runtime_check.stderr.decode()
+        assert runtime_check.stdout == b"runtime-stage\nintermediate-artifact\n"
+
+    @pytest.mark.asyncio
+    async def test_no_cache_bypasses_the_local_cache_and_regenerates_layers(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
+            )
+            .entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-no-cache")
+
+        warm = await spec.build(name, backend=_default_buildkit_backend())
+        assert warm.cached is False
+        warm_check = _docker_run(warm.tag, "cat", "/etc/cache-marker")
+        assert warm_check.returncode == 0, warm_check.stderr.decode()
+        warm_marker = warm_check.stdout.strip()
+        assert len(warm_marker) == 32
+
+        forced = await spec.build(
+            name,
+            backend=_default_buildkit_backend(),
+            no_cache=True,
+        )
+        assert forced.cached is False
+        assert forced.tag == warm.tag
+        forced_check = _docker_run(forced.tag, "cat", "/etc/cache-marker")
+        assert forced_check.returncode == 0, forced_check.stderr.decode()
+        assert forced_check.stdout.strip() != warm_marker
+
+    @pytest.mark.asyncio
+    async def test_no_cache_filter_regenerates_only_the_filtered_stage(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        upstream = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/upstream-marker"
+            )
+            .with_stage("upstream")
+        )
+        runtime = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="runtime")
+            .copy_from_stage(upstream, "/etc/upstream-marker", "/etc/upstream-marker")
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/runtime-marker"
+            )
+            .entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-no-cache-filter")
+
+        def _marker(tag: str, path: str) -> bytes:
+            result = _docker_run(tag, "cat", path)
+            assert result.returncode == 0, result.stderr.decode()
+            return result.stdout.strip()
+
+        warm = await runtime.build(name, backend=_default_buildkit_backend())
+        assert warm.cached is False
+        warm_upstream = _marker(warm.tag, "/etc/upstream-marker")
+        warm_runtime = _marker(warm.tag, "/etc/runtime-marker")
+        assert len(warm_upstream) == 32
+        assert len(warm_runtime) == 32
+
+        forced = await runtime.build(
+            name,
+            backend=_default_buildkit_backend(),
+            no_cache_filter=("RUNTIME",),
+        )
+        assert forced.cached is False
+        assert forced.tag == warm.tag
+        # The filtered stage rebuilds; the upstream stage keeps BuildKit's cache.
+        assert _marker(forced.tag, "/etc/runtime-marker") != warm_runtime
+        assert _marker(forced.tag, "/etc/upstream-marker") == warm_upstream
+
 
 class TestMultiStageBuild:
     @pytest.mark.asyncio
@@ -2619,6 +2758,88 @@ class TestBuildahIntegration:
                 os.kill(int(cp_pidfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
             for name in sorted(_buildah_container_names() - containers_before):
                 _buildah_cleanup_container(name)
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_target_stage_exports_the_named_stage(self, tmp_path: Path) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        builder_stage = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .run_commands(
+                "printf 'intermediate-stage\\n' > /etc/builder-marker",
+                "mkdir -p /srv && printf 'intermediate-artifact\\n' > /srv/artifact",
+            )
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry(
+                "docker.io/library/alpine:3.20", pin_digest=False, stage_name="runtime"
+            )
+            .copy_from_stage(builder_stage, "/srv/artifact", "/srv/artifact")
+            .run_commands("printf 'runtime-stage\\n' > /etc/runtime-marker")
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        backend = BuildahBackend()
+        temp_images_before = _list_buildah_temp_images()
+        try:
+            result = await runtime.build(
+                OciTarget(path=str(oci_path)),
+                backend=backend,
+                target_stage="BUILDER",
+            )
+
+            assert result.hash == runtime.content_hash(target_stage="builder")[:16]
+            assert _read_file_from_oci_tar(oci_path, "/etc/builder-marker") == (
+                b"intermediate-stage\n"
+            )
+            assert _read_file_from_oci_tar(oci_path, "/srv/artifact") == (
+                b"intermediate-artifact\n"
+            )
+            assert _read_file_from_oci_tar(oci_path, "/etc/runtime-marker") is None
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
+        finally:
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_no_cache_bypasses_the_sidecar_cache(self, tmp_path: Path) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .run_commands(
+                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
+            )
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        target = OciTarget(path=str(oci_path))
+        backend = BuildahBackend()
+        temp_images_before = _list_buildah_temp_images()
+        try:
+            warm = await spec.build(target, backend=backend)
+            assert warm.cached is False
+            warm_marker = _read_file_from_oci_tar(oci_path, "/etc/cache-marker")
+            assert warm_marker is not None
+            assert len(warm_marker) == 32
+
+            rebuilt = await spec.build(target, backend=backend, no_cache=True)
+            assert rebuilt.cached is False
+            assert rebuilt.hash == warm.hash
+            rebuilt_marker = _read_file_from_oci_tar(oci_path, "/etc/cache-marker")
+            assert rebuilt_marker is not None
+            assert rebuilt_marker != warm_marker
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
+        finally:
             for img in sorted(_list_buildah_temp_images() - temp_images_before):
                 _buildah_rmi(img)
 

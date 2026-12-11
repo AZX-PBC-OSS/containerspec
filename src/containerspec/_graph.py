@@ -166,6 +166,27 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     _reject_stage_shadowing_copy_from_images(spec, defined_names)
 
 
+def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
+    """Map case-folded stage names to ``(declared name, spec)`` for stage selection.
+
+    The selectable universe is the transitive ``StageSpec.name`` entries plus the
+    root spec's own ``stage_name``. A collected stage is always rendered under its
+    ``StageSpec.name``, so a ``stage_name`` alias on that stage's spec is
+    suppressed in the Dockerfile and must never be selectable here. Keys are
+    case-folded because BuildKit stage identity is case-insensitive; values keep
+    the declared spelling so a build emits the name the author wrote.
+    """
+    selectable = {stage.name.lower(): (stage.name, stage.spec) for stage in collect_stages(spec)}
+    if spec.stage_name is not None:
+        selectable[spec.stage_name.lower()] = (spec.stage_name, spec)
+    return selectable
+
+
+def selectable_stage_names(spec: ImageSpec) -> dict[str, str]:
+    """Map case-folded stage names to their declared spelling for validation."""
+    return {key: declared for key, (declared, _) in selectable_stages(spec).items()}
+
+
 def pinned_from_ref(spec: ImageSpec, resolved_digests: Mapping[str, str]) -> str:
     """Return ``spec.base`` pinned to its resolved digest when it is eligible for pinning."""
     if (
@@ -312,6 +333,7 @@ def _build_canonical_payload(
     build_args: Mapping[str, str] | None = None,
     platform: str | None = None,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
+    target_stage: str | None = None,
 ) -> dict[str, Any]:
     # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
     # never its own ``stage_name``, so that alias is invisible in the emitted
@@ -390,6 +412,8 @@ def _build_canonical_payload(
         payload["distro"] = spec.distro
     if effective_stage_name:
         payload["stage_name"] = effective_stage_name
+    if target_stage is not None:
+        payload["target_stage"] = target_stage
     if stages_with_hashes:
         payload["stages"] = [
             {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
@@ -440,12 +464,14 @@ def canonical_payload(
     build_args: Mapping[str, str] | None = None,
     platform: str | None = None,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
+    target_stage: str | None = None,
 ) -> dict[str, Any]:
     """Build the canonical hashing payload from already-resolved registry digests.
 
-    ``build_args``, ``platform``, and ``syntax`` describe the build invocation
-    rather than the spec, so they affect only the root payload: nested stage
-    hashes stay invocation-independent and identical across callers.
+    ``build_args``, ``platform``, ``syntax``, and ``target_stage`` describe the
+    build invocation rather than the spec, so they affect only the root payload:
+    nested stage hashes stay invocation-independent and identical across callers.
+    ``target_stage`` must already be canonicalized to its declared spelling.
     """
     warned_pin = [False]
     stages_with_hashes = _hash_collected_stages(
@@ -465,6 +491,7 @@ def canonical_payload(
         build_args=build_args,
         platform=platform,
         syntax=syntax,
+        target_stage=target_stage,
     )
 
 
@@ -477,6 +504,7 @@ def canonical_json(
     build_args: Mapping[str, str] | None = None,
     platform: str | None = None,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
+    target_stage: str | None = None,
 ) -> str:
     """Serialize the canonical hashing payload from already-resolved registry digests."""
     return serialize_canonical_payload(
@@ -488,5 +516,6 @@ def canonical_json(
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
     )

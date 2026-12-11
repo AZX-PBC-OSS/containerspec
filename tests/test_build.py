@@ -9,7 +9,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -1439,6 +1439,7 @@ class TestBuildStartLog:
 
         (record,) = log_records(caplog, "containerspec.build.start")
         assert "platform" not in vars(record)
+        assert "target_stage" not in vars(record)
 
 
 class TestBuildMetadataEnrichment:
@@ -2387,6 +2388,9 @@ class TestCustomCacheTargetDispatch:
                 context_path: str = ".",
                 build_args: Mapping[str, str] | None = None,
                 platform: str | None = None,
+                target_stage: str | None = None,
+                no_cache: bool = False,
+                no_cache_filter: Sequence[str] = (),
             ) -> tuple[str, str]:
                 self.export_calls.append(tag)
                 return ("exported", tag)
@@ -2427,8 +2431,8 @@ class TestCustomCacheTargetDispatch:
                 self.cache_calls.append(hash)
                 return ("legacy-cached", hash)
 
-            # Deliberately keep the pre-build_args/platform signature: default
-            # builds must not pass either keyword to an existing custom target.
+            # Deliberately keep the original signature: default builds must not
+            # pass any later invocation option to an existing custom target.
             async def export(
                 self,
                 *,
@@ -2500,6 +2504,9 @@ class TestCustomCacheTargetDispatch:
                 context_path: str = ".",
                 build_args: Mapping[str, str] | None = None,
                 platform: str | None = None,
+                target_stage: str | None = None,
+                no_cache: bool = False,
+                no_cache_filter: Sequence[str] = (),
             ) -> BuiltImage:
                 self.exported.append(tag)
                 return BuiltImage(tag=tag)
@@ -2558,6 +2565,9 @@ class TestCustomCacheTargetDispatch:
                 context_path: str = ".",
                 build_args: Mapping[str, str] | None = None,
                 platform: str | None = None,
+                target_stage: str | None = None,
+                no_cache: bool = False,
+                no_cache_filter: Sequence[str] = (),
             ) -> object:
                 raise AssertionError("export() must not be called on a cache hit")
 

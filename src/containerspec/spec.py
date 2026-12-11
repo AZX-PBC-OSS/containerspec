@@ -68,6 +68,7 @@ from containerspec.validation import (
     validate_repo_name,
     validate_stage_name,
     validate_str,
+    validate_target_stage,
     validate_tuple,
     validate_volume_path,
 )
@@ -1145,6 +1146,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> dict[str, Any]:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1159,6 +1161,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
 
     def _canonical_json(
@@ -1170,6 +1173,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         digests: Mapping[str, str] = (
             resolved_digests
@@ -1184,6 +1188,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
 
     def _content_hash(
@@ -1195,6 +1200,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         return _graph.hash_canonical_json(
             self._canonical_json(
@@ -1204,6 +1210,7 @@ class ImageSpec:
                 build_args=build_args,
                 platform=platform,
                 syntax=syntax,
+                target_stage=target_stage,
             )
         )
 
@@ -1216,6 +1223,7 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         """Return the SHA-256 content hash for this spec.
 
@@ -1247,6 +1255,12 @@ class ImageSpec:
         directive; ``buildkit=False`` omits the directive, so portable hashes stay
         syntax-neutral even though a non-``None`` ``syntax`` is still validated.
 
+        ``target_stage`` selects one named stage of a multi-stage spec for the
+        identity: the declared stage name (canonicalized case-insensitively) joins
+        the root identity, so each stage and the untargeted full build get distinct
+        hashes. The full stage graph still renders, so nested stage hashes stay
+        target-independent. Invalid or unknown stage names raise ``ValueError``.
+
         A layer portable rendering cannot express — an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
         or ``COPY --chmod`` — requires ``buildkit=True`` and raises
@@ -1254,8 +1268,8 @@ class ImageSpec:
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
-        and ``syntax`` that ``build()`` will use, or consume the hash/tag on the
-        artifact returned by ``build()`` (for example ``BuiltImage.tag``)
+        ``syntax``, and ``target_stage`` that ``build()`` will use, or consume the
+        hash/tag on the artifact returned by ``build()`` (for example ``BuiltImage.tag``)
         directly.
         """
         if client is not None and resolved_digests is not None:
@@ -1270,6 +1284,11 @@ class ImageSpec:
         validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
             build_args=build_args, platform=platform, syntax=syntax
         )
+        validated_target = (
+            None
+            if target_stage is None
+            else validate_target_stage(target_stage, available=_graph.selectable_stage_names(self))
+        )
         return self._content_hash(
             client=client,
             resolved_digests=digests,
@@ -1277,6 +1296,7 @@ class ImageSpec:
             build_args=validated_build_args,
             platform=validated_platform,
             syntax=validated_syntax,
+            target_stage=validated_target,
         )
 
     def tag(
@@ -1289,11 +1309,12 @@ class ImageSpec:
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        target_stage: str | None = None,
     ) -> str:
         """Return the content-hashed tag ``{name}:sha-{hash[:16]}``.
 
         Accepts the same ``client``, ``buildkit``, ``resolved_digests``,
-        ``build_args``, ``platform``, and ``syntax`` inputs as
+        ``build_args``, ``platform``, ``syntax``, and ``target_stage`` inputs as
         :meth:`content_hash` (``client`` and ``resolved_digests`` are mutually
         exclusive), so ``tag(name, ...)`` matches ``build(target, ...).tag`` when
         given the same invocation inputs. ``name`` must be an untagged repository
@@ -1312,6 +1333,7 @@ class ImageSpec:
             build_args=build_args,
             platform=platform,
             syntax=syntax,
+            target_stage=target_stage,
         )
         return f"{validated_name}:sha-{content_hash[:16]}"
 
@@ -1406,19 +1428,30 @@ class ImageSpec:
             self, buildkit=buildkit, syntax=syntax, resolved_digests=resolved_digests
         )
 
-    def _enrich_result[T](self, result: T) -> T:
+    def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
+        """Attach the built image's metadata, resolved from the stage this build targeted.
+
+        ``target_stage`` is the caller's spelling of an already-validated
+        selectable stage; a targeted build reports the metadata of the stage it
+        built rather than the final runtime stage's.
+        """
         from containerspec.targets import BuiltImage
 
-        if isinstance(result, BuiltImage):
-            return cast(
-                T,
-                replace(
-                    result,
-                    hf_home=self._resolve_hf_home(),
-                    uid=self._resolve_uid(),
-                ),
-            )
-        return result
+        if not isinstance(result, BuiltImage):
+            return result
+        source = (
+            self
+            if target_stage is None
+            else _graph.selectable_stages(self)[target_stage.lower()][1]
+        )
+        return cast(
+            T,
+            replace(
+                result,
+                hf_home=source._resolve_hf_home(),
+                uid=source._resolve_uid(),
+            ),
+        )
 
     def parent_stage(self) -> StageSpec | None:
         """Return the registered build stage this spec builds FROM, when it is stage-derived."""
@@ -1442,6 +1475,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage: ...
 
     @overload
@@ -1456,6 +1492,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> FirecrackerRootfs: ...
 
     @overload
@@ -1470,6 +1509,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> OciArtifact: ...
 
     @overload
@@ -1484,6 +1526,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> object: ...
 
     async def build(
@@ -1497,6 +1542,9 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> object:
         """Build an artifact for the given target.
 
@@ -1531,6 +1579,29 @@ class ImageSpec:
         hits still return the existing artifact; use ``pin_digest=True`` (or
         ``resolved_digests``) to invalidate caches when a moving base tag
         updates.
+
+        ``target_stage`` builds one named stage of a multi-stage spec, forwarding
+        ``--target`` (or the backend's equivalent) and enriching the returned
+        ``BuiltImage`` from that stage's own spec instead of the final runtime
+        stage. It joins the root identity exactly as in :meth:`tag`, so the
+        returned tag matches ``tag(name, target_stage=...)``: the full stage
+        graph is still rendered and staged, because the builder receives the
+        whole Dockerfile and selects the stage itself.
+
+        ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` ignores
+        cached layers for each named stage; both bypass ContainerSpec's local
+        target cache (no cache lookup, a fresh export, ``cached=False`` on the
+        result) and neither changes the tag. They are mutually exclusive. A
+        backend that cannot honour ``no_cache_filter`` raises
+        ``SpecValidationError`` rather than silently rebuilding less or more than
+        requested: ``BuildahBackend`` does not enable ``--layers`` and
+        ``DockerBackend``'s classic builder has no per-stage equivalent, so both
+        fail closed; ``BuildKitBackend`` supports it.
+
+        Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
+        unchanged on default builds: ``target_stage``, ``no_cache``, and
+        ``no_cache_filter`` are omitted from both calls when they hold their
+        defaults (``None``, ``False``, and empty).
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:
@@ -1580,7 +1651,11 @@ class ImageSpec:
                 syntax=syntax,
                 resolved_digests=resolved_digests,
                 pull=pull,
-            )
+                target_stage=target_stage,
+                no_cache=no_cache,
+                no_cache_filter=no_cache_filter,
+            ),
+            target_stage=target_stage,
         )
 
     def _resolve_hf_home(self) -> str | None:

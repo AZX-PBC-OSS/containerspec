@@ -29,10 +29,10 @@ digest via the Docker client (unlike daemonless file targets or a bare
 `spec.tag()` without `client`, which hash the tag string), and `build()`
 derives `buildkit` from the selected backend (`DockerBackend` sets
 `buildkit=False`) whereas `tag()` and `content_hash()` default to
-`buildkit=True`. `build_args`, `platform`, and `syntax` also shape the root
-identity in all three methods. When you need an exact tag match, pass the same
-`client`, `buildkit` mode, `build_args`, `platform`, and `syntax` as `build()`,
-or read `BuiltImage.tag` directly.
+`buildkit=True`. `build_args`, `platform`, `syntax`, and `target_stage` also
+shape the root identity in all three methods. When you need an exact tag match,
+pass the same `client`, `buildkit` mode, `build_args`, `platform`, `syntax`, and
+`target_stage` as `build()`, or read `BuiltImage.tag` directly.
 
 ```python
 import asyncio
@@ -116,6 +116,61 @@ Multiple stages are supported — call `copy_from_stage()` once per stage. To co
 files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
+
+## Stage targeting and cache bypass
+
+`build()` can build one named stage and can force layers to rebuild:
+
+```python
+import asyncio
+from containerspec import BuildKitBackend, ImageSpec
+
+builder = (
+    ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+    .run_commands("mkdir -p /out && printf 'compiled\\n' > /out/app")
+    .with_stage("builder")
+)
+runtime = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+    builder, "/out/app", "/usr/local/bin/app"
+)
+
+# Build only the builder stage. The tag matches tag(..., target_stage=...) and
+# differs from the untargeted build's tag.
+builder_image = asyncio.run(
+    runtime.build("myapp-builder", backend=BuildKitBackend(), target_stage="BUILDER")
+)
+assert builder_image.tag == runtime.tag("myapp-builder", client=None, target_stage="builder")
+
+# Force a fresh export while keeping the same tag.
+rebuilt = asyncio.run(runtime.build("myapp", backend=BuildKitBackend(), no_cache=True))
+assert rebuilt.cached is False
+```
+
+- **`target_stage=`** selects any stage reachable from the spec through
+  `with_stage()` and `copy_from_stage()` / `from_stage()` references
+  (transitively), plus the root spec's own `stage_name`. Names match
+  case-insensitively and are canonicalized to their declared spelling. The
+  stage joins the root identity, so a targeted build's tag matches
+  `tag(..., target_stage=...)` given the same client/digest and rendering inputs
+  and differs from the untargeted tag; the returned `BuiltImage.uid`/`hf_home`
+  come from the selected stage rather than the final runtime stage.
+- **`no_cache=True`** rebuilds every layer, and **`no_cache_filter=(...)`**
+  ignores cached layers for the named stages (using the same case-insensitive
+  lookup and declared-spelling canonicalization as `target_stage`), while
+  unlisted upstream stages keep their cached layers. Both bypass ContainerSpec's
+  target cache: no cache lookup runs, the artifact is exported fresh,
+  `BuiltImage.cached` is `False`, and
+  `containerspec.build.cache_bypassed` is logged with the reason. Neither
+  changes `content_hash()` or `tag()`, and they are mutually exclusive.
+
+`BuildKitBackend` supports all three options. `BuildahBackend` and
+`DockerBackend` support `target_stage` and `no_cache` but reject a non-empty
+`no_cache_filter` with `SpecValidationError` before digest resolution, cache
+lookup, or staging, because they cannot invalidate a single stage's cache; use
+`no_cache=True` for a whole-build rebuild instead. Custom
+`BuildTarget`/`BuildBackend` implementations receive the new inputs as optional
+keyword-only arguments, and ContainerSpec omits them at their defaults so
+existing implementations keep working unchanged on default builds.
 
 ## BuildKit cache and secret mounts
 
@@ -515,18 +570,18 @@ Key portable rendering and user-switching behaviors:
   without activating it), or when the
   active user has no statically known numeric uid and gid: pass both explicitly
   or switch with a numeric `uid:gid`.
-- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
-  and `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7")`
-  depend on digest pinning, `buildkit`, and the build-invocation inputs. With
+- **Cache identity & backend auto-detection:** `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)`
+  and `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)`
+  depend on digest pinning, `buildkit`, and the build-invocation inputs, including `target_stage`. With
   default `pin_digest=True`, passing a Docker `client` resolves registry digests
   (matching `DockerTarget`), passing `resolved_digests=` uses pre-resolved
   digests directly with no network I/O (matching `client=` byte-for-byte; passing
   both raises `ValueError`), and omitting both hashes the tag string (matching
   daemonless targets); `buildkit=True` is the default, while `buildkit=False`
   produces a distinct content hash and tag matching `DockerBackend`
-  (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
-  root identity exactly as `build()` forwards them (nested stage hashes stay
-  invocation-independent). `build()` automatically passes the backend's
+  (`supports_buildkit=False`). `build_args`, `platform`, `syntax`, and
+  `target_stage` shape the root identity exactly as `build()` forwards them
+  (nested stage hashes stay invocation-independent). `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read
@@ -734,6 +789,10 @@ built1 = asyncio.run(spec.build("myapp"))
 built2 = asyncio.run(spec.build("myapp"))
 assert built2.tag == built1.tag
 ```
+
+`no_cache=True` and `no_cache_filter=(...)` bypass this lookup and always export
+(`cached=False`) without changing the tag; see [Stage targeting and cache
+bypass](#stage-targeting-and-cache-bypass).
 
 ## Error handling
 

@@ -15,6 +15,7 @@ from containerspec.validation import (
     validate_artifact_path,
     validate_bool,
     validate_build_args,
+    validate_build_cache_controls,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
     validate_directive_value,
@@ -23,6 +24,7 @@ from containerspec.validation import (
     validate_label_mapping,
     validate_mount_target,
     validate_name,
+    validate_no_cache_filter,
     validate_npm_version,
     validate_oci_digest,
     validate_octal_mode,
@@ -36,6 +38,7 @@ from containerspec.validation import (
     validate_secret_mount_id,
     validate_stage_name,
     validate_str,
+    validate_target_stage,
     validate_tuple,
     validate_user_spec,
     validate_version,
@@ -1233,3 +1236,207 @@ def test_buildx_cache_spec_errors_never_echo_the_entry() -> None:
             validate_buildx_cache_spec(entry, field="cache_to[0]")
 
         assert secret not in str(exc_info.value)
+
+
+_AVAILABLE_STAGES = {"base": "base", "builder": "Builder", "runtime": "runtime"}
+
+
+class TestTargetStageSelection:
+    def test_none_selects_no_stage(self) -> None:
+        assert validate_target_stage(None, available=_AVAILABLE_STAGES) is None
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("builder", id="lowercase"),
+            pytest.param("BUILDER", id="uppercase"),
+            pytest.param("BuIlDeR", id="mixed-case"),
+            pytest.param("base", id="transitive-base-stage"),
+        ],
+    )
+    def test_canonicalizes_any_casing_to_the_declared_spelling(self, value: str) -> None:
+        expected = _AVAILABLE_STAGES[value.lower()]
+
+        assert validate_target_stage(value, available=_AVAILABLE_STAGES) == expected
+
+    def test_unknown_stage_error_lists_the_available_stages(self) -> None:
+        with pytest.raises(
+            SpecValidationError,
+            match="Unknown target_stage 'missing'; available stages: base, Builder, runtime",
+        ):
+            validate_target_stage("missing", available=_AVAILABLE_STAGES)
+
+    def test_unknown_stage_error_notes_a_spec_with_no_named_stages(self) -> None:
+        with pytest.raises(SpecValidationError, match="defines no named stages"):
+            validate_target_stage("builder", available={})
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            pytest.param("1builder", "Invalid target_stage", id="leading-digit"),
+            pytest.param("builder user", "Invalid target_stage", id="space"),
+            pytest.param("builder\nUSER root", "Invalid target_stage", id="newline-injection"),
+            pytest.param("", "target_stage cannot be empty", id="empty"),
+            pytest.param(123, "target_stage must be a str", id="non-str"),
+        ],
+    )
+    def test_rejects_names_outside_the_stage_grammar(self, value: object, match: str) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            validate_target_stage(value, available=_AVAILABLE_STAGES)
+
+    def test_syntax_only_check_accepts_a_stage_the_caller_owns(self) -> None:
+        # Direct target and backend calls have no ImageSpec to resolve a stage
+        # universe from, so an unknown-but-well-formed name passes through.
+        assert validate_target_stage("future-stage", available=None) == "future-stage"
+
+    def test_syntax_only_check_still_rejects_injection(self) -> None:
+        with pytest.raises(SpecValidationError, match="Invalid target_stage"):
+            validate_target_stage("builder\nUSER root", available=None)
+
+
+class TestNoCacheFilterValidation:
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            pytest.param(None, id="none"),
+            pytest.param("builder", id="str"),
+            pytest.param(b"builder", id="bytes"),
+            pytest.param(bytearray(b"builder"), id="bytearray"),
+            pytest.param({"builder"}, id="set"),
+            pytest.param({"builder": "builder"}, id="mapping"),
+            pytest.param(42, id="int"),
+        ],
+    )
+    def test_rejects_wrong_container_shapes_with_type_errors(self, shape: object) -> None:
+        with pytest.raises(TypeError, match="no_cache_filter must be a sequence of stage names"):
+            validate_no_cache_filter(shape)
+
+    @pytest.mark.parametrize(
+        ("entry", "match"),
+        [
+            pytest.param(1, "no_cache_filter stage must be a str", id="int"),
+            pytest.param(None, "no_cache_filter stage must be a str", id="none"),
+            pytest.param(b"builder", "no_cache_filter stage must be a str", id="bytes"),
+            pytest.param("1builder", "Invalid no_cache_filter stage", id="leading-digit"),
+            pytest.param("builder user", "Invalid no_cache_filter stage", id="space"),
+            pytest.param("", "no_cache_filter stage cannot be empty", id="empty"),
+        ],
+    )
+    def test_rejects_invalid_stage_elements(self, entry: object, match: str) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            validate_no_cache_filter((entry,))
+
+    def test_returns_a_tuple_for_any_sequence(self) -> None:
+        assert validate_no_cache_filter(["builder"]) == ("builder",)
+
+    def test_preserves_first_seen_order_without_sorting(self) -> None:
+        assert validate_no_cache_filter(("runtime", "base", "builder")) == (
+            "runtime",
+            "base",
+            "builder",
+        )
+
+    def test_deduplicates_case_insensitively_keeping_the_first_spelling(self) -> None:
+        assert validate_no_cache_filter(["Builder", "builder", "BUILDER", "runtime"]) == (
+            "Builder",
+            "runtime",
+        )
+
+    def test_canonicalizes_to_the_declared_spelling_with_a_spec(self) -> None:
+        assert validate_no_cache_filter(
+            ("Runtime", "BUILDER", "builder"), available=_AVAILABLE_STAGES
+        ) == ("runtime", "Builder")
+
+    def test_rejects_unknown_stages_when_the_spec_is_known(self) -> None:
+        with pytest.raises(
+            SpecValidationError,
+            match="Unknown no_cache_filter stage 'missing'",
+        ):
+            validate_no_cache_filter(("missing",), available=_AVAILABLE_STAGES)
+
+    def test_rejects_any_stage_when_the_spec_has_no_named_stages(self) -> None:
+        with pytest.raises(SpecValidationError, match="defines no named stages"):
+            validate_no_cache_filter(("builder",), available={})
+
+    def test_checks_syntax_only_when_no_spec_is_available(self) -> None:
+        assert validate_no_cache_filter(("future-stage",)) == ("future-stage",)
+
+
+class TestBuildCacheControlsValidation:
+    def test_validates_target_stage_and_filter_together(self) -> None:
+        assert validate_build_cache_controls(
+            target_stage="RUNTIME",
+            no_cache=False,
+            no_cache_filter=("BUILDER",),
+            available=_AVAILABLE_STAGES,
+        ) == ("runtime", False, ("Builder",))
+
+    def test_defaults_select_no_stage_and_bypass_no_cache(self) -> None:
+        assert validate_build_cache_controls(
+            target_stage=None,
+            no_cache=False,
+            no_cache_filter=(),
+            available={},
+        ) == (None, False, ())
+
+    def test_allows_a_full_rebuild_without_a_stage_filter(self) -> None:
+        assert validate_build_cache_controls(
+            target_stage=None,
+            no_cache=True,
+            no_cache_filter=(),
+            available=_AVAILABLE_STAGES,
+        ) == (None, True, ())
+
+    def test_propagates_wrong_filter_shapes_as_type_errors(self) -> None:
+        with pytest.raises(TypeError, match="no_cache_filter must be a sequence"):
+            validate_build_cache_controls(
+                target_stage=None,
+                no_cache=False,
+                no_cache_filter=None,
+                available=_AVAILABLE_STAGES,
+            )
+
+    def test_rejects_a_non_bool_no_cache(self) -> None:
+        with pytest.raises(SpecValidationError, match="no_cache must be a bool"):
+            validate_build_cache_controls(
+                target_stage=None,
+                no_cache=1,
+                no_cache_filter=(),
+                available=_AVAILABLE_STAGES,
+            )
+
+    def test_rejects_no_cache_combined_with_a_stage_filter(self) -> None:
+        with pytest.raises(
+            SpecValidationError, match="no_cache=True cannot be combined with no_cache_filter"
+        ):
+            validate_build_cache_controls(
+                target_stage=None,
+                no_cache=True,
+                no_cache_filter=("builder",),
+                available=_AVAILABLE_STAGES,
+            )
+
+    def test_rejects_an_unknown_target_stage(self) -> None:
+        with pytest.raises(SpecValidationError, match="Unknown target_stage 'missing'"):
+            validate_build_cache_controls(
+                target_stage="missing",
+                no_cache=False,
+                no_cache_filter=(),
+                available=_AVAILABLE_STAGES,
+            )
+
+    def test_syntax_only_check_skips_stage_existence_but_keeps_the_rules(self) -> None:
+        assert validate_build_cache_controls(
+            target_stage="future-stage",
+            no_cache=False,
+            no_cache_filter=("other-stage", "OTHER-STAGE"),
+            available=None,
+        ) == ("future-stage", False, ("other-stage",))
+
+        with pytest.raises(SpecValidationError, match="no_cache=True cannot be combined"):
+            validate_build_cache_controls(
+                target_stage=None,
+                no_cache=True,
+                no_cache_filter=("builder",),
+                available=None,
+            )

@@ -17,7 +17,9 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Multi-stage builds** — `with_stage()`, `from_stage()`, and
   `copy_from_stage()` compose build stages into a runtime image (with
   `copy_from_image()` for external registry images); stage changes bust the
-  runtime cache.
+  runtime cache. `build(..., target_stage=...)` builds a single named stage
+  instead (matched case-insensitively, part of the tag, and sourcing
+  `BuiltImage.uid`/`hf_home` from that stage).
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax
   and cache mounts by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
@@ -31,12 +33,19 @@ content-hashed so the same configuration never rebuilds from scratch.
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).
 - **Build parity and invocation controls** — `build(build_args=..., platform=...,
-  syntax=..., resolved_digests=..., pull=...)` forwards build arguments and
-  platform to every built-in backend, honours pre-resolved digests (including
-  daemonless targets and alongside a Docker client), and overrides the pull
-  policy. Build-argument values enter identity as SHA-256 fingerprints only, so
-  raw values never land in labels or sidecars; they are not a secret channel —
-  use `SecretMount` with an external `--secret` for credentials.
+  syntax=..., resolved_digests=..., pull=..., target_stage=..., no_cache=...,
+  no_cache_filter=...)` forwards build arguments, platform, and stage selection
+  to every built-in backend, honours pre-resolved digests (including daemonless
+  targets and alongside a Docker client), and overrides the pull policy.
+  `no_cache` rebuilds every layer and `no_cache_filter` ignores cached layers
+  for the named stages while preserving unlisted upstream caches; both bypass
+  ContainerSpec's target cache, return `cached=False`, and leave the tag
+  unchanged. BuildKit supports all three; `BuildahBackend` and
+  `DockerBackend` support `target_stage`/`no_cache` and reject a non-empty
+  `no_cache_filter` with `SpecValidationError`. Build-argument values enter
+  identity as SHA-256 fingerprints only, so raw values never land in labels or
+  sidecars; they are not a secret channel — use `SecretMount` with an external
+  `--secret` for credentials.
 - **Runtime-only image labels and external caches** — `DockerTarget(labels=...)`
   attaches non-hashing labels such as CI metadata, and
   `BuildKitBackend(cache_from=..., cache_to=...)` wires external Buildx caches
@@ -73,15 +82,16 @@ content-hashed so the same configuration never rebuilds from scratch.
 - **Content-hash caching** — same spec, same hash, no rebuild. Each target
   caches on the spec's content hash, and hashes match across targets whenever
   `pin_digest` / `client` digest resolution, `buildkit` mode, `build_args`,
-  `platform`, and BuildKit `syntax` match (in portable `buildkit=False` mode,
-  `# syntax=` is omitted so portable hashes stay syntax-neutral). With default
-  `pin_digest=True`, `DockerTarget` resolves base digests via the Docker client
-  unlike daemonless file targets or a bare `spec.tag()` without `client`, and
-  `build()` derives `buildkit` from the selected backend whereas
-  `tag()`/`content_hash()` default to `buildkit=True` — pass the same `client`
-  (or `resolved_digests`), `buildkit` mode, `build_args`, `platform`, and
-  `syntax` as `build()`, or read `BuiltImage.tag` directly, for an exact tag
-  match.
+  `platform`, `target_stage`, and BuildKit `syntax` match (in portable
+  `buildkit=False` mode, `# syntax=` is omitted so portable hashes stay
+  syntax-neutral). With default `pin_digest=True`, `DockerTarget` resolves base
+  digests via the Docker client unlike daemonless file targets or a bare
+  `spec.tag()` without `client`, and `build()` derives `buildkit` from the
+  selected backend whereas `tag()`/`content_hash()` default to `buildkit=True` —
+  pass the same `client` (or `resolved_digests`), `buildkit` mode, `build_args`,
+  `platform`, `target_stage`, and `syntax` as `build()`, or read `BuiltImage.tag`
+  directly, for an exact tag match. `no_cache`/`no_cache_filter` never enter the
+  hash, so a forced rebuild keeps the tag and replaces the artifact behind it.
 - **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in
   `BuildError`, including a concise failure reason in the message alongside
   `.dockerfile_path` (when written) and chaining the underlying exception on

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +35,7 @@ from containerspec._staging import run_with_context_lease
 from containerspec.validation import (
     SpecValidationError,
     validate_build_args,
+    validate_build_cache_controls,
     validate_buildx_cache_spec,
     validate_platform,
     validate_tuple,
@@ -171,26 +172,82 @@ class BuildBackend(Protocol):
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> None:
         """Build ``dockerfile`` and export the requested output.
 
-        ``build_args`` and ``platform`` are optional keyword-only invocation
-        inputs. For runtime compatibility, built-in targets omit both keyword
-        arguments on default builds (when neither is supplied), so custom
-        backends that predate them keep working at runtime; custom implementers
-        using strict static type checking should add
-        ``build_args: Mapping[str, str] | None = None`` and
-        ``platform: str | None = None`` to match the protocol.
+        ``build_args``, ``platform``, ``target_stage``, ``no_cache``, and
+        ``no_cache_filter`` are optional keyword-only invocation inputs. For
+        runtime compatibility, built-in callers omit every one of them at its
+        default (``None``, ``False``, or empty), so custom backends that predate
+        them keep working at runtime; custom implementers using strict static
+        type checking should add them to match the protocol.
+
+        Implementations own the validation of their own capabilities: a backend
+        that cannot honour ``no_cache_filter`` must reject a non-empty value
+        rather than silently rebuilding more than the caller asked for.
         """
         ...
 
 
-def _validated_invocation_options(
-    *, build_args: Mapping[str, str] | None, platform: str | None
-) -> tuple[dict[str, str], str | None]:
-    """Revalidate caller build options at the backend's direct-call boundary."""
-    validated_platform = validate_platform(platform) if platform is not None else None
-    return validate_build_args(build_args) or {}, validated_platform
+@dataclass(frozen=True)
+class _SolveOptions:
+    """The validated invocation inputs a backend turns into builder flags."""
+
+    build_args: dict[str, str]
+    platform: str | None
+    target_stage: str | None
+    no_cache: bool
+    no_cache_filter: tuple[str, ...]
+
+
+def _validated_solve_options(
+    *,
+    build_args: Mapping[str, str] | None,
+    platform: str | None,
+    target_stage: str | None,
+    no_cache: bool,
+    no_cache_filter: Sequence[str],
+) -> _SolveOptions:
+    """Revalidate caller build options at the backend's direct-call boundary.
+
+    Stage names are checked for syntax only: a backend holds no ``ImageSpec``, so
+    the target and ``build()`` boundaries own stage-existence checks and
+    canonicalization.
+    """
+    validated_target, validated_no_cache, validated_filter = validate_build_cache_controls(
+        target_stage=target_stage,
+        no_cache=no_cache,
+        no_cache_filter=no_cache_filter,
+        available=None,
+    )
+    return _SolveOptions(
+        build_args=validate_build_args(build_args) or {},
+        platform=validate_platform(platform) if platform is not None else None,
+        target_stage=validated_target,
+        no_cache=validated_no_cache,
+        no_cache_filter=validated_filter,
+    )
+
+
+def ensure_no_cache_filter_supported(backend: BuildBackend, no_cache_filter: Sequence[str]) -> None:
+    """Fail closed when ``backend`` cannot honour a per-stage cache filter.
+
+    Buildah needs ``--layers`` enabled for ``--no-cache-filter`` and docker-py's
+    classic builder has no per-stage equivalent, so those built-ins reject the
+    option instead of silently rebuilding more than the caller asked for. Custom
+    backends validate their own capabilities when they implement the protocol.
+    """
+    if not no_cache_filter:
+        return
+    if isinstance(backend, BuildahBackend | DockerBackend):
+        raise SpecValidationError(
+            f"{type(backend).__name__} does not support no_cache_filter; per-stage cache "
+            "bypass requires a layered builder such as BuildKitBackend. "
+            "Use no_cache=True for a whole-build rebuild."
+        )
 
 
 def _write_dockerfile_temp(dockerfile: str) -> str:
@@ -505,9 +562,16 @@ class BuildKitBackend:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> None:
-        validated_build_args, validated_platform = _validated_invocation_options(
-            build_args=build_args, platform=platform
+        options = _validated_solve_options(
+            build_args=build_args,
+            platform=platform,
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
         )
         dockerfile_path = _write_dockerfile_temp(dockerfile)
         dockerfile_bytes = len(dockerfile.encode("utf-8"))
@@ -515,8 +579,14 @@ class BuildKitBackend:
             cmd: list[str] = ["docker", "buildx", "build"]
             if self.builder:
                 cmd.extend(["--builder", self.builder])
-            if validated_platform is not None:
-                cmd.extend(["--platform", validated_platform])
+            if options.platform is not None:
+                cmd.extend(["--platform", options.platform])
+            if options.target_stage is not None:
+                cmd.extend(["--target", options.target_stage])
+            if options.no_cache:
+                cmd.append("--no-cache")
+            for stage in options.no_cache_filter:
+                cmd.extend(["--no-cache-filter", stage])
             output_val = _format_buildx_output(output_type, output_path)
             cmd.extend(["--output", output_val, "--tag", tag, "-f", dockerfile_path])
             if pull:
@@ -527,7 +597,7 @@ class BuildKitBackend:
                 cmd.extend(["--cache-to", entry])
             for k, v in labels.items():
                 cmd.extend(["--label", f"{k}={v}"])
-            for k, v in validated_build_args.items():
+            for k, v in options.build_args.items():
                 cmd.extend(["--build-arg", f"{k}={v}"])
             cmd.append(context_path)
             logger.debug(
@@ -589,6 +659,9 @@ class BuildahBackend:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
     ) -> None:
         """Build ``dockerfile`` and export it through ``buildah``.
 
@@ -599,10 +672,21 @@ class BuildahBackend:
         ``buildah unshare -- rm -rf -- <dest>``; host-side removal can fail on
         subordinate-UID files and directories. ``FirecrackerRootfsTarget``
         performs that cleanup itself.
+
+        ``target_stage`` becomes ``--target`` and ``no_cache`` becomes
+        ``--no-cache``. A non-empty ``no_cache_filter`` is rejected with
+        :class:`SpecValidationError` before ``buildah`` is probed: this backend
+        does not enable ``--layers``, which Buildah's per-stage filter requires.
         """
-        validated_build_args, validated_platform = _validated_invocation_options(
-            build_args=build_args, platform=platform
+        options = _validated_solve_options(
+            build_args=build_args,
+            platform=platform,
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
         )
+        ensure_no_cache_filter_supported(self, options.no_cache_filter)
+
         from containerspec.rootfs import check_buildah
 
         check_buildah()
@@ -633,11 +717,15 @@ class BuildahBackend:
             build_cmd: list[str] = ["buildah", "bud", "-f", dockerfile_path, "-t", temp_tag]
             if pull:
                 build_cmd.append("--pull")
-            if validated_platform is not None:
-                build_cmd.extend(["--platform", validated_platform])
+            if options.platform is not None:
+                build_cmd.extend(["--platform", options.platform])
+            if options.target_stage is not None:
+                build_cmd.extend(["--target", options.target_stage])
+            if options.no_cache:
+                build_cmd.append("--no-cache")
             for k, v in labels.items():
                 build_cmd.extend(["--label", f"{k}={v}"])
-            for k, v in validated_build_args.items():
+            for k, v in options.build_args.items():
                 build_cmd.extend(["--build-arg", f"{k}={v}"])
             build_cmd.append(context_path)
             bud_attempted = True
@@ -790,11 +878,26 @@ class DockerBackend:
         context_path: str = ".",
         build_args: Mapping[str, str] | None = None,
         platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
         client: Any = None,
     ) -> None:
-        validated_build_args, validated_platform = _validated_invocation_options(
-            build_args=build_args, platform=platform
+        """Build ``dockerfile`` with docker-py's classic builder.
+
+        ``target_stage`` becomes ``target=<stage>`` and ``no_cache=True`` becomes
+        ``nocache=True``. A non-empty ``no_cache_filter`` is rejected with
+        :class:`SpecValidationError` before any Docker client is opened: the
+        classic builder has no per-stage cache equivalent.
+        """
+        options = _validated_solve_options(
+            build_args=build_args,
+            platform=platform,
+            target_stage=target_stage,
+            no_cache=no_cache,
+            no_cache_filter=no_cache_filter,
         )
+        ensure_no_cache_filter_supported(self, options.no_cache_filter)
         if output_type != "docker":
             raise BuildError(
                 f"DockerBackend does not support output_type='{output_type}'. "
@@ -829,10 +932,14 @@ class DockerBackend:
                     "rm": True,
                     "labels": labels,
                 }
-                if validated_build_args:
-                    build_kwargs["buildargs"] = dict(validated_build_args)
-                if validated_platform is not None:
-                    build_kwargs["platform"] = validated_platform
+                if options.build_args:
+                    build_kwargs["buildargs"] = dict(options.build_args)
+                if options.platform is not None:
+                    build_kwargs["platform"] = options.platform
+                if options.target_stage is not None:
+                    build_kwargs["target"] = options.target_stage
+                if options.no_cache:
+                    build_kwargs["nocache"] = True
                 if context_path and context_path != "." and not _context_is_empty(context_path):
                     # The staged context is self-contained: _prepare_build_context wrote
                     # the rewritten Dockerfile into it. ``dockerfile`` must stay a

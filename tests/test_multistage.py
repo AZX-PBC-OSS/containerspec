@@ -8,7 +8,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import Copy, CopyFromStage, ImageSpec, SecretMount, StageSpec
+from containerspec import (
+    Copy,
+    CopyFromStage,
+    ImageSpec,
+    SecretMount,
+    SpecValidationError,
+    StageSpec,
+)
+from containerspec._graph import selectable_stages
 from tests.conftest import _sha256_digest
 
 
@@ -793,6 +801,48 @@ class TestStageIdentityAndShadowing:
             ImageSpec.from_registry("runtime", pin_digest=False, stage_name="app").copy_from_image(
                 "app", "/x", "/y"
             )
+
+
+class TestSelectableStages:
+    def test_includes_transitive_stages_and_carries_their_specs(self) -> None:
+        base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).with_stage("base")
+        builder = ImageSpec.from_stage(base).workdir("/build").with_stage("builder")
+        spec = ImageSpec.from_stage(builder, stage_name="runtime")
+
+        stages = selectable_stages(spec)
+
+        assert set(stages) == {"base", "builder", "runtime"}
+        assert stages["base"] == ("base", base.spec)
+        assert stages["builder"] == ("builder", builder.spec)
+        assert stages["runtime"] == ("runtime", spec)
+
+    def test_a_spec_without_named_stages_has_no_selectable_stages(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        assert selectable_stages(spec) == {}
+
+    def test_keys_are_case_folded_while_values_keep_the_declared_spelling(self) -> None:
+        spec_registry = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        builder = spec_registry.with_stage("Builder")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy_from_stage(
+            builder, "/build", "/build"
+        )
+
+        assert selectable_stages(spec)["builder"][0] == "Builder"
+
+    def test_a_suppressed_stage_spec_alias_is_never_selectable(self) -> None:
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="internal")
+            .apk_install("curl")
+            .with_stage("tools")
+        )
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy_from_stage(
+            tools, "/usr/bin/curl", "/usr/local/bin/curl"
+        )
+
+        assert set(selectable_stages(spec)) == {"tools"}
+        with pytest.raises(SpecValidationError, match="Unknown target_stage 'internal'"):
+            spec.content_hash(client=None, target_stage="internal")
 
 
 class TestMultiStageSyntaxDirective:

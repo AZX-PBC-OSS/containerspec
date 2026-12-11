@@ -368,6 +368,47 @@ class TestBuildKitBackend:
 
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
+    async def test_forwards_stage_selection_and_cache_controls_as_flags(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            target_stage="runtime",
+            no_cache_filter=("builder", "BUILDER", "RUNTIME"),
+        )
+        cmd = list(mock_exec.call_args.args)
+        assert _flag_values(cmd, "--target") == ["runtime"]
+        # Case-insensitive duplicates collapse while first-seen order and casing survive.
+        assert _flag_values(cmd, "--no-cache-filter") == ["builder", "RUNTIME"]
+        assert "--no-cache" not in cmd
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_whole_build_cache_bypass_is_the_no_cache_flag(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            no_cache=True,
+        )
+        cmd = list(mock_exec.call_args.args)
+        assert "--no-cache" in cmd
+        assert "--no-cache-filter" not in cmd
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
     async def test_omits_absent_build_options(self, mock_exec: MagicMock) -> None:
         mock_exec.side_effect = _ok_proc
         await BuildKitBackend().solve_and_export(
@@ -380,7 +421,15 @@ class TestBuildKitBackend:
             build_args={},
         )
         cmd = list(mock_exec.call_args.args)
-        for flag in ("--build-arg", "--platform", "--cache-from", "--cache-to"):
+        for flag in (
+            "--build-arg",
+            "--platform",
+            "--cache-from",
+            "--cache-to",
+            "--target",
+            "--no-cache",
+            "--no-cache-filter",
+        ):
             assert flag not in cmd
 
     @pytest.mark.parametrize(
@@ -391,6 +440,18 @@ class TestBuildKitBackend:
                 {"build_args": {"A": "one\ntwo"}}, SpecValidationError, id="build-arg-newline"
             ),
             pytest.param({"platform": "linux"}, SpecValidationError, id="platform-os-only"),
+            pytest.param(
+                {"target_stage": "bad\nstage"},
+                SpecValidationError,
+                id="target-stage-injection",
+            ),
+            pytest.param({"no_cache": 1}, SpecValidationError, id="no-cache-not-bool"),
+            pytest.param({"no_cache_filter": "builder"}, TypeError, id="filter-bare-str"),
+            pytest.param(
+                {"no_cache": True, "no_cache_filter": ["builder"]},
+                SpecValidationError,
+                id="whole-build-with-filter",
+            ),
         ],
     )
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
@@ -878,6 +939,50 @@ class TestBuildahBackend:
 
     @patch("asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
+    async def test_forwards_stage_selection_and_no_cache_to_bud(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                target_stage="runtime",
+                no_cache=True,
+            )
+        bud_cmd = list(mock_exec.call_args_list[0].args)
+        assert _flag_values(bud_cmd, "--target") == ["runtime"]
+        assert "--no-cache" in bud_cmd
+
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_rejects_no_cache_filter_before_probing_buildah(
+        self, mock_exec: MagicMock
+    ) -> None:
+        # Buildah's per-stage filter needs ``--layers``, which this backend does not
+        # enable, so the option fails closed before output validation, probes, or builds.
+        with (
+            patch(
+                "containerspec.rootfs.check_buildah",
+                side_effect=AssertionError("buildah must not be probed"),
+            ),
+            pytest.raises(SpecValidationError, match="no_cache_filter"),
+        ):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                no_cache_filter=("builder",),
+            )
+        mock_exec.assert_not_called()
+
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
     async def test_omits_absent_build_options_from_bud(self, mock_exec: MagicMock) -> None:
         mock_exec.side_effect = _ok_proc
         with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
@@ -894,6 +999,8 @@ class TestBuildahBackend:
         bud_cmd = list(mock_exec.call_args_list[0].args)
         assert "--build-arg" not in bud_cmd
         assert "--platform" not in bud_cmd
+        assert "--target" not in bud_cmd
+        assert "--no-cache" not in bud_cmd
 
     @pytest.mark.parametrize(
         ("options", "error"),
@@ -903,6 +1010,9 @@ class TestBuildahBackend:
                 {"build_args": {"A": "one\r\ntwo"}}, SpecValidationError, id="build-arg-crlf"
             ),
             pytest.param({"platform": "LINUX/amd64"}, SpecValidationError, id="platform-uppercase"),
+            pytest.param({"target_stage": "bad stage"}, SpecValidationError, id="stage-space"),
+            pytest.param({"no_cache": "yes"}, SpecValidationError, id="no-cache-not-bool"),
+            pytest.param({"no_cache_filter": None}, TypeError, id="filter-none"),
         ],
     )
     @patch("asyncio.create_subprocess_exec")
@@ -1812,6 +1922,8 @@ class TestDockerBackend:
         assert kwargs["labels"] == {"containerspec.image_spec": "{}"}
         assert "buildargs" not in kwargs
         assert "platform" not in kwargs
+        assert "target" not in kwargs
+        assert "nocache" not in kwargs
 
     @pytest.mark.asyncio
     async def test_forwards_buildargs_and_platform_to_images_build(self) -> None:
@@ -1831,6 +1943,43 @@ class TestDockerBackend:
         # docker-py records the build args as an explicit mapping, unlike the CLI flags.
         assert kwargs["buildargs"] == {"A": "1", "B": "2"}
         assert kwargs["platform"] == "linux/arm64"
+
+    @pytest.mark.asyncio
+    async def test_forwards_target_and_nocache_to_images_build(self) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+        await DockerBackend(client=client).solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            target_stage="runtime",
+            no_cache=True,
+        )
+        kwargs = client.images.build.call_args.kwargs
+        assert kwargs["target"] == "runtime"
+        assert kwargs["nocache"] is True
+
+    @pytest.mark.asyncio
+    async def test_rejects_no_cache_filter_before_opening_a_client(self) -> None:
+        with (
+            patch(
+                "containerspec.backends.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            pytest.raises(SpecValidationError, match="no_cache_filter"),
+        ):
+            await DockerBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                no_cache_filter=("builder",),
+            )
 
     @pytest.mark.asyncio
     async def test_rejects_invalid_build_options_before_daemon_contact(self) -> None:

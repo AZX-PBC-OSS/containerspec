@@ -585,9 +585,12 @@ def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[s
     residuals: list[str] = []
     for state in sorted(frontier):
         suffix = "/".join(segments[state:])
-        # A suffix without ``/`` would match a basename at any depth in copy();
-        # anchoring it keeps it relative to the copied subdirectory's root.
-        residuals.append(_polarized(suffix if "/" in suffix else f"/{suffix}"))
+        # Anchor slash-free suffixes so copy() does not match their basenames at
+        # any depth. A leading literal ``!`` also needs the anchor: without it,
+        # copy() would reinterpret a positive residual as a negation.
+        if "/" not in suffix or suffix.startswith("!"):
+            suffix = f"/{suffix}"
+        residuals.append(_polarized(suffix))
     return tuple(dict.fromkeys(residuals))
 
 

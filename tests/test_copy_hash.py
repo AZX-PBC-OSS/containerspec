@@ -1635,6 +1635,24 @@ class TestLoadDockerignoreSubdir:
         assert expected == {"index.ts", "web"}
         assert self._selected(tree / "web" / "src", rebased) == expected
 
+    def test_rebase_preserves_literal_exclamation_in_residual_directory(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        tree = tmp_path / "repo"
+        output = tree / "web" / "!generated" / "output.txt"
+        output.parent.mkdir(parents=True)
+        output.write_text("excluded\n")
+        path = self._write(tmp_path, "web/!generated/output.txt\n")
+        full = self._selected(tree, load_dockerignore(path))
+        expected = {rel.removeprefix("web/") for rel in full if rel.startswith("web/")}
+
+        rebased = load_dockerignore(path, subdir="web")
+
+        assert rebased == ("/!generated/output.txt",)
+        assert self._selected(tree / "web", rebased) == expected
+
     def test_subdir_rebase_ships_the_same_files_through_copy_and_staging(
         self, tmp_path: Path
     ) -> None:

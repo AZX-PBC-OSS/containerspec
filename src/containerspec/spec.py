@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import hashlib
-import inspect
 import json
 import logging
 import os
@@ -21,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, cast, overload
 
 import tors
 
+from containerspec import _digests, _graph
 from containerspec._process import RedactedText, bind_output_redaction, redact_cmd, redact_text
 from containerspec._staging import (
     StagingHandoff,
@@ -77,23 +76,18 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
-    layer_payload,
-    uv_image_ref,
 )
 from containerspec.renderers import (
     build_render_context,
     format_directive_value,
-    render_layer,
     resolve_chown_uid_gid,
 )
 from containerspec.rootfs import MissingToolError
 from containerspec.validation import (
-    require_buildkit_for_uv_version,
     validate_bool,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
-    validate_oci_digest,
     validate_package,
     validate_repo_name,
     validate_stage_name,
@@ -143,12 +137,6 @@ _BARE_REDACTION_MIN_LENGTH: Final[int] = 16
 # scrubbed from build diagnostics.
 _NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
 
-# BuildKit Dockerfile frontend directive emitted by ``to_dockerfile()`` unless
-# the caller overrides it (or omits the directive entirely) via ``syntax=``.
-# ``content_hash()``, ``tag()``, and ``build()`` always hash and build against
-# this default so rendered-output hashes stay stable across ``syntax=`` overrides.
-_DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
-
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
 # hash once.
@@ -168,16 +156,6 @@ def _require_stage_spec(stage: object) -> StageSpec:
     return stage
 
 
-def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[str]) -> None:
-    """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
-    for layer in spec.layers:
-        if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
-            raise ValueError(
-                f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
-                "use copy_from_stage() to copy from a stage"
-            )
-
-
 @dataclass(frozen=True)
 class StageSpec:
     """A named build stage for multi-stage Dockerfiles.
@@ -192,16 +170,6 @@ class StageSpec:
     def __post_init__(self) -> None:
         validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
-
-
-def _serialize_canonical_payload(payload: dict[str, Any]) -> str:
-    """Serialize a canonical payload dict deterministically for hashing and metadata."""
-    return json.dumps(payload, sort_keys=True)
-
-
-def _hash_canonical_json(canonical_json: str) -> str:
-    """Return the SHA-256 hex digest of a canonical JSON payload string."""
-    return hashlib.sha256(canonical_json.encode()).hexdigest()
 
 
 def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
@@ -232,33 +200,6 @@ def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple
             f"{type(commands).__name__}"
         )
     return tuple(commands)
-
-
-def _unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
-    """Return the tag-only image reference this layer wants pinned, if any.
-
-    Drives both digest resolution and the ``pin_digest_skipped`` warning so the
-    two never disagree about which layers need a registry lookup. uv images only
-    exist when BuildKit rendering copies them from the registry.
-    """
-    if isinstance(layer, CopyFromImage):
-        return None if "@" in layer.image else layer.image
-    if (
-        isinstance(layer, AddPython)
-        and buildkit
-        and layer.uv_version is not None
-        and layer.uv_digest is None
-    ):
-        return uv_image_ref(layer.uv_version)
-    return None
-
-
-def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
-    """Validate a digest returned by a registry client or resolver, failing closed."""
-    try:
-        return validate_oci_digest(digest, field=f"resolved digest for {ref!r}")
-    except ValueError as err:
-        raise RuntimeError(f"Digest resolution failed for {ref!r}: {err}") from err
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -953,224 +894,9 @@ class ImageSpec:
     def uvx_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(UvxInstall, packages)
 
-    def _validate_final_stage_name(self, stage_names: set[str]) -> None:
-        if self.stage_name is None:
-            return
-        if self.stage_name.lower() in {name.lower() for name in stage_names}:
-            raise ValueError(
-                f"Final stage name {self.stage_name!r} conflicts with an earlier stage of the same name"
-            )
-
-    def _pinned_from_ref(self, resolved_digests: Mapping[str, str]) -> str:
-        if (
-            self.pin_digest
-            and not self._base_is_stage
-            and "@" not in self.base
-            and self.base in resolved_digests
-        ):
-            return f"{self.base}@{resolved_digests[self.base]}"
-        return self.base
-
-    def _build_canonical_payload(
-        self,
-        *,
-        client: Any,
-        resolved_digests: Mapping[str, str],
-        buildkit: bool,
-        stages_with_hashes: tuple[tuple[StageSpec, str], ...],
-        warned_pin: list[bool],
-        include_stage_name: bool = True,
-    ) -> dict[str, Any]:
-        # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
-        # never its own ``stage_name``, so that alias is invisible in the emitted
-        # Dockerfile and must not reach validation, rendering, or the payload.
-        effective_stage_name = self.stage_name if include_stage_name else None
-        stage_names = {s.name for s, _ in stages_with_hashes}
-        if include_stage_name:
-            self._validate_final_stage_name(stage_names)
-
-        base_is_unpinned = self.pin_digest and not self._base_is_stage and "@" not in self.base
-        if base_is_unpinned and self.base in resolved_digests:
-            base_entry: dict[str, Any] = {"ref": self.base, "digest": resolved_digests[self.base]}
-        else:
-            if base_is_unpinned and client is None and not warned_pin[0]:
-                warned_pin[0] = True
-                logger.warning(
-                    "containerspec.hash.pin_digest_skipped",
-                    extra={"reason": "no client available for daemonless target, using tag string"},
-                )
-            base_entry = {"ref": self.base}
-
-        if (
-            self.pin_digest
-            and client is None
-            and not warned_pin[0]
-            and any(
-                (ref := _unpinned_image_ref(layer, buildkit=buildkit)) is not None
-                and ref not in resolved_digests
-                for layer in self.layers
-            )
-        ):
-            warned_pin[0] = True
-            logger.warning(
-                "containerspec.hash.pin_digest_skipped",
-                extra={"reason": "no client available for daemonless target, using tag string"},
-            )
-
-        from_ref = self._pinned_from_ref(resolved_digests)
-
-        layers = [
-            layer_payload(
-                layer,
-                resolved_digests=resolved_digests,
-                pin_digest=self.pin_digest,
-            )
-            for layer in self.layers
-        ]
-        rendered_lines = self._render_stage_body(
-            from_ref=from_ref,
-            buildkit=buildkit,
-            include_header=True,
-            stage_as=effective_stage_name,
-            resolved_digests=resolved_digests,
-            # Copy sources render canonically so this identity survives a fresh
-            # scratch parent per run; every other directive renders verbatim.
-            canonical_copy_sources=True,
-        )
-        render_sha256 = hashlib.sha256(
-            ("\n".join(rendered_lines) + "\n").encode("utf-8")
-        ).hexdigest()
-
-        payload: dict[str, Any] = {
-            "base": base_entry,
-            "pin_digest": self.pin_digest,
-            "layers": layers,
-            "render_sha256": render_sha256,
-        }
-        if not buildkit:
-            payload["buildkit"] = False
-        if self.distro:
-            payload["distro"] = self.distro
-        if effective_stage_name:
-            payload["stage_name"] = effective_stage_name
-        if stages_with_hashes:
-            payload["stages"] = [
-                {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
-            ]
-        return payload
-
     def _collect_stages(self) -> tuple[StageSpec, ...]:
         """Collect transitive stages in dependency order and validate the stage graph."""
-        stages = self._collect_stages_unvalidated()
-        self._validate_stage_graph(stages)
-        return stages
-
-    def _collect_stages_unvalidated(
-        self,
-        *,
-        _memo: dict[int, tuple[StageSpec, ...]] | None = None,
-    ) -> tuple[StageSpec, ...]:
-        """Collect all stages transitively in dependency order, deduplicating identical stages.
-
-        Raises ``ValueError`` when two stages share a name (case-insensitively) with
-        different specs, or when identical specs are spelled with different casing.
-        """
-        memo = _memo if _memo is not None else {}
-        ordered: list[StageSpec] = []
-        seen: dict[str, tuple[str, ImageSpec]] = {}
-
-        def _add(stage: StageSpec) -> None:
-            key = stage.name.lower()
-            existing = seen.get(key)
-            if existing is not None:
-                existing_name, existing_spec = existing
-                if existing_name != stage.name:
-                    raise ValueError(
-                        f"Conflicting stage names {existing_name!r} and {stage.name!r} "
-                        "differ only in case; BuildKit stage names are case-insensitive"
-                    )
-                if existing_spec is not stage.spec and existing_spec != stage.spec:
-                    raise ValueError(
-                        f"Conflicting duplicate stage name {stage.name!r}: "
-                        f"two stages share the name {stage.name!r} with different specs"
-                    )
-                return
-            seen[key] = (stage.name, stage.spec)
-            ordered.append(stage)
-
-        def _visit(stage: StageSpec) -> None:
-            spec_id = id(stage.spec)
-            deps = memo.get(spec_id)
-            if deps is None:
-                deps = stage.spec._collect_stages_unvalidated(_memo=memo)
-                memo[spec_id] = deps
-            for dep in deps:
-                _add(dep)
-            _add(stage)
-
-        for stage in self.stages:
-            _visit(stage)
-
-        return tuple(ordered)
-
-    def _validate_stage_graph(self, stages: tuple[StageSpec, ...]) -> None:
-        """Reject ambiguous stage references before any network or staging I/O."""
-        self._validate_final_stage_name({s.name for s in stages})
-        defined_names = {s.name.lower() for s in stages}
-        if self.stage_name is not None:
-            defined_names.add(self.stage_name.lower())
-
-        prior_names: set[str] = set()
-        for stage in stages:
-            spec = stage.spec
-            if not spec._base_is_stage and spec.base.lower() in prior_names:
-                raise ValueError(
-                    f"Stage {stage.name!r} has FROM {spec.base!r}, which shadows an earlier "
-                    "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
-                )
-            _reject_stage_shadowing_copy_from_images(spec, defined_names)
-            prior_names.add(stage.name.lower())
-
-        if not self._base_is_stage and self.base.lower() in prior_names:
-            raise ValueError(
-                f"FROM {self.base!r} shadows an earlier build stage of the same name; "
-                "use ImageSpec.from_stage() to build on a stage"
-            )
-        _reject_stage_shadowing_copy_from_images(self, defined_names)
-
-    def _hash_collected_stages(
-        self,
-        *,
-        client: Any,
-        resolved_digests: Mapping[str, str],
-        buildkit: bool,
-        warned_pin: list[bool],
-    ) -> tuple[tuple[StageSpec, str], ...]:
-        """Collect transitive stages in topological order and hash each stage once."""
-        stage_memo: dict[int, tuple[StageSpec, ...]] = {}
-        ordered_stages = self._collect_stages_unvalidated(_memo=stage_memo)
-        self._validate_stage_graph(ordered_stages)
-        if not ordered_stages:
-            return ()
-
-        hashes_by_name: dict[str, str] = {}
-        result: list[tuple[StageSpec, str]] = []
-        for stage in ordered_stages:
-            dep_entries = tuple(
-                (dep, hashes_by_name[dep.name]) for dep in stage_memo[id(stage.spec)]
-            )
-            payload = stage.spec._build_canonical_payload(
-                client=client,
-                resolved_digests=resolved_digests,
-                buildkit=buildkit,
-                stages_with_hashes=dep_entries,
-                warned_pin=warned_pin,
-                include_stage_name=False,
-            )
-            stage_hash = _hash_canonical_json(_serialize_canonical_payload(payload))
-            hashes_by_name[stage.name] = stage_hash
-            result.append((stage, stage_hash))
-        return tuple(result)
+        return _graph.collect_stages(self)
 
     def _has_unpinned_external_refs(
         self,
@@ -1178,60 +904,10 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None,
         buildkit: bool,
     ) -> bool:
-        """Whether the rendered Dockerfile carries a tag-only external image reference.
-
-        Derived from the references rendering actually emits rather than from the
-        caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
-        a daemonless build resolves no digests, leaving a floating tag tag-only,
-        while an already-pinned parent stage leaves nothing to refresh.
-        """
-        digests = resolved_digests or {}
-        for spec in (*(stage.spec for stage in self._collect_stages()), self):
-            if not spec._base_is_stage and "@" not in spec._pinned_from_ref(digests):
-                return True
-            for layer in spec.layers:
-                ref = _unpinned_image_ref(layer, buildkit=buildkit)
-                if ref is not None and not (spec.pin_digest and ref in digests):
-                    return True
-        return False
-
-    def _collect_unpinned_refs(self, *, buildkit: bool) -> tuple[str, ...]:
-        """Collect deduplicated unpinned image refs eligible for digest pinning.
-
-        Validates ``buildkit=False`` compatibility for custom ``add_python(uv_version=...)``
-        layers across all collected stages and ``self`` before returning.
-        """
-        stages = self._collect_stages()
-        specs = (*(s.spec for s in stages), self)
-        if not buildkit:
-            # A portable custom uv pin is known to be invalid. Reject it before
-            # registry work so a registry failure cannot mask the actionable error.
-            for spec in specs:
-                for layer in spec.layers:
-                    if isinstance(layer, AddPython):
-                        require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
-
-        seen: set[str] = set()
-        ordered: list[str] = []
-
-        def _add(ref: str, *, eligible: bool) -> None:
-            if eligible and "@" not in ref and ref not in seen:
-                seen.add(ref)
-                ordered.append(ref)
-
-        def _collect_from_spec(spec: ImageSpec) -> None:
-            if not spec._base_is_stage:
-                _add(spec.base, eligible=spec.pin_digest)
-            for layer in spec.layers:
-                ref = _unpinned_image_ref(layer, buildkit=buildkit)
-                if ref is not None:
-                    _add(ref, eligible=spec.pin_digest)
-
-        for stage in stages:
-            _collect_from_spec(stage.spec)
-        _collect_from_spec(self)
-
-        return tuple(ordered)
+        """Whether the rendered Dockerfile carries a tag-only external image reference."""
+        return _digests.has_unpinned_external_refs(
+            self, resolved_digests=resolved_digests, buildkit=buildkit
+        )
 
     def _validate_resolved_digests(
         self,
@@ -1240,33 +916,7 @@ class ImageSpec:
         buildkit: bool,
     ) -> dict[str, str]:
         """Validate caller-supplied ``resolved_digests`` and verify completeness."""
-        if not isinstance(resolved_digests, Mapping):
-            raise ValueError(
-                "resolved_digests must be a mapping of image ref to digest, "
-                f"got {type(resolved_digests).__name__}"
-            )
-        mapping = cast(Mapping[object, object], resolved_digests)
-        validated: dict[str, str] = {}
-        for ref, digest in mapping.items():
-            if not isinstance(ref, str):
-                raise ValueError(
-                    f"resolved_digests keys must be str, got {type(ref).__name__}: {ref!r}"
-                )
-            validated_ref = validate_image_ref(ref, field="resolved_digests image ref")
-            validated_digest = validate_oci_digest(
-                digest, field=f"resolved_digests digest for {validated_ref!r}"
-            )
-            validated[validated_ref] = validated_digest
-
-        required_refs = self._collect_unpinned_refs(buildkit=buildkit)
-        missing = [ref for ref in required_refs if ref not in validated]
-        if missing:
-            missing_str = ", ".join(repr(ref) for ref in missing)
-            raise ValueError(
-                f"resolved_digests is missing digest(s) for unpinned image reference(s): "
-                f"{missing_str}"
-            )
-        return validated
+        return _digests.validate_resolved_digests(self, resolved_digests, buildkit=buildkit)
 
     async def resolve_digests(
         self,
@@ -1312,48 +962,13 @@ class ImageSpec:
                 ``blake3`` must carry their exact lowercase hex payload). Provider
                 exceptions propagate unchanged.
         """
-        if (client is None) == (resolver is None):
-            raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
-        if resolver is not None and not callable(resolver):
-            raise TypeError(
-                f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"
-            )
-
-        refs = self._collect_unpinned_refs(buildkit=buildkit)
-        if not refs:
-            return {}
-
-        resolved: dict[str, str] = {}
-        if resolver is not None:
-            is_async = inspect.iscoroutinefunction(resolver)
-            for ref in refs:
-                raw: object
-                if is_async:
-                    raw = resolver(ref)
-                else:
-                    raw = await asyncio.to_thread(resolver, ref)
-                if inspect.isawaitable(raw):
-                    raw = await raw
-                resolved[ref] = _validate_resolved_provider_digest(ref, raw)
-        else:
-            for ref in refs:
-                registry_data = await asyncio.to_thread(client.images.get_registry_data, ref)
-                raw_digest: object = getattr(registry_data, "id", None)
-                resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
-
-        return resolved
+        return await _digests.resolve_digests(
+            self, client=client, resolver=resolver, buildkit=buildkit
+        )
 
     def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
         """Resolve registry digests once for all unique pinned image refs across stages and self."""
-        if client is None:
-            return {}
-        refs = self._collect_unpinned_refs(buildkit=buildkit)
-        resolved: dict[str, str] = {}
-        for ref in refs:
-            registry_data = client.images.get_registry_data(ref)
-            raw_digest: object = getattr(registry_data, "id", None)
-            resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
-        return resolved
+        return _digests.resolve_all_digests(self, client=client, buildkit=buildkit)
 
     def _canonical_payload(
         self,
@@ -1367,19 +982,8 @@ class ImageSpec:
             if resolved_digests is not None
             else self._resolve_all_digests(client=client, buildkit=buildkit)
         )
-        warned_pin = [False]
-        stages_with_hashes = self._hash_collected_stages(
-            client=client,
-            resolved_digests=digests,
-            buildkit=buildkit,
-            warned_pin=warned_pin,
-        )
-        return self._build_canonical_payload(
-            client=client,
-            resolved_digests=digests,
-            buildkit=buildkit,
-            stages_with_hashes=stages_with_hashes,
-            warned_pin=warned_pin,
+        return _graph.canonical_payload(
+            self, client_present=client is not None, resolved_digests=digests, buildkit=buildkit
         )
 
     def _canonical_json(
@@ -1389,7 +993,7 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return _serialize_canonical_payload(
+        return _graph.serialize_canonical_payload(
             self._canonical_payload(
                 client=client, resolved_digests=resolved_digests, buildkit=buildkit
             )
@@ -1402,7 +1006,7 @@ class ImageSpec:
         resolved_digests: Mapping[str, str] | None = None,
         buildkit: bool = True,
     ) -> str:
-        return _hash_canonical_json(
+        return _graph.hash_canonical_json(
             self._canonical_json(
                 client=client, resolved_digests=resolved_digests, buildkit=buildkit
             )
@@ -1504,7 +1108,7 @@ class ImageSpec:
         self,
         *,
         buildkit: bool = True,
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
@@ -1557,108 +1161,21 @@ class ImageSpec:
         )
         return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
 
-    def _render_stage_body(
-        self,
-        *,
-        from_ref: str,
-        buildkit: bool,
-        include_header: bool,
-        stage_as: str | None,
-        resolved_digests: Mapping[str, str],
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
-        canonical_copy_sources: bool = False,
-        staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
-    ) -> list[str]:
-        """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
-        lines: list[str] = []
-        if include_header and buildkit and syntax is not None:
-            lines.append(f"# syntax={syntax}")
-
-        validated_from = validate_image_ref(from_ref, field="base image")
-        if stage_as is not None:
-            lines.append(f"FROM {validated_from} AS {stage_as}")
-        else:
-            lines.append(f"FROM {validated_from}")
-
-        ctx = build_render_context(self, up_to=0, buildkit=buildkit)
-        for i, layer in enumerate(self.layers):
-            lines.append("")
-            lines.extend(
-                render_layer(
-                    self,
-                    layer,
-                    ctx,
-                    resolved_digests=resolved_digests,
-                    canonical_copy_sources=canonical_copy_sources,
-                    staged_copy_sources=(
-                        staged_copy_sources.get(i) if staged_copy_sources is not None else None
-                    ),
-                )
-            )
-            ctx.update(layer)
-        return lines
-
     def _render_dockerfile(
         self,
         *,
         buildkit: bool = True,
-        syntax: str | None = _DEFAULT_DOCKERFILE_SYNTAX,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
     ) -> str:
-        digests: Mapping[str, str] = resolved_digests or {}
-        collected_stages = self._collect_stages()
-        from_ref = self._pinned_from_ref(digests)
-
-        if not collected_stages:
-            final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
-            lines = self._render_stage_body(
-                from_ref=from_ref,
-                buildkit=buildkit,
-                include_header=True,
-                stage_as=self.stage_name,
-                resolved_digests=digests,
-                syntax=syntax,
-                staged_copy_sources=final_staged,
-            )
-            return "\n".join(lines) + "\n"
-
-        lines: list[str] = []
-        for stage_idx, stage in enumerate(collected_stages):
-            stage_from = stage.spec._pinned_from_ref(digests)
-            stage_staged = (
-                staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
-            )
-            lines.extend(
-                stage.spec._render_stage_body(
-                    from_ref=stage_from,
-                    buildkit=buildkit,
-                    # The first stage carries the (single) syntax header so the
-                    # directive is emitted through the same path as single-stage specs.
-                    include_header=stage_idx == 0,
-                    stage_as=stage.name,
-                    resolved_digests=digests,
-                    syntax=syntax,
-                    staged_copy_sources=stage_staged,
-                )
-            )
-            lines.append("")
-
-        final_staged = (
-            staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
+        return _graph.render_dockerfile(
+            self,
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=resolved_digests,
+            staged_copy_sources=staged_copy_sources,
         )
-        lines.extend(
-            self._render_stage_body(
-                from_ref=from_ref,
-                buildkit=buildkit,
-                include_header=False,
-                stage_as=self.stage_name,
-                resolved_digests=digests,
-                syntax=syntax,
-                staged_copy_sources=final_staged,
-            )
-        )
-        return "\n".join(lines) + "\n"
 
     def _collect_output_redactions(self) -> dict[str, str]:
         """Collect build-scoped output redaction rules from ``ENV``, ``ARG``, and sensitive ``LABEL`` directives."""
@@ -1903,6 +1420,11 @@ class ImageSpec:
             )
         return result
 
+    @property
+    def base_is_stage(self) -> bool:
+        """Whether ``base`` names an earlier build stage rather than a registry image."""
+        return self._base_is_stage
+
     def parent_stage(self) -> StageSpec | None:
         """Return the registered build stage this spec builds FROM, when it is stage-derived."""
         if not self._base_is_stage:
@@ -2046,7 +1568,7 @@ class ImageSpec:
                 canonical = self._canonical_json(
                     client=client, resolved_digests=resolved_digests, buildkit=use_buildkit
                 )
-                hash_str = _hash_canonical_json(canonical)
+                hash_str = _graph.hash_canonical_json(canonical)
                 hash_16 = hash_str[:16]
                 tag = f"{resolved_target.name}:sha-{hash_16}"
                 target_name = type(resolved_target).__name__

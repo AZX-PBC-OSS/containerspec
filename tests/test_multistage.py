@@ -467,6 +467,10 @@ class TestStageProvenanceAndDigests:
         assert ImageSpec.from_registry("base").parent_stage() is None
         assert ImageSpec(base="base").parent_stage() is None
 
+        assert ImageSpec.from_stage(stage).base_is_stage is True
+        assert ImageSpec.from_registry("base").base_is_stage is False
+        assert ImageSpec(base="base").base_is_stage is False
+
     @pytest.mark.parametrize(
         ("parent_pin_digest", "child_pin_digest"),
         [(True, True), (False, False)],

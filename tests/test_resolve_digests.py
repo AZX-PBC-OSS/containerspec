@@ -100,8 +100,7 @@ class TestResolveDigests:
         resolved = await spec.resolve_digests(client=client)
 
         assert resolved == _MULTISTAGE_DIGESTS
-        assert len(client.images.registry_calls) == len(_MULTISTAGE_DIGESTS)
-        assert set(client.images.registry_calls) == set(_MULTISTAGE_DIGESTS)
+        assert client.images.registry_calls == list(_MULTISTAGE_DIGESTS)
         assert all(thread is not loop_thread for thread in call_threads)
 
     @pytest.mark.asyncio
@@ -119,8 +118,7 @@ class TestResolveDigests:
         resolved = await spec.resolve_digests(resolver=sync_resolver)
 
         assert resolved == _MULTISTAGE_DIGESTS
-        assert len(calls) == len(_MULTISTAGE_DIGESTS)
-        assert set(calls) == set(_MULTISTAGE_DIGESTS)
+        assert calls == list(_MULTISTAGE_DIGESTS)
         assert all(thread is not loop_thread for thread in call_threads)
 
     @pytest.mark.asyncio
@@ -138,8 +136,7 @@ class TestResolveDigests:
         resolved = await spec.resolve_digests(resolver=async_resolver)
 
         assert resolved == _MULTISTAGE_DIGESTS
-        assert len(calls) == len(_MULTISTAGE_DIGESTS)
-        assert set(calls) == set(_MULTISTAGE_DIGESTS)
+        assert calls == list(_MULTISTAGE_DIGESTS)
         assert all(thread is loop_thread for thread in call_threads)
 
     @pytest.mark.asyncio

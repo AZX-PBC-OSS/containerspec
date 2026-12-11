@@ -2920,6 +2920,231 @@ class TestStopsignalAndShell:
         assert result.stdout.decode().splitlines() == ["1000", "1000:1000"]
 
 
+class TestRunScriptBuild:
+    """Real builds executing multiline scripts across both rendering backends.
+
+    BuildKit renders a heredoc and the classic builder receives the same body as
+    a shell argument. Execution cases run on both engines; BuildKit-only mount
+    and shebang cases run separately.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_multiline_script_executes_as_one_shell_program(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_script(
+                "first=one\n"
+                "second=two\n"
+                'printf "%s\\n" "$first" "$second" > /etc/run-script.txt\n'
+                "# a comment inside the body\n"
+                'printf "unchained\\n" >> /etc/run-script.txt\n'
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().splitlines() == ["one", "two", "unchained"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_body_may_carry_its_own_heredoc_terminator(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_script(
+                "cat <<EOF > /etc/run-script-nested.txt\n"
+                "inner\n"
+                "EOF\n"
+                'printf "outer\\n" >> /etc/run-script-nested.txt\n'
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-nested"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-nested.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().splitlines() == ["inner", "outer"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_explicit_python_interpreter_reads_the_script_from_stdin(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+                "python:3.12-slim", pin_digest=False
+            )
+            .run_script(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "major, minor = sys.version_info[:2]\n"
+                "Path('/etc/run-script-python.txt').write_text(f'{major}.{minor}')\n",
+                shell="python3",
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-python"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-python.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().strip() == "3.12"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_explicit_shell_argv_applies_its_flags(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+                "alpine:3.20", pin_digest=False
+            )
+            .run_script(
+                'printf "%s\\n" "$-" > /etc/run-script-flags.txt\n',
+                shell=["/bin/sh", "-eu"],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-flags"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-flags.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        flags = result.stdout.decode().strip()
+        assert "e" in flags
+        assert "u" in flags
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_active_shell_layer_applies_to_the_script(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        # A SHELL directive must end with the flag that consumes the command
+        # (``-c``), which is what both backends append the script to.
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .shell(["/bin/sh", "-eu", "-c"])
+            .run_script('printf "%s\\n" "$-" > /etc/run-script-active-shell.txt\n')
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-active-shell"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-active-shell.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        flags = result.stdout.decode().strip()
+        assert "e" in flags
+        assert "u" in flags
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_explicit_interpreter_overrides_an_active_shell(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+                "python:3.12-slim", pin_digest=False
+            )
+            .shell(["/bin/bash", "-ec"])
+            .run_script(
+                "from pathlib import Path\n"
+                "Path('/etc/run-script-override.txt').write_text('override-ok')\n",
+                shell="python3",
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-override"),
+            backend=_make_backend(backend_name),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-override.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().strip() == "override-ok"
+
+    @pytest.mark.asyncio
+    async def test_cache_mount_is_writable_by_the_active_user_in_a_script(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import CacheMount, ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .run_script(
+                "mkdir -p /var/cache/app\n"
+                "printf 'cached\\n' > /var/cache/app/marker\n"
+                "test -s /var/cache/app/marker\n",
+                mounts=[CacheMount("/var/cache/app")],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-mount"),
+            backend=_default_buildkit_backend(),
+        )
+
+        # The RUN succeeded as uid 1000, so the mount was owned by that user; a
+        # root-owned mount would have failed the build with EACCES. The cache is
+        # also absent from the final image, proving it stayed a mount.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /var/cache/app/marker")
+        assert leftover.returncode == 0, leftover.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_buildkit_executes_a_shebang_script_with_its_interpreter(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .run_script(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "Path('/etc/run-script-shebang.txt').write_text('shebang-ok')\n"
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-run-script-shebang"),
+            backend=_default_buildkit_backend(),
+        )
+
+        result = _docker_run(built.tag, "cat", "/etc/run-script-shebang.txt", timeout=30)
+        assert result.returncode == 0, result.stderr.decode()
+        assert result.stdout.decode().strip() == "shebang-ok"
+
+
 class TestBuildkitCopyChmodAndMounts:
     """Real BuildKit builds for ``COPY --chmod``, cache mounts, and secret mounts.
 

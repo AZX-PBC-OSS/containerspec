@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
@@ -767,6 +768,74 @@ class TestRunCommandsMountHash:
 
         assert len(portable) == 64
         assert "--mount" not in spec.to_dockerfile(buildkit=False)
+
+
+class TestRunScriptHash:
+    """``run_script()`` identity: canonical body, explicit interpreter, and gating."""
+
+    def test_trailing_newline_spellings_share_one_hash_and_payload(self) -> None:
+        without_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+        with_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+
+        assert without_newline._canonical_payload(client=None) == with_newline._canonical_payload(
+            client=None
+        )
+        assert without_newline.content_hash(client=None) == with_newline.content_hash(client=None)
+
+    def test_explicit_shell_changes_the_rendered_identity(self) -> None:
+        active_shell = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+        explicit_shell = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script("echo hi\n", shell="bash")
+
+        assert (
+            active_shell._canonical_payload(client=None)["render_sha256"]
+            != explicit_shell._canonical_payload(client=None)["render_sha256"]
+        )
+        assert active_shell.content_hash(client=None) != explicit_shell.content_hash(client=None)
+
+    def test_portable_hash_degrades_a_cache_mount_instead_of_failing(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "make\n", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        portable = spec.content_hash(client=None, buildkit=False)
+
+        assert len(portable) == 64
+        assert "--mount" not in spec.to_dockerfile(buildkit=False)
+
+    @pytest.mark.parametrize(
+        "spec_factory",
+        [
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).run_script(
+                    "#!/usr/bin/env python3\nprint('hi')\n"
+                ),
+                id="shebang",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).run_script(
+                    "make\n", mounts=[SecretMount("build_token")]
+                ),
+                id="secret-mount",
+            ),
+        ],
+    )
+    def test_portable_identity_fails_closed(self, spec_factory: Callable[[], ImageSpec]) -> None:
+        spec = spec_factory()
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.tag("app", client=None, buildkit=False)
+
+    def test_buildkit_identity_is_available_for_shebang_and_secret_mounts(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "#!/usr/bin/env python3\nprint('hi')\n", mounts=[SecretMount("build_token")]
+        )
+
+        assert len(spec.content_hash(client=None)) == 64
+        assert spec.tag("app", client=None).startswith("app:sha-")
 
 
 class TestAddPythonUvPinHash:

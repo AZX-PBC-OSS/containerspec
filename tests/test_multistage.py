@@ -542,6 +542,34 @@ class TestMultiStageBuild:
         with pytest.raises(ValueError, match="SecretMount"):
             runtime.content_hash(client=None, buildkit=False)
 
+    def test_run_script_secret_mount_in_a_transitive_stage_fails_closed(self) -> None:
+        builder = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .run_script("make\n", mounts=[SecretMount("build_token")])
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        with pytest.raises(ValueError, match=r"run_script\(mounts=\[SecretMount"):
+            runtime.to_dockerfile(buildkit=False)
+
+    def test_shebang_run_script_in_a_transitive_stage_fails_closed(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .run_script("#!/usr/bin/env python3\nprint('hi')\n")
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/app", "/app"
+        )
+
+        with pytest.raises(ValueError, match="shebang requires BuildKit"):
+            runtime.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match="shebang requires BuildKit"):
+            runtime.tag("app", client=None, buildkit=False)
+
     @pytest.mark.asyncio
     async def test_already_digest_pinned_ref_is_not_re_resolved(self) -> None:
         client = MagicMock()
@@ -963,3 +991,15 @@ class TestStageInheritedShell:
         assert "RUN if ! (while IFS=: read -r n" not in parent_body
         assert 'RUN ["/bin/sh", "-c", ' in child_body
         assert '"mkdir -p /data && chown -R 1000:1000 /data"' in child_body
+
+    def test_a_parent_stage_shell_drives_a_child_stage_run_script(self) -> None:
+        parent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(parent).run_script("echo $0")
+
+        df = child.to_dockerfile(buildkit=False)
+
+        assert '# run_script()\nRUN ["/bin/bash", "-ec", "echo $0\\n"]' in df

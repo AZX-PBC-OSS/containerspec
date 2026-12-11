@@ -12,6 +12,7 @@ from containerspec import (
     AptInstall,
     Arg,
     BrewInstall,
+    CacheMount,
     Chown,
     Cmd,
     Copy,
@@ -30,6 +31,7 @@ from containerspec import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunScript,
     Shell,
     Stopsignal,
     SwitchUser,
@@ -394,6 +396,26 @@ class TestImageSpecFluentApi:
         assert base.layers == ()
         assert [type(layer) for layer in updated.layers] == [Stopsignal, Shell]
 
+    def test_run_script_appends_a_layer_with_a_canonical_script(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+
+        layer = spec.layers[0]
+        assert isinstance(layer, RunScript)
+        assert layer.script == "echo hi\n"
+        assert layer.shell is None
+        assert layer.mounts == ()
+
+    def test_run_script_normalizes_a_string_shell_and_keeps_mounts(self) -> None:
+        mount = CacheMount("/var/cache/app")
+        spec = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script("print(1)\n", shell="python3", mounts=[mount])
+
+        layer = spec.layers[0]
+        assert isinstance(layer, RunScript)
+        assert layer.shell == ("python3",)
+        assert layer.mounts == (mount,)
+
 
 class TestInputValidation:
     def test_apt_install_empty_raises(self) -> None:
@@ -426,6 +448,26 @@ class TestInputValidation:
     def test_run_commands_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="at least one command"):
             ImageSpec.from_registry("base").run_commands()
+
+    def test_run_script_blank_script_raises(self) -> None:
+        with pytest.raises(ValueError, match="run_script script cannot be blank"):
+            ImageSpec.from_registry("base").run_script(" \n\t")
+
+    def test_run_script_rejects_a_non_sequence_shell(self) -> None:
+        with pytest.raises(TypeError, match="run_script shell"):
+            ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+                "base"
+            ).run_script(
+                "echo hi",
+                shell=42,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_run_script_rejects_a_mount_that_is_not_a_run_mount(self) -> None:
+        with pytest.raises(TypeError, match=r"run_script mounts\[0\]"):
+            ImageSpec.from_registry("base").run_script(
+                "echo hi",
+                mounts=["--mount=type=cache"],  # type: ignore[list-item]  # runtime type boundary
+            )
 
     def test_copy_empty_source_sequence_raises(self) -> None:
         stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")

@@ -1224,6 +1224,88 @@ def validate_shell_commands(value: object) -> tuple[str, ...]:
     return tuple(validated)
 
 
+def _has_forbidden_script_control_character(value: str) -> bool:
+    """Whether a script body carries a control character other than LF or tab.
+
+    A script is rendered verbatim inside a heredoc, so newlines and tabs are
+    content. Everything else the shared directive rule rejects (NUL, CR, other
+    C0/C1 controls, and the Unicode line separators) would still split or
+    corrupt the heredoc, so it stays forbidden.
+    """
+    return _has_forbidden_control_character(value.replace("\n", "").replace("\t", ""))
+
+
+def validate_script(script: object, *, field: str = "run_script script") -> str:
+    """Validate a ``run_script`` body and normalize its trailing newline.
+
+    The body is rendered verbatim, so leading whitespace, blank lines, comments,
+    and a shebang are content: nothing is stripped or dedented. LF and tab are
+    allowed; NUL, CR, other C0/C1 controls, Unicode line separators, and lone
+    surrogates are rejected because they would corrupt the heredoc. A trailing LF
+    is added when absent, so a script written with or without its final newline
+    renders and hashes identically.
+    """
+    if not isinstance(script, str):
+        raise SpecValidationError(f"{field} must be a str, got {type(script).__name__}")
+    if not script.strip():
+        raise SpecValidationError(f"{field} cannot be blank")
+    if _has_forbidden_script_control_character(script):
+        raise SpecValidationError(
+            f"Invalid {field}: control characters other than newline and tab, and "
+            "Unicode line separators, are not allowed"
+        )
+    if _LONE_SURROGATE_RE.search(script):
+        raise SpecValidationError(f"Invalid {field}: lone surrogates are not allowed")
+    return script if script.endswith("\n") else f"{script}\n"
+
+
+def validate_run_script_shell(value: object) -> tuple[str, ...] | None:
+    """Validate and normalize an optional ``run_script`` interpreter argv.
+
+    ``shell=`` names the argv that reads the script from stdin, so unlike a
+    ``SHELL`` directive a bare ``str`` is a valid one-argument argv and is
+    normalized to a tuple. The executable (``python3``, ``/bin/bash``) is
+    validated as a filesystem path. Every argument is inert because rendering
+    hands the argv to ``shlex.join``, but control characters and lone
+    surrogates are still rejected because they would break the directive the
+    argv renders into.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        argv = (value,)
+    elif isinstance(value, bytes | bytearray):
+        raise TypeError(
+            f"run_script shell must be a str or sequence of str, not a bare {type(value).__name__}"
+        )
+    elif isinstance(value, Sequence):
+        argv = tuple(cast(Sequence[object], value))
+        if not argv:
+            raise SpecValidationError("run_script shell requires at least one command")
+    else:
+        raise TypeError(
+            f"run_script shell must be a str or sequence of str, got {type(value).__name__}"
+        )
+    validated: list[str] = []
+    for index, argument in enumerate(argv):
+        if not isinstance(argument, str):
+            raise SpecValidationError(
+                f"run_script shell[{index}] must be a str, got {type(argument).__name__}"
+            )
+        if _has_forbidden_control_character(argument):
+            raise SpecValidationError(
+                f"Invalid run_script shell[{index}]: control characters and Unicode line "
+                "separators are not allowed"
+            )
+        if _LONE_SURROGATE_RE.search(argument):
+            raise SpecValidationError(
+                f"Invalid run_script shell[{index}]: lone surrogates are not allowed"
+            )
+        validated.append(argument)
+    validate_fs_path(validated[0], field="run_script shell executable")
+    return tuple(validated)
+
+
 def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:
     """Validate an explicit uv release version such as ``0.14.0`` or ``0.14.0-rc.1``.
 

@@ -21,6 +21,7 @@ _PUBLIC_EXPORTS = frozenset(
         "PipInstall",
         "Env",
         "RunCommands",
+        "RunScript",
         "Workdir",
         "Chown",
         "User",
@@ -200,6 +201,18 @@ class TestPublicApi:
             pytest.param(
                 lambda: ImageSpec.from_registry("base").shell(["sh", "a\nb"]),
                 id="shell",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").run_script("  \n"),
+                id="run-script-blank",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .run_script("#!/bin/sh\necho hi\n")
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="run-script-portable-shebang",
             ),
             pytest.param(
                 lambda: ImageSpec.from_registry("base", pin_digest=1),  # type: ignore[arg-type]  # runtime type boundary

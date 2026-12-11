@@ -35,6 +35,8 @@ from containerspec.validation import (
     validate_python_index_url,
     validate_python_requirement,
     validate_repo_name,
+    validate_run_script_shell,
+    validate_script,
     validate_secret_mount_id,
     validate_shell_commands,
     validate_stage_name,
@@ -1426,6 +1428,97 @@ def test_shell_commands_reject_a_non_sequence_container(commands: object) -> Non
 def test_shell_commands_reject_values_that_corrupt_the_directive(commands: object) -> None:
     with pytest.raises(SpecValidationError, match="shell"):
         validate_shell_commands(commands)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        pytest.param("echo hi", "echo hi\n", id="appends-the-missing-newline"),
+        pytest.param("echo hi\n", "echo hi\n", id="keeps-one-trailing-newline"),
+        pytest.param("echo hi\n\n", "echo hi\n\n", id="keeps-a-trailing-blank-line"),
+        pytest.param("  indented\n\t\n", "  indented\n\t\n", id="preserves-indentation-and-tabs"),
+        pytest.param("#!/bin/sh\necho hi\n", "#!/bin/sh\necho hi\n", id="preserves-a-shebang"),
+    ],
+)
+def test_script_canonicalizes_only_the_trailing_newline(script: str, expected: str) -> None:
+    assert validate_script(script) == expected
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="spaces"),
+        pytest.param("\n\t\n", id="whitespace-only"),
+        pytest.param(42, id="int"),
+        pytest.param(None, id="none"),
+        pytest.param(b"echo hi", id="bytes"),
+        pytest.param("echo hi\r\n", id="carriage-return"),
+        pytest.param("echo\x00hi", id="nul"),
+        pytest.param("echo\x1bhi", id="escape"),
+        pytest.param("echo\x85hi", id="c1-control"),
+        pytest.param("echo\u2028hi", id="line-separator"),
+        pytest.param("echo\u2029hi", id="paragraph-separator"),
+        pytest.param("echo \ud800 hi", id="lone-surrogate"),
+    ],
+)
+def test_script_rejects_blank_and_heredoc_corrupting_values(script: object) -> None:
+    with pytest.raises(SpecValidationError, match="run_script script"):
+        validate_script(script)
+
+
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [
+        pytest.param(None, None, id="none"),
+        pytest.param("python3", ("python3",), id="named-executable"),
+        pytest.param("/bin/bash", ("/bin/bash",), id="absolute-executable"),
+        pytest.param(
+            ["/bin/bash", "-euo", "pipefail"],
+            ("/bin/bash", "-euo", "pipefail"),
+            id="argv-with-flags",
+        ),
+        pytest.param(("python3", "-u"), ("python3", "-u"), id="tuple-argv"),
+    ],
+)
+def test_run_script_shell_normalizes_to_an_optional_tuple(
+    shell: object, expected: tuple[str, ...] | None
+) -> None:
+    assert validate_run_script_shell(shell) == expected
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param(b"python3", id="bytes"),
+        pytest.param(bytearray(b"python3"), id="bytearray"),
+        pytest.param(42, id="int"),
+        pytest.param({"python3"}, id="set"),
+    ],
+)
+def test_run_script_shell_rejects_non_sequence_containers(shell: object) -> None:
+    with pytest.raises(TypeError, match="run_script shell"):
+        validate_run_script_shell(shell)
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param("", id="empty-executable"),
+        pytest.param("  ", id="blank-executable"),
+        pytest.param("/bin/sh -c", id="executable-with-a-space"),
+        pytest.param(("/bin/bash", 1), id="non-str-argument"),
+        pytest.param(("/bin/bash", "\x00"), id="nul"),
+        pytest.param(("/bin/bash", "\n"), id="newline"),
+        pytest.param(("/bin/bash", "\u2029"), id="paragraph-separator"),
+        pytest.param(("/bin/bash", "a\ud800b"), id="lone-surrogate"),
+    ],
+)
+def test_run_script_shell_rejects_values_that_corrupt_the_directive(shell: object) -> None:
+    with pytest.raises(SpecValidationError, match="run_script shell"):
+        validate_run_script_shell(shell)
 
 
 _AVAILABLE_STAGES = {"base": "base", "builder": "Builder", "runtime": "runtime"}

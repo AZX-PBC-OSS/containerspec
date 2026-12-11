@@ -241,6 +241,55 @@ class TestRunCommandsMountOwnership:
         ]
 
 
+class TestRunScriptMountOwnership:
+    """``run_script()`` mounts share ``run_commands()`` ownership resolution."""
+
+    def test_cache_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_script("make\n", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 "
+            "<<'EOF'\nmake\nEOF"
+        ) in spec.to_dockerfile()
+
+    def test_secret_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="warden")
+            .run_script("make\n", mounts=[SecretMount("build_token")])
+        )
+
+        assert "RUN --mount=type=secret,id=build_token,uid=1000,gid=1001 <<'EOF'" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_is_omitted_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_script("make\n", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "RUN <<'EOF'\nmake\nEOF" in df
+        assert "type=cache" not in df
+
+    def test_secret_mount_fails_closed_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_script("make\n", mounts=[SecretMount("build_token")])
+        )
+
+        with pytest.raises(ValueError, match="build_token"):
+            spec.to_dockerfile()
+
+
 class TestSystemUpdateDistroInference:
     @pytest.mark.parametrize(
         ("manager", "ensure_curl"),
@@ -1768,3 +1817,33 @@ class TestCustomShellTracking:
         assert "useradd -u 1000 -g 1000" in before_shell
         assert 'RUN ["/bin/sh"' not in before_shell
         assert 'RUN ["/bin/sh", "-c", "mkdir -p /data && chown -R 1000:1000 /data"]' in after_shell
+
+    def test_run_script_uses_the_active_shell_in_portable_output(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_script("echo $0")
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert 'RUN ["/bin/bash", "-ec", "echo $0\\n"]' in df
+
+    def test_explicit_run_script_shell_wins_over_the_active_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .shell(["/bin/bash", "-ec"])
+            .run_script("print(1)", shell="python3")
+            .to_dockerfile()
+        )
+
+        assert "RUN <<'EOF' python3\nprint(1)\nEOF" in df
+
+    def test_buildkit_heredoc_leaves_the_active_shell_implicit(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_script("echo $0")
+            .to_dockerfile()
+        )
+
+        assert "RUN <<'EOF'\necho $0\nEOF" in df

@@ -1467,6 +1467,51 @@ class TestLoadDockerignore:
         staged = staged_relative_files(spec)
         assert staged == {"main.py", "sub/mod.pyc", "sub/Mod.txt"}
 
+    def test_literal_exclamation_rules_keep_their_polarity_through_hashing_and_staging(
+        self, tmp_path: Path
+    ) -> None:
+        """A ``!`` starting a path segment is part of the path, not a negation."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        project = tmp_path / "project"
+        (project / "!secrets").mkdir(parents=True)
+        (project / "!secrets" / "key.txt").write_text("re-included secret\n")
+        (project / "!secrets" / "other.txt").write_text("excluded secret\n")
+        (project / "!").mkdir()
+        (project / "!" / "file.txt").write_text("excluded bang directory\n")
+        (project / "main.py").write_text("print('ok')\n")
+        path = self._write(
+            tmp_path, "/!secrets/\n./!secrets/key.txt\n/!/file.txt\n!!secrets/key.txt\n"
+        )
+
+        assert load_dockerignore(path) == (
+            "/!secrets",
+            "/!secrets/key.txt",
+            "/!/file.txt",
+            "!/!secrets/key.txt",
+        )
+
+        def copy_project() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(project), "/app", ignore=load_dockerignore(path)
+            )
+
+        spec = copy_project()
+        assert staged_relative_files(spec) == {"!secrets/key.txt", "main.py"}
+        baseline = spec.content_hash(client=None)
+
+        (project / "!secrets" / "other.txt").write_text("excluded change\n")
+        (project / "!" / "file.txt").write_text("excluded change\n")
+        assert copy_project().content_hash(client=None) == baseline
+
+        (project / "!secrets" / "key.txt").write_text("re-included change\n")
+        reincluded = copy_project()
+        assert reincluded.content_hash(client=None) != baseline
+
+        (project / "main.py").write_text("print('included change')\n")
+        assert copy_project().content_hash(client=None) != reincluded.content_hash(client=None)
+
 
 class TestLoadDockerignoreSubdir:
     """``load_dockerignore(..., subdir=)`` rebases every rule onto a subdirectory."""
@@ -1494,6 +1539,8 @@ class TestLoadDockerignoreSubdir:
             "web/a/b.txt",
             "web/a/c.txt",
             "web/generated/out.txt",
+            "web/!generated/keep.txt",
+            "web/!generated/drop.txt",
             "web/docs/notes.md",
             "other/x.txt",
         )
@@ -1599,6 +1646,10 @@ class TestLoadDockerignoreSubdir:
             pytest.param("*\n!web/\nweb/*\n!web/keep.log\n", id="layered-deny-and-reinclusion"),
             pytest.param("web/a\n!web/a/b.txt\nweb/a\n", id="reexcluded-ancestor"),
             pytest.param("web\n!web/**\n", id="universal-reinclusion-after-exclusion"),
+            pytest.param(
+                "*\n!web/\nweb/!generated\n!web/!generated/keep.txt\n",
+                id="literal-exclamation-residuals",
+            ),
             pytest.param("**\n", id="universal-exclusion"),
             pytest.param("**\n!web/keep.log\n", id="deny-everything-but-one-reincluded-file"),
         ],
@@ -1652,6 +1703,54 @@ class TestLoadDockerignoreSubdir:
 
         assert rebased == ("/!generated/output.txt",)
         assert self._selected(tree / "web", rebased) == expected
+
+    def test_rebases_literal_exclamation_rules_without_inverting_polarity(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        path = self._write(tmp_path, "/!secrets/key.txt\n!!secrets/key.txt\n")
+
+        assert load_dockerignore(path) == ("/!secrets/key.txt", "!/!secrets/key.txt")
+        assert load_dockerignore(path, subdir="secrets") == ()
+        assert load_dockerignore(path, subdir="!secrets") == ("/key.txt", "!/key.txt")
+
+    def test_literal_exclamation_subdir_rebase_ships_the_same_files_through_copy_and_staging(
+        self, tmp_path: Path
+    ) -> None:
+        """A ``!``-prefixed subdirectory keeps its exclusion and re-inclusion after rebasing."""
+        from containerspec import ImageSpec
+        from containerspec._staging import load_dockerignore
+
+        tree = tmp_path / "repo"
+        (tree / "!secrets").mkdir(parents=True)
+        (tree / "!secrets" / "key.txt").write_text("included\n")
+        (tree / "!secrets" / "other.txt").write_text("excluded\n")
+        (tree / "main.py").write_text("print('ok')\n")
+        path = self._write(tmp_path, "*\n/!secrets/other.txt\n!!secrets/key.txt\n")
+        full_patterns = load_dockerignore(path)
+        rebased_patterns = load_dockerignore(path, subdir="!secrets")
+
+        def copy_full() -> ImageSpec:
+            return ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(tree), "/app", ignore=full_patterns
+            )
+
+        def copy_secrets() -> ImageSpec:
+            return ImageSpec.from_registry(
+                "base", pin_digest=False, context_dir=tree / "!secrets"
+            ).copy(".", "/app", ignore=rebased_patterns)
+
+        whole = staged_relative_files(copy_full())
+        expected = {rel.removeprefix("!secrets/") for rel in whole if rel.startswith("!secrets/")}
+        assert expected == {"key.txt"}
+        assert staged_relative_files(copy_secrets()) == expected
+
+        before = copy_secrets().content_hash(client=None)
+        (tree / "!secrets" / "other.txt").write_text("excluded change\n")
+        assert copy_secrets().content_hash(client=None) == before
+        (tree / "!secrets" / "key.txt").write_text("included change\n")
+        assert copy_secrets().content_hash(client=None) != before
 
     def test_subdir_rebase_ships_the_same_files_through_copy_and_staging(
         self, tmp_path: Path

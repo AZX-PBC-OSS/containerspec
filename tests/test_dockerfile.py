@@ -52,7 +52,7 @@ _NATIVE_PACKAGE_MANAGERS = [
         ),
         update_command=(
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
-            "apt-get dist-upgrade -y --no-install-recommends"
+            "apt-get upgrade -y --no-install-recommends"
         ),
         prelude="rm -f /etc/apt/apt.conf.d/docker-clean",
         cleanup="apt-get clean && rm -rf /var/lib/apt/lists/*",
@@ -1327,11 +1327,23 @@ class TestNativePackageManagerRendering:
         assert argv[2] == f"{case.update_command} && {case.cleanup}"
         assert argv[3:] == []
 
-    def test_apt_update_scopes_debian_frontend_inside_the_run(self) -> None:
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_apt_update_scopes_debian_frontend_inside_the_run(self, buildkit: bool) -> None:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update()
-        df = spec.to_dockerfile()
+        df = spec.to_dockerfile(buildkit=buildkit)
         assert "ENV DEBIAN_FRONTEND" not in df
         assert "DEBIAN_FRONTEND=noninteractive" in _single_run(df)[2]
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_apt_update_runs_upgrade_without_dist_upgrade_in_both_modes(
+        self, buildkit: bool
+    ) -> None:
+        """``apt-get dist-upgrade`` can remove packages unpredictably (Trivy DS-0017)."""
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update()
+        dockerfile = spec.to_dockerfile(buildkit=buildkit)
+        script = _single_run(dockerfile)[2]
+        assert "apt-get update && apt-get upgrade -y --no-install-recommends" in script
+        assert "dist-upgrade" not in dockerfile
 
     def test_pacman_install_and_arch_bootstrap_use_full_upgrade_with_needed(self) -> None:
         """Arch package installs must run full upgrades (-Syu --needed) rather than partial -Sy."""

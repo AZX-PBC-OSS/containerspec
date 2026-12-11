@@ -859,7 +859,7 @@ _PACKAGE_MANAGER_RENDERS: Mapping[PackageManager, _PackageManagerRender] = {
         ),
         update=(
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
-            "apt-get dist-upgrade -y --no-install-recommends"
+            "apt-get upgrade -y --no-install-recommends"
         ),
         cleanup="apt-get clean && rm -rf /var/lib/apt/lists/*",
     ),

@@ -348,7 +348,7 @@ class TestExportPublicationFailures:
             release_sidecar.set()
 
         assert target.lookup_cache(hash=hash_16, client=None) == OciArtifact(
-            path=str(oci_path), hash=hash_16
+            path=str(oci_path), hash=hash_16, cached=True
         )
         assert export_staging_dirs(tmp_path) == []
 
@@ -430,7 +430,7 @@ class TestExportPublicationFailures:
             release_sidecar.set()
 
         assert target.lookup_cache(hash=hash_16, client=None) == OciArtifact(
-            path=str(oci_path), hash=hash_16
+            path=str(oci_path), hash=hash_16, cached=True
         )
         assert export_staging_dirs(tmp_path) == []
 
@@ -1421,6 +1421,7 @@ class TestConcurrentPublication:
 
         first = await spec.build(target, client=None, backend=backend)
         assert first.path == str(oci_path)
+        assert first.cached is False
         assert oci_path.read_bytes() == b"cached-oci-bytes"
         assert len(backend.calls) == 1
 
@@ -1429,7 +1430,7 @@ class TestConcurrentPublication:
         with patch.object(ImageSpec, "_prepare_build_context", autospec=True) as mock_stage:
             second = await spec.build(target, client=None, backend=backend)
 
-        assert second == OciArtifact(path=str(oci_path), hash=first.hash)
+        assert second == OciArtifact(path=str(oci_path), hash=first.hash, cached=True)
         mock_stage.assert_not_called()
         assert backend.calls == []
 

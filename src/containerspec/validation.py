@@ -22,6 +22,7 @@ import os
 import posixpath
 import re
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, cast
 from urllib.parse import urlsplit
 
@@ -638,6 +639,11 @@ def validate_label_mapping(value: object, *, allow_empty: bool = False) -> dict[
         validated_items.append((key, val))
     validated_items.sort(key=lambda item: item[0])
     return dict(validated_items)
+
+
+def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
+    """Return a read-only copy of ``vars`` so a frozen layer or target cannot be mutated."""
+    return MappingProxyType(dict(vars))
 
 
 def validate_env_mapping(value: object) -> dict[str, str]:

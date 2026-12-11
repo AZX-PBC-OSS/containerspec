@@ -67,7 +67,9 @@ else `{home}/.cache/huggingface` for the active user; `None` when the winning
 `HF_HOME` uses variable expansion or a non-root user's home directory is not
 statically known, including accounts created with `create_home=False`), and `uid`
 (`int | None`, resolved from the active user; `0` for root and `None` when the
-numeric uid is not statically known).
+numeric uid is not statically known). Every built-in result also carries `cached`
+(`True` when the build was served from an existing artifact, `False` when it was
+exported fresh).
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see

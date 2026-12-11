@@ -10,13 +10,13 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
-from types import MappingProxyType
 from typing import Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
 from containerspec._staging import canonical_copy_src, compile_glob_pattern
 from containerspec.validation import (
     MAX_UID_GID,
     SpecValidationError,
+    frozen_mapping,
     is_root_user_part,
     require_buildkit_for_uv_version,
     validate_abs_fs_path,
@@ -833,11 +833,6 @@ type AnyLayer = (
     | CopyFromStage
     | CopyFromImage
 )
-
-
-def frozen_mapping(vars: Mapping[str, str]) -> Mapping[str, str]:
-    """Wrap a dict in MappingProxyType for immutability."""
-    return MappingProxyType(dict(vars))
 
 
 def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:

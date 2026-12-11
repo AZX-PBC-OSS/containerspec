@@ -27,6 +27,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -68,7 +69,15 @@ from containerspec.backends import (
 from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
-from containerspec.targets import AtomicCacheTarget, BuildTarget, DockerTarget, PreflightTarget
+from containerspec.targets import (
+    AtomicCacheTarget,
+    BuildTarget,
+    BuiltImage,
+    DockerTarget,
+    FirecrackerRootfs,
+    OciArtifact,
+    PreflightTarget,
+)
 from containerspec.validation import SpecValidationError
 
 if TYPE_CHECKING:
@@ -173,6 +182,18 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                         if len(v) >= 4:
                             _add_bare_value(v, formatted=formatted)
     return replacements
+
+
+def _mark_cache_hit(result: object) -> object:
+    """Report a cache hit on a built-in result dataclass returned by a custom target.
+
+    Built-in targets already return ``cached=True`` from their cache lookups; a
+    custom target that constructs a built-in result from its own cache entry
+    leaves the default and is normalized here.
+    """
+    if isinstance(result, BuiltImage | FirecrackerRootfs | OciArtifact):
+        return replace(result, cached=True)
+    return result
 
 
 def prepare_build_context(
@@ -543,7 +564,7 @@ async def execute_build(
                     )
                     if cached is not None:
                         logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
-                        return cached
+                        return _mark_cache_hit(cached)
                 elif await run_with_lease(
                     client_owner,
                     functools.partial(resolved_target.exists, hash=hash_16, client=client),
@@ -557,7 +578,7 @@ async def execute_build(
                         ),
                         abandoned_extra={"operation": "read_cache"},
                     )
-                    return cached
+                    return _mark_cache_hit(cached)
 
                 logger.info("containerspec.build.cache_miss", extra={"hash": hash_16})
 

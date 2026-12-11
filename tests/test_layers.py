@@ -1349,6 +1349,15 @@ class TestPathAndUserLayerValidation:
         with pytest.raises(ValueError, match="label expand must be a bool"):
             Label({"org.example": "1"}, expand=1)  # type: ignore[arg-type]  # runtime type boundary
 
+    def test_label_freezes_a_copy_of_the_caller_mapping(self) -> None:
+        source = {"com.example.note": "one"}
+        layer = Label(source)
+        source["com.example.note"] = "two"
+
+        assert dict(layer.labels) == {"com.example.note": "one"}
+        with pytest.raises(TypeError):
+            cast(dict[str, str], layer.labels)["com.example.note"] = "changed"
+
     @pytest.mark.parametrize(
         ("option", "value", "match"),
         [

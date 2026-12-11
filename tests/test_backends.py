@@ -24,6 +24,7 @@ from containerspec import (
     DockerTarget,
     FirecrackerRootfsTarget,
     MissingToolError,
+    SpecValidationError,
 )
 from containerspec._process import bind_output_redaction
 from containerspec.backends import (
@@ -50,6 +51,11 @@ def _buildah_step(cmd: Sequence[str]) -> str:
             return "buildah.push.oci"
         return f"buildah.{cmd[1]}"
     return cmd[0]
+
+
+def _flag_values(cmd: Sequence[str], flag: str) -> list[str]:
+    """Every value following ``flag`` in ``cmd``, in the order they appear."""
+    return [cmd[index + 1] for index, arg in enumerate(cmd[:-1]) if arg == flag]
 
 
 @pytest.fixture
@@ -285,6 +291,156 @@ class TestBuildKitBackend:
         cmd = list(mock_exec.call_args.args)
         builder_idx = cmd.index("--builder")
         assert cmd[builder_idx + 1] == "mybuilder"
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_emits_external_caches_in_order_preserving_duplicates(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        backend = BuildKitBackend(
+            cache_from=("type=local,src=/tmp/cache", "example.com/app:cache"),
+            cache_to=("type=local,dest=/tmp/cache", "type=local,dest=/tmp/cache"),
+        )
+        await backend.solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+        )
+        cmd = list(mock_exec.call_args.args)
+        assert _flag_values(cmd, "--cache-from") == [
+            "type=local,src=/tmp/cache",
+            "example.com/app:cache",
+        ]
+        assert _flag_values(cmd, "--cache-to") == [
+            "type=local,dest=/tmp/cache",
+            "type=local,dest=/tmp/cache",
+        ]
+
+    @pytest.mark.parametrize("field", ["cache_from", "cache_to"])
+    def test_rejects_non_tuple_cache_fields(self, field: str) -> None:
+        with pytest.raises(TypeError, match=field):
+            BuildKitBackend(**{field: "type=local,src=/tmp"})  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            pytest.param("", id="empty"),
+            pytest.param(" type=local", id="leading-whitespace"),
+            pytest.param("-type=local", id="flag-like"),
+            pytest.param("src=/tmp/cache", id="missing-type"),
+            pytest.param("type=", id="empty-type"),
+            pytest.param("type=local,src=/tmp,src=/var", id="duplicate-key"),
+            pytest.param("type=local,broken", id="unkeyed-field"),
+            pytest.param("not a ref", id="invalid-shorthand"),
+        ],
+    )
+    @pytest.mark.parametrize("field", ["cache_from", "cache_to"])
+    def test_rejects_invalid_cache_specs_at_construction(self, entry: str, field: str) -> None:
+        with pytest.raises(SpecValidationError):
+            BuildKitBackend(**{field: (entry,)})  # type: ignore[arg-type]  # runtime boundary
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_forwards_build_args_and_platform_as_flags(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            build_args={"ZED": "last", "APP_VERSION": "1.2.3", "EMPTY": ""},
+            platform="linux/arm64/v8",
+        )
+        cmd = list(mock_exec.call_args.args)
+        # Build args render sorted by name, always with '=', including empty values.
+        assert _flag_values(cmd, "--build-arg") == [
+            "APP_VERSION=1.2.3",
+            "EMPTY=",
+            "ZED=last",
+        ]
+        assert _flag_values(cmd, "--platform") == ["linux/arm64/v8"]
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_omits_absent_build_options(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            build_args={},
+        )
+        cmd = list(mock_exec.call_args.args)
+        for flag in ("--build-arg", "--platform", "--cache-from", "--cache-to"):
+            assert flag not in cmd
+
+    @pytest.mark.parametrize(
+        ("options", "error"),
+        [
+            pytest.param({"build_args": ["A=1"]}, TypeError, id="build-args-not-mapping"),
+            pytest.param(
+                {"build_args": {"A": "one\ntwo"}}, SpecValidationError, id="build-arg-newline"
+            ),
+            pytest.param({"platform": "linux"}, SpecValidationError, id="platform-os-only"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_build_options_before_running_the_build(
+        self, mock_exec: MagicMock, options: dict[str, Any], error: type[Exception]
+    ) -> None:
+        with pytest.raises(error):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                **options,
+            )
+        mock_exec.assert_not_called()
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_logs_build_args_and_cache_credentials_redacted(
+        self, mock_exec: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await BuildKitBackend(
+                cache_from=("type=gha,scope=build,token=cache-secret",),
+                cache_to=("type=local,dest=/tmp/cache",),
+            ).solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                build_args={"NPM_TOKEN": "arg-secret"},
+            )
+
+        # The builder receives the real values; the command log must not.
+        executed = list(mock_exec.call_args.args)
+        assert "NPM_TOKEN=arg-secret" in executed
+        assert "type=gha,scope=build,token=cache-secret" in executed
+        (record,) = log_records(caplog, "containerspec.buildx.run")
+        logged_cmd = getattr(record, "cmd", None)
+        assert isinstance(logged_cmd, list)
+        assert "arg-secret" not in " ".join(logged_cmd)
+        assert "cache-secret" not in " ".join(logged_cmd)
+        assert "NPM_TOKEN=<redacted>" in logged_cmd
+        assert "type=gha,scope=build,token=<redacted>" in logged_cmd
 
 
 class TestBuildxOutputEncoding:
@@ -700,6 +856,74 @@ class TestBuildahBackend:
         assert cmds[2] == ["cp", "-a", "/mnt/point/.", "/tmp/rootfs/"]
         assert cmds[3] == ["buildah", "umount", container_name]
         assert cmds[4] == ["buildah", "rm", container_name]
+
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_forwards_build_args_and_platform_to_bud(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                build_args={"B": "2", "A": "1"},
+                platform="linux/arm/v7",
+            )
+        bud_cmd = list(mock_exec.call_args_list[0].args)
+        assert _flag_values(bud_cmd, "--build-arg") == ["A=1", "B=2"]
+        assert _flag_values(bud_cmd, "--platform") == ["linux/arm/v7"]
+
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_omits_absent_build_options_from_bud(self, mock_exec: MagicMock) -> None:
+        mock_exec.side_effect = _ok_proc
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                build_args=None,
+                platform=None,
+            )
+        bud_cmd = list(mock_exec.call_args_list[0].args)
+        assert "--build-arg" not in bud_cmd
+        assert "--platform" not in bud_cmd
+
+    @pytest.mark.parametrize(
+        ("options", "error"),
+        [
+            pytest.param({"build_args": ["A=1"]}, TypeError, id="build-args-not-mapping"),
+            pytest.param(
+                {"build_args": {"A": "one\r\ntwo"}}, SpecValidationError, id="build-arg-crlf"
+            ),
+            pytest.param({"platform": "LINUX/amd64"}, SpecValidationError, id="platform-uppercase"),
+        ],
+    )
+    @patch("asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_build_options_before_running_buildah(
+        self, mock_exec: MagicMock, options: dict[str, Any], error: type[Exception]
+    ) -> None:
+        with (
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+            pytest.raises(error),
+        ):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                **options,
+            )
+        mock_exec.assert_not_called()
 
 
 @pytest.mark.usefixtures("rootful_buildah")
@@ -1586,6 +1810,43 @@ class TestDockerBackend:
         assert kwargs["pull"] is True
         assert kwargs["rm"] is True
         assert kwargs["labels"] == {"containerspec.image_spec": "{}"}
+        assert "buildargs" not in kwargs
+        assert "platform" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_forwards_buildargs_and_platform_to_images_build(self) -> None:
+        client = MagicMock()
+        client.images.build.return_value = (MagicMock(), [])
+        await DockerBackend(client=client).solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            build_args={"B": "2", "A": "1"},
+            platform="linux/arm64",
+        )
+        kwargs = client.images.build.call_args.kwargs
+        # docker-py records the build args as an explicit mapping, unlike the CLI flags.
+        assert kwargs["buildargs"] == {"A": "1", "B": "2"}
+        assert kwargs["platform"] == "linux/arm64"
+
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_build_options_before_daemon_contact(self) -> None:
+        client = MagicMock()
+        backend = DockerBackend(client=client)
+        with pytest.raises(SpecValidationError, match="platform"):
+            await backend.solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type="docker",
+                output_path=None,
+                labels={},
+                pull=False,
+                platform="linux",
+            )
+        client.images.build.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_staged_context_uses_context_dockerfile(self, tmp_path: Path) -> None:

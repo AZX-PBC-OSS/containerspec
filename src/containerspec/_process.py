@@ -512,7 +512,16 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
                     RedactedText(f"{_SPEC_LABEL_PREFIX}{_redact_spec_label_value(payload)}")
                 )
             else:
-                redacted.append(arg)
+                key, separator, value = arg.partition("=")
+                if (
+                    separator
+                    and value
+                    and key.lower() not in NON_SENSITIVE_LABEL_KEYS
+                    and SENSITIVE_KEY_MATCHER.is_sensitive(key)
+                ):
+                    redacted.append(RedactedText(f"{key}=<redacted>"))
+                else:
+                    redacted.append(arg)
             continue
         if pending == "build-arg":
             pending = None

@@ -9,8 +9,10 @@ import stat
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -89,6 +91,7 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
+        assert result.cached is True
         assert client.images.get_calls == [f"warden/test:sha-{hash_16}"]
         assert backend.calls == []
 
@@ -103,12 +106,62 @@ class TestBuildStringShortcut:
 
         assert isinstance(result, BuiltImage)
         assert result.tag == f"warden/test:sha-{hash_16}"
+        assert result.cached is False
         assert len(backend.calls) == 1
         kwargs = backend.calls[0]
         assert kwargs["output_type"] == "docker"
         assert kwargs["output_path"] is None
         assert kwargs["tag"] == f"warden/test:sha-{hash_16}"
         assert kwargs["pull"] is True
+
+
+class TestBuildInvocationIdentity:
+    @pytest.mark.asyncio
+    async def test_external_caches_do_not_change_the_image_tag(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        client = FakeDockerClient()
+
+        with patch(
+            "containerspec.backends.asyncio.create_subprocess_exec",
+            side_effect=lambda *_args, **_kwargs: make_proc(),
+        ) as execute:
+            plain = await spec.build("warden/test", client=client, backend=BuildKitBackend())
+            with_caches = await spec.build(
+                "warden/test",
+                client=client,
+                backend=BuildKitBackend(
+                    cache_from=("type=local,src=/tmp/cache",),
+                    cache_to=("type=local,dest=/tmp/cache",),
+                ),
+            )
+
+        assert with_caches.tag == plain.tag
+        assert execute.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_runtime_labels_only_change_reuses_the_cached_image(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        client = FakeDockerClient()
+
+        async def record_image(**kwargs: object) -> None:
+            client.images.local_images[str(kwargs["tag"])] = "sha256:built-image"
+
+        backend = FakeBackend(on_export=record_image)
+        first = await spec.build(
+            DockerTarget("warden/test", labels={"com.example.ci": "123"}),
+            client=client,
+            backend=backend,
+        )
+        second = await spec.build(
+            DockerTarget("warden/test", labels={"com.example.ci": "456"}),
+            client=client,
+            backend=backend,
+        )
+
+        assert second.tag == first.tag
+        assert first.cached is False
+        assert second.cached is True
+        assert len(backend.calls) == 1
 
 
 class TestBuildPullPolicy:
@@ -3138,6 +3191,8 @@ class TestCustomCacheTargetDispatch:
                 backend: object,
                 pull: bool,
                 context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
             ) -> tuple[str, str]:
                 self.export_calls.append(tag)
                 return ("exported", tag)
@@ -3178,6 +3233,8 @@ class TestCustomCacheTargetDispatch:
                 self.cache_calls.append(hash)
                 return ("legacy-cached", hash)
 
+            # Deliberately keep the pre-build_args/platform signature: default
+            # builds must not pass either keyword to an existing custom target.
             async def export(
                 self,
                 *,
@@ -3195,7 +3252,11 @@ class TestCustomCacheTargetDispatch:
         hit_target = _LegacyCustomTarget(present=True)
         assert isinstance(hit_target, BuildTarget)
         assert not isinstance(hit_target, AtomicCacheTarget)
-        hit_result = await spec.build(hit_target, client=None, backend=FakeBackend())
+        # Runtime compatibility is intentional even though the widened Protocol
+        # no longer admits this legacy signature statically.
+        hit_result = await spec.build(
+            cast(BuildTarget, hit_target), client=None, backend=FakeBackend()
+        )
         assert isinstance(hit_result, tuple)
         assert hit_result[0] == "legacy-cached"
         assert len(hit_target.exists_calls) == 1
@@ -3203,12 +3264,113 @@ class TestCustomCacheTargetDispatch:
         assert hit_target.export_calls == []
 
         miss_target = _LegacyCustomTarget(present=False)
-        miss_result = await spec.build(miss_target, client=None, backend=FakeBackend())
+        miss_result = await spec.build(
+            cast(BuildTarget, miss_target), client=None, backend=FakeBackend()
+        )
         assert isinstance(miss_result, tuple)
         assert miss_result[0] == "legacy-exported"
         assert len(miss_target.exists_calls) == 1
         assert miss_target.cache_calls == []
         assert len(miss_target.export_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_atomic_custom_target_built_in_result_is_marked_cached_on_hit(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _AtomicBuiltInResultTarget:
+            name = "custom-atomic"
+            needs_client = False
+
+            def __init__(self, cached_result: BuiltImage | None) -> None:
+                self._cached = cached_result
+                self.exported: list[str] = []
+
+            def lookup_cache(self, *, hash: str, client: object | None) -> BuiltImage | None:
+                return self._cached
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                raise AssertionError("exists() must not be called for AtomicCacheTarget")
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> BuiltImage:
+                raise AssertionError("result_from_cache() must not be called for AtomicCacheTarget")
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
+            ) -> BuiltImage:
+                self.exported.append(tag)
+                return BuiltImage(tag=tag)
+
+        hit_target = _AtomicBuiltInResultTarget(
+            BuiltImage(tag="custom:sha-cached", digest="sha256:local-image-id")
+        )
+        hit_result = await spec.build(hit_target, client=None, backend=FakeBackend())
+        assert isinstance(hit_result, BuiltImage)
+        assert hit_result.tag == "custom:sha-cached"
+        assert hit_result.digest == "sha256:local-image-id"
+        assert hit_result.cached is True
+        assert hit_target.exported == []
+
+        miss_target = _AtomicBuiltInResultTarget(None)
+        miss_result = await spec.build(miss_target, client=None, backend=FakeBackend())
+        assert isinstance(miss_result, BuiltImage)
+        assert miss_result.cached is False
+        assert len(miss_target.exported) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cached_result",
+        [
+            pytest.param(OciArtifact(path="/tmp/custom.tar", hash="abc"), id="oci"),
+            pytest.param(
+                FirecrackerRootfs(path="/tmp/custom.ext4", hash="abc", size_mb=64),
+                id="rootfs",
+            ),
+        ],
+    )
+    async def test_legacy_custom_target_built_in_result_is_marked_cached_on_hit(
+        self, cached_result: OciArtifact | FirecrackerRootfs
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+        class _LegacyBuiltInResultTarget:
+            name = "custom-legacy"
+            needs_client = False
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                return True
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> object:
+                return cached_result
+
+            async def export(
+                self,
+                *,
+                dockerfile: str,
+                tag: str,
+                canonical_json: str,
+                client: object | None,
+                backend: object,
+                pull: bool,
+                context_path: str = ".",
+                build_args: Mapping[str, str] | None = None,
+                platform: str | None = None,
+            ) -> object:
+                raise AssertionError("export() must not be called on a cache hit")
+
+        result = await spec.build(_LegacyBuiltInResultTarget(), client=None, backend=FakeBackend())
+
+        assert type(result) is type(cached_result)
+        assert result == replace(cached_result, cached=True)
 
 
 class TestBuildSecretMountRejection:

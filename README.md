@@ -259,13 +259,15 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 
 | Target | Constructor | Result type | Fields |
 |--------|-------------|-------------|--------|
-| `DockerTarget` | `DockerTarget(name)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid` |
-| `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb` |
-| `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash` |
+| `DockerTarget` | `DockerTarget(name, labels=None)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
+| `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb`, `cached` |
+| `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash`, `cached` |
 
 Targets validate their inputs when constructed: `DockerTarget.name` must be an
-untagged repository name, `path` must be a non-blank artifact path whose final
-component is not `.` or `..` and that contains no NUL/CR/LF characters, and
+untagged repository name and its optional runtime `labels` must be a valid label
+mapping outside the reserved `containerspec*` namespace, `path` must be a
+non-blank artifact path whose final component is not `.` or `..` and that
+contains no NUL/CR/LF characters, and
 `FirecrackerRootfsTarget.converter_image` must be a valid image reference. On a
 cache miss, `build()` runs target preflights (file-target locking, `mke2fs` for
 the `mke2fs` converter, `buildah` for `BuildahBackend`) before staging a build
@@ -277,9 +279,18 @@ did not report one — this is not a registry digest), `hf_home` (`str | None`,
 resolved from a statically known `HF_HOME` env var else
 `{home}/.cache/huggingface` for the active user; `None` when the winning
 `HF_HOME` uses variable expansion or a non-root user's home directory is not
-statically known, including accounts created with `create_home=False`), and `uid`
+statically known, including accounts created with `create_home=False`), `uid`
 (`int | None`, resolved from the active user; `0` for root and `None` when the
-numeric uid is not statically known).
+numeric uid is not statically known), and `cached` (`True` when the build was
+served from an existing artifact and `False` when it was exported fresh; custom
+targets returning one of the built-in result dataclasses from a cache hit are
+reported as `cached=True` too).
+
+`DockerTarget.labels` attaches runtime-only image labels such as CI metadata.
+They are applied when the image is exported, but never enter the content hash or
+tag, so changing them alone reuses the cached image without relabeling it; the
+canonical `containerspec.image_spec` label is always applied last and cannot be
+overridden.
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
 `{artifact}.containerspec.json` recording the hash, canonical spec, artifact
@@ -327,7 +338,7 @@ when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Notes |
 |---------|---------------|-------------|-------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`). Constructor: `BuildKitBackend(builder=None)`. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=())`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`; `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 

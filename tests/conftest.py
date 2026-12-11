@@ -7,7 +7,7 @@ import heapq
 import logging
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -146,6 +146,8 @@ class FakeBackend:
         labels: dict[str, str],
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> None:
         call: dict[str, Any] = {
             "dockerfile": dockerfile,
@@ -156,6 +158,11 @@ class FakeBackend:
             "pull": pull,
             "context_path": context_path,
         }
+        # Record only supplied invocation options so tests can assert their absence.
+        if build_args is not None:
+            call["build_args"] = build_args
+        if platform is not None:
+            call["platform"] = platform
         self.calls.append(call)
         if self._error is not None:
             raise self._error
@@ -167,6 +174,46 @@ class FakeBackend:
 def fake_backend() -> FakeBackend:
     """A fresh ``FakeBackend`` per test."""
     return FakeBackend()
+
+
+class LegacyShapeBackend:
+    """A backend double with the pre-``build_args``/``platform`` protocol shape.
+
+    It deliberately omits the later optional keyword arguments, so a target or
+    build that forwarded them on a default build would raise ``TypeError``, just
+    as a real custom backend written before the options would.
+    """
+
+    supports_buildkit = True
+
+    def __init__(self, on_export: Callable[..., Awaitable[None]] | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._on_export = on_export
+
+    async def solve_and_export(
+        self,
+        *,
+        dockerfile: str,
+        tag: str,
+        output_type: str,
+        output_path: str | None,
+        labels: dict[str, str],
+        pull: bool,
+        context_path: str = ".",
+    ) -> None:
+        self.calls.append(
+            {
+                "dockerfile": dockerfile,
+                "tag": tag,
+                "output_type": output_type,
+                "output_path": output_path,
+                "labels": labels,
+                "pull": pull,
+                "context_path": context_path,
+            }
+        )
+        if self._on_export is not None:
+            await self._on_export(output_path=output_path)
 
 
 @dataclass

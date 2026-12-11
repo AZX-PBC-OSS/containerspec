@@ -10,7 +10,7 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args, runtime_checkable
@@ -44,8 +44,12 @@ from containerspec.rootfs import (
 from containerspec.validation import (
     SPEC_LABEL,
     SpecValidationError,
+    frozen_mapping,
     validate_artifact_path,
+    validate_build_args,
     validate_image_ref,
+    validate_label_mapping,
+    validate_platform,
     validate_repo_name,
 )
 
@@ -72,12 +76,16 @@ class BuiltImage:
     (for example ``switch_user("1000:1000")`` without ``home=``), never root's
     ``/root/.cache/huggingface``. ``uid`` is ``None`` when the active user's numeric
     uid is not statically known.
+
+    ``cached`` reports whether the build was served from an existing image
+    (``True``) or exported fresh (``False``).
     """
 
     tag: str
     digest: str | None = None
     hf_home: str | None = None
     uid: int | None = None
+    cached: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +95,7 @@ class FirecrackerRootfs:
     path: str
     hash: str
     size_mb: int
+    cached: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,6 +104,7 @@ class OciArtifact:
 
     path: str
     hash: str
+    cached: bool = False
 
 
 @runtime_checkable
@@ -119,6 +129,8 @@ class BuildTarget(Protocol):
         backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> Any: ...
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> Any: ...
@@ -503,14 +515,49 @@ def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
     return _extract_image_id(image)
 
 
+def _invocation_options(
+    *, build_args: Mapping[str, str] | None, platform: str | None
+) -> dict[str, Any]:
+    """Validate invocation options and omit those with no value.
+
+    Absent options are omitted rather than forwarded as ``None`` so backends that
+    predate ``build_args``/``platform`` keep working on default builds. Validation
+    distinguishes an empty mapping from a falsey invalid container.
+    """
+    options: dict[str, Any] = {}
+    validated_build_args = validate_build_args(build_args)
+    if validated_build_args is not None:
+        options["build_args"] = validated_build_args
+    if platform is not None:
+        options["platform"] = validate_platform(platform)
+    return options
+
+
 @dataclass(frozen=True)
 class DockerTarget:
-    """Build and load into a Docker daemon."""
+    """Build and load into a Docker daemon.
+
+    ``labels`` attach runtime-only image labels such as CI metadata. They are
+    applied when an image is exported but never enter ``content_hash()`` or
+    ``tag()``, so changing them alone reuses the cached image without relabeling
+    it. The canonical spec label is always merged last and cannot be overridden.
+    """
 
     name: str
+    labels: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         validate_repo_name(self.name, field="DockerTarget name")
+        if self.labels is not None:
+            validated = validate_label_mapping(self.labels, allow_empty=True)
+            object.__setattr__(self, "labels", frozen_mapping(validated) if validated else None)
+
+    def __hash__(self) -> int:
+        # Preserve the original one-field dataclass hash when labels are absent.
+        if self.labels is None:
+            return hash((self.name,))
+        # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
+        return hash((self.name, tuple(self.labels.items())))
 
     @property
     def needs_client(self) -> bool:
@@ -531,7 +578,7 @@ class DockerTarget:
             image = client.images.get(tag)
         except ImageNotFound:
             return None
-        return BuiltImage(tag=tag, digest=_extract_image_id(image))
+        return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True)
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return self.lookup_cache(hash=hash, client=client) is not None
@@ -546,15 +593,19 @@ class DockerTarget:
         backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> BuiltImage:
         solve_kwargs: dict[str, Any] = {
             "dockerfile": dockerfile,
             "tag": tag,
             "output_type": "docker",
             "output_path": None,
-            "labels": {SPEC_LABEL: canonical_json},
+            # Runtime labels first: the canonical spec label is always last and wins.
+            "labels": {**(self.labels or {}), SPEC_LABEL: canonical_json},
             "pull": pull,
             "context_path": context_path,
+            **_invocation_options(build_args=build_args, platform=platform),
         }
         from containerspec.backends import DockerBackend, docker_client_lease
 
@@ -574,9 +625,9 @@ class DockerTarget:
         """Describe the cached image for ``hash``, inspecting the daemon for its ID."""
         tag = f"{self.name}:sha-{hash}"
         if client is None:
-            return BuiltImage(tag=tag, digest=None)
+            return BuiltImage(tag=tag, digest=None, cached=True)
         image = client.images.get(tag)
-        return BuiltImage(tag=tag, digest=_extract_image_id(image))
+        return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True)
 
 
 # Closed set of Firecracker rootfs conversion modes; runtime validation in
@@ -630,7 +681,7 @@ class FirecrackerRootfsTarget:
 
     def lookup_cache(self, *, hash: str, client: Any | None) -> FirecrackerRootfs | None:
         if _sidecar_exists(self.path, hash, expected_params=self._target_params()):
-            return FirecrackerRootfs(path=self.path, hash=hash, size_mb=self.size_mb)
+            return FirecrackerRootfs(path=self.path, hash=hash, size_mb=self.size_mb, cached=True)
         return None
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
@@ -651,8 +702,11 @@ class FirecrackerRootfsTarget:
         backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> FirecrackerRootfs:
         hash_16 = tag.split("sha-")[-1]
+        invocation_options = _invocation_options(build_args=build_args, platform=platform)
 
         async def produce(staged: Path) -> None:
             labels = {SPEC_LABEL: canonical_json}
@@ -666,6 +720,7 @@ class FirecrackerRootfsTarget:
                     labels=labels,
                     pull=pull,
                     context_path=context_path,
+                    **invocation_options,
                 )
                 await convert_oci_to_rootfs(
                     oci_tar_path=str(oci_tar_path),
@@ -694,6 +749,7 @@ class FirecrackerRootfsTarget:
                         labels=labels,
                         pull=pull,
                         context_path=context_path,
+                        **invocation_options,
                     )
                     await create_ext4(
                         rootfs_dir=str(rootfs_dir),
@@ -739,7 +795,7 @@ class FirecrackerRootfsTarget:
         return FirecrackerRootfs(path=self.path, hash=hash_16, size_mb=self.size_mb)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> FirecrackerRootfs:
-        return FirecrackerRootfs(path=self.path, hash=hash, size_mb=self.size_mb)
+        return FirecrackerRootfs(path=self.path, hash=hash, size_mb=self.size_mb, cached=True)
 
 
 @dataclass(frozen=True)
@@ -761,7 +817,7 @@ class OciTarget:
 
     def lookup_cache(self, *, hash: str, client: Any | None) -> OciArtifact | None:
         if _sidecar_exists(self.path, hash):
-            return OciArtifact(path=self.path, hash=hash)
+            return OciArtifact(path=self.path, hash=hash, cached=True)
         return None
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
@@ -780,8 +836,11 @@ class OciTarget:
         backend: BuildBackend,
         pull: bool,
         context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> OciArtifact:
         hash_16 = tag.split("sha-")[-1]
+        invocation_options = _invocation_options(build_args=build_args, platform=platform)
 
         async def produce(staged: Path) -> None:
             await backend.solve_and_export(
@@ -792,6 +851,7 @@ class OciTarget:
                 labels={SPEC_LABEL: canonical_json},
                 pull=pull,
                 context_path=context_path,
+                **invocation_options,
             )
 
         await _export_and_publish(
@@ -803,4 +863,4 @@ class OciTarget:
         return OciArtifact(path=self.path, hash=hash_16)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> OciArtifact:
-        return OciArtifact(path=self.path, hash=hash)
+        return OciArtifact(path=self.path, hash=hash, cached=True)

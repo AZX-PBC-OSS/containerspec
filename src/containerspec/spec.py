@@ -56,6 +56,7 @@ from containerspec.layers import (
 )
 from containerspec.renderers import build_render_context, resolve_chown_uid_gid
 from containerspec.validation import (
+    SpecValidationError,
     validate_bool,
     validate_context_dir,
     validate_env_mapping,
@@ -122,7 +123,7 @@ def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
     # narrows the container shape so the collapse below is well typed.
     paths = tuple(cast(Sequence[object], src))
     if not paths:
-        raise ValueError("copy source sequence cannot be empty")
+        raise SpecValidationError("copy source sequence cannot be empty")
     if len(paths) == 1 and isinstance(paths[0], str):
         return paths[0]
     # Keep an invalid sole element in its tuple so the layer reports a scalar
@@ -236,7 +237,7 @@ class ImageSpec:
         """
         validated_base = validate_str(base, field="base image")
         if not validated_base.strip():
-            raise ValueError("from_registry requires a non-empty base image reference")
+            raise SpecValidationError("from_registry requires a non-empty base image reference")
         return cls(
             base=validated_base,
             pin_digest=pin_digest,
@@ -553,9 +554,9 @@ class ImageSpec:
         """Attach OCI image metadata labels (``LABEL``).
 
         Keys are validated against an OCI-compatible allowlist (alphanumeric
-        segments separated by ``.``, ``_``, ``-``, or ``/``), rejected when in
-        the reserved ``containerspec`` / ``containerspec.*`` namespace, and
-        sorted deterministically for hash stability. Values are validated like
+        segments separated by ``.``, ``_``, ``-``, or ``/``), rejected when they
+        start with the reserved ``containerspec`` prefix (case-insensitively),
+        and sorted deterministically for hash stability. Values are validated like
         other Dockerfile directives and rendered double-quoted with ``\\`` and
         ``"`` escaped. By default (``expand=False``) ``$`` characters are also
         escaped so values survive build-time substitution intact; pass
@@ -878,7 +879,9 @@ class ImageSpec:
         ignore_patterns: tuple[str, ...] = ()
         if ignore is not None:
             if isinstance(ignore, str):
-                raise ValueError("copy() ignore must be a sequence of patterns, not a bare str")
+                raise SpecValidationError(
+                    "copy() ignore must be a sequence of patterns, not a bare str"
+                )
             cleaned: list[str] = []
             for pattern in ignore:
                 compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
@@ -1210,7 +1213,7 @@ class ImageSpec:
         ``BuiltImage.tag``) directly.
         """
         if client is not None and resolved_digests is not None:
-            raise ValueError(
+            raise SpecValidationError(
                 "content_hash() accepts either 'client' or 'resolved_digests', not both"
             )
         digests = (
@@ -1260,7 +1263,9 @@ class ImageSpec:
         consume ``BuiltImage.tag`` directly from the result of ``build()``.
         """
         if client is not None and resolved_digests is not None:
-            raise ValueError("tag() accepts either 'client' or 'resolved_digests', not both")
+            raise SpecValidationError(
+                "tag() accepts either 'client' or 'resolved_digests', not both"
+            )
         validated_name = validate_repo_name(name, field="tag name")
         return (
             f"{validated_name}:sha-"

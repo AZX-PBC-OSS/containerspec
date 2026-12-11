@@ -9,13 +9,18 @@ import pytest
 
 from containerspec.validation import (
     MAX_UID_GID,
+    SpecValidationError,
     is_root_user_part,
     validate_abs_fs_path,
     validate_artifact_path,
     validate_bool,
+    validate_build_args,
+    validate_buildx_cache_spec,
     validate_cache_mount_id,
     validate_directive_value,
     validate_image_ref,
+    validate_label_key,
+    validate_label_mapping,
     validate_mount_target,
     validate_name,
     validate_npm_version,
@@ -23,6 +28,7 @@ from containerspec.validation import (
     validate_octal_mode,
     validate_package,
     validate_path,
+    validate_platform,
     validate_python_find_links,
     validate_python_index_url,
     validate_python_requirement,
@@ -971,3 +977,259 @@ def test_artifact_path_rejects_directory_only_or_control_character_paths(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         validate_artifact_path(path)
+
+
+class TestSpecValidationErrorContract:
+    def test_is_a_value_error_subclass_for_existing_callers(self) -> None:
+        assert issubclass(SpecValidationError, ValueError)
+
+    @pytest.mark.parametrize(
+        ("validate", "value"),
+        [
+            pytest.param(validate_name, "bad value", id="name"),
+            pytest.param(validate_version, "bad value", id="version"),
+            pytest.param(validate_path, "bad value", id="path"),
+            pytest.param(validate_directive_value, "trailing \\", id="directive-value"),
+        ],
+    )
+    def test_validators_raise_the_caller_facing_subtype(
+        self, validate: Callable[..., str], value: str
+    ) -> None:
+        with pytest.raises(SpecValidationError):
+            validate(value, field="field")
+
+    def test_container_shape_errors_stay_type_errors(self) -> None:
+        with pytest.raises(TypeError):
+            validate_build_args(["A=1"])
+
+
+_RESERVED_LABEL_KEYS = [
+    pytest.param("containerspec", id="bare"),
+    pytest.param("containerspec.image_spec", id="dotted"),
+    pytest.param("containerspec-extra", id="dashed"),
+    pytest.param("containerspecfoo", id="suffixed"),
+    pytest.param("CONTAINERSPEC_X", id="uppercase"),
+    pytest.param("ContainerSpec", id="mixed-case"),
+]
+
+
+@pytest.mark.parametrize("key", _RESERVED_LABEL_KEYS)
+def test_label_key_rejects_the_whole_reserved_containerspec_namespace(key: str) -> None:
+    with pytest.raises(SpecValidationError, match="label namespace is reserved"):
+        validate_label_key(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("org.example.version", id="reverse-dns"),
+        pytest.param("io.kubernetes.pod.name", id="kubernetes"),
+        pytest.param("app", id="single-component"),
+        pytest.param("a", id="single-character"),
+    ],
+)
+def test_label_key_accepts_unreserved_keys_verbatim(key: str) -> None:
+    assert validate_label_key(key) == key
+
+
+def test_label_mapping_returns_an_empty_mapping_only_when_allowed() -> None:
+    assert validate_label_mapping({}, allow_empty=True) == {}
+    with pytest.raises(SpecValidationError, match="at least one key-value pair"):
+        validate_label_mapping({})
+
+
+def test_label_mapping_sorts_keys_and_rejects_reserved_keys() -> None:
+    assert validate_label_mapping({"b": "2", "a": "1"}, allow_empty=True) == {
+        "a": "1",
+        "b": "2",
+    }
+    with pytest.raises(SpecValidationError, match="label namespace is reserved"):
+        validate_label_mapping({"containerspec.other": "x"})
+
+
+def test_build_args_normalize_absent_and_empty_mappings_to_none() -> None:
+    assert validate_build_args(None) is None
+    assert validate_build_args({}) is None
+
+
+def test_build_args_sort_keys_without_mutating_the_caller_mapping() -> None:
+    caller = {"B": "2", "A": "1"}
+
+    assert validate_build_args(caller) == {"A": "1", "B": "2"}
+    assert caller == {"B": "2", "A": "1"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(" ", id="space"),
+        pytest.param("\t", id="tab"),
+        pytest.param('a "quoted" value', id="quotes"),
+        pytest.param("$HOME", id="dollar"),
+        pytest.param("trailing\\", id="trailing-backslash"),
+    ],
+)
+def test_build_args_accept_values_argv_can_carry_verbatim(value: str) -> None:
+    assert validate_build_args({"KEY": value}) == {"KEY": value}
+
+
+def test_build_args_neutralize_lone_surrogates_before_hashing() -> None:
+    assert validate_build_args({"KEY": "a\ud800b"}) == {"KEY": "a\ufffdb"}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param("A=1", id="str"),
+        pytest.param([("A", "1")], id="list"),
+        pytest.param(1, id="int"),
+    ],
+)
+def test_build_args_reject_non_mapping_containers(bad: object) -> None:
+    with pytest.raises(TypeError, match="build_args must be a mapping"):
+        validate_build_args(bad)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("1BAD", id="leading-digit"),
+        pytest.param("BAD-KEY", id="dash"),
+        pytest.param("", id="empty"),
+        pytest.param(None, id="none"),
+    ],
+)
+def test_build_args_reject_invalid_env_keys(key: object) -> None:
+    with pytest.raises(SpecValidationError, match="build arg name"):
+        validate_build_args({key: "value"})
+
+
+def test_build_args_reject_non_str_values_without_echoing_them() -> None:
+    with pytest.raises(SpecValidationError, match="value must be a str") as exc_info:
+        validate_build_args({"TOKEN": 12345})
+
+    assert "12345" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "char",
+    [pytest.param("\x00", id="nul"), pytest.param("\r", id="cr"), pytest.param("\n", id="lf")],
+)
+def test_build_args_reject_line_breaks_without_echoing_the_value(char: str) -> None:
+    with pytest.raises(SpecValidationError, match="NUL, CR, or LF") as exc_info:
+        validate_build_args({"TOKEN": f"s3cr3t{char}value"})
+
+    assert "s3cr3t" not in str(exc_info.value)
+
+
+_VALID_PLATFORMS = [
+    pytest.param("linux/amd64", id="amd64"),
+    pytest.param("linux/arm64", id="arm64"),
+    pytest.param("linux/arm64/v8", id="arm64-v8"),
+    pytest.param("linux/arm/v7", id="arm-v7"),
+    pytest.param("linux/arm64/v8.1", id="dotted-variant"),
+    pytest.param("linux/386", id="numeric-arch"),
+    pytest.param("linux/ppc64le", id="ppc64le"),
+    pytest.param("windows/amd64", id="windows"),
+    pytest.param("darwin/arm64", id="darwin"),
+    pytest.param("wasi/wasm", id="wasi"),
+]
+
+
+@pytest.mark.parametrize("platform", _VALID_PLATFORMS)
+def test_platform_accepts_os_arch_and_optional_variant_verbatim(platform: str) -> None:
+    assert validate_platform(platform) == platform
+
+
+@pytest.mark.parametrize(
+    "platform",
+    [
+        pytest.param("linux", id="os-only"),
+        pytest.param("local", id="single-component"),
+        pytest.param("386/linux", id="swapped"),
+        pytest.param("Linux/amd64", id="uppercase-os"),
+        pytest.param("linux/AMD64", id="uppercase-arch"),
+        pytest.param("linux/amd64,linux/arm64", id="comma-list"),
+        pytest.param("linux/amd64 ", id="trailing-space"),
+        pytest.param(" linux/amd64", id="leading-space"),
+        pytest.param("linux/", id="missing-arch"),
+        pytest.param("/amd64", id="missing-os"),
+        pytest.param("linux/amd64/v8/x", id="four-segments"),
+        pytest.param("linux/arm64/..", id="dot-dot"),
+        pytest.param("linux/arm64/v1..2", id="embedded-dot-dot"),
+        pytest.param("linux/amd64\n", id="trailing-newline"),
+        pytest.param("", id="empty"),
+        pytest.param(None, id="none"),
+        pytest.param(123, id="int"),
+    ],
+)
+def test_platform_rejects_values_that_cannot_be_one_platform(platform: object) -> None:
+    with pytest.raises(SpecValidationError, match="platform"):
+        validate_platform(platform)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param("ghcr.io/acme/app:cache", id="shorthand-registry-ref"),
+        pytest.param("type=local,dest=/tmp/cache", id="typed-local"),
+        pytest.param("type=registry,ref=ghcr.io/acme/app:cache", id="typed-registry"),
+        pytest.param("type=gha,url=https://gha.example,scope=build", id="typed-gha"),
+        pytest.param(
+            'type=s3,"bucket=acme,private","secret_access_key=s3cr3t,with,commas"',
+            id="quoted-csv-fields",
+        ),
+        pytest.param("TYPE=local,dest=/tmp/cache", id="uppercase-option-key"),
+        pytest.param("type=future_backend,option=value", id="open-future-backend"),
+    ],
+)
+def test_buildx_cache_spec_accepts_supported_entries_verbatim(entry: str) -> None:
+    assert validate_buildx_cache_spec(entry, field="cache_from[0]") == entry
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(None, id="none"),
+        pytest.param(123, id="int"),
+        pytest.param(b"type=local", id="bytes"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param(" type=local", id="leading-space"),
+        pytest.param("type=local ", id="trailing-space"),
+        pytest.param("-type=local", id="leading-dash"),
+        pytest.param("type=local\ndest=/tmp", id="newline"),
+        pytest.param("type=local\x00", id="nul"),
+        pytest.param("type=local\ud800", id="lone-surrogate"),
+        pytest.param('type=local,"dest=/tmp/a', id="unclosed-quote"),
+        pytest.param("type=local,dest", id="field-without-value"),
+        pytest.param("type=local,,dest=/tmp", id="empty-field"),
+        pytest.param("type=local,=x", id="empty-key"),
+        pytest.param("type=local,bad key=x", id="invalid-key-character"),
+        pytest.param("type=local,type=registry", id="duplicate-key"),
+        pytest.param("type=local,TYPE=registry", id="duplicate-key-case"),
+        pytest.param("dest=/tmp/cache", id="missing-type"),
+        pytest.param("type=", id="empty-type"),
+        pytest.param("type=Local", id="uppercase-type"),
+    ],
+)
+def test_buildx_cache_spec_rejects_structural_failures(entry: object) -> None:
+    with pytest.raises(SpecValidationError, match="cache_from"):
+        validate_buildx_cache_spec(entry, field="cache_from[0]")
+
+
+def test_buildx_cache_spec_errors_never_echo_the_entry() -> None:
+    secret = "s3cr3t-token"
+    entries = [
+        f'type=local,"dest=/tmp/{secret}',
+        f"type=gha,TOKEN={secret},TOKEN=again",
+        f"ghcr.io/acme/app:cache {secret}",
+        f"ghcr.io/acme/app@sha256:{secret}",
+    ]
+
+    for entry in entries:
+        with pytest.raises(SpecValidationError) as exc_info:
+            validate_buildx_cache_spec(entry, field="cache_to[0]")
+
+        assert secret not in str(exc_info.value)

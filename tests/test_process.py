@@ -597,6 +597,151 @@ class TestOutputRedaction:
         assert redact_cmd(redact_cmd(separate_cmd)) == redact_cmd(separate_cmd)
         assert redact_cmd(redact_cmd(equals_cmd)) == redact_cmd(equals_cmd)
 
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            pytest.param(
+                ["docker", "buildx", "build", "--build-arg", "NPM_TOKEN=s3cr3t"],
+                ["docker", "buildx", "build", "--build-arg", "NPM_TOKEN=<redacted>"],
+                id="separate",
+            ),
+            pytest.param(
+                ["docker", "buildx", "build", "--build-arg=NPM_TOKEN=s3cr3t"],
+                ["docker", "buildx", "build", "--build-arg=NPM_TOKEN=<redacted>"],
+                id="joined",
+            ),
+        ],
+    )
+    def test_redact_cmd_masks_build_arg_values(self, argv: list[str], expected: list[str]) -> None:
+        redacted = redact_cmd(argv)
+
+        assert redacted == expected
+        assert "s3cr3t" not in " ".join(redacted)
+
+    def test_redact_cmd_masks_the_whole_build_arg_value_after_the_first_equals(self) -> None:
+        redacted = redact_cmd(["--build-arg", "URL=https://user:pass@example.test/x?y=z"])
+
+        assert redacted == ["--build-arg", "URL=<redacted>"]
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            pytest.param(["--build-arg", "KEY="], id="separate-empty"),
+            pytest.param(["--build-arg=KEY="], id="joined-empty"),
+            pytest.param(["--build-arg", "KEY"], id="separate-no-value"),
+            pytest.param(["--build-arg=KEY"], id="joined-no-value"),
+        ],
+    )
+    def test_redact_cmd_preserves_build_args_without_a_value(self, cmd: list[str]) -> None:
+        assert redact_cmd(cmd) == cmd
+
+    def test_redact_cmd_masks_sensitive_cache_options_and_keeps_context(self) -> None:
+        cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--cache-from",
+            "type=registry,ref=ghcr.io/acme/app:cache",
+            "--cache-to=type=gha,scope=build,token=s3cr3t,mode=max",
+        ]
+
+        assert redact_cmd(cmd) == [
+            "docker",
+            "buildx",
+            "build",
+            "--cache-from",
+            "type=registry,ref=ghcr.io/acme/app:cache",
+            "--cache-to=type=gha,scope=build,token=<redacted>,mode=max",
+        ]
+
+    def test_redact_cmd_masks_sensitive_cache_options_in_separate_form(self) -> None:
+        redacted = redact_cmd(["--cache-from", "type=s3,bucket=acme,secret_access_key=s3cr3t"])
+
+        assert redacted == ["--cache-from", "type=s3,bucket=acme,secret_access_key=<redacted>"]
+
+    def test_redact_cmd_masks_sensitive_cache_options_inside_quoted_csv_fields(self) -> None:
+        cmd = [
+            "--cache-from",
+            'type=s3,"bucket=acme,private","secret_access_key=s3cr3t,with,commas"',
+        ]
+
+        once = redact_cmd(cmd)
+
+        assert once == [
+            "--cache-from",
+            'type=s3,"bucket=acme,private",secret_access_key=<redacted>',
+        ]
+        assert "s3cr3t" not in once[1]
+        assert redact_cmd(once) == once
+
+    @pytest.mark.parametrize("joined", [False, True], ids=["separate", "joined"])
+    def test_redact_cmd_applies_active_output_redaction_to_cache_context(
+        self, joined: bool
+    ) -> None:
+        url_secret = "cache-url-secret-123"
+        cache_value = f'type=gha,"url=https://{url_secret}.example",token=s3cr3t'
+        cmd = [f"--cache-from={cache_value}"] if joined else ["--cache-from", cache_value]
+        expected_value = "type=gha,url=https://<redacted>.example,token=<redacted>"
+        expected = (
+            [f"--cache-from={expected_value}"] if joined else ["--cache-from", expected_value]
+        )
+
+        with bind_output_redaction({url_secret: "<redacted>", "token": "<redacted>"}):
+            once = redact_cmd(cmd)
+            twice = redact_cmd(once)
+
+        assert once == expected
+        assert twice == once
+        assert url_secret not in " ".join(once)
+
+    def test_redact_cmd_masks_a_whole_unparseable_cache_value(self) -> None:
+        redacted = redact_cmd(["--cache-from", 'type=local,"dest=/tmp/s3cr3t'])
+
+        assert redacted == ["--cache-from", "<redacted>"]
+        assert "s3cr3t" not in redacted[1]
+
+    def test_redact_cmd_masks_a_cache_field_without_an_equals_sign(self) -> None:
+        redacted = redact_cmd(["--cache-to", "type=local,s3cr3t"])
+
+        assert redacted == ["--cache-to", "<redacted>"]
+
+    def test_redact_cmd_is_idempotent_for_build_args_and_cache_values(self) -> None:
+        cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--build-arg",
+            "NPM_TOKEN=s3cr3t",
+            "--build-arg=EMPTY=",
+            "--cache-from=type=gha,scope=build,token=s3cr3t",
+            "--cache-to",
+            "type=local,dest=/tmp/cache",
+        ]
+
+        once = redact_cmd(cmd)
+
+        assert redact_cmd(once) == once
+        assert "s3cr3t" not in " ".join(once)
+
+    def test_redact_cmd_placeholders_stay_stable_under_active_output_redaction(self) -> None:
+        cmd = [
+            "--build-arg",
+            "NPM_TOKEN=s3cr3t",
+            "--cache-from=type=gha,token=s3cr3t",
+        ]
+        expected = [
+            "--build-arg",
+            "NPM_TOKEN=<redacted>",
+            "--cache-from=type=gha,token=<redacted>",
+        ]
+
+        with bind_output_redaction({"redacted": "<redacted>", "s3cr3t": "<redacted>"}):
+            once = redact_cmd(cmd)
+            twice = redact_cmd(once)
+
+        assert once == expected
+        assert twice == expected
+
     def test_redact_text_is_noop_without_active_context(self) -> None:
         assert redact_text("secret-value-123") == "secret-value-123"
         assert redact_text("") == ""

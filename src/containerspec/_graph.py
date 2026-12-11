@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from containerspec.layers import AddPython, AnyLayer, CopyFromImage, layer_payload, uv_image_ref
 from containerspec.renderers import build_render_context, render_layer
-from containerspec.validation import validate_image_ref
+from containerspec.validation import SpecValidationError, validate_image_ref
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec, StageSpec
@@ -69,7 +69,7 @@ def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[s
     """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
     for layer in spec.layers:
         if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
-            raise ValueError(
+            raise SpecValidationError(
                 f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
                 "use copy_from_stage() to copy from a stage"
             )
@@ -79,7 +79,7 @@ def _validate_final_stage_name(spec: ImageSpec, stage_names: set[str]) -> None:
     if spec.stage_name is None:
         return
     if spec.stage_name.lower() in {name.lower() for name in stage_names}:
-        raise ValueError(
+        raise SpecValidationError(
             f"Final stage name {spec.stage_name!r} conflicts with an earlier stage of the same name"
         )
 
@@ -111,12 +111,12 @@ def _collect_stages_unvalidated(
         if existing is not None:
             existing_name, existing_spec = existing
             if existing_name != stage.name:
-                raise ValueError(
+                raise SpecValidationError(
                     f"Conflicting stage names {existing_name!r} and {stage.name!r} "
                     "differ only in case; BuildKit stage names are case-insensitive"
                 )
             if existing_spec is not stage.spec and existing_spec != stage.spec:
-                raise ValueError(
+                raise SpecValidationError(
                     f"Conflicting duplicate stage name {stage.name!r}: "
                     f"two stages share the name {stage.name!r} with different specs"
                 )
@@ -151,7 +151,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     for stage in stages:
         stage_spec = stage.spec
         if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
-            raise ValueError(
+            raise SpecValidationError(
                 f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
                 "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
             )
@@ -159,7 +159,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
         prior_names.add(stage.name.lower())
 
     if not is_stage_base(spec) and spec.base.lower() in prior_names:
-        raise ValueError(
+        raise SpecValidationError(
             f"FROM {spec.base!r} shadows an earlier build stage of the same name; "
             "use ImageSpec.from_stage() to build on a stage"
         )

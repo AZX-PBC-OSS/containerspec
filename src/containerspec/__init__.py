@@ -75,8 +75,10 @@ from containerspec.targets import (
     OciArtifact,
     OciTarget,
 )
+from containerspec.validation import SPEC_LABEL, SpecValidationError
 
 __all__ = [
+    "SPEC_LABEL",
     "AddPython",
     "ApkInstall",
     "AptInstall",
@@ -122,6 +124,7 @@ __all__ = [
     "RunCommands",
     "RustInstall",
     "SecretMount",
+    "SpecValidationError",
     "StageSpec",
     "SwitchUser",
     "SystemUpdate",

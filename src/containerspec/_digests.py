@@ -20,7 +20,7 @@ from containerspec._graph import (
     unpinned_image_ref,
 )
 from containerspec.layers import require_buildkit_for_layer
-from containerspec.validation import validate_image_ref, validate_oci_digest
+from containerspec.validation import SpecValidationError, validate_image_ref, validate_oci_digest
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
@@ -82,7 +82,7 @@ def validate_resolved_digests(
 ) -> dict[str, str]:
     """Validate caller-supplied ``resolved_digests`` and verify completeness."""
     if not isinstance(resolved_digests, Mapping):
-        raise ValueError(
+        raise SpecValidationError(
             "resolved_digests must be a mapping of image ref to digest, "
             f"got {type(resolved_digests).__name__}"
         )
@@ -90,7 +90,7 @@ def validate_resolved_digests(
     validated: dict[str, str] = {}
     for ref, digest in mapping.items():
         if not isinstance(ref, str):
-            raise ValueError(
+            raise SpecValidationError(
                 f"resolved_digests keys must be str, got {type(ref).__name__}: {ref!r}"
             )
         validated_ref = validate_image_ref(ref, field="resolved_digests image ref")
@@ -103,7 +103,7 @@ def validate_resolved_digests(
     missing = [ref for ref in required_refs if ref not in validated]
     if missing:
         missing_str = ", ".join(repr(ref) for ref in missing)
-        raise ValueError(
+        raise SpecValidationError(
             f"resolved_digests is missing digest(s) for unpinned image reference(s): {missing_str}"
         )
     return validated
@@ -118,7 +118,9 @@ async def resolve_digests(
 ) -> dict[str, str]:
     """Resolve manifest digests for all eligible unpinned image references."""
     if (client is None) == (resolver is None):
-        raise ValueError("resolve_digests() requires exactly one of 'client' or 'resolver'")
+        raise SpecValidationError(
+            "resolve_digests() requires exactly one of 'client' or 'resolver'"
+        )
     if resolver is not None and not callable(resolver):
         raise TypeError(
             f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"

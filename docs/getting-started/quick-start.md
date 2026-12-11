@@ -360,8 +360,8 @@ build-time variable expansion (for example `arg("SUB", "$BASE/app", expand=True)
 or `env({"PATH": "/app/.venv/bin:$PATH"}, expand=True)`).
 
 Attach OCI metadata with `label(labels, *, expand=False)` — keys are validated against an
-OCI-compatible allowlist (rejecting the reserved `containerspec` /
-`containerspec.*` namespace), sorted deterministically, and rendered with
+OCI-compatible allowlist (rejecting any key starting with the reserved
+`containerspec` prefix, case-insensitively), sorted deterministically, and rendered with
 double-quoted values. By default `$` in values is escaped so values survive
 build-time substitution intact; pass `expand=True` to leave `$VAR` / `${VAR}`
 references intact for `ARG`-backed metadata such as a `GIT_SHA` build arg.

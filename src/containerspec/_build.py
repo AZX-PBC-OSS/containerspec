@@ -28,12 +28,18 @@ import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
-
-import tors
+from typing import TYPE_CHECKING, Any
 
 from containerspec import _digests, _graph
-from containerspec._process import RedactedText, bind_output_redaction, redact_cmd, redact_text
+from containerspec._process import (
+    BARE_REDACTION_MIN_LENGTH,
+    NON_SENSITIVE_LABEL_KEYS,
+    SENSITIVE_KEY_MATCHER,
+    RedactedText,
+    bind_output_redaction,
+    redact_cmd,
+    redact_text,
+)
 from containerspec._staging import (
     StagingHandoff,
     bind_staging_handoff,
@@ -63,38 +69,12 @@ from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
 from containerspec.targets import AtomicCacheTarget, BuildTarget, DockerTarget, PreflightTarget
+from containerspec.validation import SpecValidationError
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
 
 logger = logging.getLogger("containerspec")
-
-# Credential markers matched as ASCII case-insensitive substrings of an
-# ``ENV``, ``ARG``, or ``LABEL`` name, so compound spellings such as
-# ``PGPASSWORD``, ``SSL_CERTIFICATE``, and ``CREDS`` keep their short bare
-# values redacted.
-_SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
-    [
-        "secret",
-        "token",
-        "key",
-        "pass",
-        "pwd",
-        "cred",
-        "auth",
-        "private",
-        "cert",
-        "dsn",
-        "cookie",
-    ],
-    match_mode="substring",
-    case_insensitive=True,
-)
-_BARE_REDACTION_MIN_LENGTH: Final[int] = 16
-# Standard OCI metadata keys whose names happen to contain a credential marker
-# (``org.opencontainers.image.authors`` contains ``auth``) and must never be
-# scrubbed from build diagnostics.
-_NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
 
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
@@ -137,9 +117,9 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
     replacements: dict[str, str] = {}
 
     def _should_redact_bare(key: str, raw: str) -> bool:
-        if len(raw) >= _BARE_REDACTION_MIN_LENGTH:
+        if len(raw) >= BARE_REDACTION_MIN_LENGTH:
             return True
-        return len(raw) >= 4 and _SENSITIVE_KEY_MATCHER.is_sensitive(key)
+        return len(raw) >= 4 and SENSITIVE_KEY_MATCHER.is_sensitive(key)
 
     def _add_bare_value(raw: str, *, formatted: str) -> None:
         replacements[raw] = "<redacted>"
@@ -164,14 +144,14 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                     if v:
                         formatted = format_directive_value(v, expand=layer.expand)
                         _add_value("ENV", k, v, formatted=formatted)
-                        if _SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
+                        if SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
                             _add_json_pair(k, v)
             elif isinstance(layer, Arg) and layer.default:
                 formatted = format_directive_value(
                     layer.default, expand=layer.expand, quote_empty=True
                 )
                 _add_value("ARG", layer.name, layer.default, formatted=formatted)
-                if _SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
+                if SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
                     layer.name, layer.default
                 ):
                     replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
@@ -182,8 +162,8 @@ def collect_output_redactions(spec: ImageSpec) -> dict[str, str]:
                 for k, v in layer.labels.items():
                     if (
                         v
-                        and k.lower() not in _NON_SENSITIVE_LABEL_KEYS
-                        and _SENSITIVE_KEY_MATCHER.is_sensitive(k)
+                        and k.lower() not in NON_SENSITIVE_LABEL_KEYS
+                        and SENSITIVE_KEY_MATCHER.is_sensitive(k)
                     ):
                         formatted = format_directive_value(
                             v, expand=layer.expand, always_quote=True
@@ -374,7 +354,7 @@ def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
             if isinstance(layer, RunCommands):
                 for mount in layer.mounts:
                     if isinstance(mount, SecretMount):
-                        raise ValueError(
+                        raise SpecValidationError(
                             f"SecretMount({mount.id!r}) is not supported by ImageSpec.build(): "
                             "build() does not forward build secrets. Render with to_dockerfile() "
                             "and build externally with `docker buildx build --secret ...` or "

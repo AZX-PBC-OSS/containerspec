@@ -146,7 +146,7 @@ class TestImageSpecFluentApi:
                 "org.opencontainers.image.version": "1.2.3",
                 "app.kubernetes.io/name": "assay",
                 "a": "single-char",
-                "containerspec-example.version": "ok",
+                "com.example.custom": "ok",
             }
         )
         layer = spec.layers[0]
@@ -155,13 +155,13 @@ class TestImageSpecFluentApi:
         assert list(layer.labels.keys()) == [
             "a",
             "app.kubernetes.io/name",
-            "containerspec-example.version",
+            "com.example.custom",
             "org.opencontainers.image.version",
         ]
         assert dict(layer.labels) == {
             "a": "single-char",
             "app.kubernetes.io/name": "assay",
-            "containerspec-example.version": "ok",
+            "com.example.custom": "ok",
             "org.opencontainers.image.version": "1.2.3",
         }
 

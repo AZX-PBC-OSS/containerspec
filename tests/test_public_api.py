@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import pytest
+
 import containerspec
-from containerspec import ImageSpec
+from containerspec import ImageSpec, SecretMount, SpecValidationError
 
 _PUBLIC_EXPORTS = frozenset(
     {
+        "SPEC_LABEL",
+        "SpecValidationError",
         "ImageSpec",
         "Layer",
         "AddPython",
@@ -65,6 +71,16 @@ _PUBLIC_EXPORTS = frozenset(
 )
 
 
+def _conflicting_stage_names() -> None:
+    first = ImageSpec.from_registry("base", pin_digest=False).with_stage("builder")
+    second = (
+        ImageSpec.from_registry("base", pin_digest=False).apt_install("git").with_stage("builder")
+    )
+    ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+        first, "/first", "/first"
+    ).copy_from_stage(second, "/second", "/second")
+
+
 class TestPublicApi:
     def test_to_dockerfile_no_docker(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_pip_install("vllm")
@@ -96,3 +112,112 @@ class TestPublicApi:
 
     def test_no_validator_helpers_leak_into_the_public_api(self) -> None:
         assert [name for name in containerspec.__all__ if name.startswith("validate_")] == []
+
+    def test_exports_the_spec_label_and_validation_error_contracts(self) -> None:
+        assert containerspec.SPEC_LABEL == "containerspec.image_spec"
+        assert issubclass(SpecValidationError, ValueError)
+
+    def test_caller_facing_validation_raises_the_spec_validation_error(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(SpecValidationError, match="label namespace is reserved"):
+            spec.label({"containerspec.runtime": "x"})
+        with pytest.raises(SpecValidationError, match="non-empty base image reference"):
+            ImageSpec.from_registry("   ")
+        with pytest.raises(SpecValidationError, match="requires BuildKit"):
+            spec.run_commands("echo hi", mounts=[SecretMount("token")]).to_dockerfile(
+                buildkit=False
+            )
+
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            pytest.param(lambda: containerspec.CacheMount("/"), id="mount"),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", context_dir=" "), id="context-dir"
+            ),
+            pytest.param(
+                lambda: containerspec.load_dockerignore("unused", subdir=".."),
+                id="dockerignore-subdir",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .copy("src", "/src", content_hash="x", chmod="755")
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="chmod-without-buildkit",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .switch_user("nobody")
+                    .run_commands("true", mounts=[SecretMount("token")])
+                    .to_dockerfile()
+                ),
+                id="unreadable-secret-for-unknown-user",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").pip_install(
+                    "pkg @ https://user:pw@example.test/pkg.whl"
+                ),
+                id="python-requirement",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").pip_install(
+                    "pkg", index_url="https://user:pw@example.test/simple"
+                ),
+                id="python-index-url",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").pip_install(
+                    "pkg", find_links="https://user:pw@example.test/wheels"
+                ),
+                id="python-find-links",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").pnpm_install("pkg", pnpm_version="latest"),
+                id="npm-version",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").yarn_install("pkg", yarn_version="2.4.3"),
+                id="yarn-classic",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").content_hash(
+                    resolved_digests={"base": "sha256:no"}
+                ),
+                id="digest",
+            ),
+            pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=1),  # type: ignore[arg-type]  # runtime type boundary
+                id="option",
+            ),
+            pytest.param(lambda: ImageSpec.from_registry("base").workdir("bad path"), id="path"),
+            pytest.param(_conflicting_stage_names, id="stage-graph"),
+        ],
+    )
+    def test_validation_boundaries_share_the_public_error_type(
+        self, boundary: Callable[[], object]
+    ) -> None:
+        with pytest.raises(SpecValidationError):
+            boundary()
+
+    async def test_secret_mount_build_rejection_uses_the_public_error_type(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "true", mounts=[SecretMount("token")]
+        )
+
+        with pytest.raises(SpecValidationError, match="does not forward build secrets"):
+            await spec.build("app", client=object(), backend=containerspec.BuildKitBackend())
+
+    async def test_conflicting_docker_clients_use_the_public_error_type(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(SpecValidationError, match="Conflicting Docker clients"):
+            await spec.build(
+                "app",
+                client=object(),
+                backend=containerspec.DockerBackend(client=object()),
+            )

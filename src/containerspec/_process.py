@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import csv
 import hashlib
+import io
 import logging
 import os
 import re
@@ -19,7 +21,7 @@ from typing import Any, Final, Literal, Protocol, overload
 
 import tors
 
-from containerspec.validation import neutralize_lone_surrogates
+from containerspec.validation import SPEC_LABEL, neutralize_lone_surrogates
 
 logger = logging.getLogger("containerspec")
 
@@ -32,9 +34,40 @@ _STREAM_READ_CHUNK_BYTES: Final[int] = 65536
 _OUTPUT_TRUNCATED_PREFIX_STR: Final[str] = "... (output truncated)\n"
 _OUTPUT_TRUNCATED_PREFIX: Final[bytes] = _OUTPUT_TRUNCATED_PREFIX_STR.encode("utf-8")
 
-_SPEC_LABEL_PREFIX = "containerspec.image_spec="
-_SPEC_LABEL_FLAG_PREFIX = "--label=containerspec.image_spec="
+_SPEC_LABEL_PREFIX = f"{SPEC_LABEL}="
+_SPEC_LABEL_FLAG_PREFIX = f"--label={SPEC_LABEL}="
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted sha256:[0-9a-f]{12} len=\d+>$")
+
+# Credential markers matched as ASCII case-insensitive substrings of an ENV, ARG,
+# LABEL, build-arg, or cache-option name, so compound spellings such as
+# ``PGPASSWORD``, ``SSL_CERTIFICATE``, and ``CREDS`` keep their short values
+# redacted. Shared with ``_build`` so output redaction and argv redaction agree
+# on what counts as sensitive.
+SENSITIVE_KEY_MATCHER: Final[tors.CompiledKeyMatcher] = tors.CompiledKeyMatcher(
+    [
+        "secret",
+        "token",
+        "key",
+        "pass",
+        "pwd",
+        "cred",
+        "auth",
+        "private",
+        "cert",
+        "dsn",
+        "cookie",
+    ],
+    match_mode="substring",
+    case_insensitive=True,
+)
+# A bare value this long is redacted even under an innocent-looking key name.
+BARE_REDACTION_MIN_LENGTH: Final[int] = 16
+# Standard OCI metadata keys whose names happen to contain a credential marker
+# (``org.opencontainers.image.authors`` contains ``auth``) and must never be
+# scrubbed from build diagnostics.
+NON_SENSITIVE_LABEL_KEYS: Final[frozenset[str]] = frozenset({"org.opencontainers.image.authors"})
+_CACHE_FLAGS: Final[frozenset[str]] = frozenset({"--cache-from", "--cache-to"})
+_CACHE_FLAG_PREFIXES: Final[tuple[str, ...]] = ("--cache-from=", "--cache-to=")
 
 # ``tors`` refuses to materialize an expanded ``replace_many`` output above
 # 32 MiB, so the whole-text fast path is capped by a worst-case expansion bound.
@@ -409,22 +442,70 @@ def _redact_spec_label_value(raw_value: str) -> str:
     return f"<redacted sha256:{digest} len={len(raw_bytes)}>"
 
 
-def redact_cmd(cmd: Sequence[str]) -> list[str]:
-    """Return a copy of ``cmd`` with label payloads and active output rules redacted.
+def _redact_build_arg_value(value: str) -> str:
+    """Mask the value half of a ``KEY=VALUE`` build-arg token.
 
-    The canonical spec JSON includes ``ENV`` values and ``ARG`` defaults, so
-    emitting it verbatim in INFO logs or exception messages risks leaking
-    credentials and producing oversized log records. Other arguments pass
-    through the active output redactor as well, so credentials in command flags
-    cannot bypass the build's redaction boundary.
+    An empty value stays verbatim: ``--build-arg KEY=`` carries no secret and
+    keeps its diagnostic meaning (it overrides an ``ARG`` default with nothing).
+    A token without ``=`` is left alone because ``--build-arg KEY`` reads the
+    value from the child environment and carries none in argv.
+    """
+    key, separator, raw = value.partition("=")
+    if not separator or not raw:
+        return value
+    return f"{key}=<redacted>"
+
+
+def _redact_cache_spec_value(value: str, *, apply_active: bool) -> str:
+    """Mask sensitive option values in one Buildx ``--cache-from``/``--cache-to`` value.
+
+    Non-sensitive context such as ``type``, ``ref``, ``src``, ``dest``, ``scope``,
+    and ``mode`` is preserved so operators can debug the build, while values under
+    credential-shaped keys (``token``, ``secret_access_key``, ``password``) are
+    masked. Retained values also pass through active output redaction on the first
+    pass, without letting those rules rewrite keys, field structure, or generated
+    placeholders.
+    A value that is not one parseable CSV record of ``key=value`` fields is masked
+    whole: leaking a cache credential is worse than losing debug context.
+    """
+    if not value or "=" not in value:
+        return redact_text(value) if apply_active else value
+    try:
+        records = list(csv.reader([value], strict=True))
+    except csv.Error:
+        return "<redacted>"
+    if len(records) != 1:
+        return "<redacted>"
+    fields: list[str] = []
+    for field in records[0]:
+        key, separator, option_value = field.partition("=")
+        if not separator or not key:
+            return "<redacted>"
+        if SENSITIVE_KEY_MATCHER.is_sensitive(key):
+            fields.append(f"{key}=<redacted>")
+        else:
+            retained_value = redact_text(option_value) if apply_active else option_value
+            fields.append(f"{key}={retained_value}")
+    out = io.StringIO()
+    csv.writer(out, lineterminator="").writerow(fields)
+    return out.getvalue()
+
+
+def redact_cmd(cmd: Sequence[str]) -> list[str]:
+    """Return a copy of ``cmd`` with label payloads and credentials redacted.
+
+    The canonical spec JSON includes ``ENV`` values and ``ARG`` defaults, build
+    arguments commonly carry credentials, and Buildx cache flags accept provider
+    tokens, so emitting argv verbatim in INFO logs or exception messages risks
+    leaking secrets and producing oversized log records. Substitution is stateless
+    and idempotent, and remaining arguments pass through the active output
+    redactor so credentials in other flags cannot bypass the build's boundary.
     """
     redacted: list[str] = []
-    # Substituted label arguments are already safe; preserve that marker so a
-    # later output-redaction pass cannot rewrite ``<redacted sha256:...>``.
-    redact_next_label = False
+    pending: str | None = None
     for arg in cmd:
-        if redact_next_label:
-            redact_next_label = False
+        if pending == "label":
+            pending = None
             if arg.startswith(_SPEC_LABEL_PREFIX):
                 payload = arg[len(_SPEC_LABEL_PREFIX) :]
                 redacted.append(
@@ -433,15 +514,41 @@ def redact_cmd(cmd: Sequence[str]) -> list[str]:
             else:
                 redacted.append(arg)
             continue
+        if pending == "build-arg":
+            pending = None
+            masked = _redact_build_arg_value(arg)
+            redacted.append(RedactedText(masked) if masked != arg else arg)
+            continue
+        if pending == "cache":
+            pending = None
+            masked = _redact_cache_spec_value(arg, apply_active=not isinstance(arg, RedactedText))
+            redacted.append(RedactedText(masked))
+            continue
 
         if arg == "--label":
-            redact_next_label = True
+            pending = "label"
             redacted.append(arg)
         elif arg.startswith(_SPEC_LABEL_FLAG_PREFIX):
             payload = arg[len(_SPEC_LABEL_FLAG_PREFIX) :]
             redacted.append(
                 RedactedText(f"{_SPEC_LABEL_FLAG_PREFIX}{_redact_spec_label_value(payload)}")
             )
+        elif arg == "--build-arg":
+            pending = "build-arg"
+            redacted.append(arg)
+        elif arg.startswith("--build-arg="):
+            payload = arg[len("--build-arg=") :]
+            masked = _redact_build_arg_value(payload)
+            redacted.append(RedactedText(f"--build-arg={masked}") if masked != payload else arg)
+        elif arg in _CACHE_FLAGS:
+            pending = "cache"
+            redacted.append(arg)
+        elif arg.startswith(_CACHE_FLAG_PREFIXES):
+            flag, _, payload = arg.partition("=")
+            masked = _redact_cache_spec_value(
+                payload, apply_active=not isinstance(arg, RedactedText)
+            )
+            redacted.append(RedactedText(f"{flag}={masked}"))
         else:
             redacted.append(arg)
     return [redact_text(arg) for arg in redacted]

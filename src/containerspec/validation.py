@@ -4,7 +4,8 @@ Package names, user/stage names, tool versions, filesystem paths, env vars, and
 image references are interpolated into shell-form ``RUN`` lines and Dockerfile
 directives, so a spec built from untrusted input could otherwise inject commands
 or directives at build time. Each field kind has a narrow allowlist; unsafe
-input is rejected with a clear ``ValueError`` rather than silently quoted.
+input is rejected with a :class:`SpecValidationError` (a ``ValueError``) rather
+than silently quoted.
 
 Layers and specs call these validators from ``__post_init__``, so invalid state
 is rejected at construction instead of at render time. Wrong container shapes
@@ -16,6 +17,7 @@ A ``COPY`` source that names a real file is escaped by
 
 from __future__ import annotations
 
+import csv
 import os
 import posixpath
 import re
@@ -26,6 +28,20 @@ from urllib.parse import urlsplit
 # Keep numeric user/group identifiers within the signed 32-bit range accepted
 # consistently by the supported Dockerfile and user-management tooling.
 MAX_UID_GID: Final[int] = 2_147_483_647
+
+# The canonical-label key every target writes. ``_process`` derives its argv
+# redaction prefixes from this constant so the literal never drifts.
+SPEC_LABEL: Final[str] = "containerspec.image_spec"
+
+
+class SpecValidationError(ValueError):
+    """Invalid caller-supplied image spec, layer, target, or build option.
+
+    Subclasses :class:`ValueError` so existing ``except ValueError`` handlers keep
+    working, while callers that must distinguish a rejected argument from a
+    host/runtime failure can catch this narrower type.
+    """
+
 
 # Defense-in-depth: rejects whitespace, quotes, and command-chaining shell
 # metacharacters (;, |, &, $, backtick, parens, braces, *, ?). PEP 508 / npm
@@ -128,6 +144,20 @@ _OCTAL_MODE_PATTERN = re.compile(r"[0-7]{3,4}", re.ASCII)
 # persistent volume on it; a secret id names a caller-supplied ``--secret id=``
 # and uses the same allowlist as a user name (``_NAME_PATTERN``).
 _CACHE_MOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9/][A-Za-z0-9._/-]*", re.ASCII)
+# Buildx platform selector: lowercase ``os/arch`` with an optional variant, matching
+# the OCI image-index platform shape. Builders stay authoritative on whether a
+# platform exists; this only rejects values that cannot be one.
+_PLATFORM_PATTERN = re.compile(
+    r"[a-z](?:[a-z0-9_-]*[a-z0-9])?/"
+    r"[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
+    r"(?:/[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)?",
+    re.ASCII,
+)
+# Buildx cache flags are either a shorthand registry reference or one CSV record of
+# ``key=value`` options. Only the structural grammar is enforced here: provider
+# semantics, required options, and reachability belong to BuildKit.
+_CACHE_SPEC_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
+_CACHE_SPEC_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]*", re.ASCII)
 
 # Python installs pass each requirement, index URL, and find-links entry as a
 # single exec-form argv element, so shell metacharacters are inert. These checks
@@ -163,11 +193,13 @@ def neutralize_lone_surrogates(text: str) -> str:
 def validate_package(name: object) -> str:
     """Validate a package name against a safe pattern to prevent shell injection."""
     if not isinstance(name, str):
-        raise ValueError(f"package name must be a str, got {type(name).__name__}: {name!r}")
+        raise SpecValidationError(
+            f"package name must be a str, got {type(name).__name__}: {name!r}"
+        )
     if not name:
-        raise ValueError("Package name cannot be empty")
+        raise SpecValidationError("Package name cannot be empty")
     if not _PKG_PATTERN.fullmatch(name):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid package name: {name!r}. Package names must match {_PKG_PATTERN.pattern}"
         )
     return name
@@ -183,9 +215,9 @@ def validate_npm_version(value: object, *, field: str = "version") -> str:
     ``v``/``=`` prefix would float the build away from the pin the caller asked for.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not _NPM_VERSION_PATTERN.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must be an exact SemVer 2.0.0 version such as "
             "'9.12.0' — dist-tags, ranges, partial versions, and 'v'/'=' prefixes are "
             "not allowed"
@@ -200,18 +232,18 @@ def _validate_python_install_value(value: object, *, field: str) -> str:
     the rule only.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
     stripped = value.strip()
     if not stripped:
-        raise ValueError(f"{field} cannot be empty or whitespace-only")
+        raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
     if stripped != value:
-        raise ValueError(f"Invalid {field}: leading or trailing whitespace is not allowed")
+        raise SpecValidationError(f"Invalid {field}: leading or trailing whitespace is not allowed")
     if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: control characters and Unicode line separators are not allowed"
         )
     if _LONE_SURROGATE_RE.search(value):
-        raise ValueError(f"Invalid {field}: lone surrogates are not allowed")
+        raise SpecValidationError(f"Invalid {field}: lone surrogates are not allowed")
     return value
 
 
@@ -230,15 +262,17 @@ def _reject_python_url_credentials(url: str, *, field: str) -> None:
         ):
             parsed = urlsplit(f"{parsed.scheme}://{parsed.path.lstrip('/')}")
     except ValueError:
-        raise ValueError(f"Invalid {field}: a URL in this value could not be parsed") from None
+        raise SpecValidationError(
+            f"Invalid {field}: a URL in this value could not be parsed"
+        ) from None
     if parsed.scheme.lower() in _PYTHON_SSH_SCHEMES:
         if parsed.password is not None:
-            raise ValueError(
+            raise SpecValidationError(
                 f"Invalid {field}: an SSH URL may not embed a password. {_PYTHON_CREDENTIALS_HINT}"
             )
         return
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
         )
 
@@ -255,7 +289,7 @@ def validate_python_requirement(value: object, *, field: str = "package") -> str
     """
     requirement = _validate_python_install_value(value, field=field)
     if requirement.startswith("-"):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: a requirement cannot start with '-' "
             "because pip and uv would read it as a flag"
         )
@@ -272,39 +306,39 @@ def _validate_python_index_url_text(value: str, *, field: str) -> str:
         # ``port`` raises ``ValueError`` on a malformed port; read it eagerly.
         _ = parsed.port
     except ValueError:
-        raise ValueError(f"Invalid {field}: the value is not a valid URL") from None
+        raise SpecValidationError(f"Invalid {field}: the value is not a valid URL") from None
     scheme = parsed.scheme.lower()
     if scheme not in _PYTHON_INDEX_SCHEMES:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: must be an absolute http, https, or file URL "
             "(bare paths and other schemes are not index URLs)"
         )
     # Raw delimiters matter too: urlsplit represents trailing ``?``/``#`` as
     # empty components, which are still forbidden by the index URL contract.
     if parsed.query or parsed.fragment or "?" in value or "#" in value:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: query strings and fragments are not allowed because "
             f"presigned tokens and SAS keys would be baked into the image. "
             f"{_PYTHON_CREDENTIALS_HINT}"
         )
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
         )
     if scheme == "file":
         if parsed.netloc.lower() not in ("", "localhost"):
-            raise ValueError(
+            raise SpecValidationError(
                 f"Invalid {field}: a file URL may only name an empty or 'localhost' host"
             )
         if len(parsed.path) <= 1 or not parsed.path.startswith("/"):
-            raise ValueError(
+            raise SpecValidationError(
                 f"Invalid {field}: a file URL needs an absolute path such as "
                 "'file:///opt/pypi/simple'"
             )
     elif hostname is None:
-        raise ValueError(f"Invalid {field}: the URL must include a host")
+        raise SpecValidationError(f"Invalid {field}: the URL must include a host")
     elif any(character.isspace() for character in hostname):
-        raise ValueError(f"Invalid {field}: the URL must include a valid host")
+        raise SpecValidationError(f"Invalid {field}: the URL must include a valid host")
     return value
 
 
@@ -331,7 +365,7 @@ def validate_python_find_links(value: object, *, field: str) -> str:
     """
     find_links = _validate_python_install_value(value, field=field)
     if find_links.startswith("-"):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: a find-links value cannot start with '-' "
             "because pip and uv would read it as a flag"
         )
@@ -343,7 +377,7 @@ def validate_python_find_links(value: object, *, field: str) -> str:
 def validate_str(value: object, *, field: str) -> str:
     """Require a ``str`` value without constraining its content."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     return value
 
 
@@ -355,11 +389,11 @@ def validate_tuple(value: object, *, field: str) -> None:
 
 def _validate(value: object, *, field: str, pattern: re.Pattern[str]) -> str:
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
     if not value:
-        raise ValueError(f"{field} cannot be empty")
+        raise SpecValidationError(f"{field} cannot be empty")
     if not pattern.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must match {pattern.pattern} "
             f"— shell metacharacters, whitespace, and newlines are not allowed"
         )
@@ -410,9 +444,9 @@ def validate_context_dir(value: object, *, field: str = "context_dir") -> str | 
     if isinstance(raw, bytes):
         raise TypeError(f"{field} must be a str or os.PathLike[str], not bytes")
     if "\x00" in raw:
-        raise ValueError(f"Invalid {field}: NUL characters are not allowed")
+        raise SpecValidationError(f"Invalid {field}: NUL characters are not allowed")
     if not raw.strip():
-        raise ValueError(f"Invalid {field}: cannot be empty or whitespace-only")
+        raise SpecValidationError(f"Invalid {field}: cannot be empty or whitespace-only")
     return os.path.abspath(raw)
 
 
@@ -424,9 +458,11 @@ def validate_context_copy_src(value: str, *, field: str = "copy src") -> None:
     ``..`` is matched as a whole segment, so a name like ``src/..data`` stays valid.
     """
     if value.startswith("/"):
-        raise ValueError(f"Invalid {field}: {value!r} must be relative to copy() context_dir")
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r} must be relative to copy() context_dir"
+        )
     if ".." in value.split("/"):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r} must not contain a '..' segment "
             "when copy() context_dir is set"
         )
@@ -443,7 +479,7 @@ def validate_copy_dest(value: object, *, field: str, source_count: int) -> None:
     """
     validated = validate_path(value, field=field)
     if source_count > 1 and not validated.endswith("/"):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {validated!r}. A COPY with {source_count} sources requires "
             f"a directory destination ending in '/' — write {validated + '/'!r}"
         )
@@ -485,7 +521,7 @@ def validate_abs_fs_path(value: object, *, field: str) -> str:
     """
     validated = validate_fs_path(value, field=field)
     if not validated.startswith("/"):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {validated!r}. Must be an absolute path starting with '/'"
         )
     return validated
@@ -507,9 +543,9 @@ def validate_octal_mode(value: object, *, field: str = "mode") -> str:
     ``8``/``9``, and non-ASCII digits.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not _OCTAL_MODE_PATTERN.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must be three or four octal digits ([0-7]), "
             "for example '755' or '0755'"
         )
@@ -526,10 +562,14 @@ def validate_mount_target(value: object, *, field: str = "mount target") -> str:
     """
     validated = validate_abs_fs_path(value, field=field)
     if ".." in validated.split("/"):
-        raise ValueError(f"Invalid {field}: {validated!r}. Must not contain a '..' segment")
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must not contain a '..' segment"
+        )
     normalized = normalize_abs_path(validated)
     if normalized == "/":
-        raise ValueError(f"Invalid {field}: {validated!r}. Must name a directory below '/'")
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must name a directory below '/'"
+        )
     return normalized
 
 
@@ -543,11 +583,15 @@ def validate_cache_mount_id(value: object, *, field: str = "cache mount id") -> 
     """
     validated = _validate(value, field=field, pattern=_CACHE_MOUNT_ID_PATTERN)
     if not validated.strip("/"):
-        raise ValueError(f"Invalid {field}: {validated!r}. Must contain a name, not only '/'")
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must contain a name, not only '/'"
+        )
     if validated.endswith("/"):
-        raise ValueError(f"Invalid {field}: {validated!r}. Must not end with '/'")
+        raise SpecValidationError(f"Invalid {field}: {validated!r}. Must not end with '/'")
     if ".." in validated.split("/"):
-        raise ValueError(f"Invalid {field}: {validated!r}. Must not contain a '..' segment")
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must not contain a '..' segment"
+        )
     return validated
 
 
@@ -564,23 +608,29 @@ def validate_env_key(value: object, *, field: str) -> str:
 def validate_label_key(value: object, *, field: str = "label key") -> str:
     """Validate an OCI / Docker LABEL key and reject the reserved ``containerspec`` namespace."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
     validated = _validate(value, field=field, pattern=_LABEL_KEY_PATTERN)
-    lower = validated.lower()
-    if lower == "containerspec" or lower.startswith("containerspec."):
-        raise ValueError(
+    if validated.lower().startswith("containerspec"):
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. The 'containerspec' label namespace is reserved"
         )
     return validated
 
 
-def validate_label_mapping(value: object) -> dict[str, str]:
-    """Validate and deterministically sort a ``label()`` mapping at the runtime boundary."""
+def validate_label_mapping(value: object, *, allow_empty: bool = False) -> dict[str, str]:
+    """Validate and deterministically sort a label mapping at the runtime boundary.
+
+    ``allow_empty`` exists for runtime-only label sets such as target metadata,
+    where an empty mapping means "no runtime labels" rather than a mistake. The
+    ``label()`` layer keeps the default so an empty directive is still rejected.
+    """
     if not isinstance(value, Mapping):
         raise TypeError(f"label() expects a mapping of str to str, got {type(value).__name__}")
     raw_mapping = cast(Mapping[object, object], value)
     if not raw_mapping:
-        raise ValueError("label requires at least one key-value pair")
+        if allow_empty:
+            return {}
+        raise SpecValidationError("label requires at least one key-value pair")
     validated_items: list[tuple[str, str]] = []
     for k, v in raw_mapping.items():
         key = validate_label_key(k, field="label key")
@@ -604,6 +654,40 @@ def validate_env_mapping(value: object) -> dict[str, str]:
     return validated
 
 
+def validate_build_args(value: object) -> dict[str, str] | None:
+    """Validate and normalize caller-supplied ``--build-arg`` values.
+
+    ``None`` and an empty mapping both mean "no build arguments". Values travel
+    through argv or docker-py's ``buildargs`` mapping, never into a Dockerfile
+    directive, so tabs, spaces, quotes, ``$``, trailing backslashes, and empty
+    strings stay valid. Only NUL, CR, and LF are rejected, because Docker would
+    truncate the value there. Error messages name the key but never echo the
+    value: a build argument is a common place to put a credential even though it
+    is not a secret channel.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError(f"build_args must be a mapping of str to str, got {type(value).__name__}")
+    raw_mapping = cast(Mapping[object, object], value)
+    if not raw_mapping:
+        return None
+    validated: dict[str, str] = {}
+    for key, raw_value in raw_mapping.items():
+        key_name = validate_env_key(key, field="build arg name")
+        if not isinstance(raw_value, str):
+            raise SpecValidationError(
+                f"build arg {key_name!r} value must be a str, got {type(raw_value).__name__}"
+            )
+        if any(character in raw_value for character in "\x00\r\n"):
+            raise SpecValidationError(
+                f"build arg {key_name!r} value contains NUL, CR, or LF, which Docker "
+                "would truncate; pass a single-line value"
+            )
+        validated[key_name] = neutralize_lone_surrogates(raw_value)
+    return dict(sorted(validated.items()))
+
+
 def validate_repo_name(value: object, *, field: str = "repository name") -> str:
     """Validate an untagged repository name against upstream ``distribution/reference``.
 
@@ -615,16 +699,16 @@ def validate_repo_name(value: object, *, field: str = "repository name") -> str:
     therefore accepted, matching upstream's ambiguity-resolving parse.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value:
-        raise ValueError(f"Invalid {field}: cannot be empty")
+        raise SpecValidationError(f"Invalid {field}: cannot be empty")
     if len(value) > _REPO_NAME_MAX_LENGTH:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r} is {len(value)} characters; "
             f"repository names are limited to {_REPO_NAME_MAX_LENGTH}"
         )
     if not _REPO_NAME_PATTERN.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must be an untagged repository name with "
             "lowercase path components and an optional registry domain; tags and "
             "digests are not allowed"
@@ -647,13 +731,15 @@ def validate_artifact_path(value: object, *, field: str = "output path") -> str:
     otherwise read a different file than publication wrote.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value.strip():
-        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+        raise SpecValidationError(f"{field} cannot be empty or whitespace-only: {value!r}")
     if any(character in value for character in "\x00\r\n"):
-        raise ValueError(f"Invalid {field}: {value!r}. NUL, CR, and LF are not allowed")
+        raise SpecValidationError(f"Invalid {field}: {value!r}. NUL, CR, and LF are not allowed")
     if os.path.basename(value) in ("", ".", ".."):
-        raise ValueError(f"Invalid {field}: {value!r}. Must name an artifact file, not a directory")
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r}. Must name an artifact file, not a directory"
+        )
     return value
 
 
@@ -664,11 +750,104 @@ def validate_image_ref(value: object, *, field: str) -> str:
     image reference inherits the strict registered-algorithm payload checks.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
     name, separator, digest = value.partition("@")
     _validate(name, field=field, pattern=_IMAGE_NAME_PATTERN)
     if separator:
         validate_oci_digest(digest, field=f"{field} digest")
+    return value
+
+
+def validate_platform(value: object) -> str:
+    """Validate a Buildx/Buildah ``--platform`` selector and preserve it verbatim.
+
+    The grammar is lowercase ``os/arch`` with an optional variant, which is the
+    OCI image-index platform shape Buildx documents (``linux/arm/v7``,
+    ``linux/arm64/v8``). Aliases are not normalized and no GOOS/GOARCH database
+    is maintained: the builder decides whether a platform exists. A ``..``
+    segment is rejected even though the variant grammar allows dots.
+    """
+    if not isinstance(value, str):
+        raise SpecValidationError(f"platform must be a str, got {type(value).__name__}")
+    if ".." in value or not _PLATFORM_PATTERN.fullmatch(value):
+        raise SpecValidationError(
+            f"Invalid platform: {value!r}. Must be lowercase OS/ARCH or OS/ARCH/VARIANT, "
+            "such as 'linux/amd64' or 'linux/arm64/v8'"
+        )
+    return value
+
+
+def validate_buildx_cache_spec(value: object, *, field: str) -> str:
+    """Validate one ``--cache-from`` / ``--cache-to`` entry and preserve it verbatim.
+
+    Buildx accepts a shorthand registry reference or a single CSV record of
+    ``key=value`` options. This checks the structure only: every field must carry
+    an ASCII key, keys must be unique, and a ``type`` must be present and name a
+    lowercase cache backend. Required provider options, direction rules, and
+    reachability stay BuildKit's responsibility, so future cache backends pass.
+    Raw entries are never echoed because cache options may carry credentials.
+    """
+    if not isinstance(value, str):
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
+    if not value.strip():
+        raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
+    if value != value.strip():
+        raise SpecValidationError(f"{field} cannot start or end with whitespace")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
+        raise SpecValidationError(
+            f"{field} cannot contain control characters or Unicode line separators"
+        )
+    if _LONE_SURROGATE_RE.search(value):
+        raise SpecValidationError(f"{field} cannot contain lone surrogates")
+    if value.startswith("-"):
+        raise SpecValidationError(f"{field} cannot start with '-'")
+
+    if "=" not in value:
+        try:
+            return validate_image_ref(value, field=field)
+        except SpecValidationError:
+            raise SpecValidationError(
+                f"{field} is not a valid BuildKit cache shorthand image reference"
+            ) from None
+
+    try:
+        records = list(csv.reader([value], strict=True))
+    except csv.Error:
+        raise SpecValidationError(
+            f"{field} is not a valid BuildKit cache specification: malformed quoted CSV"
+        ) from None
+    if len(records) != 1:
+        raise SpecValidationError(
+            f"{field} is not a valid BuildKit cache specification: expected one CSV record"
+        )
+
+    seen_keys: set[str] = set()
+    has_type = False
+    for record in records[0]:
+        key, separator, option_value = record.partition("=")
+        if not separator or not _CACHE_SPEC_KEY_PATTERN.fullmatch(key):
+            raise SpecValidationError(
+                f"{field} is not a valid BuildKit cache specification: every field must be "
+                "a key=value pair with an ASCII key"
+            )
+        normalized_key = key.lower()
+        if normalized_key in seen_keys:
+            raise SpecValidationError(
+                f"{field} is not a valid BuildKit cache specification: duplicate key "
+                f"{normalized_key!r}"
+            )
+        seen_keys.add(normalized_key)
+        if normalized_key == "type":
+            if not _CACHE_SPEC_TYPE_PATTERN.fullmatch(option_value):
+                raise SpecValidationError(
+                    f"{field} is not a valid BuildKit cache specification: 'type' must be "
+                    "a non-empty lowercase cache backend name"
+                )
+            has_type = True
+    if not has_type:
+        raise SpecValidationError(
+            f"{field} is not a valid BuildKit cache specification: 'type' is required"
+        )
     return value
 
 
@@ -681,9 +860,9 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
     pass through.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value or not _OCI_DIGEST_PATTERN.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must match OCI digest grammar "
             "(<algorithm>:<encoded>, e.g. 'sha256:...')"
         )
@@ -692,7 +871,7 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
     if expected_length is not None and (
         len(encoded) != expected_length or _LOWERCASE_HEX_PATTERN.fullmatch(encoded) is None
     ):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Algorithm {algorithm!r} requires exactly "
             f"{expected_length} lowercase hex characters ([a-f0-9])"
         )
@@ -705,7 +884,7 @@ def _validate_numeric_uid_gid(part: str, *, field: str) -> None:
         return
     significant = part.lstrip("0")
     if len(significant) > len(str(MAX_UID_GID)) or int(significant or "0") > MAX_UID_GID:
-        raise ValueError(f"{field} must be <= {MAX_UID_GID}, got {part!r}")
+        raise SpecValidationError(f"{field} must be <= {MAX_UID_GID}, got {part!r}")
 
 
 def validate_user_spec(value: str, *, field: str) -> str:
@@ -731,16 +910,16 @@ def is_root_user_part(part: str) -> bool:
 def validate_volume_path(value: object, *, field: str) -> str:
     """Validate a ``VOLUME`` path: a non-blank string (newlines are JSON-escaped)."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not value.strip():
-        raise ValueError(f"{field} cannot be empty or whitespace-only: {value!r}")
+        raise SpecValidationError(f"{field} cannot be empty or whitespace-only: {value!r}")
     return value
 
 
 def validate_bool(value: object, *, field: str) -> bool:
     """Require an actual ``bool`` flag, rejecting ints and other truthy values."""
     if not isinstance(value, bool):
-        raise ValueError(f"{field} must be a bool, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a bool, got {type(value).__name__}: {value!r}")
     return value
 
 
@@ -757,9 +936,9 @@ def validate_uv_version(value: object, *, field: str = "add_python uv_version") 
     ``COPY --from`` image reference the build pulls.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     if not _UV_VERSION_PATTERN.fullmatch(value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must be a full uv release version like "
             f"'0.14.0' or '0.14.0-rc.1' matching {_UV_VERSION_PATTERN.pattern}"
         )
@@ -774,10 +953,10 @@ def normalize_uv_digest(value: object, *, field: str = "add_python uv_digest") -
     registry response without rewriting it.
     """
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     match = _UV_DIGEST_PATTERN.fullmatch(value)
     if match is None:
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: {value!r}. Must be a sha256 digest of 64 hex characters, "
             "with or without the 'sha256:' prefix"
         )
@@ -793,7 +972,7 @@ def validate_uv_pin(uv_version: object, uv_digest: object) -> tuple[str | None, 
     different toolchain than the caller asked for.
     """
     if uv_digest is not None and uv_version is None:
-        raise ValueError(
+        raise SpecValidationError(
             "add_python uv_digest requires an explicit uv_version — pass uv_version=... "
             "and uv_digest=... together, or omit both to use the built-in pin"
         )
@@ -806,7 +985,7 @@ def validate_uv_pin(uv_version: object, uv_digest: object) -> tuple[str | None, 
 def require_buildkit_for_uv_version(uv_version: str | None, *, buildkit: bool) -> None:
     """Reject custom uv pins when portable rendering cannot verify their tarballs."""
     if uv_version is not None and not buildkit:
-        raise ValueError(
+        raise SpecValidationError(
             "add_python(uv_version=...) requires BuildKit: portable (buildkit=False) "
             "rendering downloads a SHA-256-verified uv release tarball, so a custom uv "
             "version cannot be verified. Build with a BuildKit-capable backend (BuildKit "
@@ -817,13 +996,13 @@ def require_buildkit_for_uv_version(uv_version: str | None, *, buildkit: bool) -
 def validate_directive_value(value: object, *, field: str) -> str:
     """Validate a directive value and normalize it for strict UTF-8 rendering."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a str, got {type(value).__name__}")
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
     if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in ("\u2028", "\u2029") for c in value):
-        raise ValueError(
+        raise SpecValidationError(
             f"Invalid {field}: control characters and Unicode line separators are not allowed"
         )
     if value.rstrip(" ").endswith("\\"):
-        raise ValueError(f"Invalid {field}: a trailing backslash is not allowed")
+        raise SpecValidationError(f"Invalid {field}: a trailing backslash is not allowed")
     return neutralize_lone_surrogates(value)
 
 
@@ -841,9 +1020,9 @@ def validate_int(
     unchecked caller (e.g. JSON input) would be interpolated verbatim.
     """
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field} must be an int, got {type(value).__name__}: {value!r}")
+        raise SpecValidationError(f"{field} must be an int, got {type(value).__name__}: {value!r}")
     if min_value is not None and value < min_value:
-        raise ValueError(f"{field} must be >= {min_value}, got {value}")
+        raise SpecValidationError(f"{field} must be >= {min_value}, got {value}")
     if max_value is not None and value > max_value:
-        raise ValueError(f"{field} must be <= {max_value}, got {value}")
+        raise SpecValidationError(f"{field} must be <= {max_value}, got {value}")
     return value

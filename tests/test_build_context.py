@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from docker.errors import ImageNotFound
 
-from containerspec import BuildError, ImageSpec, MissingToolError
+from containerspec import BuildError, ImageSpec, MissingToolError, SpecValidationError
 from tests.conftest import cleanup_build_context
 
 _CONTEXT_PREFIX = "containerspec-context-"
@@ -540,9 +540,12 @@ class TestStagedContextSymlinksAndIntegrity:
             raise AssertionError("a special file source must be rejected before copy2")
 
         monkeypatch.setattr(shutil, "copy2", fail_if_copied)
-        with pytest.raises(ValueError, match="Unsupported file type for copy\\(\\) staging"):
+        with pytest.raises(
+            ValueError, match="Unsupported file type for copy\\(\\) staging"
+        ) as exc_info:
             spec._prepare_build_context()
 
+        assert not isinstance(exc_info.value, SpecValidationError)
         assert _leaked_context_dirs() == before
 
     def test_symlink_added_after_selection_is_not_staged(
@@ -1049,9 +1052,10 @@ class TestStagedContextIgnore:
 
         before = _leaked_context_dirs()
 
-        with pytest.raises(ValueError, match="changed after spec construction"):
+        with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
             spec._prepare_build_context()
 
+        assert not isinstance(exc_info.value, SpecValidationError)
         assert _leaked_context_dirs() == before
 
     def test_explicit_hash_single_file_with_ignore_fails_at_staging(self, tmp_path: Path) -> None:
@@ -1062,7 +1066,7 @@ class TestStagedContextIgnore:
         )
         before = _leaked_context_dirs()
 
-        with pytest.raises(ValueError, match="apply only to directory sources"):
+        with pytest.raises(SpecValidationError, match="apply only to directory sources"):
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
@@ -1078,7 +1082,7 @@ class TestStagedContextIgnore:
             str(pipe), "/app/pipe", content_hash="sha256:abc", ignore=["*.tmp"]
         )
 
-        with pytest.raises(ValueError, match="apply only to directory sources"):
+        with pytest.raises(SpecValidationError, match="apply only to directory sources"):
             spec._prepare_build_context()
 
     def test_mixed_directory_and_file_with_ignore_stages_dir_filtered_and_file_verbatim(

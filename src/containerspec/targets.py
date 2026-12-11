@@ -41,7 +41,13 @@ from containerspec.rootfs import (
     create_ext4,
     write_sidecar,
 )
-from containerspec.validation import validate_artifact_path, validate_image_ref, validate_repo_name
+from containerspec.validation import (
+    SPEC_LABEL,
+    SpecValidationError,
+    validate_artifact_path,
+    validate_image_ref,
+    validate_repo_name,
+)
 
 logger = logging.getLogger("containerspec")
 
@@ -546,7 +552,7 @@ class DockerTarget:
             "tag": tag,
             "output_type": "docker",
             "output_path": None,
-            "labels": {"containerspec.image_spec": canonical_json},
+            "labels": {SPEC_LABEL: canonical_json},
             "pull": pull,
             "context_path": context_path,
         }
@@ -598,11 +604,11 @@ class FirecrackerRootfsTarget:
     def __post_init__(self) -> None:
         if self.converter not in _ROOTFS_CONVERTERS:
             allowed = " or ".join(repr(mode) for mode in _ROOTFS_CONVERTERS)
-            raise ValueError(
+            raise SpecValidationError(
                 f"FirecrackerRootfsTarget converter must be {allowed}, got {self.converter!r}"
             )
         if type(self.size_mb) is not int or self.size_mb <= 0:
-            raise ValueError(
+            raise SpecValidationError(
                 f"FirecrackerRootfsTarget size_mb must be a positive integer, got {self.size_mb!r}"
             )
         validate_artifact_path(self.path, field="FirecrackerRootfsTarget path")
@@ -649,7 +655,7 @@ class FirecrackerRootfsTarget:
         hash_16 = tag.split("sha-")[-1]
 
         async def produce(staged: Path) -> None:
-            labels = {"containerspec.image_spec": canonical_json}
+            labels = {SPEC_LABEL: canonical_json}
             if self.converter == "oci2rootfs":
                 oci_tar_path = staged.parent / f"{staged.name}.oci.tar"
                 await backend.solve_and_export(
@@ -783,7 +789,7 @@ class OciTarget:
                 tag=tag,
                 output_type="oci",
                 output_path=str(staged),
-                labels={"containerspec.image_spec": canonical_json},
+                labels={SPEC_LABEL: canonical_json},
                 pull=pull,
                 context_path=context_path,
             )

@@ -15,6 +15,7 @@ import pytest
 
 from containerspec import _staging
 from containerspec._staging import file_sha256, remove_tree, validate_and_hash_artifact
+from containerspec.validation import SpecValidationError
 from tests.conftest import FakeClock, log_records
 
 
@@ -32,10 +33,13 @@ class TestValidateAndHashArtifact:
             validate_and_hash_artifact(tmp_path / "missing.ext4")
 
     def test_empty_artifact_raises_value_error(self, tmp_path: Path) -> None:
+        """Integrity failures stay plain ``ValueError``s, not caller validation."""
         artifact = tmp_path / "rootfs.ext4"
         artifact.write_bytes(b"")
-        with pytest.raises(ValueError, match="empty"):
+        with pytest.raises(ValueError, match="empty") as exc_info:
             validate_and_hash_artifact(artifact)
+
+        assert not isinstance(exc_info.value, SpecValidationError)
 
     def test_directory_artifact_raises_value_error(self, tmp_path: Path) -> None:
         artifact = tmp_path / "rootfs.ext4"

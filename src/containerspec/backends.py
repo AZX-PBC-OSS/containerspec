@@ -32,6 +32,7 @@ from containerspec._process import (
 )
 from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
+from containerspec.validation import SpecValidationError
 
 if TYPE_CHECKING:
     # Annotation-only: targets.py imports backends.py at module load, so
@@ -418,7 +419,7 @@ def ensure_compatible_docker_clients(held_client: Any, forwarded_client: Any) ->
         and forwarded_client is not None
         and held_client is not forwarded_client
     ):
-        raise ValueError("Conflicting Docker clients passed to DockerBackend and build()")
+        raise SpecValidationError("Conflicting Docker clients passed to DockerBackend and build()")
 
 
 @dataclass(frozen=True)

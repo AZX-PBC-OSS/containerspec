@@ -880,25 +880,25 @@ class TestCopyIgnoreHashing:
         assert hash_path(str(file_tree), ignore=("/dist/",)) != h_file
 
     def test_ignore_on_single_regular_file_raises_value_error(self, tmp_path: Path) -> None:
-        from containerspec import ImageSpec
+        from containerspec import ImageSpec, SpecValidationError
 
         pyc = tmp_path / "cache.pyc"
         pyc.write_bytes(b"pyc")
 
-        with pytest.raises(ValueError, match="apply only to directory sources"):
+        with pytest.raises(SpecValidationError, match="apply only to directory sources"):
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(pyc), "/app/cache.pyc", ignore=["*.pyc"]
             )
 
     def test_ignore_on_multiple_regular_files_only_raises_value_error(self, tmp_path: Path) -> None:
-        from containerspec import ImageSpec
+        from containerspec import ImageSpec, SpecValidationError
 
         a = tmp_path / "a.txt"
         b = tmp_path / "b.pyc"
         a.write_text("a\n")
         b.write_bytes(b"pyc")
 
-        with pytest.raises(ValueError, match="apply only to directory sources"):
+        with pytest.raises(SpecValidationError, match="apply only to directory sources"):
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 [str(a), str(b)], "/app/", ignore=["*.pyc"]
             )
@@ -953,12 +953,12 @@ class TestCopyIgnoreHashing:
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
     def test_ignore_on_special_file_source_raises_directory_error(self, tmp_path: Path) -> None:
         """A non-directory special file is rejected by the ignore rule, not by hashing."""
-        from containerspec import ImageSpec
+        from containerspec import ImageSpec, SpecValidationError
 
         pipe = tmp_path / "pipe"
         os.mkfifo(pipe)
 
-        with pytest.raises(ValueError, match="apply only to directory sources"):
+        with pytest.raises(SpecValidationError, match="apply only to directory sources"):
             ImageSpec.from_registry("base", pin_digest=False).copy(
                 str(pipe), "/app/pipe", ignore=["*.tmp"]
             )

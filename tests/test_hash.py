@@ -838,6 +838,62 @@ class TestRunScriptHash:
         assert spec.tag("app", client=None).startswith("app:sha-")
 
 
+class TestPresentationOnlyFormattingHash:
+    """``header=``/``comments=`` shape the rendered text and never the identity."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .stopsignal("SIGTERM")
+            .run_script("echo hi\n")
+        )
+
+    @pytest.mark.parametrize(
+        ("header", "comments"),
+        [
+            pytest.param(None, False, id="comments-off"),
+            pytest.param("DO NOT EDIT", False, id="header-and-comments-off"),
+            pytest.param(["DO NOT EDIT", "Owner: platform"], True, id="header-only"),
+        ],
+    )
+    def test_options_change_only_the_rendered_text(
+        self, header: str | list[str] | None, comments: bool
+    ) -> None:
+        spec = self._spec()
+        baseline_hash = spec.content_hash(client=None)
+        baseline_json = spec._canonical_json(client=None)
+        baseline_render_sha = spec._canonical_payload(client=None)["render_sha256"]
+        baseline_tag = spec.tag("app", client=None)
+
+        rendered = spec.to_dockerfile(header=header, comments=comments)
+
+        assert rendered != spec.to_dockerfile()
+        assert spec.content_hash(client=None) == baseline_hash
+        assert spec._canonical_json(client=None) == baseline_json
+        assert spec._canonical_payload(client=None)["render_sha256"] == baseline_render_sha
+        assert spec.tag("app", client=None) == baseline_tag
+
+    def test_multistage_identity_and_stage_hashes_ignore_presentation_options(self) -> None:
+        builder = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .stopsignal("SIGTERM")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/a", "/a"
+        )
+        baseline_json = spec._canonical_json(client=None)
+        baseline_hash = spec.content_hash(client=None)
+
+        rendered = spec.to_dockerfile(header=["DO NOT EDIT", "Owner: platform"], comments=False)
+
+        assert "# Owner: platform" in rendered
+        assert "# stopsignal" not in rendered
+        assert spec._canonical_json(client=None) == baseline_json
+        assert spec.content_hash(client=None) == baseline_hash
+
+
 class TestAddPythonUvPinHash:
     _PINNED_BASE = "base@sha256:" + "0" * 64
     _UV_REF = "ghcr.io/astral-sh/uv:0.14.0"

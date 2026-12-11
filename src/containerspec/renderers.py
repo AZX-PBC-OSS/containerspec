@@ -765,6 +765,7 @@ def render_layer(
     resolved_digests: Mapping[str, str] | None = None,
     canonical_copy_sources: bool = False,
     staged_copy_sources: Sequence[str] | None = None,
+    comments: bool = True,
 ) -> list[str]:
     """Render a single layer to Dockerfile lines using the current build context.
 
@@ -772,9 +773,34 @@ def render_layer(
     host-path-independent identity instead of the caller's path; only the
     canonical payload hash uses it, so ``to_dockerfile()`` keeps emitting the
     paths the caller wrote. ``staged_copy_sources`` substitutes the staged
-    context paths directly when rendering the build Dockerfile.
+    context paths directly when rendering the build Dockerfile. ``comments``
+    drops only the layer's leading generated annotation, leaving directives and
+    any heredoc body (including its own ``#`` lines) untouched; a layer whose
+    output is the annotation alone therefore renders no lines at all.
     """
     require_buildkit_for_layer(layer, buildkit=ctx.buildkit)
+    lines = _render_layer_instructions(
+        spec,
+        layer,
+        ctx,
+        resolved_digests=resolved_digests,
+        canonical_copy_sources=canonical_copy_sources,
+        staged_copy_sources=staged_copy_sources,
+    )
+    if not comments and lines and lines[0].startswith("#"):
+        return lines[1:]
+    return lines
+
+
+def _render_layer_instructions(
+    spec: ImageSpec,
+    layer: AnyLayer,
+    ctx: RenderContext,
+    *,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_copy_sources: bool,
+    staged_copy_sources: Sequence[str] | None,
+) -> list[str]:
     match layer:
         case AddPython():
             return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)

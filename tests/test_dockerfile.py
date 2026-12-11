@@ -3610,3 +3610,104 @@ class TestSyntaxDirective:
                 buildkit=buildkit,
                 syntax=syntax,  # type: ignore[arg-type]  # runtime type boundary
             )
+
+
+class TestDockerfileHeaderPresentation:
+    """``header=`` prepends documentary comment lines without touching the body."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+
+    def test_header_is_placed_after_the_syntax_directive_with_a_blank_line(self) -> None:
+        df = self._spec().to_dockerfile(header=["DO NOT EDIT — generated", "Owner: platform"])
+
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\n"
+            "# DO NOT EDIT — generated\n"
+            "# Owner: platform\n"
+            "\n"
+            "FROM alpine:3.20\n"
+        )
+        assert df.count("# Owner: platform") == 1
+
+    @pytest.mark.parametrize(
+        ("buildkit", "syntax"),
+        [
+            pytest.param(True, None, id="no-syntax-directive"),
+            pytest.param(False, None, id="portable"),
+        ],
+    )
+    def test_header_starts_the_file_when_no_syntax_directive_is_emitted(
+        self, buildkit: bool, syntax: str | None
+    ) -> None:
+        df = self._spec().to_dockerfile(buildkit=buildkit, syntax=syntax, header="DO NOT EDIT")
+
+        assert df.startswith("# DO NOT EDIT\n\nFROM alpine:3.20\n")
+        assert "# syntax=" not in df
+
+    def test_header_lines_are_normalized_into_comments(self) -> None:
+        df = self._spec().to_dockerfile(header=["owner: platform", "  ", "## note"])
+
+        assert "# owner: platform\n#\n## note\n\nFROM alpine:3.20\n" in df
+
+    def test_omitting_the_header_adds_no_bytes_or_blank_lines(self) -> None:
+        spec = self._spec()
+
+        assert spec.to_dockerfile() == spec.to_dockerfile(header=None)
+        assert spec.to_dockerfile(comments=True) == spec.to_dockerfile()
+
+
+class TestLayerCommentSuppression:
+    """``comments=False`` drops only generated annotations, never directives or bodies."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+    def test_generated_annotations_are_dropped_and_directives_kept(self) -> None:
+        spec = self._spec().stopsignal("SIGTERM").run_commands("echo hi")
+
+        df = spec.to_dockerfile(comments=False)
+
+        assert "# stopsignal" not in df
+        assert "# run_commands" not in df
+        assert "STOPSIGNAL SIGTERM\n" in df
+        assert "RUN echo hi\n" in df
+
+    def test_comment_only_layers_leave_no_blank_separators(self) -> None:
+        df = (
+            self._spec()
+            .entrypoint(None)
+            .cmd(None)
+            .env({})
+            .run_commands("echo hi")
+            .env({})
+            .to_dockerfile(comments=False)
+        )
+
+        assert df == "# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n\nRUN echo hi\n"
+
+    def test_suppression_keeps_the_directive_header_and_heredoc_body_comments(self) -> None:
+        script = "#!/bin/sh\n# keep me inside the body\nprintf 'hi\\n'\n"
+
+        df = self._spec().run_script(script).to_dockerfile(header="DO NOT EDIT", comments=False)
+
+        assert df.startswith("# syntax=docker/dockerfile:1.7\n# DO NOT EDIT\n\nFROM alpine:3.20\n")
+        assert f"RUN <<'EOF'\n{script}EOF\n" in df
+        assert "# run_script" not in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_empty_annotation_layers_add_no_lines_in_either_mode(self, buildkit: bool) -> None:
+        df = (
+            self._spec()
+            .healthcheck(None)
+            .entrypoint(None)
+            .run_commands("echo hi")
+            .to_dockerfile(buildkit=buildkit, comments=False)
+        )
+
+        assert "# healthcheck" not in df
+        assert "# entrypoint" not in df
+        assert "HEALTHCHECK NONE\n" in df
+        assert df.endswith("RUN echo hi\n")

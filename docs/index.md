@@ -32,6 +32,18 @@ content-hashed so the same configuration never rebuilds from scratch.
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).
+- **Dockerfile instructions and script RUNs** — `stopsignal()`, `shell()`, and
+  `run_script()` render `STOPSIGNAL`, `SHELL`, and multiline `RUN` heredocs (or
+  one shell argument when `buildkit=False`). A script body stays verbatim, so
+  indentation, blank lines, comments, and a leading `#!` are preserved;
+  `run_script()` accepts an explicit stdin interpreter and the same typed mounts
+  as `run_commands()`, and a custom `SHELL` never breaks the built-in POSIX
+  layers (`add_python()`, `chown()`, `user()`).
+- **Presentation controls** — `to_dockerfile(header=..., comments=False)` prepends
+  a validated documentary header and/or suppresses the generated per-layer
+  `# ...` annotations, leaving `# syntax=`, the header, and `#`/`#!` lines inside
+  a script body intact. Both options are presentation-only and never change
+  `content_hash()`, `tag()`, `canonical_json()`, or `build()`.
 - **Build parity and invocation controls** — `build(build_args=..., platform=...,
   syntax=..., resolved_digests=..., pull=..., target_stage=..., no_cache=...,
   no_cache_filter=...)` forwards build arguments, platform, and stage selection

@@ -136,6 +136,13 @@ _UV_VERSION_PATTERN = re.compile(
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
 _LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
+# A BuildKit parser directive. Docker reads these from the leading comment block,
+# so a caller-provided header line spelling one would silently change how the
+# whole Dockerfile is parsed instead of staying presentation-only. One optional
+# ``#`` is accepted so both ``syntax=...`` and ``# syntax=...`` are rejected.
+_PARSER_DIRECTIVE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[ \t]*#?[ \t]*(?:syntax|escape|check)[ \t]*=", re.IGNORECASE | re.ASCII
+)
 # Linux signal names for STOPSIGNAL, mirroring moby/sys/signal's non-MIPS
 # ``SignalMap``: 34 standard names plus the 31 real-time spellings. ``UNUSED``
 # is intentionally absent; the historical ``CLD``, ``IOT``, ``IO``, and ``POLL``
@@ -1304,6 +1311,74 @@ def validate_run_script_shell(value: object) -> tuple[str, ...] | None:
         validated.append(argument)
     validate_fs_path(validated[0], field="run_script shell executable")
     return tuple(validated)
+
+
+def validate_dockerfile_header(header: object) -> tuple[str, ...]:
+    """Validate and normalize a presentation-only Dockerfile header.
+
+    A header is documentary text prepended to the rendered Dockerfile, so each
+    line becomes a ``#`` comment and nothing about it may reach the spec, its
+    hash, or a build. A ``str`` splits on LF (so multi-line headers are one
+    value, with a single trailing LF terminating the last line rather than
+    adding a blank comment); a sequence supplies one line per element and
+    rejects an embedded LF. Blank lines become a bare ``#`` and lines already
+    starting with ``#`` are kept, so a caller can pass a ready-made owner banner
+    unchanged.
+
+    Parser directives are rejected on every line: BuildKit reads ``syntax=``,
+    ``escape=``, and ``check=`` from the leading comment block, so a header line
+    spelling one would change how the Dockerfile is parsed rather than merely
+    document it (use ``syntax=`` on ``to_dockerfile()`` for the real directive).
+    """
+    if header is None:
+        return ()
+    if isinstance(header, bytes | bytearray):
+        raise TypeError(
+            f"header must be a str or sequence of str, not a bare {type(header).__name__}"
+        )
+    if isinstance(header, str):
+        if not header.strip():
+            raise SpecValidationError(
+                "header cannot be empty or whitespace-only; pass header=None to omit it"
+            )
+        raw_lines: Sequence[object] = (header[:-1] if header.endswith("\n") else header).split("\n")
+    elif isinstance(header, Sequence):
+        raw_lines = cast(Sequence[object], header)
+        if not raw_lines:
+            raise SpecValidationError(
+                "header cannot be an empty sequence; pass header=None to omit it"
+            )
+    else:
+        raise TypeError(f"header must be a str or sequence of str, got {type(header).__name__}")
+
+    normalized: list[str] = []
+    for index, raw in enumerate(raw_lines):
+        if not isinstance(raw, str):
+            raise SpecValidationError(
+                f"header line {index} must be a str, got {type(raw).__name__}"
+            )
+        if _has_forbidden_control_character(raw.replace("\t", "")):
+            raise SpecValidationError(
+                f"Invalid header line {index}: control characters, newlines, and Unicode "
+                "line separators are not allowed"
+            )
+        if _LONE_SURROGATE_RE.search(raw):
+            raise SpecValidationError(
+                f"Invalid header line {index}: lone surrogates are not allowed"
+            )
+        if _PARSER_DIRECTIVE_RE.match(raw):
+            raise SpecValidationError(
+                f"Invalid header line {index}: a header line cannot declare a BuildKit parser "
+                "directive (syntax=, escape=, check=); pass syntax= to to_dockerfile() instead"
+            )
+        stripped = raw.strip()
+        if not stripped or stripped == "#":
+            normalized.append("#")
+        elif raw.startswith("#"):
+            normalized.append(raw)
+        else:
+            normalized.append(f"# {raw}")
+    return tuple(normalized)
 
 
 def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:

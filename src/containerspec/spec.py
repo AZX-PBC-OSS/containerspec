@@ -1501,6 +1501,8 @@ class ImageSpec:
         buildkit: bool = True,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
@@ -1546,6 +1548,24 @@ class ImageSpec:
         ``COPY --chmod`` — requires ``buildkit=True`` and raises ``ValueError``
         otherwise. Portable ``add_python()`` rendering can only verify the built-in
         uv tarball against its baked-in checksums.
+
+        ``stopsignal()`` renders ``STOPSIGNAL``, ``shell()`` renders ``SHELL``
+        (and keeps the built-in POSIX shell steps on ``/bin/sh``), and
+        ``run_script()`` renders each multiline script as a BuildKit heredoc, or
+        as the active shell's argument under ``buildkit=False``.
+
+        ``header`` prepends presentation-only comment lines (a ``str`` or a
+        sequence of lines) once per Dockerfile: after ``# syntax=`` when it is
+        emitted, otherwise at line 1, always followed by a blank line before the
+        first ``FROM``. Blank lines become a bare ``#``, lines already starting
+        with ``#`` are kept, and any other line is prefixed with ``# ``.
+        Parser-directive lines (``syntax=``, ``escape=``, ``check=``) are
+        rejected — pass ``syntax=`` for the real directive. ``comments=False``
+        drops the generated per-layer ``# ...`` annotations, including layers
+        whose only output is that annotation, while keeping ``# syntax=``, the
+        header, and ``#``/``#!`` lines inside a ``run_script()`` body. Both
+        options are strictly presentation-only: they never reach
+        ``content_hash()``, ``tag()``, ``canonical_json()``, or ``build()``.
         """
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")
@@ -1554,7 +1574,13 @@ class ImageSpec:
             if resolved_digests is not None
             else None
         )
-        return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
+        return self._render_dockerfile(
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=digests,
+            header=header,
+            comments=comments,
+        )
 
     def _render_dockerfile(
         self,
@@ -1563,6 +1589,8 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
     ) -> str:
         return _graph.render_dockerfile(
             self,
@@ -1570,6 +1598,8 @@ class ImageSpec:
             syntax=syntax,
             resolved_digests=resolved_digests,
             staged_copy_sources=staged_copy_sources,
+            header=header,
+            comments=comments,
         )
 
     def _prepare_build_context(

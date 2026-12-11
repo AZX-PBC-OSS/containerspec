@@ -207,6 +207,24 @@ class TestPublicApi:
                 id="run-script-blank",
             ),
             pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    header="  "
+                ),
+                id="dockerfile-header-blank",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    header="syntax=docker/dockerfile:1.7"
+                ),
+                id="dockerfile-header-directive",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    comments="no"  # type: ignore[arg-type]  # runtime type boundary
+                ),
+                id="dockerfile-comments",
+            ),
+            pytest.param(
                 lambda: (
                     ImageSpec.from_registry("base")
                     .run_script("#!/bin/sh\necho hi\n")

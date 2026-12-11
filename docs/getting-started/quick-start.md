@@ -736,8 +736,8 @@ declare a parser directive: `syntax=`, `escape=`, and `check=` are rejected
 generated annotations; `# syntax=`, the header, and `#`/`#!` lines inside a
 `run_script()` heredoc body stay intact, and an annotation-only layer leaves no
 blank separator behind. Both options are presentation-only: `content_hash()`,
-`tag()`, `canonical_json()`, and `build()` are unaffected, and the defaults
-render byte-identically to previous releases.
+`tag()`, and `build()` are unaffected, the canonical payload is unchanged, and
+the defaults render byte-identically to previous releases.
 
 ### Build arguments, platform, pull, and pre-resolved digests
 

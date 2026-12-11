@@ -43,7 +43,7 @@ content-hashed so the same configuration never rebuilds from scratch.
   a validated documentary header and/or suppresses the generated per-layer
   `# ...` annotations, leaving `# syntax=`, the header, and `#`/`#!` lines inside
   a script body intact. Both options are presentation-only and never change
-  `content_hash()`, `tag()`, `canonical_json()`, or `build()`.
+  `content_hash()`, `tag()`, or `build()`, and leave the canonical payload unchanged.
 - **Build parity and invocation controls** — `build(build_args=..., platform=...,
   syntax=..., resolved_digests=..., pull=..., target_stage=..., no_cache=...,
   no_cache_filter=...)` forwards build arguments, platform, and stage selection

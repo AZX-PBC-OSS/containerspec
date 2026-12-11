@@ -655,7 +655,7 @@ class ImageSpec:
                 example ``"python3"`` or ``["/bin/bash", "-euo", "pipefail"]``.
                 A ``str`` is a one-argument argv. ``None`` (default) uses the
                 active shell from :meth:`shell`, including one inherited from a
-                parent stage; an explicit ``shell=`` overrides it.
+                parent stage; an explicit ``shell=`` selects the stdin interpreter instead.
             mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
                 order. They behave exactly as in :meth:`run_commands`: both
                 types inherit the active non-root user's ownership unless
@@ -1565,7 +1565,7 @@ class ImageSpec:
         whose only output is that annotation, while keeping ``# syntax=``, the
         header, and ``#``/``#!`` lines inside a ``run_script()`` body. Both
         options are strictly presentation-only: they never reach
-        ``content_hash()``, ``tag()``, ``canonical_json()``, or ``build()``.
+        ``content_hash()``, ``tag()``, the canonical payload, or ``build()``.
         """
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")

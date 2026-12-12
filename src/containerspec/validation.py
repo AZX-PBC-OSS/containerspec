@@ -239,28 +239,117 @@ _REJECTED_ATTESTATION_ATTRIBUTES: Final[Mapping[str, str]] = MappingProxyType(
 # empty selector.
 _PYTHON_NAME_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", re.ASCII)
 
-# Python installs pass each requirement, index URL, and find-links entry as a
-# single exec-form argv element, so shell metacharacters are inert. These checks
-# guard what argv cannot: flag injection from a leading ``-``, control characters
-# and Unicode line separators that would corrupt the emitted Dockerfile, and
-# credentials that would otherwise be baked into image layers and OCI metadata.
-_PYTHON_SSH_SCHEMES: Final[frozenset[str]] = frozenset(
+# Package operands and Python install values both reach ``RUN`` instructions,
+# image history, and the canonical spec label verbatim, so a URL that embeds
+# userinfo credentials is rejected before it can be baked into a layer or label.
+# A URL starts at a scheme on a token boundary; ``+`` is not a boundary, so
+# ``bzr+sftp://`` is read whole rather than rescanned as ``sftp:``, while ``@``,
+# ``=``, ``:``, and whitespace stay boundaries so prefixed and nested URLs
+# (``pkg@https://...``, ``npm:foo@https://...``) are still found.
+_URL_SCHEME_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_./\\+\-])[A-Za-z][A-Za-z0-9+.\-]*:"
+)
+# The authority ends at the first path, query, or fragment delimiter, and
+# userinfo can only appear before it. A candidate with no ``@``, ``[`` or ``]``
+# before that delimiter carries no credentials and cannot make ``urlsplit``
+# raise, so pure-ASCII tokens are skipped instead of re-parsing every suffix.
+_URL_AUTHORITY_DELIM_RE: Final[re.Pattern[str]] = re.compile(r"[/\\?#]")
+_URL_NETLOC_TRIGGER_RE: Final[re.Pattern[str]] = re.compile(r"[@\[\]]")
+_SSH_URL_SCHEMES: Final[frozenset[str]] = frozenset(
     {"ssh", "git+ssh", "hg+ssh", "svn+ssh", "bzr+ssh", "bzr+sftp"}
 )
+_HTTP_URL_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 _PYTHON_INDEX_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https", "file"})
-# uv also accepts HTTP URLs with backslashes or no ``//`` and normalizes them to
-# include an authority. Inspect those forms for credentials without changing the
-# requirement rendered for pip/uv. Other schemes retain RFC 3986 authority rules.
-# A requirement URL starts at a scheme on a token boundary and runs to whitespace.
-# The boundary prevents a local path segment containing ``:`` from becoming a URL.
-_REQUIREMENT_URL_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_./\\-])[A-Za-z][A-Za-z0-9+.\-]*:\S*"
-)
 # ``--find-links`` treats a value as a URL only when it carries a URI scheme.
 _URI_SCHEME_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
-_PYTHON_CREDENTIALS_HINT: Final[str] = (
+_CREDENTIALS_HINT: Final[str] = (
     "Pass credentials at build time with run_commands(..., mounts=[SecretMount(...)])"
 )
+
+
+def _is_http_url_scheme(scheme: str) -> bool:
+    """Whether ``scheme`` is HTTP(S), including VCS compounds such as ``git+https``."""
+    return scheme.rsplit("+", 1)[-1] in _HTTP_URL_SCHEMES
+
+
+def _reject_url_credentials(url: str, *, field: str) -> None:
+    """Reject credentials embedded in a URL found inside a validated value.
+
+    A passwordless SSH username (``git+ssh://git@host/repo``) is allowed because
+    it selects the remote account, not a secret; every other userinfo form is
+    rejected, and the message never echoes the URL.
+    """
+    try:
+        parsed = urlsplit(url.replace("\\", "/"))
+        scheme = parsed.scheme.lower()
+        if not parsed.netloc and (scheme in _SSH_URL_SCHEMES or _is_http_url_scheme(scheme)):
+            # HTTP and SSH URLs are also written without ``//``
+            # (``https:user:pass@host``) or with backslashes, so read the
+            # remainder as an authority to catch userinfo those forms would
+            # otherwise hide. The value itself still renders unchanged.
+            parsed = urlsplit(f"{parsed.scheme}://{parsed.path.lstrip('/')}")
+    except ValueError:
+        raise SpecValidationError(
+            f"Invalid {field}: a URL in this value could not be parsed"
+        ) from None
+    if parsed.scheme.lower() in _SSH_URL_SCHEMES:
+        if parsed.password is not None:
+            raise SpecValidationError(
+                f"Invalid {field}: an SSH URL may not embed a password. {_CREDENTIALS_HINT}"
+            )
+        return
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise SpecValidationError(
+            f"Invalid {field}: a URL may not embed credentials. {_CREDENTIALS_HINT}"
+        )
+
+
+def _reject_embedded_url_credentials(value: str, *, field: str) -> None:
+    """Reject every URL inside ``value`` that embeds userinfo credentials.
+
+    Values may prefix or nest a URL (``pkg @ https://...``, ``npm:foo@https://...``),
+    so each whitespace-separated token is scanned for scheme starts. Pure-ASCII
+    tokens with no userinfo trigger are skipped and every inspected candidate is
+    cut at its authority delimiter, so the scan stays linear; non-ASCII tokens
+    stay fail-closed through ``urlsplit`` so NFKC normalisation errors surface.
+    """
+    for token in value.split():
+        ascii_token = token.isascii()
+        if ascii_token and not _URL_NETLOC_TRIGGER_RE.search(token):
+            continue
+        delim_pos = 0
+        trigger_pos = 0
+        inspected_thru = 0
+        token_len = len(token)
+        for match in _URL_SCHEME_START_RE.finditer(token):
+            end = match.end()
+            scheme = match.group(0)[:-1].lower()
+            has_authority = end + 1 < token_len and token[end] in "/\\" and token[end + 1] in "/\\"
+            if (
+                not has_authority
+                and scheme not in _SSH_URL_SCHEMES
+                and not _is_http_url_scheme(scheme)
+            ):
+                continue
+            authority_start = end
+            while authority_start < token_len and token[authority_start] in "/\\":
+                authority_start += 1
+            if delim_pos < authority_start:
+                delim_match = _URL_AUTHORITY_DELIM_RE.search(token, authority_start)
+                delim_pos = delim_match.start() if delim_match else token_len
+            if trigger_pos < authority_start:
+                trigger_match = _URL_NETLOC_TRIGGER_RE.search(token, authority_start)
+                trigger_pos = trigger_match.start() if trigger_match else token_len
+            # Skip a pure-ASCII candidate whose authority has no ``@``, ``[`` or
+            # ``]``: it cannot carry credentials and cannot make ``urlsplit``
+            # raise. Non-ASCII always parses so NFKC errors still surface. Once
+            # a slice up to ``delim_pos`` (either a delimiter or ``token_len``
+            # when none follows) has been inspected, skip later starts that stop
+            # at the same ``delim_pos`` so repeated nested schemes stay linear;
+            # a new delimiter advances ``delim_pos`` past ``inspected_thru``.
+            if (not ascii_token or trigger_pos < delim_pos) and delim_pos > inspected_thru:
+                _reject_url_credentials(token[match.start() : delim_pos], field=field)
+                inspected_thru = delim_pos
 
 
 def neutralize_lone_surrogates(text: str) -> str:
@@ -283,17 +372,21 @@ def _has_forbidden_control_character(value: str) -> bool:
 
 
 def validate_package(name: object) -> str:
-    """Validate a package name against a safe pattern to prevent shell injection."""
+    """Validate one package operand at the trust boundary.
+
+    Packages render verbatim into ``RUN`` instructions and into the canonical
+    spec label, so only the ASCII package grammar is accepted, and a URL that
+    embeds credentials is rejected outright (a passwordless SSH username names
+    the remote account and stays allowed). Error messages never echo the
+    rejected operand because it may itself carry a secret.
+    """
     if not isinstance(name, str):
-        raise SpecValidationError(
-            f"package name must be a str, got {type(name).__name__}: {name!r}"
-        )
+        raise SpecValidationError(f"package name must be a str, got {type(name).__name__}")
     if not name:
         raise SpecValidationError("Package name cannot be empty")
+    _reject_embedded_url_credentials(name, field="package name")
     if not _PKG_PATTERN.fullmatch(name):
-        raise SpecValidationError(
-            f"Invalid package name: {name!r}. Package names must match {_PKG_PATTERN.pattern}"
-        )
+        raise SpecValidationError(f"Invalid package name: must match {_PKG_PATTERN.pattern}")
     return name
 
 
@@ -339,36 +432,6 @@ def _validate_python_install_value(value: object, *, field: str) -> str:
     return value
 
 
-def _reject_python_url_credentials(url: str, *, field: str) -> None:
-    """Reject credentials embedded in a URL found inside an install value.
-
-    A passwordless SSH username (``git+ssh://git@host/repo``) is allowed because
-    it selects the remote account, not a secret; every other userinfo form is
-    rejected.
-    """
-    try:
-        parsed = urlsplit(url.replace("\\", "/"))
-        scheme = parsed.scheme.lower()
-        if not parsed.netloc and (
-            scheme in _PYTHON_SSH_SCHEMES or scheme.endswith(("http", "https"))
-        ):
-            parsed = urlsplit(f"{parsed.scheme}://{parsed.path.lstrip('/')}")
-    except ValueError:
-        raise SpecValidationError(
-            f"Invalid {field}: a URL in this value could not be parsed"
-        ) from None
-    if parsed.scheme.lower() in _PYTHON_SSH_SCHEMES:
-        if parsed.password is not None:
-            raise SpecValidationError(
-                f"Invalid {field}: an SSH URL may not embed a password. {_PYTHON_CREDENTIALS_HINT}"
-            )
-        return
-    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise SpecValidationError(
-            f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
-        )
-
-
 def validate_python_requirement(value: object, *, field: str = "package") -> str:
     """Validate one ``pip`` / ``uv pip`` requirement at the trust boundary.
 
@@ -385,8 +448,7 @@ def validate_python_requirement(value: object, *, field: str = "package") -> str
             f"Invalid {field}: a requirement cannot start with '-' "
             "because pip and uv would read it as a flag"
         )
-    for match in _REQUIREMENT_URL_RE.finditer(requirement):
-        _reject_python_url_credentials(match.group(0), field=field)
+    _reject_embedded_url_credentials(requirement, field=field)
     return requirement
 
 
@@ -411,12 +473,9 @@ def _validate_python_index_url_text(value: str, *, field: str) -> str:
         raise SpecValidationError(
             f"Invalid {field}: query strings and fragments are not allowed because "
             f"presigned tokens and SAS keys would be baked into the image. "
-            f"{_PYTHON_CREDENTIALS_HINT}"
+            f"{_CREDENTIALS_HINT}"
         )
-    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise SpecValidationError(
-            f"Invalid {field}: a URL may not embed credentials. {_PYTHON_CREDENTIALS_HINT}"
-        )
+    _reject_url_credentials(value, field=field)
     if scheme == "file":
         if parsed.netloc.lower() not in ("", "localhost"):
             raise SpecValidationError(

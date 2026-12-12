@@ -176,6 +176,12 @@ class TestPublicApi:
                 id="python-requirement",
             ),
             pytest.param(
+                lambda: ImageSpec.from_registry("base").apt_install(
+                    "https://user:pw@example.test/pkg.deb"
+                ),
+                id="package-url-credentials",
+            ),
+            pytest.param(
                 lambda: ImageSpec.from_registry("base").pip_install(
                     "pkg", index_url="https://user:pw@example.test/simple"
                 ),

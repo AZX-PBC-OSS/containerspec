@@ -1324,6 +1324,19 @@ class TestPackageInstallLayerValidation:
         with pytest.raises(ValueError, match=match):
             layer_cls((package,))  # type: ignore[arg-type]  # runtime type boundary
 
+    @pytest.mark.parametrize(
+        ("layer_cls", "label"), _SHELL_PACKAGE_INSTALL_LAYERS, ids=_SHELL_PACKAGE_INSTALL_IDS
+    )
+    def test_rejects_a_credentialed_package_url_without_echoing_it(
+        self, layer_cls: Callable[..., Layer], label: str
+    ) -> None:
+        with pytest.raises(ValueError, match="a URL may not embed credentials") as exc_info:
+            layer_cls(("https://deploy:s3cr3t-token@example.test/pkg.deb",))
+
+        message = str(exc_info.value)
+        assert "deploy" not in message
+        assert "s3cr3t-token" not in message
+
 
 class TestPythonPackageInstall:
     """Construction-time contract of the pip-family layers."""

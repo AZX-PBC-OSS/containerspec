@@ -1100,6 +1100,15 @@ class TestFluentEagerValidation:
         with pytest.raises(ValueError, match="package name must be a str"):
             base.apt_install("git", 1)  # type: ignore[arg-type]  # runtime type boundary
 
+    def test_package_installers_reject_a_credentialed_url_without_echoing_it(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="a URL may not embed credentials") as exc_info:
+            base.apt_install("curl", "https://deploy:s3cr3t-token@example.test/pkg.deb")
+
+        message = str(exc_info.value)
+        assert "deploy" not in message
+        assert "s3cr3t-token" not in message
+
     @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
     def test_python_installers_reject_a_non_str_package_before_sorting(
         self, installer: str

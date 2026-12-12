@@ -546,7 +546,9 @@ class ImageSpec:
     def go_install(self, *packages: str) -> ImageSpec:
         """Install Go packages. Requires Go in base image or installed via run_commands.
 
-        Supports version pins (``pkg@v1.2.3``) and git URLs.
+        Supports version pins (``pkg@v1.2.3``) and git URLs without embedded
+        credentials; a passwordless SSH username selects the remote account and
+        stays allowed.
         """
         return self._with_packages(GoInstall, packages)
 

@@ -556,6 +556,23 @@ _VALID_PACKAGE_NAMES = [
     pytest.param("@types/node", id="npm-scoped"),
     pytest.param("@angular/core@^17.0.0", id="npm-scoped-semver"),
     pytest.param("react@#semver:^18.0.0", id="npm-semver-selector"),
+    pytest.param("libc6:amd64=2.36-9+deb12u4", id="debian-arch-version"),
+    pytest.param("pkg=1:2.3.4-1", id="epoch-version"),
+    pytest.param("github.com/org/tool@v1.0.0", id="go-import-path"),
+    pytest.param("user/tap/formula", id="brew-tap"),
+    pytest.param("myhttp:foo@bar", id="non-url-colon-prefix"),
+    pytest.param("npm:foo@1.0.0", id="npm-alias"),
+    pytest.param("alias@npm:@scope/pkg@1.0.0", id="npm-scoped-alias"),
+    pytest.param("cmd:git@community", id="colon-prefixed-at-sign"),
+    pytest.param("https://repo.example/pkg.deb", id="https-url"),
+    pytest.param("https://[2001:db8::1]:8080/pkg.deb", id="https-url-ipv6"),
+    pytest.param("https://repo.example/pkg@1.0.deb", id="https-url-at-sign-in-path"),
+    pytest.param("file:///opt/pkgs/pkg@1.0.deb", id="file-url"),
+    pytest.param("git+https://github.com/org/repo.git@v1.2.3", id="vcs-https-ref"),
+    pytest.param("git+ssh://git@github.com/org/repo.git", id="vcs-ssh-user"),
+    pytest.param("ssh://git@host/repo", id="ssh-url-user"),
+    pytest.param("pkg@https://repo.example/pkg.tgz", id="url-prefixed-by-package"),
+    pytest.param("npm:foo@https://repo.example/foo.tgz", id="url-nested-in-npm-alias"),
 ]
 
 _INVALID_PACKAGE_NAMES = [
@@ -581,6 +598,145 @@ def test_accepts_valid_package_name_unchanged(name: str) -> None:
 def test_rejects_invalid_package_name(name: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_package(name)
+
+
+# Every userinfo mechanism the shared URL guard recognises: standard and
+# schemeless HTTP, backslash and triple-slash authorities, VCS compounds,
+# non-HTTP schemes, SSH passwords, and URLs nested behind a package spec.
+_CREDENTIAL_MATCH = r"a URL may not embed credentials.*SecretMount"
+_SSH_PASSWORD_MATCH = r"an SSH URL may not embed a password.*SecretMount"
+_REJECTED_PACKAGE_URLS = [
+    pytest.param(
+        "https://deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="https-userinfo"
+    ),
+    pytest.param(
+        "http://deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="http-userinfo"
+    ),
+    pytest.param(
+        "HTTPS://deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="uppercase-scheme"
+    ),
+    pytest.param(
+        "HTTPS:deploy:s3cr3t-token@example.test/pkg.deb",
+        _CREDENTIAL_MATCH,
+        id="uppercase-without-slashes",
+    ),
+    pytest.param(
+        "https:deploy:s3cr3t-token@example.test/pkg.deb",
+        _CREDENTIAL_MATCH,
+        id="without-slashes",
+    ),
+    pytest.param(
+        r"https:\\deploy:s3cr3t-token@example.test\pkg.deb",
+        _CREDENTIAL_MATCH,
+        id="backslash-authority",
+    ),
+    pytest.param(
+        "https:///deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="triple-slash"
+    ),
+    pytest.param(
+        "git+https:deploy:s3cr3t-token@example.test/repo.git",
+        _CREDENTIAL_MATCH,
+        id="vcs-compound-without-slashes",
+    ),
+    pytest.param("https://deploy@example.test/pkg.deb", _CREDENTIAL_MATCH, id="username-only"),
+    pytest.param("https://@example.test/pkg.deb", _CREDENTIAL_MATCH, id="empty-userinfo"),
+    pytest.param(
+        "ftp://deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="ftp-userinfo"
+    ),
+    pytest.param(
+        "file://deploy:s3cr3t-token@example.test/pkg.deb", _CREDENTIAL_MATCH, id="file-userinfo"
+    ),
+    pytest.param(
+        "git+ssh://git:s3cr3t-token@example.test/org/repo.git",
+        _SSH_PASSWORD_MATCH,
+        id="ssh-password",
+    ),
+    pytest.param(
+        "GIT+SSH:git:s3cr3t-token@example.test/repo",
+        _SSH_PASSWORD_MATCH,
+        id="uppercase-ssh-without-slashes",
+    ),
+    pytest.param(
+        "git+ssh://git:@example.test/org/repo.git", _SSH_PASSWORD_MATCH, id="ssh-empty-password"
+    ),
+    pytest.param(
+        "ssh://git:s3cr3t-token@example.test/repo", _SSH_PASSWORD_MATCH, id="ssh-url-password"
+    ),
+    pytest.param(
+        "pkg@https://deploy:s3cr3t-token@example.test/pkg.tgz",
+        _CREDENTIAL_MATCH,
+        id="url-prefixed-by-package",
+    ),
+    pytest.param(
+        "npm:foo@https://deploy:s3cr3t-token@example.test/foo.tgz",
+        _CREDENTIAL_MATCH,
+        id="url-nested-in-npm-alias",
+    ),
+    pytest.param(
+        "alias@npm:foo@https://deploy:s3cr3t-token@example.test/foo.tgz",
+        _CREDENTIAL_MATCH,
+        id="url-nested-in-scoped-alias",
+    ),
+    pytest.param(
+        "pkg=https://deploy:s3cr3t-token@example.test/pkg.tgz",
+        _CREDENTIAL_MATCH,
+        id="url-after-requirement-equals",
+    ),
+    pytest.param(
+        "https://deploy:s3cr3t-token@[::1:bad/pkg.deb", "could not be parsed", id="malformed-ipv6"
+    ),
+    pytest.param(
+        "https://[::1:bad/pkg.deb", "could not be parsed", id="malformed-ipv6-without-userinfo"
+    ),
+    pytest.param(
+        "https://deploy:s3cr3t-token@example.test:bad/pkg.deb",
+        _CREDENTIAL_MATCH,
+        id="malformed-port",
+    ),
+    pytest.param(
+        "https://deploy\uff20example.test/pkg.deb",
+        "could not be parsed",
+        id="nfkc-fullwidth-at-sign",
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "match"), _REJECTED_PACKAGE_URLS)
+def test_rejects_unsafe_package_urls_without_echoing_the_operand(name: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match) as exc_info:
+        validate_package(name)
+
+    message = str(exc_info.value)
+    assert message.startswith("Invalid package name: ")
+    assert "deploy" not in message
+    assert "s3cr3t-token" not in message
+    assert name not in message
+
+
+_PATTERN_REJECTED_PACKAGE_OPERANDS = [
+    pytest.param("pkg?token=s3cr3t-token", id="query-token"),
+    pytest.param("https://deploy: s3cr3t-token@example.test/pkg.deb", id="whitespace-in-userinfo"),
+    pytest.param("-https://deploy:s3cr3t-token@example.test/pkg.deb", id="leading-dash"),
+]
+
+
+@pytest.mark.parametrize("name", _PATTERN_REJECTED_PACKAGE_OPERANDS)
+def test_pattern_errors_do_not_echo_the_package_operand(name: str) -> None:
+    with pytest.raises(ValueError, match="Invalid package name: must match") as exc_info:
+        validate_package(name)
+
+    message = str(exc_info.value)
+    assert "s3cr3t-token" not in message
+    assert name not in message
+
+
+def test_non_str_package_error_names_only_the_type() -> None:
+    with pytest.raises(ValueError, match="got bytes") as exc_info:
+        validate_package(b"https://deploy:s3cr3t-token@example.test/pkg.deb")
+
+    message = str(exc_info.value)
+    assert "deploy" not in message
+    assert "s3cr3t-token" not in message
 
 
 _VALID_NPM_VERSIONS = [
@@ -671,6 +827,14 @@ _VALID_PYTHON_REQUIREMENTS = [
         "pkg @ https://example.test/pkg.whl#sha256=0123456789abcdef", id="direct-url-fragment"
     ),
     pytest.param(
+        "pkg @ https://example.test/pkg.whl?email=dev@example.test",
+        id="direct-url-query-at-sign",
+    ),
+    pytest.param(
+        "pkg @ https://example.test/pkg.whl#contact=dev@example.test",
+        id="direct-url-fragment-at-sign",
+    ),
+    pytest.param(
         "pkg @ https://example.test/repo@v1.2.3#subdirectory=lib", id="direct-url-vcs-ref"
     ),
     pytest.param("https://example.test/pkg-1.0.tar.gz", id="bare-archive-url"),
@@ -682,6 +846,7 @@ _VALID_PYTHON_REQUIREMENTS = [
     pytest.param("svn+ssh://svn@example.test/repo@123", id="svn-ssh-user"),
     pytest.param("bzr+ssh://bzr@example.test/repo@main", id="bzr-ssh-user"),
     pytest.param("bzr+sftp://bzr@example.test/repo@main", id="bzr-sftp-user"),
+    pytest.param("myhttp:foo@bar", id="non-url-colon-prefix"),
 ]
 
 _INVALID_PYTHON_REQUIREMENTS = [
@@ -735,6 +900,16 @@ _INVALID_PYTHON_REQUIREMENTS = [
         "SSH URL may not embed a password",
         id="ssh-password",
     ),
+    pytest.param(
+        "foo:bar@https://deploy:s3cr3t-token@example.test/pkg.whl",
+        "embed credentials",
+        id="url-nested-behind-requirement",
+    ),
+    pytest.param(
+        "pkg @ https://user\uff20example.test/pkg.whl",
+        "could not be parsed",
+        id="nfkc-fullwidth-at-sign",
+    ),
 ]
 
 
@@ -747,6 +922,24 @@ class TestPythonRequirementValidation:
     def test_rejects_an_unsafe_requirement(self, requirement: Any, match: str) -> None:
         with pytest.raises(ValueError, match=match):
             validate_python_requirement(requirement)
+
+    @pytest.mark.parametrize(
+        "requirement",
+        [
+            pytest.param("ssh:ssh:ssh://deploy:s3cr3t-token@example.test/pkg.tar.gz", id="ascii"),
+            pytest.param(
+                "ssh:ssh:ssh://deploy:s3cr3t-token@example.test/pkg.tar.gz#café",
+                id="non-ascii",
+            ),
+        ],
+    )
+    def test_rejects_credentials_behind_nested_scheme_prefixes(self, requirement: str) -> None:
+        """A URL past a new authority delimiter is still inspected on both paths."""
+        with pytest.raises(SpecValidationError, match="SSH URL may not embed") as exc_info:
+            validate_python_requirement(requirement)
+        message = str(exc_info.value)
+        assert "deploy" not in message
+        assert "s3cr3t-token" not in message
 
 
 _VALID_PYTHON_INDEX_URLS = [
@@ -923,6 +1116,12 @@ class TestPythonNameValidation:
             "git+ssh://deploy:s3cr3t-token@example.test/repo",
             "SSH URL may not embed a password",
             id="ssh-password",
+        ),
+        pytest.param(
+            validate_python_requirement,
+            "foo:bar@https://deploy:s3cr3t-token@example.test/pkg.whl",
+            "embed credentials",
+            id="nested-requirement-url",
         ),
         pytest.param(
             validate_python_index_url,

@@ -1170,6 +1170,40 @@ The bind mounts keep both manifests out of the final image while `uv sync` still
 reads them, and their host bytes are hashed into the spec, so editing either
 file rebuilds the layer.
 
+A two-stage non-editable install caches the third-party dependencies and then
+installs the local project once its source is copied in. Pass `no_cache=True` on
+the second non-editable sync (`no_editable=True`) so uv cannot reinstall a stale
+cached wheel for a local package whose manifest did not change:
+
+```python
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .copy_from_image("ghcr.io/astral-sh/uv:0.13.13", "/uv", "/usr/local/bin/uv")
+    .env({"UV_PYTHON_DOWNLOADS": "never"})
+    .workdir("/app")
+    .copy(("pyproject.toml", "uv.lock"), "/app/")
+    .uv_sync(no_dev=True, no_install_project=True, no_editable=True)
+    .copy("src/", "/app/src/")
+    .uv_sync(no_dev=True, no_editable=True, no_cache=True)
+    .entrypoint([])
+)
+# RUN ["uv", "sync", "--no-cache", "--locked", "--no-dev", "--no-editable"]
+```
+
+For a uv workspace, use `no_install_workspace=True` on the first sync and copy
+every member manifest before it. `--no-cache` bypasses uv's persistent cache
+rather than forcing a reinstall: dependencies the first sync installed stay in
+`.venv`, only the project's build steps run again, and those steps cannot reuse
+cached artifacts. Build-backend setup is uncached too: unless uv bundles the
+backend (as it does `uv_build`), each local-package build may need to download
+the backend again. Layer-level `no_cache` changes the content hash and tag
+without bypassing Docker's layer cache. It is unrelated to
+`build(no_cache=True)`, which rebuilds every Docker layer and never changes the
+tag. A caller `CacheMount` on the active user's uv cache directory
+(`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises `ValueError`,
+because `--no-cache` would leave the mount unused; other mounts stay attached in
+caller order.
+
 Use `active=True` to sync into an environment that `VIRTUAL_ENV` already names,
 such as `add_python()`'s `/opt/venv`, instead of creating a project `.venv`:
 
@@ -1256,10 +1290,13 @@ leave it unwritable for the active user.
 With `buildkit=False`, or with a non-root user whose home is not statically known
 (an unknown numeric user, or `create_home=False` without an opt-in), neither
 layer can derive a cache target: `uv_sync()` passes `--no-cache` and
-`pnpm_install_lockfile()` leaves pnpm's own store default in place. Bind and
-secret mounts fail closed in portable mode, as they do for `run_commands()`, and
-a caller `CacheMount` on the same directory replaces the derived mount so its
-`id`, `sharing`, and ownership win without a duplicated target.
+`pnpm_install_lockfile()` leaves pnpm's own store default in place.
+`uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
+mount even when BuildKit and a known home could provide one. Bind and secret
+mounts fail closed in portable mode, as they do for `run_commands()`. When
+caching is enabled, a caller `CacheMount` on the same directory replaces the
+derived mount so its `id`, `sharing`, and ownership win without a duplicated
+target.
 
 ## Caching
 

@@ -757,6 +757,21 @@ class UvSync(Layer):
     image layer. Without a place to cache (portable rendering, an unknown
     non-root user, or ``create_home=False``), it passes ``--no-cache`` instead.
 
+    ``no_cache=True`` opts out of that cache even when a mount is available.
+    In a two-stage non-editable build (``no_editable=True``), uv keys cached
+    wheels for a local directory package on manifest and cache-key inputs
+    rather than every source file (for example, a flat-layout package whose
+    ``pyproject.toml`` did not change), so a cached second sync can reinstall a
+    stale wheel instead of rebuilding from newly copied source. Bypassing the
+    cache forces a fresh build from the copied source. It is not a general
+    ``--reinstall``: dependencies already installed in the target ``.venv`` are
+    kept, while every build step for the local package runs again instead of
+    reusing cached artifacts. That includes build-backend setup: unless uv
+    bundles the backend, each build may need to download it again. Unlike
+    ``ImageSpec.build(no_cache=True)``, this option changes the layer's content
+    hash and tag (even when portable or unknown-home rendering already emits
+    ``--no-cache``) without invalidating Docker's layer cache.
+
     Args:
         locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
             (the default) keeps that check whenever ``frozen`` is off, matching
@@ -772,6 +787,13 @@ class UvSync(Layer):
         no_install_workspace: Skip workspace members (``--no-install-workspace``).
         no_editable: Install workspace packages without editable installs
             (``--no-editable``).
+        no_cache: Bypass uv's persistent cache for this sync (``--no-cache``)
+            and omit the derived ``$HOME/.cache/uv`` cache mount, so a
+            non-editable local package whose source changed is rebuilt instead
+            of reinstalled from a stale cached wheel. Keeps dependencies already
+            present in the target ``.venv``; it is not a ``--reinstall``.
+            Conflicts with a ``CacheMount`` on the active user's uv cache
+            directory (``$HOME/.cache/uv``).
         compile_bytecode: Compile Python files to bytecode while syncing
             (``--compile-bytecode``).
         active: Sync into the active virtual environment (``--active``) instead
@@ -794,7 +816,9 @@ class UvSync(Layer):
         SpecValidationError: If a flag is not a bool, a group or extra name is
             invalid, a uv conflict is requested, or a mount field is invalid.
             Portable (``buildkit=False``) rendering also raises for a bind or
-            secret mount because it cannot express one.
+            secret mount because it cannot express one, and rendering raises
+            when ``no_cache=True`` meets a ``CacheMount`` on the active user's
+            uv cache directory.
         TypeError: If a group, extra, or ``mounts`` value has the wrong
             container shape, or a mount is not one of the supported types.
     """
@@ -806,6 +830,7 @@ class UvSync(Layer):
     no_install_project: bool = False
     no_install_workspace: bool = False
     no_editable: bool = False
+    no_cache: bool = False
     compile_bytecode: bool = False
     active: bool = False
     # Stored as sorted, deduplicated tuples: uv treats groups and extras as sets,
@@ -825,6 +850,7 @@ class UvSync(Layer):
         validate_bool(self.no_install_project, field="uv_sync no_install_project")
         validate_bool(self.no_install_workspace, field="uv_sync no_install_workspace")
         validate_bool(self.no_editable, field="uv_sync no_editable")
+        validate_bool(self.no_cache, field="uv_sync no_cache")
         validate_bool(self.compile_bytecode, field="uv_sync compile_bytecode")
         validate_bool(self.active, field="uv_sync active")
         validate_bool(self.all_extras, field="uv_sync all_extras")
@@ -1680,8 +1706,10 @@ def _layer_base_payload(
             return script_payload
         case UvSync():
             uv_sync_payload: dict[str, Any] = {"type": "uv_sync"}
-            # ``frozen`` already implies ``locked`` is off, so only the states that
-            # change the rendered argv are recorded.
+            # ``frozen`` already implies ``locked`` is off, so omit redundant
+            # ``locked``; record non-default spec options (including ``no_cache``
+            # even when portable or unknown-home rendering already emits
+            # ``--no-cache``).
             if layer.frozen:
                 uv_sync_payload["frozen"] = True
             elif not layer.locked:
@@ -1694,6 +1722,8 @@ def _layer_base_payload(
                 uv_sync_payload["no_install_workspace"] = True
             if layer.no_editable:
                 uv_sync_payload["no_editable"] = True
+            if layer.no_cache:
+                uv_sync_payload["no_cache"] = True
             if layer.compile_bytecode:
                 uv_sync_payload["compile_bytecode"] = True
             if layer.active:

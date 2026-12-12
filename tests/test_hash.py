@@ -953,6 +953,43 @@ class TestBindMountHash:
 
 
 class TestUvSyncHash:
+    _BASELINE_CANONICAL_JSON = (
+        '{"base": {"ref": "base"}, "layers": [{"type": "uv_sync"}], "pin_digest": false, '
+        '"render_sha256": '
+        '"1853ab38f276ed60d42c4df8168411c686fb44cf348f49471fa3e2f8a532ae78"}'
+    )
+    _BASELINE_HASH = "d2c6a98edd8ba623b3ef12d666c2e33280896a8426f42b0e5aa2f4ac2eae53a8"
+    _BASELINE_PORTABLE_HASH = "e6e23d53aa7ff65735b862ff3d27f9814a5d945b218debb18b7affecdbbc7334"
+
+    def test_the_cached_sync_keeps_the_released_canonical_payload(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
+
+        assert spec._canonical_json(client=None) == self._BASELINE_CANONICAL_JSON
+
+    def test_the_cached_sync_keeps_the_released_hashes(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
+
+        assert spec.content_hash(client=None) == self._BASELINE_HASH
+        assert spec.content_hash(client=None, buildkit=False) == self._BASELINE_PORTABLE_HASH
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_no_cache_changes_the_identity_in_both_render_modes(self, buildkit: bool) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        cached = base.uv_sync().content_hash(client=None, buildkit=buildkit)
+        cached_tag = base.uv_sync().tag("app", client=None, buildkit=buildkit)
+
+        assert base.uv_sync(no_cache=False).content_hash(client=None, buildkit=buildkit) == cached
+        assert base.uv_sync(no_cache=True).content_hash(client=None, buildkit=buildkit) != cached
+        assert base.uv_sync(no_cache=False).tag("app", client=None, buildkit=buildkit) == cached_tag
+        assert base.uv_sync(no_cache=True).tag("app", client=None, buildkit=buildkit) != cached_tag
+
+    def test_the_uncached_fluent_layer_matches_direct_construction(self) -> None:
+        fluent = ImageSpec.from_registry("base", pin_digest=False).uv_sync(no_cache=True)
+        direct = ImageSpec(base="base", pin_digest=False, layers=(UvSync(no_cache=True),))
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
     def test_the_frozen_layer_and_the_fluent_method_share_one_identity(self) -> None:
         fluent = ImageSpec.from_registry("base", pin_digest=False).uv_sync(frozen=True)
         direct = ImageSpec(base="base", pin_digest=False, layers=(UvSync(frozen=True),))

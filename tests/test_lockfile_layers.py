@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from containerspec import (
@@ -250,6 +252,250 @@ class TestUvSyncRendering:
         )
 
     @pytest.mark.parametrize(
+        "configure",
+        [
+            pytest.param(lambda spec: spec, id="root"),
+            pytest.param(lambda spec: spec.user(uid=1000, gid=1001, name="app"), id="user"),
+            pytest.param(lambda spec: spec.env({"HOME": "/var/lib/app"}), id="custom-home"),
+        ],
+    )
+    def test_no_cache_omits_the_derived_mount_and_syncs_uncached(
+        self, configure: Callable[[ImageSpec], ImageSpec]
+    ) -> None:
+        df = configure(self._spec()).uv_sync(no_cache=True).to_dockerfile()
+
+        assert 'RUN ["uv", "sync", "--no-cache", "--locked"]' in df
+        assert "--mount=type=cache" not in df
+        assert "# uv_sync(no_cache=True)" in df
+
+    def test_no_cache_combines_with_the_other_options_in_a_deterministic_order(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(
+                frozen=True,
+                no_dev=True,
+                no_install_workspace=True,
+                no_editable=True,
+                no_cache=True,
+                compile_bytecode=True,
+            )
+            .to_dockerfile()
+        )
+
+        assert single_run(df) == [
+            "uv",
+            "sync",
+            "--no-cache",
+            "--frozen",
+            "--no-dev",
+            "--no-install-workspace",
+            "--no-editable",
+            "--compile-bytecode",
+        ]
+        assert (
+            "# uv_sync(frozen=True, no_dev=True, no_install_workspace=True, "
+            "no_editable=True, no_cache=True, compile_bytecode=True)" in df
+        )
+
+    def test_no_cache_preserves_unrelated_mounts_in_caller_order(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(
+                no_cache=True,
+                mounts=[
+                    CacheMount("/var/cache/ccache"),
+                    BindMount("/app/uv.lock", source="uv.lock", content_hash="sha256:abc"),
+                    SecretMount("build_token"),
+                ],
+            )
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/ccache,sharing=locked "
+            "--mount=type=bind,source=uv.lock,target=/app/uv.lock "
+            '--mount=type=secret,id=build_token ["uv", "sync", "--no-cache", "--locked"]'
+        ) in df
+        assert "target=/root/.cache/uv" not in df
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            pytest.param("portable", id="portable"),
+            pytest.param("unknown-user", id="unknown-user"),
+            pytest.param("no-home-account", id="no-home-account"),
+        ],
+    )
+    def test_no_cache_adds_no_duplicate_flag_without_a_derived_mount(self, context: str) -> None:
+        spec = self._spec()
+        if context == "portable":
+            df = spec.uv_sync(no_cache=True).to_dockerfile(buildkit=False, comments=False)
+            plain = spec.uv_sync().to_dockerfile(buildkit=False, comments=False)
+        elif context == "unknown-user":
+            df = spec.switch_user("nobody").uv_sync(no_cache=True).to_dockerfile(comments=False)
+            plain = spec.switch_user("nobody").uv_sync().to_dockerfile(comments=False)
+        else:
+            df = (
+                spec.user(uid=1000, gid=1000, name="app", create_home=False)
+                .uv_sync(no_cache=True)
+                .to_dockerfile(comments=False)
+            )
+            plain = (
+                spec.user(uid=1000, gid=1000, name="app", create_home=False)
+                .uv_sync()
+                .to_dockerfile(comments=False)
+            )
+
+        assert df.count('["uv", "sync", "--no-cache", "--locked"]') == 1
+        assert df == plain
+
+    @pytest.mark.parametrize(
+        ("configure", "target"),
+        [
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1000, name="app", create_home=False),
+                "/home/app/.cache/uv",
+                id="default-effective-home",
+            ),
+            pytest.param(
+                lambda spec: spec.user(
+                    uid=1000, gid=1000, name="app", create_home=False, home="/srv/app"
+                ),
+                "/srv/app/.cache/uv",
+                id="custom-effective-home",
+            ),
+            pytest.param(
+                lambda spec: spec.user(
+                    uid=1000, gid=1000, name="app", create_home=False, switch=False
+                ).switch_user("app"),
+                "/home/app/.cache/uv",
+                id="switched-create-home-false",
+            ),
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1000, name="app", create_home=False).env(
+                    {"HOME": "/var/lib/app"}
+                ),
+                "/var/lib/app/.cache/uv",
+                id="env-home-override",
+            ),
+        ],
+    )
+    def test_explicit_cache_mount_is_honored_for_create_home_false_accounts(
+        self, configure: Callable[[ImageSpec], ImageSpec], target: str
+    ) -> None:
+        df = (
+            configure(self._spec())
+            .uv_sync(mounts=[CacheMount(target, sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert (
+            f"RUN --mount=type=cache,target={target},sharing=shared,uid=1000,gid=1000 "
+            f'["uv", "sync", "--link-mode=copy", "--cache-dir", "{target}", "--locked"]'
+        ) in df
+
+    @pytest.mark.parametrize(
+        ("configure", "buildkit", "target"),
+        [
+            pytest.param(lambda spec: spec, True, "/root/.cache/uv", id="root-buildkit"),
+            pytest.param(lambda spec: spec, False, "/root/.cache/uv", id="root-portable"),
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1001, name="app"),
+                True,
+                "/home/app/.cache/uv",
+                id="named-user",
+            ),
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1000, name="app", create_home=False),
+                True,
+                "/home/app/.cache/uv",
+                id="create-home-false-buildkit",
+            ),
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1000, name="app", create_home=False),
+                False,
+                "/home/app/.cache/uv",
+                id="create-home-false-portable",
+            ),
+            pytest.param(
+                lambda spec: spec.user(
+                    uid=1000, gid=1000, name="app", create_home=False, home="/srv/app"
+                ),
+                True,
+                "/srv/app/.cache/uv",
+                id="create-home-false-custom-home",
+            ),
+            pytest.param(
+                lambda spec: spec.user(
+                    uid=1000, gid=1000, name="app", create_home=False, switch=False
+                ).switch_user("app"),
+                True,
+                "/home/app/.cache/uv",
+                id="switched-create-home-false",
+            ),
+            pytest.param(
+                lambda spec: spec.switch_user("nobody", home="/home/nobody"),
+                True,
+                "/home/nobody/.cache/uv",
+                id="unrenderable-cache-mount",
+            ),
+            pytest.param(
+                lambda spec: spec.env({"HOME": "/var/lib/app/./"}),
+                True,
+                "/var/lib/app/.cache/uv",
+                id="normalized-custom-home",
+            ),
+        ],
+    )
+    def test_no_cache_rejects_a_cache_mount_on_the_uv_cache(
+        self,
+        configure: Callable[[ImageSpec], ImageSpec],
+        buildkit: bool,
+        target: str,
+    ) -> None:
+        spec = configure(self._spec()).uv_sync(
+            no_cache=True, mounts=[CacheMount(target, sharing="shared")]
+        )
+        match = r"uv_sync\(no_cache=True\).*CacheMount.*persistent cache"
+
+        with pytest.raises(SpecValidationError, match=match):
+            spec.to_dockerfile(buildkit=buildkit)
+        with pytest.raises(SpecValidationError, match=match):
+            spec.content_hash(client=None, buildkit=buildkit)
+        with pytest.raises(SpecValidationError, match=match):
+            spec.tag("app", client=None, buildkit=buildkit)
+
+    @pytest.mark.parametrize(
+        ("configure", "mount", "expected_flag"),
+        [
+            pytest.param(
+                lambda spec: spec.switch_user("nobody"),
+                CacheMount("/root/.cache/uv", uid=65534, gid=65534),
+                "--mount=type=cache,target=/root/.cache/uv,sharing=locked,uid=65534,gid=65534",
+                id="unknown-user",
+            ),
+            pytest.param(
+                lambda spec: spec.user(uid=1000, gid=1000, name="app", create_home=False).env(
+                    {"HOME": "$CUSTOM"}, expand=True
+                ),
+                CacheMount("/home/app/.cache/uv"),
+                "--mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=1000",
+                id="expanded-env-home",
+            ),
+        ],
+    )
+    def test_no_cache_allows_a_cache_mount_when_the_uv_cache_is_unknown(
+        self,
+        configure: Callable[[ImageSpec], ImageSpec],
+        mount: CacheMount,
+        expected_flag: str,
+    ) -> None:
+        df = configure(self._spec()).uv_sync(no_cache=True, mounts=[mount]).to_dockerfile()
+
+        assert f'RUN {expected_flag} ["uv", "sync", "--no-cache", "--locked"]' in df
+
+    @pytest.mark.parametrize(
         ("mount", "match"),
         [
             pytest.param(
@@ -264,11 +510,12 @@ class TestUvSyncRendering:
             ),
         ],
     )
+    @pytest.mark.parametrize("no_cache", [False, True], ids=["cached", "uncached"])
     def test_portable_rendering_rejects_mounts_it_cannot_express(
-        self, mount: RunMount, match: str
+        self, mount: RunMount, match: str, no_cache: bool
     ) -> None:
         with pytest.raises(SpecValidationError, match=match):
-            self._spec().uv_sync(mounts=[mount]).to_dockerfile(buildkit=False)
+            self._spec().uv_sync(no_cache=no_cache, mounts=[mount]).to_dockerfile(buildkit=False)
 
 
 class TestPnpmSetupRendering:
@@ -561,6 +808,21 @@ class TestPnpmInstallLockfileRendering:
         assert "--store-dir" not in df
         assert "type=cache" not in df
         assert '"mkdir"' not in df
+
+    def test_explicit_store_mount_is_honored_for_create_home_false_accounts(self) -> None:
+        store = "/home/app/.local/share/pnpm/store"
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .pnpm_install_lockfile(mounts=[CacheMount(store, sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert (
+            f"RUN --mount=type=cache,target={store},sharing=shared,uid=1000,gid=1000 "
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+        ) in df
 
     def test_an_active_shell_does_not_change_the_command(self) -> None:
         df = (

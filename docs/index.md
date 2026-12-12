@@ -56,7 +56,10 @@ reuse the same configuration without rebuilding from scratch.
   `no_cache` rebuilds every layer and `no_cache_filter` ignores cached layers
   for the named stages while preserving unlisted upstream caches; both bypass
   ContainerSpec's target cache, return `cached=False`, and leave the tag
-  unchanged. BuildKit supports all three; `BuildahBackend` and
+  unchanged. They are build-wide controls: a layer-level
+  `uv_sync(no_cache=True)` is unrelated, bypassing only uv's package cache for
+  that one sync and entering the content hash like any other layer option.
+  BuildKit supports all three; `BuildahBackend` and
   `DockerBackend` support `target_stage`/`no_cache` and reject a non-empty
   `no_cache_filter` with `SpecValidationError`. Build-argument values enter
   identity as SHA-256 fingerprints only, so raw values never land in labels or
@@ -118,9 +121,13 @@ reuse the same configuration without rebuilding from scratch.
   `uv_sync()` from `pyproject.toml` + `uv.lock` (including `active=True` into
   `add_python()`'s `/opt/venv`), and `pnpm_setup()` + `pnpm_install_lockfile()`
   from `package.json` + `pnpm-lock.yaml`. The two install layers keep the
-  package-manager cache in a BuildKit cache mount (naming `--cache-dir` /
-  `--store-dir` explicitly so environment overrides cannot redirect it into an
-  image layer), name their lockfile mode explicitly (including negative flags
+  package-manager cache in a BuildKit cache mount by default (naming
+  `--cache-dir` / `--store-dir` explicitly so environment overrides cannot
+  redirect it into an image layer); `uv_sync(no_cache=True)` opts out on a
+  non-editable sync that installs a local project after its source changed,
+  bypassing uv's persistent cache with `--no-cache` so a stale cached wheel
+  cannot be reused.
+  They name their lockfile mode explicitly (including negative flags
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
   `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
@@ -156,8 +163,9 @@ reuse the same configuration without rebuilding from scratch.
   selected backend whereas `tag()`/`content_hash()` default to `buildkit=True` —
   pass the same `client` (or `resolved_digests`), `buildkit` mode, `build_args`,
   `platform`, `target_stage`, and `syntax` as `build()`, or read `BuiltImage.tag`
-  directly, for an exact tag match. `no_cache`/`no_cache_filter` never enter the
-  hash, so a forced rebuild keeps the tag and replaces the artifact behind it.
+  directly, for an exact tag match. Build-level `no_cache`/`no_cache_filter`
+  never enter the hash, so a forced rebuild keeps the tag and replaces the
+  artifact behind it.
 - **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in
   `BuildError`, including a concise failure reason in the message alongside
   `.dockerfile_path` (when written) and chaining the underlying exception on

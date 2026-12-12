@@ -134,11 +134,11 @@ type _WalkedTreeCache = dict[tuple[str, tuple[str, ...]], _WalkedTreeEntries]
 # same real host path (such as "./pkg" and "pkg") stage once.
 type _StagedSourceKey = tuple[str, bool, tuple[str, ...]]
 # A ledger key: one source's identity plus the destination it was placed at and,
-# for a synthetic ``COPY --parents`` fallback, the relative path preserved under
-# that destination. A repository-relative reference, a flat synthetic copy, and
-# a parent-preserving synthetic copy of one host file each stage their own
-# entry instead of silently sharing whichever was claimed first.
-type _StagedPlacementKey = tuple[_StagedSourceKey, str | None, str | None]
+# for a synthetic ``COPY --parents`` fallback, its preserved relative path and
+# real context root. A repository-relative reference, a flat synthetic copy, and
+# parent-preserving synthetic copies of one host file each stage their own entry
+# instead of silently sharing whichever preserved ancestor metadata was claimed first.
+type _StagedPlacementKey = tuple[_StagedSourceKey, str | None, str | None, str | None]
 # Staged bind sources by spec index, then layer index, then mount index.
 type _StagedBindSources = dict[int, dict[int, str]]
 
@@ -227,7 +227,12 @@ class _StagedSources:
             )
 
         preserved = _preserved_relative_path(request, placement)
-        key: _StagedPlacementKey = (request.identity, placement.destination, preserved)
+        key: _StagedPlacementKey = (
+            request.identity,
+            placement.destination,
+            preserved,
+            request.context.context_root if preserved is not None else None,
+        )
         if key in self._root_by_placement:
             return _staged_entry(request, placement, preserved, self._root_by_placement[key])
 

@@ -838,12 +838,12 @@ because Docker copies only its contents; with `parents=True`, the source
 directory itself reaches the image, so its root mode participates in the hash,
 as does the mode of every parent directory preserved above it.
 
-A source passed with an explicit `content_hash=` is never statted, so it
-canonicalises as a file: a directory keeps its basename instead of `"."`, and a
-name containing a glob character (`artifact[1].whl`) is treated as a pattern and
-kept verbatim. Literal explicit-hash paths still discard their host parents;
-glob-like spellings retain the full source text, so relocating those can
-recalculate the cache key.
+With `parents=False`, a source passed with an explicit `content_hash=` is never
+statted, so it canonicalises as a file: a directory keeps its basename instead of
+`"."`, and a name containing a glob character (`artifact[1].whl`) is treated as a
+pattern and kept verbatim. In that mode, literal explicit-hash paths still
+discard their host parents; glob-like spellings retain the full source text, so
+relocating those can recalculate the cache key.
 
 A rendered `COPY` escapes glob syntax in an auto-hashed source name —
 `artifact[1].whl` becomes `artifact[[]1].whl` — so Docker copies the file with
@@ -898,10 +898,8 @@ from pathlib import Path
 from containerspec import ImageSpec
 
 repo = "./repo"
-manifests = sorted(
-    path.relative_to(repo).as_posix()
-    for path in (Path(repo) / "packages").glob("*/pyproject.toml")
-)
+manifest_paths = (Path(repo) / "packages").glob("*/pyproject.toml")
+manifests = sorted(path.relative_to(repo).as_posix() for path in manifest_paths)
 spec = (
     ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
     .workdir("/app")

@@ -3544,6 +3544,50 @@ class TestCopyParentsStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_fallbacks_from_distinct_roots_do_not_alias_one_real_file(self, tmp_path: Path) -> None:
+        """Equal real files can still need different preserved ancestor modes."""
+        outer = tmp_path / "outer"
+        inner = outer / "inner"
+        shared = inner / "shared" / "a"
+        shared.mkdir(parents=True)
+        (shared / "pyproject.toml").write_text("[project]\nname = 'shared'\n")
+        for root, mode, target in (
+            (outer, 0o701, "../inner/shared/a"),
+            (inner, 0o755, "../shared/a"),
+        ):
+            (root / "packages").mkdir()
+            (root / "packages").chmod(mode)
+            (root / "packages" / "a").symlink_to(target, target_is_directory=True)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=outer)
+            .copy("packages/a/pyproject.toml", "/one/", parents=True)
+            .copy("packages/a/pyproject.toml", "/two/", context_dir=inner, parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (first_selector,) = _copy_parents_sources(dockerfile, "/one/")
+            (second_selector,) = _copy_parents_sources(dockerfile, "/two/")
+            first_prefix, _, first_preserved = first_selector.partition("/./")
+            second_prefix, _, second_preserved = second_selector.partition("/./")
+            assert first_prefix != second_prefix
+            assert (
+                stat.S_IMODE((Path(context_dir) / first_prefix / "packages").stat().st_mode)
+                == 0o701
+            )
+            assert (
+                stat.S_IMODE((Path(context_dir) / second_prefix / "packages").stat().st_mode)
+                == 0o755
+            )
+            assert (Path(context_dir) / first_prefix / first_preserved).read_text() == (
+                "[project]\nname = 'shared'\n"
+            )
+            assert (Path(context_dir) / second_prefix / second_preserved).read_text() == (
+                "[project]\nname = 'shared'\n"
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_parent_aware_reverification_catches_a_mutated_file(self, tmp_path: Path) -> None:
         root = self._monorepo(tmp_path)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(

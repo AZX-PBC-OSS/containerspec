@@ -8,9 +8,8 @@ from pathlib import Path
 import pytest
 
 from containerspec import SpecValidationError, load_dockerfile_pins, parse_dockerfile_pins
+from containerspec._dockerfile_pins import _MAX_DOCKERFILE_BYTES
 from tests.conftest import _sha256_digest
-
-_DOCKERFILE_BYTES_LIMIT = 16 * 1024 * 1024
 
 _BASE = _sha256_digest("a1")
 _TOOL = _sha256_digest("b2")
@@ -212,10 +211,50 @@ class TestParseDockerfilePins:
         assert parse_dockerfile_pins(text) == {}
 
     @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            pytest.param(
+                f"type=cache,target=/a,target=/b,from=tool:1@{_TOOL}",
+                {"tool:1": _TOOL},
+                id="duplicate-target-last-wins",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=tool:1@{_TOOL},target=/x",
+                {"tool:1": _TOOL},
+                id="repeated-identical-pinned-from",
+            ),
+            pytest.param(
+                "type=bind,from=stage1,from=stage2,target=/x",
+                {},
+                id="repeated-unpinned-from",
+            ),
+            pytest.param("type=cache,from=,target=/x", {}, id="empty-from"),
+            pytest.param('type=bind,from="",target=/x', {}, id="quoted-empty-from"),
+        ],
+    )
+    def test_follows_buildkit_mount_option_semantics(
+        self, options: str, expected: dict[str, str]
+    ) -> None:
+        assert parse_dockerfile_pins(f"RUN --mount={options} true\n") == expected
+
+    @pytest.mark.parametrize(
         ("options", "problem"),
         [
-            pytest.param("type=cache,target=/x,target=/y", "repeats the 'target'", id="duplicate"),
-            pytest.param("type=cache,from=", "empty 'from'", id="empty-from"),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=tool:2@{_CACHE},target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-from",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=builder,target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-and-stage-from",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=,target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-and-empty-from",
+            ),
             pytest.param("type=cache,,target=/x", "empty name", id="empty-option"),
             pytest.param('"type=cache"x,target=/x', "malformed option list", id="bad-csv"),
         ],
@@ -358,6 +397,24 @@ class TestParseDockerfilePins:
 
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE, "tool:1": _TOOL}
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                f"\ufeffFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-from",
+            ),
+            pytest.param(
+                f"\ufeff# escape=`\nRUN echo hi \\\nFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-escape-directive",
+            ),
+        ],
+    )
+    def test_strips_leading_utf8_byte_order_mark(self, text: str, expected: dict[str, str]) -> None:
+        assert parse_dockerfile_pins(text) == expected
+
     def test_deduplicates_repeated_identical_pins(self) -> None:
         text = (
             f"FROM python:3.12-slim@{_BASE}\n"
@@ -431,17 +488,34 @@ class TestLoadDockerfilePins:
 
         assert loaded == {"python:3.12-slim": _BASE}
 
-    def test_accepts_a_utf8_byte_order_mark(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                f"FROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-from",
+            ),
+            pytest.param(
+                f"# escape=`\nRUN echo hi \\\nFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-escape-directive",
+            ),
+        ],
+    )
+    def test_accepts_a_utf8_byte_order_mark(
+        self, tmp_path: Path, content: str, expected: dict[str, str]
+    ) -> None:
         path = tmp_path / "Dockerfile"
-        path.write_bytes(b"\xef\xbb\xbf" + f"FROM python:3.12-slim@{_BASE}\n".encode())
+        path.write_bytes(b"\xef\xbb\xbf" + content.encode("utf-8"))
 
-        assert load_dockerfile_pins(path) == {"python:3.12-slim": _BASE}
+        assert load_dockerfile_pins(path) == expected
 
     @pytest.mark.parametrize(
         ("size", "accepted"),
         [
-            pytest.param(_DOCKERFILE_BYTES_LIMIT, True, id="at-limit"),
-            pytest.param(_DOCKERFILE_BYTES_LIMIT + 1, False, id="over-limit"),
+            pytest.param(_MAX_DOCKERFILE_BYTES, True, id="at-limit"),
+            pytest.param(_MAX_DOCKERFILE_BYTES + 1, False, id="over-limit"),
         ],
     )
     def test_bounds_the_read_size(self, tmp_path: Path, size: int, accepted: bool) -> None:

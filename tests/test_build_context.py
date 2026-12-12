@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -2575,7 +2576,7 @@ class TestRepoRelativeContextStaging:
             cleanup_build_context(context_dir)
 
     @pytest.mark.asyncio
-    async def test_rendered_dockerfile_in_context_root_can_be_built_with_cache_parity(
+    async def test_rendered_dockerfile_in_context_root_preserves_copy_root_selector(
         self, tmp_path: Path
     ) -> None:
         root = self._repo(tmp_path)
@@ -2587,6 +2588,7 @@ class TestRepoRelativeContextStaging:
             )
 
         rendered = make_spec().to_dockerfile()
+        assert "COPY . /app" in rendered
         (root / "Dockerfile").write_text(rendered, encoding="utf-8")
         # Writing into a COPY . input changes its hash, so build from a fresh spec.
         spec = make_spec()
@@ -2595,8 +2597,6 @@ class TestRepoRelativeContextStaging:
         async def record_export(*_args: object, **kwargs: object) -> None:
             observed["dockerfile"] = str(kwargs["dockerfile"])
             observed["pull"] = kwargs["pull"]
-            context = Path(str(kwargs["context_path"]))
-            observed["staged_dockerfile"] = (context / "Dockerfile").read_text(encoding="utf-8")
 
         client = FakeDockerClient()
         with patch.object(
@@ -2606,10 +2606,23 @@ class TestRepoRelativeContextStaging:
 
         assert observed == {
             "dockerfile": rendered,
-            "staged_dockerfile": rendered,
             "pull": False,
         }
         assert client.images.registry_calls == []
+
+    def test_context_root_staging_preserves_private_temp_dir_mode(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        root.chmod(0o755)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ".", "/app"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "COPY . /app" in dockerfile
+            assert stat.S_IMODE(os.lstat(context_dir).st_mode) == 0o700
+        finally:
+            cleanup_build_context(context_dir)
 
     def test_context_root_bind_mount_covers_a_file_copied_on_its_own(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2667,6 +2680,23 @@ class TestRepoRelativeContextStaging:
                 id="root-dockerfile-directory-separate",
             ),
             pytest.param("pkg/Dockerfile", True, "pkg/Dockerfile", id="nested-dockerfile"),
+            pytest.param(".dockerignore", True, None, id="root-dockerignore-embedded"),
+            pytest.param(".DOCKERIGNORE", True, None, id="root-dockerignore-case-folded"),
+            pytest.param(".dockerignore", False, ".dockerignore", id="root-dockerignore-separate"),
+            pytest.param(
+                ".dockerignore/child.txt",
+                True,
+                None,
+                id="root-dockerignore-directory-embedded",
+            ),
+            pytest.param(".containerignore", True, None, id="root-containerignore-embedded"),
+            pytest.param(
+                ".containerignore",
+                False,
+                ".containerignore",
+                id="root-containerignore-separate",
+            ),
+            pytest.param("pkg/.dockerignore", True, "pkg/.dockerignore", id="nested-dockerignore"),
         ],
     )
     def test_root_level_dockerfile_is_reserved_only_while_it_is_embedded(
@@ -2767,6 +2797,53 @@ class TestRepoRelativeContextStaging:
             assert (Path(context_dir) / "web" / "index.html").is_file()
         finally:
             cleanup_build_context(context_dir)
+
+    def test_shared_directory_referenced_across_layers_and_bind_walks_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._repo(tmp_path)
+        web_real = Path(os.path.realpath(root / "web"))
+        single_spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=root
+        ).copy("web", "/one")
+        multi_spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/one")
+            .copy("./web", "/two")
+            .run_commands("ls /mounted", mounts=[BindMount("/mounted", source="web")])
+        )
+
+        real_scandir = os.scandir
+
+        def count_host_scans(spec: ImageSpec) -> tuple[int, str]:
+            scans = 0
+
+            def counting_scandir(path: Any = ".") -> Any:
+                nonlocal scans
+                if isinstance(path, str | os.PathLike):
+                    raw = os.fspath(path)
+                    if isinstance(raw, str):
+                        candidate = Path(os.path.realpath(raw))
+                        if candidate == web_real or candidate.is_relative_to(web_real):
+                            scans += 1
+                return real_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", counting_scandir)
+            context_dir, dockerfile = spec._prepare_build_context()
+            try:
+                assert (Path(context_dir) / "web" / "index.html").is_file()
+            finally:
+                cleanup_build_context(context_dir)
+            return scans, dockerfile
+
+        single_scans, _ = count_host_scans(single_spec)
+        multi_scans, multi_dockerfile = count_host_scans(multi_spec)
+
+        assert single_scans > 0
+        assert multi_scans == single_scans
+        assert "COPY web /one" in multi_dockerfile
+        assert "COPY ./web /two" in multi_dockerfile
+        assert "--mount=type=bind,source=web,target=/mounted" in multi_dockerfile
 
     def test_directory_selection_mismatch_falls_back_for_both_sources(self, tmp_path: Path) -> None:
         root = tmp_path / "repo"

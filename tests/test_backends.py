@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -1090,22 +1092,51 @@ class TestImageExportOptionsOnLocalBackends:
 
 
 class TestWriteDockerfileTemp:
-    def test_writes_non_ascii_utf8_content(
+    def test_writes_non_ascii_utf8_content_and_neutral_ignorefile_in_private_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import tempfile
 
-        from containerspec.backends import _write_dockerfile_temp
+        from containerspec.backends import _remove_dockerfile_temp, _write_dockerfile_temp
 
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         content = "# café 日本語\nFROM alpine:3.20\nENV GREETING=héllo\n"
         path = _write_dockerfile_temp(content)
+        dockerfile_path = Path(path)
+        temp_dir = dockerfile_path.parent
+        ignorefile_path = temp_dir / "Dockerfile.dockerignore"
         try:
-            assert Path(path).read_bytes() == content.encode("utf-8")
+            assert temp_dir.parent == tmp_path
+            assert temp_dir.name.startswith("containerspec-dockerfile-")
+            assert stat.S_IMODE(os.lstat(temp_dir).st_mode) == 0o700
+            assert dockerfile_path.name == "Dockerfile"
+            assert dockerfile_path.read_bytes() == content.encode("utf-8")
+            assert ignorefile_path.is_file()
+            ignore_text = ignorefile_path.read_text(encoding="utf-8")
+            assert ignore_text.strip() != ""
+            assert all(line.startswith("#") for line in ignore_text.splitlines())
         finally:
-            Path(path).unlink(missing_ok=True)
+            _remove_dockerfile_temp(path)
 
-    def test_unlinks_temp_file_when_write_fails(
+        assert not temp_dir.exists()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_remove_dockerfile_temp_unlinks_plain_file_without_removing_parent(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec.backends import _remove_dockerfile_temp
+
+        plain_file = tmp_path / "Dockerfile"
+        sibling = tmp_path / "keep.txt"
+        plain_file.write_text("FROM scratch\n", encoding="utf-8")
+        sibling.write_text("keep\n", encoding="utf-8")
+
+        _remove_dockerfile_temp(str(plain_file))
+
+        assert not plain_file.exists()
+        assert sibling.is_file()
+
+    def test_removes_temp_dir_when_write_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import tempfile
@@ -1113,27 +1144,18 @@ class TestWriteDockerfileTemp:
         from containerspec.backends import _write_dockerfile_temp
 
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        real_ntf = tempfile.NamedTemporaryFile
+        real_write_text = Path.write_text
+        calls = 0
 
-        def failing_ntf(*args: Any, **kwargs: Any) -> Any:
-            handle = real_ntf(*args, **kwargs)
-
-            class _FailingWriter:
-                name = handle.name
-
-                def __enter__(self) -> _FailingWriter:
-                    return self
-
-                def __exit__(self, *exc: object) -> None:
-                    handle.close()
-
-                def write(self, _data: str) -> int:
-                    raise OSError("disk full")
-
-            return _FailingWriter()
+        def failing_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("disk full")
+            return real_write_text(self, data, *args, **kwargs)
 
         with (
-            patch("containerspec.backends.tempfile.NamedTemporaryFile", side_effect=failing_ntf),
+            patch.object(Path, "write_text", failing_write_text),
             pytest.raises(OSError, match="disk full"),
         ):
             _write_dockerfile_temp("FROM alpine:3.20\n")
@@ -1171,6 +1193,10 @@ class TestBuildahBackend:
         assert bud_cmd[0] == "buildah"
         assert "bud" in bud_cmd
         assert "-f" in bud_cmd
+        f_idx = bud_cmd.index("-f")
+        assert "--ignorefile" in bud_cmd
+        ignore_idx = bud_cmd.index("--ignorefile")
+        assert bud_cmd[ignore_idx + 1] == f"{bud_cmd[f_idx + 1]}.dockerignore"
         t_idx = bud_cmd.index("-t")
         temp_tag = bud_cmd[t_idx + 1]
         assert _TEMP_BUILDAH_TAG_RE.fullmatch(temp_tag)
@@ -1282,6 +1308,42 @@ class TestBuildahBackend:
         assert built_content == ["FROM rendered:latest\n"]
         bud_cmd = list(mock_exec.call_args_list[0].args)
         assert bud_cmd[-1] == str(tmp_path)
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_passes_neutral_ignorefile_sidecar_to_buildah_bud(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        observed_ignorefile: list[tuple[Path, str]] = []
+
+        def capture(*cmd: str, **kwargs: object) -> MagicMock:
+            if "bud" in cmd:
+                dockerfile_path = Path(cmd[cmd.index("-f") + 1])
+                ignorefile_path = Path(cmd[cmd.index("--ignorefile") + 1])
+                assert ignorefile_path == Path(f"{dockerfile_path}.dockerignore")
+                observed_ignorefile.append(
+                    (ignorefile_path, ignorefile_path.read_text(encoding="utf-8"))
+                )
+            return _ok_proc()
+
+        mock_exec.side_effect = capture
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM rendered:latest\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                context_path=str(tmp_path),
+            )
+
+        assert len(observed_ignorefile) == 1
+        ignorefile_path, ignore_text = observed_ignorefile[0]
+        assert ignore_text.strip() != ""
+        assert all(line.startswith("#") for line in ignore_text.splitlines())
+        assert not ignorefile_path.exists()
+        assert not ignorefile_path.parent.exists()
 
     @patch("asyncio.create_subprocess_exec")
     @pytest.mark.asyncio

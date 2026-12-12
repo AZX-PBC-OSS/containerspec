@@ -392,30 +392,41 @@ def ensure_single_manifest_compatibility(
         )
 
 
+_DOCKERFILE_TEMP_DIR_PREFIX: Final[str] = "containerspec-dockerfile-"
+# BuildKit treats a zero-byte <dockerfile>.dockerignore sidecar as absent and
+# falls back to <context>/.dockerignore, so keep one comment line present.
+_NEUTRAL_IGNOREFILE_CONTENT: Final[str] = (
+    "# containerspec: build context selection is applied during staging\n"
+)
+
+
 def _write_dockerfile_temp(dockerfile: str) -> str:
-    """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
-    path: str | None = None
+    """Write Dockerfile and a neutral ignorefile sidecar in a private temp directory.
+
+    Returns the Dockerfile path. Caller must clean up via ``_remove_dockerfile_temp``.
+    """
+    temp_dir = Path(tempfile.mkdtemp(prefix=_DOCKERFILE_TEMP_DIR_PREFIX))
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix="containerspec-",
-            suffix="Dockerfile",
-            delete=False,
-        ) as f:
-            path = f.name
-            f.write(dockerfile)
+        dockerfile_path = temp_dir / "Dockerfile"
+        ignorefile_path = temp_dir / "Dockerfile.dockerignore"
+        dockerfile_path.write_text(dockerfile, encoding="utf-8")
+        ignorefile_path.write_text(_NEUTRAL_IGNOREFILE_CONTENT, encoding="utf-8")
     except BaseException:
-        if path is not None:
-            Path(path).unlink(missing_ok=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
         raise
+    path = str(dockerfile_path)
     logger.debug("containerspec.dockerfile.temp", extra={"path": path})
     return path
 
 
 def _remove_dockerfile_temp(path: str) -> None:
-    """Remove a temporary Dockerfile created by ``_write_dockerfile_temp``."""
-    Path(path).unlink(missing_ok=True)
+    """Remove a temporary Dockerfile directory created by ``_write_dockerfile_temp``."""
+    target = Path(path)
+    parent = target.parent
+    if parent.name.startswith(_DOCKERFILE_TEMP_DIR_PREFIX) and not parent.is_symlink():
+        shutil.rmtree(parent, ignore_errors=True)
+        return
+    target.unlink(missing_ok=True)
 
 
 def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
@@ -959,7 +970,16 @@ class BuildahBackend:
         bud_completed = False
         primary_failed = False
         try:
-            build_cmd: list[str] = ["buildah", "bud", "-f", dockerfile_path, "-t", temp_tag]
+            build_cmd: list[str] = [
+                "buildah",
+                "bud",
+                "-f",
+                dockerfile_path,
+                "--ignorefile",
+                f"{dockerfile_path}.dockerignore",
+                "-t",
+                temp_tag,
+            ]
             if pull:
                 build_cmd.append("--pull")
             if options.platform is not None:

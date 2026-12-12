@@ -969,13 +969,26 @@ def stage_directory_tree(
         prefix = "" if rel_dir == "." else f"{Path(rel_dir).as_posix()}/"
         return {name for name in names if f"{prefix}{name}" not in selected}
 
-    shutil.copytree(
-        src_root,
-        dst_root,
-        symlinks=True,
-        ignore=_ignore_unselected,
-        dirs_exist_ok=dirs_exist_ok,
-    )
+    existing_mode: int | None = None
+    if dirs_exist_ok:
+        try:
+            existing_mode = stat.S_IMODE(os.lstat(dst_root).st_mode)
+        except FileNotFoundError:
+            existing_mode = None
+
+    try:
+        shutil.copytree(
+            src_root,
+            dst_root,
+            symlinks=True,
+            ignore=_ignore_unselected,
+            dirs_exist_ok=dirs_exist_ok,
+        )
+    finally:
+        if existing_mode is not None:
+            # shutil.copytree(dirs_exist_ok=True) copies stat bits onto dst_root,
+            # which would widen a private 0700 temp context root to the host mode.
+            os.chmod(dst_root, existing_mode)
 
     dst_real = os.path.realpath(dst_root)
     for rel_posix, staged_path, staged_st in iter_tree_entries(dst_root, ()):
@@ -1115,10 +1128,12 @@ def plan_context_layout(
     wrong bytes or let ``COPY .`` capture synthetic siblings.
 
     ``embed_dockerfile`` reserves the context root and the root-level
-    ``Dockerfile`` because the generated Dockerfile occupies exactly those
-    paths. The name is compared case-folded, since the staged destination may
-    sit on a case-insensitive filesystem. A nested ``any/Dockerfile`` does not
-    collide and keeps its path.
+    ``Dockerfile``, ``.dockerignore``, and ``.containerignore`` paths because
+    an embedded-Dockerfile build writes its generated Dockerfile at the root
+    and classic builders read root ignorefiles from the context directory. Names
+    are compared case-folded, since the staged destination may sit on a
+    case-insensitive filesystem. Nested paths such as ``any/Dockerfile`` or
+    ``any/.dockerignore`` do not collide and keep their path.
 
     Args:
         sources: Every local source the build must place, in layer order.
@@ -1252,9 +1267,17 @@ def _context_writers(
     return writes
 
 
+_EMBEDDED_RESERVED_TOP_LEVEL_NAMES: Final[frozenset[str]] = frozenset(
+    {"dockerfile", ".dockerignore", ".containerignore"}
+)
+
+
 def _reserves_dockerfile_path(relative_path: str) -> bool:
-    """Whether this path needs the context root or its reserved Dockerfile name."""
-    return relative_path == "" or relative_path.split("/", 1)[0].casefold() == "dockerfile"
+    """Whether this path collides with an embedded Dockerfile or root ignorefile."""
+    return (
+        relative_path == ""
+        or relative_path.split("/", 1)[0].casefold() in _EMBEDDED_RESERVED_TOP_LEVEL_NAMES
+    )
 
 
 def _context_depth(relative_path: str) -> int:

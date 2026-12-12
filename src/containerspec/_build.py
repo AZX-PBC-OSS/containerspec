@@ -117,10 +117,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("containerspec")
 
-# Memoization key for staged content hashes: the (source, staged name) pairs plus
-# the layer's ignore patterns. The same sources staged to several destinations
+# Memoization key for staged content hashes: the (source, staged path) pairs
+# plus the layer's ignore patterns. The same sources at the same staged paths
 # hash once.
 type _StagedHashKey = tuple[tuple[tuple[str, Path], ...], tuple[str, ...]]
+# Build-scoped directory walk cache keyed by (real host path, ignore rules) so
+# repeated references to the same directory tree walk and retain one selection.
+type _WalkedTreeEntries = tuple[tuple[str, Path, os.stat_result], ...]
+type _WalkedTreeCache = dict[tuple[str, tuple[str, ...]], _WalkedTreeEntries]
 # One staged source's identity: the resolved real host path, its kind, and the
 # ignore rules applied. Distinct host paths (including same relative names under
 # different context roots) stage separately, while equivalent spellings of the
@@ -267,14 +271,21 @@ def _staging_request(
     content_hash: str,
     label: str,
     context_dir: str | None,
+    walked_trees: _WalkedTreeCache,
 ) -> _StagingRequest:
-    """Build one staging request, walking a directory source's selection once."""
+    """Build one staging request, walking each distinct directory tree once per build."""
+    real_path = os.path.realpath(host_path)
     is_dir = stat.S_ISDIR(source_stat.st_mode)
-    entries: tuple[tuple[str, Path, os.stat_result], ...] = ()
+    entries: _WalkedTreeEntries = ()
     if is_dir:
-        # This selection decides both collision analysis and the copy, so it is
-        # walked once here and reused by the ledger instead of walked twice.
-        entries = tuple(iter_tree_entries(host_path, ignore))
+        walk_key = (real_path, ignore)
+        cached = walked_trees.get(walk_key)
+        if cached is None:
+            # This selection decides collision analysis and staging, so one walk
+            # per (real_path, ignore) is shared across repeated references.
+            cached = tuple(iter_tree_entries(host_path, ignore))
+            walked_trees[walk_key] = cached
+        entries = cached
     return _StagingRequest(
         source=source,
         host_path=host_path,
@@ -284,7 +295,7 @@ def _staging_request(
         content_hash=content_hash,
         label=label,
         context=ContextSource(
-            real_path=os.path.realpath(host_path),
+            real_path=real_path,
             context_root=os.path.realpath(context_dir) if context_dir is not None else None,
             relative_path=context_relative_path(source) if context_dir is not None else "",
             is_dir=is_dir,
@@ -293,7 +304,7 @@ def _staging_request(
     )
 
 
-def _copy_requests(layer: Copy) -> list[_StagingRequest]:
+def _copy_requests(layer: Copy, *, walked_trees: _WalkedTreeCache) -> list[_StagingRequest]:
     """Resolve every source of one ``Copy`` layer into a staging request."""
     requests: list[_StagingRequest] = []
     for source_index, source in enumerate(layer.src_paths):
@@ -322,6 +333,7 @@ def _copy_requests(layer: Copy) -> list[_StagingRequest]:
                 content_hash=layer.content_hash,
                 label="copy()",
                 context_dir=layer.context_dir,
+                walked_trees=walked_trees,
             )
         )
     if layer.ignore:
@@ -329,7 +341,7 @@ def _copy_requests(layer: Copy) -> list[_StagingRequest]:
     return requests
 
 
-def _bind_request(mount: BindMount) -> _StagingRequest:
+def _bind_request(mount: BindMount, *, walked_trees: _WalkedTreeCache) -> _StagingRequest:
     """Resolve one host ``BindMount`` source into a staging request."""
     expected_hash = mount.require_content_hash()
     source = mount.source
@@ -356,6 +368,7 @@ def _bind_request(mount: BindMount) -> _StagingRequest:
         content_hash=expected_hash,
         label="bind mount",
         context_dir=mount.context_dir,
+        walked_trees=walked_trees,
     )
 
 
@@ -366,9 +379,7 @@ def _rendered_source(
 
     A repository-relative source keeps the caller's spelling, so the emitted
     ``COPY`` and bind ``source=`` read exactly as ``to_dockerfile()`` wrote them
-    and the builder resolves them against the same relative path. That spelling
-    is already validated as a relative path whose first character cannot be
-    ``-`` or ``+``, so it can never be mistaken for a directive flag.
+    and the builder resolves them against the same relative path.
     """
     return request.source if placement.destination is not None else staged_name
 
@@ -713,17 +724,18 @@ def prepare_build_context(
 
     context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
     try:
+        walked_trees: _WalkedTreeCache = {}
         requests: list[_StagingRequest] = []
         copy_groups: list[tuple[int, int, Copy, tuple[int, ...]]] = []
         for spec_idx, layer_idx, layer in copy_entries:
-            layer_requests = _copy_requests(layer)
+            layer_requests = _copy_requests(layer, walked_trees=walked_trees)
             start = len(requests)
             requests.extend(layer_requests)
             copy_groups.append((spec_idx, layer_idx, layer, tuple(range(start, len(requests)))))
         bind_groups: list[tuple[int, int, int, BindMount, int]] = []
         for spec_idx, layer_idx, mount_idx, mount in bind_entries:
             bind_groups.append((spec_idx, layer_idx, mount_idx, mount, len(requests)))
-            requests.append(_bind_request(mount))
+            requests.append(_bind_request(mount, walked_trees=walked_trees))
 
         layout = plan_context_layout(
             [request.context for request in requests], embed_dockerfile=embed_dockerfile

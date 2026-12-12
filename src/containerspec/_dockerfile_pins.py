@@ -61,12 +61,14 @@ def parse_dockerfile_pins(text: str) -> dict[str, str]:
     :meth:`ImageSpec.to_dockerfile`, :meth:`ImageSpec.content_hash`, and
     :meth:`ImageSpec.build`.
 
-    The text is tokenized the way Docker tokenizes it: top-of-file
-    ``# escape=``, ``# syntax=``, and ``# check=`` directives, comments
-    (including comments interleaved between continued lines), and BuildKit
-    heredoc bodies, which are skipped instead of being read as instructions.
-    Unpinned references, stage and numeric aliases, and references containing
-    ``$`` are ignored.
+    The text is tokenized the way Docker tokenizes it: a leading UTF-8
+    byte-order mark (``\ufeff``) is stripped, top-of-file ``# escape=``,
+    ``# syntax=``, and ``# check=`` directives are honoured, comments
+    (including comments interleaved between continued lines) are skipped, and
+    BuildKit heredoc bodies are skipped instead of being read as instructions.
+    ``ONBUILD`` instructions are ignored by contract (their heredoc bodies are
+    still skipped). Unpinned references, stage and numeric aliases, and
+    references containing ``$`` are ignored.
 
     Dependabot refreshes ``FROM`` pins natively, with ``COPY --from`` support
     tracked upstream, but does not update ``RUN --mount=...,from=``.
@@ -85,8 +87,10 @@ def parse_dockerfile_pins(text: str) -> dict[str, str]:
         TypeError: If ``text`` is not a :class:`str`.
         SpecValidationError: If the text pins one image to two different
             digests, names a malformed or nameless pinned reference, repeats or
-            leaves a ``COPY --from`` or ``RUN --mount`` value empty, has a
-            malformed mount specification, or opens a heredoc it never closes.
+            leaves a ``COPY --from`` value empty, leaves a ``RUN --mount``
+            specification empty or malformed, repeats ``RUN --mount`` ``from=``
+            with conflicting values involving a pinned reference, or opens a
+            heredoc it never closes.
 
     Example:
         Pins read from a committed, Dependabot-maintained Dockerfile hash the
@@ -192,8 +196,8 @@ def _require_text(value: object, *, function: str, expected: str) -> str:
 
 
 def _physical_lines(text: str) -> list[str]:
-    """Split on LF only, dropping the CR of a CRLF line ending."""
-    return [line.removesuffix("\r") for line in text.split("\n")]
+    """Strip one leading UTF-8 BOM and split on LF, dropping CR from CRLF."""
+    return [line.removesuffix("\r") for line in text.removeprefix("\ufeff").split("\n")]
 
 
 def _line_error(line: int, message: str) -> SpecValidationError:
@@ -532,27 +536,36 @@ def _mount_reference(specification: str, line: int) -> str | None:
         and specification[-1] == specification[0]
     ):
         specification = _unquote_shell_word(specification, line, "the RUN --mount value")
-    options = _mount_options(specification, line)
+    options, from_values = _mount_options(specification, line)
     mount_type = _unquote_shell_word(options.get("type", "bind"), line, "the mount type")
     if mount_type.lower() not in _MOUNT_TYPES_WITH_SOURCE:
         return None
-    source = options.get("from")
-    if source is None:
+    if not from_values:
         return None
-    source = _unquote_shell_word(source, line, "the mount 'from' value")
+    unquoted_froms = [
+        _unquote_shell_word(raw, line, "the mount 'from' value") for raw in from_values
+    ]
+    distinct_froms = dict.fromkeys(unquoted_froms)
+    if len(distinct_froms) > 1 and any(
+        _pinned_reference(value) is not None for value in distinct_froms
+    ):
+        raise _line_error(line, "RUN --mount repeats 'from' with conflicting values")
+    source = unquoted_froms[-1]
     if not source:
-        raise _line_error(line, "RUN --mount has an empty 'from' value")
+        return None
     return _pinned_reference(source)
 
 
-def _mount_options(specification: str, line: int) -> dict[str, str]:
-    """Parse one ``RUN --mount`` CSV record into unique lowercased options.
+def _mount_options(specification: str, line: int) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Parse one ``RUN --mount`` CSV record into last-wins options and all ``from`` values.
 
     BuildKit accepts bare boolean options (``rw``, ``ro``) next to ``key=value``
-    pairs, so those are recorded with an empty value. The shared
-    ``parse_buildx_csv_fields`` helper is not used here because it requires ``=``
-    on every field, which would reject the bare ``rw`` this package's own
-    ``to_dockerfile()`` emits for a writable bind mount.
+    pairs and applies last-wins semantics for repeated keys. Every ``from``
+    value is still returned in order so conflicting repeated pinned ``from=``
+    options can fail closed. The shared ``parse_buildx_csv_fields`` helper is
+    not used here because it requires ``=`` on every field, which would reject
+    the bare ``rw`` this package's own ``to_dockerfile()`` emits for a writable
+    bind mount.
     """
     try:
         records = list(csv.reader([specification], strict=True))
@@ -561,15 +574,17 @@ def _mount_options(specification: str, line: int) -> dict[str, str]:
     if len(records) != 1 or not records[0]:
         raise _line_error(line, "RUN --mount is missing its mount options")
     options: dict[str, str] = {}
+    from_values: list[str] = []
     for field in records[0]:
         key, separator, value = field.partition("=")
         name = key.lower()
         if not name:
             raise _line_error(line, "RUN --mount has an option with an empty name")
-        if name in options:
-            raise _line_error(line, f"RUN --mount repeats the {name!r} option")
-        options[name] = value if separator else ""
-    return options
+        option_value = value if separator else ""
+        options[name] = option_value
+        if name == "from":
+            from_values.append(option_value)
+    return options, tuple(from_values)
 
 
 def _pinned_reference(reference: str) -> str | None:

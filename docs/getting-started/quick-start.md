@@ -982,6 +982,153 @@ participates in `layer_payload()` and `content_hash()`, so a different pin
 rebuilds the layer, while omitting it keeps the existing unpinned Dockerfile and
 hash unchanged.
 
+## Lockfile-driven dependency layers
+
+`uv_sync()`, `pnpm_setup()`, and `pnpm_install_lockfile()` install the
+dependencies a project has already pinned in its lockfile. Every layer renders
+exec-form `RUN` instructions, so an active `SHELL` cannot change the command.
+The two install layers also keep the package manager's cache in a BuildKit cache
+mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI.
+
+### Python: `uv_sync()`
+
+Put `pyproject.toml` and `uv.lock` where the layer can read them, with
+`copy()` or with host `BindMount`s, set the workdir to that directory, then call
+`uv_sync()`. The layer never installs `uv`: take it from the base image,
+`add_python()`, or `copy_from_image()`.
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .copy_from_image("ghcr.io/astral-sh/uv:0.13.13", "/uv", "/usr/local/bin/uv")
+    # python:*-slim already carries the interpreter but no uv, so stopping
+    # downloads makes uv use the base image's Python instead of fetching its own.
+    .env({"UV_PYTHON_DOWNLOADS": "never"})
+    .workdir("/app")
+    .uv_sync(
+        no_dev=True,
+        no_install_project=True,
+        mounts=[
+            BindMount("/app/pyproject.toml", source="pyproject.toml"),
+            BindMount("/app/uv.lock", source="uv.lock"),
+        ],
+    )
+    .entrypoint([])
+)
+
+print(spec.to_dockerfile())
+# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+#     --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
+#     --mount=type=bind,source=uv.lock,target=/app/uv.lock \
+#     ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--no-install-project"]
+```
+
+`locked` defaults to `--locked`, so a stale `uv.lock` fails the build;
+`frozen=True` installs the lockfile as written and `locked=False` lets uv update
+it. `no_dev`, `no_install_project`, `no_install_workspace`, `no_editable`, and
+`compile_bytecode` pass the matching `uv sync` flag, while `group`,
+`only_group`, `no_group`, and `extra` accept a name or a sequence and are
+validated, sorted, and deduplicated so equivalent requests hash the same. uv's
+own conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra`
+with `all_extras`) are rejected when the layer is built.
+
+The bind mounts keep both manifests out of the final image while `uv sync` still
+reads them, and their host bytes are hashed into the spec, so editing either
+file rebuilds the layer.
+
+Use `active=True` to sync into an environment that `VIRTUAL_ENV` already names,
+such as `add_python()`'s `/opt/venv`, instead of creating a project `.venv`:
+
+```python
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .add_python("3.12")
+    .env({"UV_PYTHON_DOWNLOADS": "never"})
+    .workdir("/app")
+    .copy(("pyproject.toml", "uv.lock"), "/app/")
+    .uv_sync(active=True, no_dev=True)
+)
+# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--active"]
+```
+
+### Node: `pnpm_setup()` and `pnpm_install_lockfile()`
+
+`pnpm_setup()` installs the pnpm CLI on its own (no global package needed), so a
+later `pnpm_install_lockfile()` runs on an image that already provides Node and
+npm. Pin the bootstrap to an exact SemVer release and let the lockfile decide
+what gets installed:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .pnpm_setup(pnpm_version="9.12.3")
+    .copy(("package.json", "pnpm-lock.yaml"), "/app/")
+    .pnpm_install_lockfile(prod=True)
+    .entrypoint([])
+)
+
+print(spec.to_dockerfile())
+# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
+# ENV PNPM_HOME=/opt/pnpm
+# ENV PATH=/opt/pnpm/bin:$PATH
+# COPY package.json pnpm-lock.yaml /app/
+# RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store"]
+```
+
+The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
+`--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
+`CI=true` cannot silently force a frozen install. `--prod`, `--offline`, and
+`--ignore-scripts` are added when requested. The store is cache-mounted under
+the active user's home and named with `--store-dir`, because `PNPM_HOME=/opt/pnpm`
+would otherwise move the store out of the mount and into an image layer.
+
+Reuse the account an official Node image already ships with, and install pnpm
+as that user:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    # The install writes node_modules into the workdir, so the account must own it.
+    .run_commands("install -d -o 1000 -g 1000 /app")
+    .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+    .pnpm_setup(pnpm_version="9.12.3")
+    .pnpm_install_lockfile(
+        prod=True,
+        mounts=[
+            BindMount("/app/package.json", source="package.json"),
+            BindMount("/app/pnpm-lock.yaml", source="pnpm-lock.yaml"),
+        ],
+    )
+)
+# RUN ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
+# ENV PNPM_HOME=/home/node/.local/share/pnpm
+# ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/bin:$PATH
+# RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
+# RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... \
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store"]
+```
+
+A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
+`--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`.
+The `mkdir -p` guard creates the directory that holds the cache mount before it
+is mounted, because BuildKit would otherwise create that parent as root and
+leave it unwritable for the active user.
+
+### Without a cache mount
+
+With `buildkit=False`, or with a non-root user whose home is not statically known
+(an unknown numeric user, or `create_home=False` without an opt-in), neither
+layer can derive a cache target: `uv_sync()` passes `--no-cache` and
+`pnpm_install_lockfile()` leaves pnpm's own store default in place. Bind and
+secret mounts fail closed in portable mode, as they do for `run_commands()`, and
+a caller `CacheMount` on the same directory replaces the derived mount so its
+`id`, `sharing`, and ownership win without a duplicated target.
+
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`

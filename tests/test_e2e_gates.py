@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ import tests.test_integration as test_integration
 from tests.test_integration import (
     _BUILDAH_CHECK_TIMEOUT_SECONDS,
     _DOCKER_CHECK_TIMEOUT_SECONDS,
+    _DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS,
     _E2E_DOCKERFILE_SYNTAX,
     _PIN_DIGEST_ATTEMPTS,
     _PIN_DIGEST_TIMEOUT_SECONDS,
@@ -24,6 +26,63 @@ from tests.test_integration import (
     _pin_e2e_image,
     _pin_e2e_syntax,
 )
+
+
+def _registry_digest(digest: str) -> subprocess.CompletedProcess[bytes]:
+    """A successful ``docker buildx imagetools inspect`` result."""
+    return subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=json.dumps(digest).encode(), stderr=b""
+    )
+
+
+def _registry_failure(stderr: str) -> subprocess.CompletedProcess[bytes]:
+    """A failing ``docker buildx imagetools inspect`` result."""
+    return subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=stderr.encode())
+
+
+def _fake_docker_cli(
+    calls: list[list[str]],
+    *,
+    repo_digests: list[str] | None = None,
+    inspect_error: Exception | None = None,
+    registry: Sequence[subprocess.CompletedProcess[bytes] | Exception] = (),
+    timeouts: list[object] | None = None,
+) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+    """Stand in for the two docker CLI calls the digest pinning helpers make.
+
+    ``docker image inspect`` answers from local metadata, while
+    ``docker buildx imagetools inspect`` replays ``registry`` in order, so a test
+    states exactly what the daemon knows and what the registry returns.
+    """
+    remaining = list(registry)
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(list(args))
+        if timeouts is not None:
+            timeouts.append(kwargs.get("timeout"))
+        if args[1:3] == ["image", "inspect"]:
+            if inspect_error is not None:
+                raise inspect_error
+            if repo_digests is None:
+                return subprocess.CompletedProcess(
+                    args=args, returncode=1, stdout=b"", stderr=b"no such image"
+                )
+            return subprocess.CompletedProcess(
+                args=args, returncode=0, stdout=json.dumps(repo_digests).encode(), stderr=b""
+            )
+        if not remaining:
+            pytest.fail(f"unexpected docker call: {args}")
+        outcome = remaining.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return run
+
+
+def _registry_attempts(calls: Sequence[Sequence[str]]) -> int:
+    """Count registry digest lookups in a recorded docker CLI call log."""
+    return sum(1 for call in calls if list(call[1:3]) == ["buildx", "imagetools"])
 
 
 class TestDockerAvailabilityGate:
@@ -189,21 +248,21 @@ class TestE2eDigestPinning:
     """Unit tests for once-per-session E2E image and syntax digest pinning."""
 
     _VALID_DIGEST = "sha256:" + "a" * 64
+    _OTHER_DIGEST = "sha256:" + "b" * 64
 
-    def test_resolves_once_and_caches_per_ref(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_uses_the_digest_the_local_daemon_records_once_per_ref(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
-        calls: list[object] = []
-
-        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            calls.append((args[0], kwargs.get("timeout")))
-            return subprocess.CompletedProcess(
-                args=list(args[0]) if isinstance(args[0], list) else [],
-                returncode=0,
-                stdout=json.dumps(self._VALID_DIGEST).encode(),
-                stderr=b"",
-            )
-
-        monkeypatch.setattr(subprocess, "run", fake_run)
+        calls: list[list[str]] = []
+        timeouts: list[object] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls, repo_digests=[f"alpine@{self._VALID_DIGEST}"], timeouts=timeouts
+            ),
+        )
 
         first = _pin_e2e_image("alpine:3.20")
         second = _pin_e2e_image("alpine:3.20")
@@ -211,18 +270,86 @@ class TestE2eDigestPinning:
         assert first == f"alpine:3.20@{self._VALID_DIGEST}"
         assert second == first
         assert calls == [
-            (
-                [
-                    "docker",
-                    "buildx",
-                    "imagetools",
-                    "inspect",
-                    "alpine:3.20",
-                    "--format",
-                    "{{json .Manifest.Digest}}",
+            ["docker", "image", "inspect", "alpine:3.20", "--format", "{{json .RepoDigests}}"]
+        ]
+        assert timeouts == [_DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS]
+
+    def test_prefers_the_digest_for_the_requested_repository(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                repo_digests=[
+                    f"mirror.internal/library/alpine@{self._OTHER_DIGEST}",
+                    f"docker.io/library/alpine@{self._VALID_DIGEST}",
                 ],
-                _PIN_DIGEST_TIMEOUT_SECONDS,
-            )
+            ),
+        )
+
+        assert _pin_e2e_image("alpine:3.20") == f"alpine:3.20@{self._VALID_DIGEST}"
+
+    def test_ignores_repository_digests_recorded_for_another_repository(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                repo_digests=[f"mirror.internal/alpine@{self._OTHER_DIGEST}"],
+                registry=[_registry_digest(self._VALID_DIGEST)],
+            ),
+        )
+
+        assert _pin_e2e_image("alpine:3.20") == f"alpine:3.20@{self._VALID_DIGEST}"
+
+    @pytest.mark.parametrize(
+        "inspect_error",
+        [
+            pytest.param(None, id="image-not-present"),
+            pytest.param(
+                subprocess.TimeoutExpired(cmd=["docker", "image", "inspect"], timeout=15),
+                id="daemon-timeout",
+            ),
+        ],
+    )
+    def test_asks_the_registry_when_the_daemon_holds_no_repository_digest(
+        self, monkeypatch: pytest.MonkeyPatch, inspect_error: Exception | None
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[list[str]] = []
+        timeouts: list[object] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                inspect_error=inspect_error,
+                registry=[_registry_digest(self._VALID_DIGEST)],
+                timeouts=timeouts,
+            ),
+        )
+
+        assert _pin_e2e_image("alpine:3.20") == f"alpine:3.20@{self._VALID_DIGEST}"
+        assert timeouts == [_DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS, _PIN_DIGEST_TIMEOUT_SECONDS]
+        assert calls == [
+            ["docker", "image", "inspect", "alpine:3.20", "--format", "{{json .RepoDigests}}"],
+            [
+                "docker",
+                "buildx",
+                "imagetools",
+                "inspect",
+                "alpine:3.20",
+                "--format",
+                "{{json .Manifest.Digest}}",
+            ],
         ]
 
     def test_returns_already_pinned_ref_without_calling_docker(
@@ -232,7 +359,7 @@ class TestE2eDigestPinning:
         already_pinned = f"alpine:3.20@{self._VALID_DIGEST}"
 
         def unexpected_run(*_args: object, **_kwargs: object) -> None:
-            pytest.fail("Already-pinned refs must not invoke docker buildx imagetools")
+            pytest.fail("Already-pinned refs must not contact Docker")
 
         monkeypatch.setattr(subprocess, "run", unexpected_run)
         assert _pin_e2e_image(already_pinned) == already_pinned
@@ -241,12 +368,7 @@ class TestE2eDigestPinning:
         "transient_failure",
         [
             pytest.param(
-                subprocess.CompletedProcess(
-                    args=[],
-                    returncode=1,
-                    stdout=b"",
-                    stderr=b"unexpected status from HEAD request: 502 Bad Gateway",
-                ),
+                _registry_failure("unexpected status from HEAD request: 502 Bad Gateway"),
                 id="http-502",
             ),
             pytest.param(
@@ -266,48 +388,68 @@ class TestE2eDigestPinning:
         monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
         sleeps: list[float] = []
         monkeypatch.setattr(time, "sleep", sleeps.append)
-        attempts = 0
-
-        def flaky_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            nonlocal attempts
-            attempts += 1
-            if attempts < _PIN_DIGEST_ATTEMPTS:
-                if isinstance(transient_failure, Exception):
-                    raise transient_failure
-                return transient_failure
-            return subprocess.CompletedProcess(
-                args=[],
-                returncode=0,
-                stdout=json.dumps(self._VALID_DIGEST).encode(),
-                stderr=b"",
-            )
-
-        monkeypatch.setattr(subprocess, "run", flaky_run)
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                registry=[
+                    *([transient_failure] * (_PIN_DIGEST_ATTEMPTS - 1)),
+                    _registry_digest(self._VALID_DIGEST),
+                ],
+            ),
+        )
 
         assert _pin_e2e_image("node:22-slim") == f"node:22-slim@{self._VALID_DIGEST}"
-        assert attempts == _PIN_DIGEST_ATTEMPTS
+        assert _registry_attempts(calls) == _PIN_DIGEST_ATTEMPTS
         assert sleeps == [1, 2]
+
+    def test_fails_fast_on_registry_rate_limit_with_remediation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                registry=[
+                    _registry_failure(
+                        "ERROR: unexpected status from HEAD request to "
+                        "https://registry-1.docker.io/v2/library/node/manifests/22-slim: "
+                        "429 Too Many Requests"
+                    )
+                ],
+            ),
+        )
+
+        with pytest.raises(pytest.fail.Exception, match="rate limited") as exc_info:
+            _pin_e2e_image("node:22-slim")
+        assert "docker login" in str(exc_info.value)
+        assert sleeps == []
+        assert _registry_attempts(calls) == 1
 
     def test_fails_immediately_on_non_transient_registry_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
-        attempts = 0
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _fake_docker_cli(
+                calls,
+                registry=[_registry_failure("ERROR: docker.io/library/nonexistent:tag: not found")],
+            ),
+        )
 
-        def failing_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            nonlocal attempts
-            attempts += 1
-            return subprocess.CompletedProcess(
-                args=[],
-                returncode=1,
-                stdout=b"",
-                stderr=b"ERROR: docker.io/library/nonexistent:tag: not found",
-            )
-
-        monkeypatch.setattr(subprocess, "run", failing_run)
         with pytest.raises(pytest.fail.Exception, match="not found"):
             _pin_e2e_image("nonexistent:tag")
-        assert attempts == 1
+        assert _registry_attempts(calls) == 1
 
     @pytest.mark.parametrize(
         "stdout",
@@ -317,32 +459,34 @@ class TestE2eDigestPinning:
             pytest.param(b"null", id="null-digest"),
         ],
     )
-    def test_fails_closed_on_malformed_inspect_output(
+    def test_fails_closed_on_malformed_registry_digest_output(
         self, monkeypatch: pytest.MonkeyPatch, stdout: bytes
     ) -> None:
         monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[list[str]] = []
         monkeypatch.setattr(
             subprocess,
             "run",
-            lambda *_args, **_kwargs: subprocess.CompletedProcess(
-                args=[], returncode=0, stdout=stdout, stderr=b""
+            _fake_docker_cli(
+                calls,
+                registry=[
+                    subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=b"")
+                ],
             ),
         )
+
         with pytest.raises(pytest.fail.Exception, match="invalid"):
             _pin_e2e_image("alpine:3.20")
 
-    def test_pin_e2e_syntax_pins_default_dockerfile_frontend(
+    def test_pin_e2e_syntax_pins_the_default_dockerfile_frontend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[list[str]] = []
         monkeypatch.setattr(
             subprocess,
             "run",
-            lambda *_args, **_kwargs: subprocess.CompletedProcess(
-                args=[],
-                returncode=0,
-                stdout=json.dumps(self._VALID_DIGEST).encode(),
-                stderr=b"",
-            ),
+            _fake_docker_cli(calls, registry=[_registry_digest(self._VALID_DIGEST)]),
         )
+
         assert _pin_e2e_syntax() == f"{_E2E_DOCKERFILE_SYNTAX}@{self._VALID_DIGEST}"

@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING, Any, Final
 
 from containerspec.layers import AddPython, AnyLayer, CopyFromImage, layer_payload, uv_image_ref
 from containerspec.renderers import build_render_context, render_layer
-from containerspec.validation import SpecValidationError, validate_image_ref
+from containerspec.validation import (
+    SpecValidationError,
+    validate_bool,
+    validate_dockerfile_header,
+    validate_image_ref,
+)
 
 if TYPE_CHECKING:
     from containerspec.spec import ImageSpec, StageSpec
@@ -210,11 +215,24 @@ def _render_stage_body(
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     canonical_copy_sources: bool = False,
     staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
+    header_lines: Sequence[str] = (),
+    comments: bool = True,
 ) -> list[str]:
-    """Render the optional syntax header, ``FROM`` line, and layers for a single stage."""
+    """Render the optional file header, ``FROM`` line, and layers for a single stage.
+
+    ``include_header`` marks the stage that begins the Dockerfile, which owns the
+    single ``# syntax=`` directive and the caller's presentation-only
+    ``header_lines``. ``comments=False`` drops generated layer annotations; a
+    layer that renders nothing then adds no separator blank line either.
+    """
     lines: list[str] = []
     if include_header and buildkit and syntax is not None:
         lines.append(f"# syntax={syntax}")
+    if include_header and header_lines:
+        lines.extend(header_lines)
+        # The blank line keeps BuildKit from reading the header as the FROM's
+        # doc comment (`DocComment`), which would attach it to the stage.
+        lines.append("")
 
     validated_from = validate_image_ref(from_ref, field="base image")
     if stage_as is not None:
@@ -224,19 +242,20 @@ def _render_stage_body(
 
     ctx = build_render_context(spec, up_to=0, buildkit=buildkit)
     for i, layer in enumerate(spec.layers):
-        lines.append("")
-        lines.extend(
-            render_layer(
-                spec,
-                layer,
-                ctx,
-                resolved_digests=resolved_digests,
-                canonical_copy_sources=canonical_copy_sources,
-                staged_copy_sources=(
-                    staged_copy_sources.get(i) if staged_copy_sources is not None else None
-                ),
-            )
+        rendered = render_layer(
+            spec,
+            layer,
+            ctx,
+            resolved_digests=resolved_digests,
+            canonical_copy_sources=canonical_copy_sources,
+            staged_copy_sources=(
+                staged_copy_sources.get(i) if staged_copy_sources is not None else None
+            ),
+            comments=comments,
         )
+        if rendered:
+            lines.append("")
+            lines.extend(rendered)
         ctx.update(layer)
     return lines
 
@@ -248,8 +267,18 @@ def render_dockerfile(
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
     staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
+    header: str | Sequence[str] | None = None,
+    comments: bool = True,
 ) -> str:
-    """Render the full multi-stage Dockerfile for ``spec`` and its collected stages."""
+    """Render the full multi-stage Dockerfile for ``spec`` and its collected stages.
+
+    ``header`` and ``comments`` are presentation-only: they are validated and
+    consumed here, and the canonical payload deliberately renders through
+    ``_render_stage_body`` without them, so neither can reach
+    ``content_hash()``, ``tag()``, or ``build()``.
+    """
+    header_lines = validate_dockerfile_header(header)
+    include_comments = validate_bool(comments, field="comments")
     digests: Mapping[str, str] = resolved_digests or {}
     collected_stages = collect_stages(spec)
     from_ref = pinned_from_ref(spec, digests)
@@ -265,6 +294,8 @@ def render_dockerfile(
             resolved_digests=digests,
             syntax=syntax,
             staged_copy_sources=final_staged,
+            header_lines=header_lines,
+            comments=include_comments,
         )
         return "\n".join(lines) + "\n"
 
@@ -277,13 +308,16 @@ def render_dockerfile(
                 stage.spec,
                 from_ref=stage_from,
                 buildkit=buildkit,
-                # The first stage carries the (single) syntax header so the
-                # directive is emitted through the same path as single-stage specs.
+                # The first stage carries the (single) syntax directive and any
+                # caller header, so both are emitted through the same path as
+                # single-stage specs.
                 include_header=stage_idx == 0,
                 stage_as=stage.name,
                 resolved_digests=digests,
                 syntax=syntax,
                 staged_copy_sources=stage_staged,
+                header_lines=header_lines,
+                comments=include_comments,
             )
         )
         lines.append("")
@@ -301,6 +335,8 @@ def render_dockerfile(
             resolved_digests=digests,
             syntax=syntax,
             staged_copy_sources=final_staged,
+            header_lines=header_lines,
+            comments=include_comments,
         )
     )
     return "\n".join(lines) + "\n"

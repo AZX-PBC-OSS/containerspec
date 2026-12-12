@@ -43,7 +43,10 @@ from containerspec.layers import (
     PnpmInstall,
     RunCommands,
     RunMount,
+    RunScript,
     RustInstall,
+    Shell,
+    Stopsignal,
     SwitchUser,
     SystemUpdate,
     User,
@@ -67,7 +70,10 @@ from containerspec.validation import (
     validate_package,
     validate_python_requirement,
     validate_repo_name,
+    validate_run_script_shell,
+    validate_shell_commands,
     validate_stage_name,
+    validate_stopsignal,
     validate_str,
     validate_target_stage,
     validate_tuple,
@@ -620,6 +626,61 @@ class ImageSpec:
         """
         return self._with(RunCommands(commands=commands, mounts=tuple(mounts)))
 
+    def run_script(
+        self,
+        script: str,
+        *,
+        shell: str | Sequence[str] | None = None,
+        mounts: Sequence[RunMount] = (),
+    ) -> ImageSpec:
+        """Run a multiline shell script as one ``RUN`` layer.
+
+        BuildKit runs the body as a quoted heredoc, so newlines, indentation,
+        comments, blank lines, quoting, and ``$VAR`` references reach the shell
+        exactly as written instead of being chained with ``&&`` and re-quoted.
+        Multi-line shell scripts follow ordinary shell exit-status rules rather
+        than ``&&`` chaining; add ``set -eu`` at the top for fail-fast
+        execution. With BuildKit, a body whose first line is a ``#!`` shebang
+        runs under that interpreter. Portable (``buildkit=False``) output has
+        no heredoc syntax, so it hands the same body to the active shell (the
+        one selected by :meth:`shell`, or ``/bin/sh -c``) and rejects a shebang
+        script when ``shell=None``, because the classic builder treats the
+        shebang as a comment and never starts the interpreter it names.
+
+        Args:
+            script: The script body. Indentation and blank lines are preserved;
+                a trailing newline is added when absent, so a script written with
+                or without its final newline hashes and renders identically. LF
+                and tab are allowed; NUL, CR, other control characters, and
+                Unicode line separators are rejected.
+            shell: The interpreter argv that reads the script from stdin, for
+                example ``"python3"`` or ``["/bin/bash", "-euo", "pipefail"]``.
+                A ``str`` is a one-argument argv. ``None`` (default) uses the
+                active shell from :meth:`shell`, including one inherited from a
+                parent stage; an explicit ``shell=`` selects the stdin interpreter instead.
+            mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
+                order. They behave exactly as in :meth:`run_commands`: both
+                types inherit the active non-root user's ownership unless
+                ``uid``/``gid`` is set, a :class:`CacheMount` is omitted from
+                portable output, and a :class:`SecretMount` requires BuildKit
+                because :meth:`build` does not forward build secrets.
+
+        Raises:
+            TypeError: If ``shell`` is a bare ``bytes``/``bytearray`` or not a
+                sequence, if ``mounts`` is not a sequence, or if a mount is not a
+                :class:`CacheMount` or :class:`SecretMount`.
+            ValueError: If ``script`` is not a ``str``, is blank, or carries a
+                character that would corrupt the heredoc (``SpecValidationError``),
+                or if ``shell`` is empty or names an invalid executable.
+        """
+        return self._with(
+            RunScript(
+                script=script,
+                shell=validate_run_script_shell(shell),
+                mounts=tuple(mounts),
+            )
+        )
+
     def workdir(self, path: str) -> ImageSpec:
         """Set the working directory (WORKDIR).
 
@@ -800,6 +861,59 @@ class ImageSpec:
     def volume(self, *paths: str) -> ImageSpec:
         validated = tuple(sorted(validate_volume_path(path, field="volume path") for path in paths))
         return self._with(Volume(paths=validated))
+
+    def stopsignal(self, signal: str | int) -> ImageSpec:
+        """Set the signal the runtime sends to stop the container (``STOPSIGNAL``).
+
+        Docker and Podman send this signal first when stopping the container and
+        only escalate to ``SIGKILL`` after the grace period, so it must match the
+        signal the wrapped process handles for a graceful shutdown (``SIGQUIT``
+        for nginx, ``SIGINT`` for JVM and Python applications).
+
+        Args:
+            signal: A Linux signal name such as ``"SIGTERM"`` or ``"term"``, or a
+                signal number between 1 and 64. Names are case-insensitive, an
+                optional single ``SIG`` prefix is normalized, and the real-time
+                spellings ``"RTMIN"``, ``"RTMIN+1"`` through ``"RTMIN+15"``,
+                ``"RTMAX-14"`` through ``"RTMAX-1"``, and ``"RTMAX"`` are
+                accepted. Names and numbers are never cross-mapped, so ``9``
+                renders ``STOPSIGNAL 9`` while ``"KILL"`` renders
+                ``STOPSIGNAL SIGKILL``.
+
+        Raises:
+            ValueError: If ``signal`` is a boolean, an out-of-range number, or not
+                a known Linux signal name (including ``"SIG"`` alone, a
+                ``"SIGSIGTERM"`` double prefix, or a non-ASCII lookalike).
+        """
+        return self._with(Stopsignal(signal=validate_stopsignal(signal)))
+
+    def shell(self, commands: Sequence[str]) -> ImageSpec:
+        """Override the shell for later shell-form instructions (``SHELL``).
+
+        The directive applies to every subsequent shell-form ``RUN``, ``CMD``,
+        and ``ENTRYPOINT``, including commands and scripts emitted by
+        :meth:`run_commands` and :meth:`run_script`. The built-in layers that
+        emit POSIX shell syntax (:meth:`add_python`,
+        :meth:`chown`, and :meth:`user`) are insulated from any :class:`Shell`
+        layer declared in this spec or an ancestor stage: they keep running
+        under ``/bin/sh`` so a non-POSIX shell cannot break them (a base
+        image's own ``Config.Shell`` is not inspected).
+
+        Args:
+            commands: The shell argv, for example
+                ``["/bin/bash", "-euo", "pipefail", "-c"]`` or
+                ``["cmd.exe", "/S", "/C"]``. The final argument must consume
+                the command string (such as ``"-c"`` or ``"/C"``). It renders
+                as a JSON exec-form array, so element content needs no quoting.
+
+        Raises:
+            TypeError: If ``commands`` is ``None``, a bare
+                ``str``/``bytes``/``bytearray``, or not a sequence.
+            ValueError: If ``commands`` is empty, an element is not a ``str``,
+                the executable is blank, or an element contains a control
+                character, a Unicode line separator, or a lone surrogate.
+        """
+        return self._with(Shell(commands=validate_shell_commands(commands)))
 
     def healthcheck(
         self,
@@ -1160,8 +1274,9 @@ class ImageSpec:
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
                 rendering (``False``). Layers portable rendering cannot express — an
                 explicit ``add_python(uv_version=...)``, a ``SecretMount`` on
-                ``run_commands()``, or ``COPY --chmod`` — require ``buildkit=True``
-                and raise ``ValueError`` before any I/O.
+                ``run_commands()`` or ``run_script()``, a ``run_script()`` body
+                with a leading ``#!`` shebang, or ``COPY --chmod`` — require
+                ``buildkit=True`` and raise ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -1309,9 +1424,10 @@ class ImageSpec:
         target-independent. Invalid or unknown stage names raise ``ValueError``.
 
         A layer portable rendering cannot express — an explicit
-        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
-        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
-        ``ValueError`` otherwise.
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()`` or
+        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang, or
+        ``COPY --chmod`` — requires ``buildkit=True`` and raises ``ValueError``
+        otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
@@ -1390,6 +1506,8 @@ class ImageSpec:
         buildkit: bool = True,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
     ) -> str:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
@@ -1430,10 +1548,29 @@ class ImageSpec:
         mappings raise ``ValueError``.
 
         A layer portable rendering cannot express — an explicit
-        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()``,
-        or ``COPY --chmod`` — requires ``buildkit=True`` and raises
-        ``ValueError`` otherwise: portable rendering can only verify the
-        built-in uv tarball against its baked-in checksums.
+        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()`` or
+        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang, or
+        ``COPY --chmod`` — requires ``buildkit=True`` and raises ``ValueError``
+        otherwise. Portable ``add_python()`` rendering can only verify the built-in
+        uv tarball against its baked-in checksums.
+
+        ``stopsignal()`` renders ``STOPSIGNAL``, ``shell()`` renders ``SHELL``
+        (and keeps the built-in POSIX shell steps on ``/bin/sh``), and
+        ``run_script()`` renders each multiline script as a BuildKit heredoc, or
+        as the active shell's argument under ``buildkit=False``.
+
+        ``header`` prepends presentation-only comment lines (a ``str`` or a
+        sequence of lines) once per Dockerfile: after ``# syntax=`` when it is
+        emitted, otherwise at line 1, always followed by a blank line before the
+        first ``FROM``. Blank lines become a bare ``#``, lines already starting
+        with ``#`` are kept, and any other line is prefixed with ``# ``.
+        Parser-directive lines (``syntax=``, ``escape=``, ``check=``) are
+        rejected (pass ``syntax=`` for the real directive). ``comments=False``
+        drops the generated per-layer ``# ...`` annotations, including layers
+        whose only output is that annotation, while keeping ``# syntax=``, the
+        header, and ``#``/``#!`` lines inside a ``run_script()`` body. Both
+        options are strictly presentation-only: they never reach
+        ``content_hash()``, ``tag()``, the canonical payload, or ``build()``.
         """
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")
@@ -1442,7 +1579,13 @@ class ImageSpec:
             if resolved_digests is not None
             else None
         )
-        return self._render_dockerfile(buildkit=buildkit, syntax=syntax, resolved_digests=digests)
+        return self._render_dockerfile(
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=digests,
+            header=header,
+            comments=comments,
+        )
 
     def _render_dockerfile(
         self,
@@ -1451,6 +1594,8 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
     ) -> str:
         return _graph.render_dockerfile(
             self,
@@ -1458,6 +1603,8 @@ class ImageSpec:
             syntax=syntax,
             resolved_digests=resolved_digests,
             staged_copy_sources=staged_copy_sources,
+            header=header,
+            comments=comments,
         )
 
     def _prepare_build_context(
@@ -1664,7 +1811,8 @@ class ImageSpec:
         does not forward build secrets; render with :meth:`to_dockerfile` and
         build externally with ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
-        ``add_python(uv_version=...)`` or ``COPY --chmod`` requires a
+        ``add_python(uv_version=...)``, a ``run_script()`` body with a leading
+        ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a
         BuildKit-capable backend and raises ``ValueError`` before staging or
         backend execution otherwise. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a

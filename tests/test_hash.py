@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
@@ -712,6 +713,34 @@ class TestCopyCanonicalRenderSha256:
         assert first.tag("app", client=None) == second.tag("app", client=None)
 
 
+class TestStopsignalAndShellHash:
+    def test_named_and_numbered_signals_are_distinct_images(self) -> None:
+        named = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGTERM")
+        numbered = ImageSpec.from_registry("base", pin_digest=False).stopsignal(15)
+
+        assert named.content_hash(client=None) != numbered.content_hash(client=None)
+        assert (
+            named._canonical_payload(client=None)["render_sha256"]
+            != numbered._canonical_payload(client=None)["render_sha256"]
+        )
+
+    def test_shell_joins_the_canonical_payload_and_rendered_identity(self) -> None:
+        plain = ImageSpec.from_registry("base", pin_digest=False).add_python("3.12")
+        custom = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/false"])
+            .add_python("3.12")
+        )
+
+        custom_payload = custom._canonical_payload(client=None)
+        assert custom_payload["layers"][0] == {"type": "shell", "commands": ["/bin/false"]}
+        assert custom_payload["layers"][1] == {"type": "add_python", "version": "3.12"}
+        assert (
+            custom_payload["render_sha256"]
+            != plain._canonical_payload(client=None)["render_sha256"]
+        )
+
+
 class TestRunCommandsMountHash:
     def test_mount_order_is_semantic(self) -> None:
         cache = CacheMount("/var/cache/app")
@@ -739,6 +768,130 @@ class TestRunCommandsMountHash:
 
         assert len(portable) == 64
         assert "--mount" not in spec.to_dockerfile(buildkit=False)
+
+
+class TestRunScriptHash:
+    """``run_script()`` identity: canonical body, explicit interpreter, and gating."""
+
+    def test_trailing_newline_spellings_share_one_hash_and_payload(self) -> None:
+        without_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+        with_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+
+        assert without_newline._canonical_payload(client=None) == with_newline._canonical_payload(
+            client=None
+        )
+        assert without_newline.content_hash(client=None) == with_newline.content_hash(client=None)
+
+    def test_explicit_shell_changes_the_rendered_identity(self) -> None:
+        active_shell = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+        explicit_shell = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script("echo hi\n", shell="bash")
+
+        assert (
+            active_shell._canonical_payload(client=None)["render_sha256"]
+            != explicit_shell._canonical_payload(client=None)["render_sha256"]
+        )
+        assert active_shell.content_hash(client=None) != explicit_shell.content_hash(client=None)
+
+    def test_portable_hash_degrades_a_cache_mount_instead_of_failing(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "make\n", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        portable = spec.content_hash(client=None, buildkit=False)
+
+        assert len(portable) == 64
+        assert "--mount" not in spec.to_dockerfile(buildkit=False)
+
+    @pytest.mark.parametrize(
+        "spec_factory",
+        [
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).run_script(
+                    "#!/usr/bin/env python3\nprint('hi')\n"
+                ),
+                id="shebang",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).run_script(
+                    "make\n", mounts=[SecretMount("build_token")]
+                ),
+                id="secret-mount",
+            ),
+        ],
+    )
+    def test_portable_identity_fails_closed(self, spec_factory: Callable[[], ImageSpec]) -> None:
+        spec = spec_factory()
+
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.content_hash(client=None, buildkit=False)
+        with pytest.raises(ValueError, match="requires BuildKit"):
+            spec.tag("app", client=None, buildkit=False)
+
+    def test_buildkit_identity_is_available_for_shebang_and_secret_mounts(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "#!/usr/bin/env python3\nprint('hi')\n", mounts=[SecretMount("build_token")]
+        )
+
+        assert len(spec.content_hash(client=None)) == 64
+        assert spec.tag("app", client=None).startswith("app:sha-")
+
+
+class TestPresentationOnlyFormattingHash:
+    """``header=``/``comments=`` shape the rendered text and never the identity."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .stopsignal("SIGTERM")
+            .run_script("echo hi\n")
+        )
+
+    @pytest.mark.parametrize(
+        ("header", "comments"),
+        [
+            pytest.param(None, False, id="comments-off"),
+            pytest.param("DO NOT EDIT", False, id="header-and-comments-off"),
+            pytest.param(["DO NOT EDIT", "Owner: platform"], True, id="header-only"),
+        ],
+    )
+    def test_options_change_only_the_rendered_text(
+        self, header: str | list[str] | None, comments: bool
+    ) -> None:
+        spec = self._spec()
+        baseline_hash = spec.content_hash(client=None)
+        baseline_json = spec._canonical_json(client=None)
+        baseline_render_sha = spec._canonical_payload(client=None)["render_sha256"]
+        baseline_tag = spec.tag("app", client=None)
+
+        rendered = spec.to_dockerfile(header=header, comments=comments)
+
+        assert rendered != spec.to_dockerfile()
+        assert spec.content_hash(client=None) == baseline_hash
+        assert spec._canonical_json(client=None) == baseline_json
+        assert spec._canonical_payload(client=None)["render_sha256"] == baseline_render_sha
+        assert spec.tag("app", client=None) == baseline_tag
+
+    def test_multistage_identity_and_stage_hashes_ignore_presentation_options(self) -> None:
+        builder = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .stopsignal("SIGTERM")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            builder, "/a", "/a"
+        )
+        baseline_json = spec._canonical_json(client=None)
+        baseline_hash = spec.content_hash(client=None)
+
+        rendered = spec.to_dockerfile(header=["DO NOT EDIT", "Owner: platform"], comments=False)
+
+        assert "# Owner: platform" in rendered
+        assert "# stopsignal" not in rendered
+        assert spec._canonical_json(client=None) == baseline_json
+        assert spec.content_hash(client=None) == baseline_hash
 
 
 class TestAddPythonUvPinHash:

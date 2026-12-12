@@ -19,6 +19,7 @@ from containerspec.validation import (
     validate_buildx_cache_spec,
     validate_cache_mount_id,
     validate_directive_value,
+    validate_dockerfile_header,
     validate_image_ref,
     validate_label_key,
     validate_label_mapping,
@@ -35,8 +36,12 @@ from containerspec.validation import (
     validate_python_index_url,
     validate_python_requirement,
     validate_repo_name,
+    validate_run_script_shell,
+    validate_script,
     validate_secret_mount_id,
+    validate_shell_commands,
     validate_stage_name,
+    validate_stopsignal,
     validate_str,
     validate_target_stage,
     validate_tuple,
@@ -1236,6 +1241,373 @@ def test_buildx_cache_spec_errors_never_echo_the_entry() -> None:
             validate_buildx_cache_spec(entry, field="cache_to[0]")
 
         assert secret not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("signal", "expected"),
+    [
+        pytest.param("SIGTERM", "SIGTERM", id="sig-prefixed"),
+        pytest.param("term", "SIGTERM", id="lowercase"),
+        pytest.param("SigQuit", "SIGQUIT", id="mixed-case"),
+        pytest.param("KILL", "SIGKILL", id="name-without-prefix"),
+        pytest.param("IOT", "SIGIOT", id="alias-iot"),
+        pytest.param("RTMIN", "SIGRTMIN", id="realtime-min"),
+        pytest.param("RTMIN+1", "SIGRTMIN+1", id="realtime-min-plus-one"),
+        pytest.param("RTMIN+15", "SIGRTMIN+15", id="realtime-min-plus-max"),
+        pytest.param("RTMAX-14", "SIGRTMAX-14", id="realtime-max-minus-max"),
+        pytest.param("RTMAX-1", "SIGRTMAX-1", id="realtime-max-minus-one"),
+        pytest.param("RTMAX", "SIGRTMAX", id="realtime-max"),
+        pytest.param(1, "1", id="int-min"),
+        pytest.param(64, "64", id="int-max"),
+        pytest.param("9", "9", id="numeric-string"),
+        pytest.param("64", "64", id="numeric-string-max"),
+    ],
+)
+def test_stopsignal_canonicalizes_names_and_numbers(signal: object, expected: str) -> None:
+    assert validate_stopsignal(signal) == expected
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+        pytest.param(0, id="int-zero"),
+        pytest.param(65, id="int-too-high"),
+        pytest.param(-1, id="int-negative"),
+        pytest.param(9.0, id="float"),
+        pytest.param("0", id="zero-string"),
+        pytest.param("00", id="double-zero"),
+        pytest.param("09", id="leading-zero"),
+        pytest.param("+9", id="plus-sign"),
+        pytest.param("-1", id="minus-sign"),
+        pytest.param("65", id="numeric-too-high"),
+        pytest.param(" 9", id="leading-space"),
+        pytest.param("9 ", id="trailing-space"),
+        pytest.param("\t9", id="tab"),
+        pytest.param("\u0669", id="arabic-indic-nine"),
+        pytest.param("\uff19", id="fullwidth-nine"),
+        pytest.param("SIG", id="sig-alone"),
+        pytest.param("SIGSIGTERM", id="double-prefix"),
+        pytest.param("RTMIN+0", id="realtime-min-plus-zero"),
+        pytest.param("RTMIN+16", id="realtime-min-overflow"),
+        pytest.param("RTMAX-15", id="realtime-max-underrun"),
+        pytest.param("UNUSED", id="duplicate-sys-alias"),
+        pytest.param("$VAR", id="variable"),
+        pytest.param("SIG TERM", id="inner-space"),
+        pytest.param("SIGTERM\n", id="trailing-newline"),
+        pytest.param("SIGTERM\x00", id="nul"),
+        pytest.param("", id="empty"),
+        pytest.param(None, id="none"),
+        pytest.param([9], id="list"),
+    ],
+)
+def test_stopsignal_rejects_values_outside_the_signal_contract(signal: object) -> None:
+    with pytest.raises(SpecValidationError, match="stopsignal"):
+        validate_stopsignal(signal)
+
+
+def test_stopsignal_never_cross_maps_names_and_numbers() -> None:
+    assert validate_stopsignal(9) == "9"
+    assert validate_stopsignal("9") == "9"
+    assert validate_stopsignal("KILL") == "SIGKILL"
+    assert validate_stopsignal(9) != validate_stopsignal("KILL")
+
+
+def test_stopsignal_accepts_every_name_in_the_linux_signal_table() -> None:
+    standard_names = (
+        "ABRT",
+        "ALRM",
+        "BUS",
+        "CHLD",
+        "CLD",
+        "CONT",
+        "FPE",
+        "HUP",
+        "ILL",
+        "INT",
+        "IO",
+        "IOT",
+        "KILL",
+        "PIPE",
+        "POLL",
+        "PROF",
+        "PWR",
+        "QUIT",
+        "SEGV",
+        "STKFLT",
+        "STOP",
+        "SYS",
+        "TERM",
+        "TRAP",
+        "TSTP",
+        "TTIN",
+        "TTOU",
+        "URG",
+        "USR1",
+        "USR2",
+        "VTALRM",
+        "WINCH",
+        "XCPU",
+        "XFSZ",
+    )
+    realtime_names = (
+        "RTMIN",
+        *(f"RTMIN+{offset}" for offset in range(1, 16)),
+        *(f"RTMAX-{offset}" for offset in range(14, 0, -1)),
+        "RTMAX",
+    )
+    names = (*standard_names, *realtime_names)
+
+    assert len(names) == 65
+    for name in names:
+        assert validate_stopsignal(name) == f"SIG{name}", name
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [pytest.param("9" * 5000, id="numeric-string"), pytest.param(10**5000, id="integer")],
+)
+def test_stopsignal_rejects_oversized_numbers_with_the_public_error(signal: object) -> None:
+    with pytest.raises(SpecValidationError, match="stopsignal"):
+        validate_stopsignal(signal)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        pytest.param(["/bin/bash", "-euo", "pipefail", "-c"], id="list"),
+        pytest.param(("/bin/sh", "-c"), id="tuple"),
+        pytest.param(["/bin/false"], id="single-command"),
+        pytest.param(["cmd.exe", "/S", "/C"], id="windows-shell"),
+        pytest.param(["/usr/bin/env", "bash", "-c"], id="shebang-style"),
+    ],
+)
+def test_shell_commands_accept_any_sequence_and_store_a_tuple(commands: object) -> None:
+    assert validate_shell_commands(commands) == tuple(commands)  # type: ignore[arg-type]  # parametrized sequences
+
+
+def test_shell_commands_preserve_argument_text_verbatim() -> None:
+    commands = ["/bin/sh", "-c", 'printf "%s\\n" "a b" $LITERAL']
+    assert validate_shell_commands(commands) == tuple(commands)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("/bin/sh", id="bare-string"),
+        pytest.param(b"/bin/sh", id="bytes"),
+        pytest.param(bytearray(b"/bin/sh"), id="bytearray"),
+        pytest.param(42, id="int"),
+        pytest.param({"/bin/sh"}, id="set"),
+    ],
+)
+def test_shell_commands_reject_a_non_sequence_container(commands: object) -> None:
+    with pytest.raises(TypeError, match="shell commands"):
+        validate_shell_commands(commands)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param(("",), id="empty-executable"),
+        pytest.param(("   ",), id="blank-executable"),
+        pytest.param(("/bin/sh", 1), id="non-str-argument"),
+        pytest.param(("/bin/sh", "\x00"), id="nul"),
+        pytest.param(("/bin/sh", "\r"), id="carriage-return"),
+        pytest.param(("/bin/sh", "\n"), id="newline"),
+        pytest.param(("/bin/sh", "\x1b"), id="escape"),
+        pytest.param(("/bin/sh", "\x85"), id="c1-control"),
+        pytest.param(("/bin/sh", "\u2028"), id="line-separator"),
+        pytest.param(("/bin/sh", "\u2029"), id="paragraph-separator"),
+        pytest.param(("/bin/sh", "a\ud800b"), id="lone-surrogate"),
+    ],
+)
+def test_shell_commands_reject_values_that_corrupt_the_directive(commands: object) -> None:
+    with pytest.raises(SpecValidationError, match="shell"):
+        validate_shell_commands(commands)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        pytest.param("echo hi", "echo hi\n", id="appends-the-missing-newline"),
+        pytest.param("echo hi\n", "echo hi\n", id="keeps-one-trailing-newline"),
+        pytest.param("echo hi\n\n", "echo hi\n\n", id="keeps-a-trailing-blank-line"),
+        pytest.param("  indented\n\t\n", "  indented\n\t\n", id="preserves-indentation-and-tabs"),
+        pytest.param("#!/bin/sh\necho hi\n", "#!/bin/sh\necho hi\n", id="preserves-a-shebang"),
+    ],
+)
+def test_script_canonicalizes_only_the_trailing_newline(script: str, expected: str) -> None:
+    assert validate_script(script) == expected
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="spaces"),
+        pytest.param("\n\t\n", id="whitespace-only"),
+        pytest.param(42, id="int"),
+        pytest.param(None, id="none"),
+        pytest.param(b"echo hi", id="bytes"),
+        pytest.param("echo hi\r\n", id="carriage-return"),
+        pytest.param("echo\x00hi", id="nul"),
+        pytest.param("echo\x1bhi", id="escape"),
+        pytest.param("echo\x85hi", id="c1-control"),
+        pytest.param("echo\u2028hi", id="line-separator"),
+        pytest.param("echo\u2029hi", id="paragraph-separator"),
+        pytest.param("echo \ud800 hi", id="lone-surrogate"),
+    ],
+)
+def test_script_rejects_blank_and_heredoc_corrupting_values(script: object) -> None:
+    with pytest.raises(SpecValidationError, match="run_script script"):
+        validate_script(script)
+
+
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [
+        pytest.param(None, None, id="none"),
+        pytest.param("python3", ("python3",), id="named-executable"),
+        pytest.param("/bin/bash", ("/bin/bash",), id="absolute-executable"),
+        pytest.param(
+            ["/bin/bash", "-euo", "pipefail"],
+            ("/bin/bash", "-euo", "pipefail"),
+            id="argv-with-flags",
+        ),
+        pytest.param(("python3", "-u"), ("python3", "-u"), id="tuple-argv"),
+    ],
+)
+def test_run_script_shell_normalizes_to_an_optional_tuple(
+    shell: object, expected: tuple[str, ...] | None
+) -> None:
+    assert validate_run_script_shell(shell) == expected
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param(b"python3", id="bytes"),
+        pytest.param(bytearray(b"python3"), id="bytearray"),
+        pytest.param(42, id="int"),
+        pytest.param({"python3"}, id="set"),
+    ],
+)
+def test_run_script_shell_rejects_non_sequence_containers(shell: object) -> None:
+    with pytest.raises(TypeError, match="run_script shell"):
+        validate_run_script_shell(shell)
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param("", id="empty-executable"),
+        pytest.param("  ", id="blank-executable"),
+        pytest.param("/bin/sh -c", id="executable-with-a-space"),
+        pytest.param(("/bin/bash", 1), id="non-str-argument"),
+        pytest.param(("/bin/bash", "\x00"), id="nul"),
+        pytest.param(("/bin/bash", "\n"), id="newline"),
+        pytest.param(("/bin/bash", "\u2029"), id="paragraph-separator"),
+        pytest.param(("/bin/bash", "a\ud800b"), id="lone-surrogate"),
+    ],
+)
+def test_run_script_shell_rejects_values_that_corrupt_the_directive(shell: object) -> None:
+    with pytest.raises(SpecValidationError, match="run_script shell"):
+        validate_run_script_shell(shell)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        pytest.param(None, (), id="none"),
+        pytest.param("DO NOT EDIT", ("# DO NOT EDIT",), id="single-line"),
+        pytest.param(
+            "DO NOT EDIT\nGenerated by containerspec",
+            ("# DO NOT EDIT", "# Generated by containerspec"),
+            id="multi-line-string",
+        ),
+        pytest.param(
+            "DO NOT EDIT\n",
+            ("# DO NOT EDIT",),
+            id="trailing-newline-adds-no-blank-line",
+        ),
+        pytest.param("# Header\n## Section", ("# Header", "## Section"), id="already-commented"),
+        pytest.param(
+            "one\n \n#\n\t\n",
+            ("# one", "#", "#", "#"),
+            id="blank-lines-become-a-bare-hash",
+        ),
+        pytest.param("tab\tinside", ("# tab\tinside",), id="keeps-tabs"),
+        pytest.param(
+            ["owner: platform", "  ", "## note"],
+            ("# owner: platform", "#", "## note"),
+            id="sequence",
+        ),
+    ],
+)
+def test_dockerfile_header_normalizes_every_line_into_a_comment(
+    header: object, expected: tuple[str, ...]
+) -> None:
+    assert validate_dockerfile_header(header) == expected
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        pytest.param(b"DO NOT EDIT", id="bytes"),
+        pytest.param(bytearray(b"DO NOT EDIT"), id="bytearray"),
+        pytest.param(42, id="int"),
+        pytest.param({"DO NOT EDIT"}, id="set"),
+        pytest.param({"owner": "platform"}, id="mapping"),
+    ],
+)
+def test_dockerfile_header_rejects_non_sequence_containers(header: object) -> None:
+    with pytest.raises(TypeError, match="header"):
+        validate_dockerfile_header(header)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        pytest.param("", id="empty-string"),
+        pytest.param("   ", id="whitespace-string"),
+        pytest.param("\n\t\n", id="blank-lines-only"),
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param("syntax=docker/dockerfile:1.10", id="bare-syntax-directive"),
+        pytest.param("# syntax=docker/dockerfile:1.10", id="commented-syntax-directive"),
+        pytest.param("\t#  SYNTAX=x", id="whitespace-and-case"),
+        pytest.param("# escape=\\", id="escape-directive"),
+        pytest.param("check=skip=all", id="check-directive"),
+        pytest.param("\u00a0syntax=docker/dockerfile:1.10", id="bare-nbsp-syntax-directive"),
+        pytest.param("#\u00a0syntax=docker/dockerfile:1.10", id="commented-nbsp-syntax-directive"),
+        pytest.param("#\u00a0escape=z", id="commented-nbsp-escape-directive"),
+        pytest.param("\u2009escape=z", id="bare-thin-space-escape-directive"),
+        pytest.param("#\u2009check=skip=all", id="commented-thin-space-check-directive"),
+        pytest.param("\u3000syntax=docker/dockerfile:1.10", id="bare-ideographic-syntax-directive"),
+        pytest.param("#\u3000escape\u3000=z", id="commented-ideographic-escape-directive"),
+        pytest.param("\u3000check\u00a0=skip=all", id="bare-ideographic-check-directive"),
+        pytest.param(["ok", "syntax=x"], id="directive-in-sequence"),
+        pytest.param("a\x00b", id="nul"),
+        pytest.param("a\rb", id="carriage-return"),
+        pytest.param("a\x1bb", id="escape-control"),
+        pytest.param("a\u2028b", id="line-separator"),
+        pytest.param("a\ud800b", id="lone-surrogate"),
+        pytest.param(("ok", "two\nlines"), id="newline-inside-sequence-element"),
+        pytest.param(("ok", 42), id="non-str-line"),
+    ],
+)
+def test_dockerfile_header_rejects_values_that_cannot_stay_a_comment(
+    header: object,
+) -> None:
+    with pytest.raises(SpecValidationError, match="header"):
+        validate_dockerfile_header(header)
 
 
 _AVAILABLE_STAGES = {"base": "base", "builder": "Builder", "runtime": "runtime"}

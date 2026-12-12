@@ -5,6 +5,7 @@ from collections.abc import Callable
 import pytest
 
 from containerspec import CacheMount, ImageSpec, SecretMount
+from containerspec.renderers import RenderContext, build_render_context
 
 
 class TestRenderContextCacheMounts:
@@ -238,6 +239,55 @@ class TestRunCommandsMountOwnership:
             "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=0 "
             "--mount=type=secret,id=build_token,gid=0 make"
         ]
+
+
+class TestRunScriptMountOwnership:
+    """``run_script()`` mounts share ``run_commands()`` ownership resolution."""
+
+    def test_cache_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden")
+            .run_script("make\n", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1000 "
+            "<<'EOF'\nmake\nEOF"
+        ) in spec.to_dockerfile()
+
+    def test_secret_mount_inherits_the_active_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="warden")
+            .run_script("make\n", mounts=[SecretMount("build_token")])
+        )
+
+        assert "RUN --mount=type=secret,id=build_token,uid=1000,gid=1001 <<'EOF'" in (
+            spec.to_dockerfile()
+        )
+
+    def test_cache_mount_is_omitted_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_script("make\n", mounts=[CacheMount("/var/cache/app")])
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "RUN <<'EOF'\nmake\nEOF" in df
+        assert "type=cache" not in df
+
+    def test_secret_mount_fails_closed_for_an_unknown_non_root_user(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("nobody")
+            .run_script("make\n", mounts=[SecretMount("build_token")])
+        )
+
+        with pytest.raises(ValueError, match="build_token"):
+            spec.to_dockerfile()
 
 
 class TestSystemUpdateDistroInference:
@@ -1702,3 +1752,98 @@ class TestEnvHomeRenderContext:
         assert f"--mount=type=cache,target={expected_uv_target},sharing=locked [" in df
         assert "//.cache" not in df
         assert spec._resolve_hf_home() == expected_hf_home
+
+
+class TestCustomShellTracking:
+    def test_context_has_no_shell_by_default(self) -> None:
+        assert RenderContext().shell is None
+
+    def test_shell_layer_updates_the_context(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).shell(
+            ["/bin/bash", "-euo", "pipefail", "-c"]
+        )
+
+        assert build_render_context(spec).shell == ("/bin/bash", "-euo", "pipefail", "-c")
+
+    def test_child_stage_inherits_the_parent_shell(self) -> None:
+        parent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["cmd.exe", "/S", "/C"])
+            .with_stage("parent")
+        )
+        child = ImageSpec.from_stage(parent).workdir("/app")
+
+        assert build_render_context(child).shell == ("cmd.exe", "/S", "/C")
+
+    def test_shell_inherits_across_two_stage_levels(self) -> None:
+        grandparent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/ash", "-c"])
+            .with_stage("grandparent")
+        )
+        parent = ImageSpec.from_stage(grandparent).workdir("/app").with_stage("parent")
+        child = ImageSpec.from_stage(parent).workdir("/srv")
+
+        assert build_render_context(child).shell == ("/bin/ash", "-c")
+
+    def test_child_shell_does_not_leak_into_the_parent_context(self) -> None:
+        parent = ImageSpec.from_registry("base", pin_digest=False).with_stage("parent")
+        child = ImageSpec.from_stage(parent).shell(["cmd.exe", "/S", "/C"])
+
+        assert build_render_context(parent.spec).shell is None
+        assert build_render_context(child).shell == ("cmd.exe", "/S", "/C")
+
+    def test_latest_shell_wins_within_a_child_and_overrides_its_parent(self) -> None:
+        parent = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/false"])
+            .with_stage("parent")
+        )
+        child = ImageSpec.from_stage(parent).shell(["/bin/bash", "-ec"]).shell(["/bin/ash", "-c"])
+
+        assert build_render_context(child).shell == ("/bin/ash", "-c")
+        assert build_render_context(parent.spec).shell == ("/bin/false",)
+
+    def test_layers_before_the_shell_keep_their_legacy_shell_form(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .shell(["cmd.exe", "/S", "/C"])
+            .chown("/data")
+            .to_dockerfile()
+        )
+
+        before_shell, after_shell = df.split('# shell(["cmd.exe", "/S", "/C"])', 1)
+        assert "useradd -u 1000 -g 1000" in before_shell
+        assert 'RUN ["/bin/sh"' not in before_shell
+        assert 'RUN ["/bin/sh", "-c", "mkdir -p /data && chown -R 1000:1000 /data"]' in after_shell
+
+    def test_run_script_uses_the_active_shell_in_portable_output(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_script("echo $0")
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert 'RUN ["/bin/bash", "-ec", "echo $0\\n"]' in df
+
+    def test_explicit_run_script_shell_wins_over_the_active_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .shell(["/bin/bash", "-ec"])
+            .run_script("print(1)", shell="python3")
+            .to_dockerfile()
+        )
+
+        assert "RUN <<'EOF' python3\nprint(1)\nEOF" in df
+
+    def test_buildkit_heredoc_leaves_the_active_shell_implicit(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_script("echo $0")
+            .to_dockerfile()
+        )
+
+        assert "RUN <<'EOF'\necho $0\nEOF" in df

@@ -298,10 +298,16 @@ class TestResolveDigests:
 
     @pytest.mark.asyncio
     async def test_rejects_local_buildkit_only_layers_before_io(self) -> None:
-        """A secret mount or COPY --chmod fails before any registry lookup."""
+        """BuildKit-only layers fail before any registry lookup."""
         specs = [
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True).run_commands(
                 "make", mounts=[SecretMount("build_token")]
+            ),
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True).run_script(
+                "make\n", mounts=[SecretMount("build_token")]
+            ),
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True).run_script(
+                "#!/usr/bin/env python3\nprint('hi')\n"
             ),
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy(
                 "app.py", "/app/app.py", content_hash="sha256:abc", chmod="755"

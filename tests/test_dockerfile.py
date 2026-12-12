@@ -3019,6 +3019,357 @@ class TestDockerfileExpressiveness:
             ImageSpec.from_registry("base", pin_digest=False, stage_name="bad\nUSER root")
 
 
+class TestStopsignalAndShellRendering:
+    def test_renders_a_signal_name_with_its_comment(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGQUIT").to_dockerfile()
+
+        assert '# stopsignal("SIGQUIT")\nSTOPSIGNAL SIGQUIT\n' in df
+
+    def test_renders_a_numeric_signal_verbatim(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).stopsignal(9).to_dockerfile()
+
+        assert '# stopsignal("9")\nSTOPSIGNAL 9\n' in df
+
+    def test_renders_shell_as_a_json_array(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .to_dockerfile()
+        )
+
+        assert (
+            '# shell(["/bin/bash", "-euo", "pipefail", "-c"])\n'
+            'SHELL ["/bin/bash", "-euo", "pipefail", "-c"]\n'
+        ) in df
+
+
+class TestPosixLayerInsulationFromCustomShell:
+    """Built-in POSIX shell-form layers keep running under ``/bin/sh``.
+
+    A custom ``SHELL`` applies to later shell-form instructions, so these layers
+    switch to an explicit ``/bin/sh -c`` exec form once one is active while
+    keeping their legacy shell form byte-for-byte when it is not.
+    """
+
+    def test_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["cmd.exe", "/S", "/C"])
+            .user(uid=1000, gid=1000, name="app")
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "groupadd -g 1000 app" in argv[2]
+        assert "useradd -u 1000 -g 1000" in argv[2]
+
+    def test_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app")
+            .to_dockerfile()
+        )
+
+        assert "RUN if ! (while IFS=: read -r n" in df
+        assert "useradd -u 1000 -g 1000" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_system_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "groupadd -r -g 999 app" in argv[2]
+        assert "useradd -r" in argv[2]
+        assert "\nUSER 999:999\n" in df
+
+    def test_system_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        assert "RUN if ! (while IFS=: read -r n" in df
+        assert "groupadd -r -g 999 app" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_reuse_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["python3", "-c"])
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "/etc/group" in argv[2]
+        assert "/etc/passwd" in argv[2]
+        assert "\nUSER 1000:1000\n" in df
+        assert "\nENV HOME=/home/app\n" in df
+
+    def test_reuse_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        run_lines = [line for line in df.splitlines() if line.startswith("RUN ")]
+        assert len(run_lines) == 1
+        assert not run_lines[0].startswith("RUN [")
+        assert "/etc/passwd" in run_lines[0]
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_chown_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .shell(["cmd.exe", "/S", "/C"])
+            .chown("/data")
+            .to_dockerfile()
+        )
+
+        assert (
+            'USER root\nRUN ["/bin/sh", "-c", "mkdir -p /data && chown -R 2000:2000 /data"]\n'
+            "USER 2000:2000"
+        ) in df
+
+    def test_chown_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .switch_user("2000:2000")
+            .chown("/data")
+            .to_dockerfile()
+        )
+
+        assert "RUN mkdir -p /data && chown -R 2000:2000 /data" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_runs_every_shell_form_step_under_posix_sh(self, buildkit: bool) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .shell(["/bin/false"])
+            .add_python("3.12")
+            .to_dockerfile(buildkit=buildkit)
+        )
+
+        run_argvs = [_exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        # BuildKit only runs the shared venv step; portable mode also downloads uv.
+        assert len(run_argvs) == (1 if buildkit else 2)
+        for argv in run_argvs:
+            assert argv[:2] == ["/bin/sh", "-c"]
+            assert argv[2].strip()
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_add_python_keeps_shell_form_without_a_custom_shell(self, buildkit: bool) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .add_python("3.12")
+            .to_dockerfile(buildkit=buildkit)
+        )
+
+        assert "RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_non_root_portable_add_python_install_is_insulated(self) -> None:
+        df = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, distro="debian")
+            .shell(["/bin/false"])
+            .user(uid=1000, gid=1000, name="app")
+            .add_python("3.12")
+            .to_dockerfile(buildkit=False)
+        )
+
+        run_argvs = [_exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        # User creation, the portable uv download into the non-root bin directory,
+        # and the shared venv step.
+        assert len(run_argvs) == 3
+        for argv in run_argvs:
+            assert argv[:2] == ["/bin/sh", "-c"]
+        assert "/home/app/.local/bin" in run_argvs[1][2]
+
+    def test_run_commands_still_honors_the_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-ec"])
+            .run_commands("echo $0")
+            .to_dockerfile()
+        )
+
+        assert "RUN echo $0" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+
+class TestRunScriptRendering:
+    """Multiline scripts render as BuildKit heredocs or the portable equivalent."""
+
+    def test_buildkit_renders_a_quoted_heredoc(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script("set -eu\necho one\necho two\n")
+            .to_dockerfile()
+        )
+
+        assert "# run_script()\nRUN <<'EOF'\nset -eu\necho one\necho two\nEOF\n" in df
+
+    def test_heredoc_body_keeps_comments_and_indentation_verbatim(self) -> None:
+        script = "#!/usr/bin/env python3\n  # indented comment\n\tprint('two spaces above')\n"
+
+        df = ImageSpec.from_registry("base", pin_digest=False).run_script(script).to_dockerfile()
+
+        assert f"RUN <<'EOF'\n{script}EOF\n" in df
+
+    def test_trailing_newline_is_added_once(self) -> None:
+        without_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+        with_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+
+        expected = "# run_script()\nRUN <<'EOF'\necho hi\nEOF\n"
+        assert expected in without_newline.to_dockerfile()
+        assert without_newline.to_dockerfile() == with_newline.to_dockerfile()
+
+    def test_portable_renders_the_script_as_the_active_shell_argument(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script("echo one\necho two")
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert _single_run(df) == ["/bin/sh", "-c", "echo one\necho two\n"]
+
+    def test_buildkit_renders_an_explicit_shell_after_the_delimiter(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .run_script("import sys\n", shell=["python3", "-u"])
+            .to_dockerfile()
+        )
+
+        assert '# run_script(shell=["python3", "-u"])\n' in df
+        assert "RUN <<'EOF' python3 -u\nimport sys\nEOF\n" in df
+
+    def test_string_shell_is_a_one_argument_argv(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .run_script("print(1)\n", shell="python3")
+            .to_dockerfile()
+        )
+
+        assert "# run_script(shell=[\"python3\"])\nRUN <<'EOF' python3\nprint(1)\nEOF\n" in df
+
+    def test_portable_renders_an_explicit_shell_as_a_shell_heredoc(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .run_script("print(1)\n", shell=["/usr/bin/env", "python3"])
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert _single_run(df) == [
+            "/bin/sh",
+            "-c",
+            "<<'EOF' /usr/bin/env python3\nprint(1)\nEOF",
+        ]
+
+    @pytest.mark.parametrize(
+        ("script", "delimiter"),
+        [
+            pytest.param("echo one\nEOF\necho two\n", "EOF_1", id="plain-delimiter"),
+            pytest.param("EOF\nEOF_1\nEOF_2\n", "EOF_3", id="suffixed-delimiters"),
+            pytest.param("echo one\n  EOF\n", "EOF_1", id="indented-delimiter"),
+        ],
+    )
+    def test_delimiter_never_collides_with_a_script_line(self, script: str, delimiter: str) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).run_script(script).to_dockerfile()
+
+        assert f"RUN <<'{delimiter}'\n{script}{delimiter}\n" in df
+
+    def test_never_echoes_the_script_body_in_the_comment(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script("echo super-secret-token\n")
+            .to_dockerfile()
+        )
+
+        comments = [line for line in df.splitlines() if line.startswith("# run_script")]
+        assert comments == ["# run_script()"]
+
+    def test_mounts_render_in_caller_order_before_the_heredoc(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script(
+                "make\n",
+                mounts=[
+                    CacheMount("/var/cache/app", id="team/app"),
+                    SecretMount("build_token", required=True),
+                ],
+            )
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,id=team/app "
+            "--mount=type=secret,id=build_token,required=true <<'EOF'\nmake\nEOF\n"
+        ) in df
+
+    def test_portable_omits_cache_mounts(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script("make\n", mounts=[CacheMount("/var/cache/app")])
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert "--mount" not in df
+        assert _single_run(df) == ["/bin/sh", "-c", "make\n"]
+
+    def test_portable_rejects_secret_mounts(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "make\n", mounts=[SecretMount("build_token")]
+        )
+
+        with pytest.raises(
+            ValueError, match=r"run_script\(mounts=\[SecretMount.*requires BuildKit"
+        ):
+            spec.to_dockerfile(buildkit=False)
+
+    def test_portable_rejects_a_shebang_script(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "#!/usr/bin/env python3\nprint('hi')\n"
+        )
+
+        with pytest.raises(ValueError, match="shebang requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
+
+    def test_portable_accepts_a_shebang_script_with_an_explicit_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)  # noqa: S604  # interpreter argv, not a subprocess shell
+            .run_script("#!/usr/bin/env python3\nprint('hi')\n", shell="python3")
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert _single_run(df) == [
+            "/bin/sh",
+            "-c",
+            "<<'EOF' python3\n#!/usr/bin/env python3\nprint('hi')\nEOF",
+        ]
+
+    def test_syntax_none_still_renders_the_buildkit_heredoc(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_script("echo hi\n")
+            .to_dockerfile(syntax=None)
+        )
+
+        assert "# syntax=" not in df
+        assert "RUN <<'EOF'\necho hi\nEOF\n" in df
+
+
 class TestHealthcheckRendering:
     def test_healthcheck_none(self) -> None:
         df = ImageSpec.from_registry("base", pin_digest=False).healthcheck(None).to_dockerfile()
@@ -3312,3 +3663,104 @@ class TestSyntaxDirective:
                 buildkit=buildkit,
                 syntax=syntax,  # type: ignore[arg-type]  # runtime type boundary
             )
+
+
+class TestDockerfileHeaderPresentation:
+    """``header=`` prepends documentary comment lines without touching the body."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("echo hi")
+
+    def test_header_is_placed_after_the_syntax_directive_with_a_blank_line(self) -> None:
+        df = self._spec().to_dockerfile(header=["DO NOT EDIT — generated", "Owner: platform"])
+
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\n"
+            "# DO NOT EDIT — generated\n"
+            "# Owner: platform\n"
+            "\n"
+            "FROM alpine:3.20\n"
+        )
+        assert df.count("# Owner: platform") == 1
+
+    @pytest.mark.parametrize(
+        ("buildkit", "syntax"),
+        [
+            pytest.param(True, None, id="no-syntax-directive"),
+            pytest.param(False, None, id="portable"),
+        ],
+    )
+    def test_header_starts_the_file_when_no_syntax_directive_is_emitted(
+        self, buildkit: bool, syntax: str | None
+    ) -> None:
+        df = self._spec().to_dockerfile(buildkit=buildkit, syntax=syntax, header="DO NOT EDIT")
+
+        assert df.startswith("# DO NOT EDIT\n\nFROM alpine:3.20\n")
+        assert "# syntax=" not in df
+
+    def test_header_lines_are_normalized_into_comments(self) -> None:
+        df = self._spec().to_dockerfile(header=["owner: platform", "  ", "## note"])
+
+        assert "# owner: platform\n#\n## note\n\nFROM alpine:3.20\n" in df
+
+    def test_omitting_the_header_adds_no_bytes_or_blank_lines(self) -> None:
+        spec = self._spec()
+
+        assert spec.to_dockerfile() == spec.to_dockerfile(header=None)
+        assert spec.to_dockerfile(comments=True) == spec.to_dockerfile()
+
+
+class TestLayerCommentSuppression:
+    """``comments=False`` drops only generated annotations, never directives or bodies."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+    def test_generated_annotations_are_dropped_and_directives_kept(self) -> None:
+        spec = self._spec().stopsignal("SIGTERM").run_commands("echo hi")
+
+        df = spec.to_dockerfile(comments=False)
+
+        assert "# stopsignal" not in df
+        assert "# run_commands" not in df
+        assert "STOPSIGNAL SIGTERM\n" in df
+        assert "RUN echo hi\n" in df
+
+    def test_comment_only_layers_leave_no_blank_separators(self) -> None:
+        df = (
+            self._spec()
+            .entrypoint(None)
+            .cmd(None)
+            .env({})
+            .run_commands("echo hi")
+            .env({})
+            .to_dockerfile(comments=False)
+        )
+
+        assert df == "# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n\nRUN echo hi\n"
+
+    def test_suppression_keeps_the_directive_header_and_heredoc_body_comments(self) -> None:
+        script = "#!/bin/sh\n# keep me inside the body\nprintf 'hi\\n'\n"
+
+        df = self._spec().run_script(script).to_dockerfile(header="DO NOT EDIT", comments=False)
+
+        assert df.startswith("# syntax=docker/dockerfile:1.7\n# DO NOT EDIT\n\nFROM alpine:3.20\n")
+        assert f"RUN <<'EOF'\n{script}EOF\n" in df
+        assert "# run_script" not in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_empty_annotation_layers_add_no_lines_in_either_mode(self, buildkit: bool) -> None:
+        df = (
+            self._spec()
+            .healthcheck(None)
+            .entrypoint(None)
+            .run_commands("echo hi")
+            .to_dockerfile(buildkit=buildkit, comments=False)
+        )
+
+        assert "# healthcheck" not in df
+        assert "# entrypoint" not in df
+        assert "HEALTHCHECK NONE\n" in df
+        assert df.endswith("RUN echo hi\n")

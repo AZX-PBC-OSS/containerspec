@@ -21,6 +21,7 @@ _PUBLIC_EXPORTS = frozenset(
         "PipInstall",
         "Env",
         "RunCommands",
+        "RunScript",
         "Workdir",
         "Chown",
         "User",
@@ -63,7 +64,9 @@ _PUBLIC_EXPORTS = frozenset(
         "PnpmInstall",
         "RustInstall",
         "SecretMount",
+        "Shell",
         "StageSpec",
+        "Stopsignal",
         "UvxInstall",
         "YarnInstall",
         "ZypperInstall",
@@ -191,6 +194,44 @@ class TestPublicApi:
                 id="digest",
             ),
             pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").stopsignal("SIGSIGTERM"),
+                id="stopsignal",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").shell(["sh", "a\nb"]),
+                id="shell",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").run_script("  \n"),
+                id="run-script-blank",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    header="  "
+                ),
+                id="dockerfile-header-blank",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    header="syntax=docker/dockerfile:1.7"
+                ),
+                id="dockerfile-header-directive",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base", pin_digest=False).to_dockerfile(
+                    comments="no"  # type: ignore[arg-type]  # runtime type boundary
+                ),
+                id="dockerfile-comments",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .run_script("#!/bin/sh\necho hi\n")
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="run-script-portable-shebang",
+            ),
             pytest.param(
                 lambda: ImageSpec.from_registry("base", pin_digest=1),  # type: ignore[arg-type]  # runtime type boundary
                 id="option",

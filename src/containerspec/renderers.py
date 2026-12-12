@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.resources
 import json
 import posixpath
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
@@ -55,8 +56,11 @@ from containerspec.layers import (
     PnpmInstall,
     RunCommands,
     RunMount,
+    RunScript,
     RustInstall,
     SecretMount,
+    Shell,
+    Stopsignal,
     SwitchUser,
     SystemUpdate,
     User,
@@ -207,6 +211,20 @@ def _exec_run(mounts: list[str], args: list[str]) -> str:
     return " ".join(["RUN", *active_mounts, json.dumps(args)])
 
 
+def _posix_run(command: str, ctx: RenderContext) -> str:
+    """Render a built-in POSIX ``RUN`` line, insulated from a custom ``SHELL``.
+
+    Docker applies an earlier ``SHELL`` directive to every later shell-form
+    ``RUN``, so a stage that selects a non-POSIX shell would break the built-in
+    layers that emit POSIX shell syntax. Without a custom shell these keep the
+    legacy shell form byte-for-byte; with one active they run explicitly under
+    ``/bin/sh -c``, which is the interpreter their syntax was written for.
+    """
+    if ctx.shell is not None:
+        return _exec_run([], ["/bin/sh", "-c", command])
+    return f"RUN {command}"
+
+
 def _inherited_owner_params(ctx: RenderContext) -> list[str] | None:
     """Ownership params a mount inherits from the active build user.
 
@@ -288,7 +306,7 @@ def _mount_owner_params(uid: int | None, gid: int | None, ctx: RenderContext) ->
 
 
 def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
-    """Render one ``run_commands()`` mount flag, or ``""`` when it must be omitted.
+    """Render one mount flag for a ``RUN`` layer, or ``""`` when it must be omitted.
 
     An explicit ``uid``/``gid`` on the mount wins verbatim. Otherwise the mount
     inherits the active non-root user's ownership, which is what makes a cache
@@ -378,6 +396,9 @@ class RenderContext:
     # known, or None when expand=True and the value references a variable ($).
     env_home_set: bool = False
     env_home: str | None = None
+    # Active SHELL layer argv. Built-in POSIX layers switch to an explicit
+    # ``/bin/sh -c`` when set; ``None`` keeps their legacy shell-form output.
+    shell: tuple[str, ...] | None = None
     known_users: dict[str, _KnownUser] = field(default_factory=_empty_known_users)
     known_uids: dict[int, _KnownUser] = field(default_factory=_empty_known_uids)
     # Names requested by ``on_conflict="reuse"``. The account that actually owns
@@ -694,6 +715,8 @@ class RenderContext:
                 self.current_user = None
                 self.switched_user = layer.user
                 self.switched_home = layer.home
+        elif isinstance(layer, Shell):
+            self.shell = layer.commands
         elif isinstance(layer, RustInstall):
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
         elif isinstance(layer, SystemUpdate):
@@ -742,6 +765,7 @@ def render_layer(
     resolved_digests: Mapping[str, str] | None = None,
     canonical_copy_sources: bool = False,
     staged_copy_sources: Sequence[str] | None = None,
+    comments: bool = True,
 ) -> list[str]:
     """Render a single layer to Dockerfile lines using the current build context.
 
@@ -749,9 +773,34 @@ def render_layer(
     host-path-independent identity instead of the caller's path; only the
     canonical payload hash uses it, so ``to_dockerfile()`` keeps emitting the
     paths the caller wrote. ``staged_copy_sources`` substitutes the staged
-    context paths directly when rendering the build Dockerfile.
+    context paths directly when rendering the build Dockerfile. ``comments``
+    drops only the layer's leading generated annotation, leaving directives and
+    any heredoc body (including its own ``#`` lines) untouched; a layer whose
+    output is the annotation alone therefore renders no lines at all.
     """
     require_buildkit_for_layer(layer, buildkit=ctx.buildkit)
+    lines = _render_layer_instructions(
+        spec,
+        layer,
+        ctx,
+        resolved_digests=resolved_digests,
+        canonical_copy_sources=canonical_copy_sources,
+        staged_copy_sources=staged_copy_sources,
+    )
+    if not comments and lines and lines[0].startswith("#"):
+        return lines[1:]
+    return lines
+
+
+def _render_layer_instructions(
+    spec: ImageSpec,
+    layer: AnyLayer,
+    ctx: RenderContext,
+    *,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_copy_sources: bool,
+    staged_copy_sources: Sequence[str] | None,
+) -> list[str]:
     match layer:
         case AddPython():
             return _render_add_python(spec, layer, ctx, resolved_digests=resolved_digests)
@@ -775,6 +824,8 @@ def render_layer(
             return _render_label(layer)
         case RunCommands():
             return _render_run_commands(layer, ctx)
+        case RunScript():
+            return _render_run_script(layer, ctx)
         case Workdir():
             return _render_workdir(layer)
         case Chown():
@@ -791,6 +842,10 @@ def render_layer(
             return _render_cmd(layer)
         case Volume():
             return _render_volume(layer)
+        case Stopsignal():
+            return _render_stopsignal(layer)
+        case Shell():
+            return _render_shell(layer)
         case Healthcheck():
             return _render_healthcheck(layer)
         case Copy():
@@ -903,17 +958,19 @@ def _render_add_python(
             else _generic_ensure_curl()
         )
         install_cmd = _uv_portable_install_cmd("/bin", ensure_downloader=ensure_downloader)
-        lines.append(f"RUN {install_cmd}")
+        lines.append(_posix_run(install_cmd, ctx))
     else:
         uv_bin_dir = f"{ctx.home}/.local/bin"
         install_cmd = _uv_portable_install_cmd(uv_bin_dir, ensure_downloader=None)
-        lines.append(f"RUN {install_cmd}")
+        lines.append(_posix_run(install_cmd, ctx))
         lines.append(f"ENV PATH={uv_bin_dir}:$PATH")
 
     lines.extend(
         [
             f"ENV UV_PYTHON_INSTALL_DIR={python_dir}",
-            f"RUN uv python install {version} && uv venv --python {version} {venv_dir}",
+            _posix_run(
+                f"uv python install {version} && uv venv --python {version} {venv_dir}", ctx
+            ),
             f"ENV PATH={venv_dir}/bin:$PATH",
             f"ENV VIRTUAL_ENV={venv_dir}",
         ]
@@ -1196,12 +1253,75 @@ def _render_label(layer: Label) -> list[str]:
     return lines
 
 
+def _run_mount_flags(mounts: Sequence[RunMount], ctx: RenderContext) -> list[str]:
+    """Resolve active ``--mount=...`` flags for a ``RUN`` layer."""
+    return [flag for mount in mounts if (flag := _run_mount_flag(mount, ctx))]
+
+
+def _run_mount_prefix(mounts: Sequence[RunMount], ctx: RenderContext) -> str:
+    """Format active ``--mount=...`` flags as a leading prefix for shell-form ``RUN``."""
+    return "".join(f"{flag} " for flag in _run_mount_flags(mounts, ctx))
+
+
 def _render_run_commands(layer: RunCommands, ctx: RenderContext) -> list[str]:
     cmds_repr = ", ".join(json.dumps(cmd) for cmd in layer.commands)
     chained = " && ".join(layer.commands)
-    mount_flags = (_run_mount_flag(mount, ctx) for mount in layer.mounts)
-    prefix = "".join(f"{flag} " for flag in mount_flags if flag)
+    prefix = _run_mount_prefix(layer.mounts, ctx)
     return [f"# run_commands({cmds_repr})", f"RUN {prefix}{chained}"]
+
+
+def _heredoc_delimiter(script: str) -> str:
+    """Choose a heredoc delimiter no script line can terminate the heredoc with.
+
+    BuildKit ends a heredoc on a line matching the delimiter, so a body that
+    carries ``EOF`` would truncate the script and hand the remaining lines to
+    the builder as Dockerfile instructions. The set of used lines is built in a
+    single pass; the suffixed search only runs for colliding scripts.
+    """
+    used = {line.strip() for line in script.split("\n")}
+    delimiter = "EOF"
+    suffix = 1
+    while delimiter in used:
+        delimiter = f"EOF_{suffix}"
+        suffix += 1
+    return delimiter
+
+
+def _heredoc(script: str, interpreter: str) -> str:
+    """Render the quoted heredoc that carries ``script``.
+
+    The delimiter is quoted so the builder leaves ``$VAR`` inside the body
+    literal, and it is chosen so no script line can close the heredoc early.
+    """
+    delimiter = _heredoc_delimiter(script)
+    return f"<<'{delimiter}'{interpreter}\n{script}{delimiter}"
+
+
+def _render_run_script(layer: RunScript, ctx: RenderContext) -> list[str]:
+    """Render a multiline script as a BuildKit heredoc or its portable equivalent.
+
+    BuildKit appends the heredoc body to the instruction: with no interpreter it
+    becomes the final argument of the active ``SHELL`` argv (``/bin/sh -c`` by
+    default), and with an explicit ``shell=`` the body reaches that process on
+    stdin. The classic builder has no heredoc syntax, so portable rendering hands
+    the same text to the active shell through exec form: either the script
+    itself as the ``-c`` argument, or the heredoc expression plus interpreter,
+    which keeps both backends on the interpreter the caller named.
+    """
+    if layer.shell is None:
+        comment = "# run_script()"
+        interpreter = ""
+    else:
+        comment = f"# run_script(shell={json.dumps(list(layer.shell))})"
+        interpreter = f" {shlex.join(layer.shell)}"
+    if ctx.buildkit:
+        mount_prefix = _run_mount_prefix(layer.mounts, ctx)
+        return [comment, f"RUN {mount_prefix}{_heredoc(layer.script, interpreter)}"]
+    mount_flags = _run_mount_flags(layer.mounts, ctx)
+    active_shell = [*(ctx.shell or ("/bin/sh", "-c"))]
+    if layer.shell is None:
+        return [comment, _exec_run(mount_flags, [*active_shell, layer.script])]
+    return [comment, _exec_run(mount_flags, [*active_shell, _heredoc(layer.script, interpreter)])]
 
 
 def _render_workdir(layer: Workdir) -> list[str]:
@@ -1264,10 +1384,10 @@ def _render_chown(layer: Chown, ctx: RenderContext) -> list[str]:
 
     if not ctx.is_root:
         lines.append("USER root")
-        lines.append(f"RUN mkdir -p {path} && chown -R {uid}:{gid} {path}")
+        lines.append(_posix_run(f"mkdir -p {path} && chown -R {uid}:{gid} {path}", ctx))
         lines.append(f"USER {ctx.user_directive}")
     else:
-        lines.append(f"RUN mkdir -p {path} && chown -R {uid}:{gid} {path}")
+        lines.append(_posix_run(f"mkdir -p {path} && chown -R {uid}:{gid} {path}", ctx))
     return lines
 
 
@@ -1311,11 +1431,13 @@ def _render_user(layer: User, ctx: RenderContext) -> list[str]:
     if layer.on_conflict == "reuse":
         return _render_reuse_user(layer, ctx, profile, distro)
     if layer.system:
-        return _render_system_user(layer, profile, distro)
-    return _render_legacy_user(layer, profile, distro)
+        return _render_system_user(layer, ctx, profile, distro)
+    return _render_legacy_user(layer, ctx, profile, distro)
 
 
-def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+def _render_legacy_user(
+    layer: User, ctx: RenderContext, profile: DistroProfile, distro: str | None
+) -> list[str]:
     """Render a conventional account through the legacy distro templates."""
     name = layer.name
     uid = layer.uid
@@ -1353,13 +1475,15 @@ def _render_legacy_user(layer: User, profile: DistroProfile, distro: str | None)
             home_parent=home_parent,
             shell_arg=shell_arg,
         )
-    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
     return lines
 
 
-def _render_system_user(layer: User, profile: DistroProfile, distro: str | None) -> list[str]:
+def _render_system_user(
+    layer: User, ctx: RenderContext, profile: DistroProfile, distro: str | None
+) -> list[str]:
     """Render a system account from the profile's pure creation commands."""
     commands: UserCreationCommands = resolve_user_creation_commands(
         profile,
@@ -1403,7 +1527,7 @@ def _render_system_user(layer: User, profile: DistroProfile, distro: str | None)
         )
     else:
         user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
-    lines = [_user_comment(layer), f"RUN {group_cmd} && {user_cmd}"]
+    lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
     if layer.switch:
         lines.append(f"USER {uid}:{gid}")
     return lines
@@ -1424,7 +1548,7 @@ def _render_reuse_user(
         create_home=layer.create_home,
         system=layer.system,
     )
-    lines = [_user_comment(layer), f"RUN {setup}"]
+    lines = [_user_comment(layer), _posix_run(setup, ctx)]
     if layer.switch:
         lines.append(f"USER {layer.uid}:{layer.gid}")
         if _reuse_emits_env_home(layer, ctx):
@@ -1457,6 +1581,15 @@ def _render_cmd(layer: Cmd) -> list[str]:
 def _render_volume(layer: Volume) -> list[str]:
     paths_repr = ", ".join(json.dumps(p) for p in layer.paths)
     return [f"# volume({paths_repr})", f"VOLUME {json.dumps(list(layer.paths))}"]
+
+
+def _render_stopsignal(layer: Stopsignal) -> list[str]:
+    return [f"# stopsignal({json.dumps(layer.signal)})", f"STOPSIGNAL {layer.signal}"]
+
+
+def _render_shell(layer: Shell) -> list[str]:
+    commands = json.dumps(list(layer.commands))
+    return [f"# shell({commands})", f"SHELL {commands}"]
 
 
 def _render_healthcheck(layer: Healthcheck) -> list[str]:

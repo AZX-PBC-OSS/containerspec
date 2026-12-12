@@ -38,7 +38,10 @@ from containerspec.layers import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunScript,
     SecretMount,
+    Shell,
+    Stopsignal,
     SwitchUser,
     SystemUpdate,
     User,
@@ -181,6 +184,33 @@ class TestLayerPayload:
                 "mode": "0400",
             },
         ]
+
+    def test_run_script_payload_records_the_canonical_script_only(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+
+        assert _layer_payload(spec, "run_script") == {
+            "type": "run_script",
+            "script": "echo hi\n",
+        }
+
+    def test_run_script_payload_records_shell_and_mounts_when_set(self) -> None:
+        spec = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script(
+            "echo hi\n",
+            shell=["/bin/bash", "-euo", "pipefail"],
+            mounts=[SecretMount("build_token"), CacheMount("/var/cache/app")],
+        )
+
+        assert _layer_payload(spec, "run_script") == {
+            "type": "run_script",
+            "script": "echo hi\n",
+            "shell": ["/bin/bash", "-euo", "pipefail"],
+            "mounts": [
+                {"type": "secret", "id": "build_token", "required": False},
+                {"type": "cache", "target": "/var/cache/app", "sharing": "locked"},
+            ],
+        }
 
     def test_copy_chmod_payload_canonicalizes_and_omits_default(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -719,6 +749,154 @@ class TestLayerAffectsHash:
         a = ImageSpec.from_registry("base", pin_digest=False).npm_install("jq")
         b = ImageSpec.from_registry("base", pin_digest=False).pip_install("jq")
         assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_stopsignal_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.stopsignal("SIGQUIT").content_hash(
+            client=None
+        )
+
+    def test_equivalent_stopsignal_spellings_share_one_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).stopsignal("term")
+        b = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGTERM")
+        c = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SigTerm")
+        assert (
+            a.content_hash(client=None)
+            == b.content_hash(client=None)
+            == c.content_hash(client=None)
+        )
+
+    def test_numeric_and_named_signals_do_not_share_a_hash(self) -> None:
+        named = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGTERM")
+        numbered = ImageSpec.from_registry("base", pin_digest=False).stopsignal(15)
+        assert named.content_hash(client=None) != numbered.content_hash(client=None)
+
+    def test_different_stopsignals_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGTERM")
+        b = ImageSpec.from_registry("base", pin_digest=False).stopsignal("SIGQUIT")
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_shell_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.shell(["/bin/bash", "-c"]).content_hash(
+            client=None
+        )
+
+    def test_different_shell_argv_different_hash(self) -> None:
+        a = ImageSpec.from_registry("base", pin_digest=False).shell(["/bin/bash", "-c"])
+        b = ImageSpec.from_registry("base", pin_digest=False).shell(["/bin/bash", "-ec"])
+        assert a.content_hash(client=None) != b.content_hash(client=None)
+
+    def test_run_script_affects_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        assert base.content_hash(client=None) != base.run_script("echo hi").content_hash(
+            client=None
+        )
+
+    def test_run_script_trailing_newline_does_not_change_the_hash(self) -> None:
+        without_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+        with_newline = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+
+        assert without_newline.content_hash(client=None) == with_newline.content_hash(client=None)
+
+    def test_run_script_body_shell_and_mounts_change_the_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi\n")
+        other_body = ImageSpec.from_registry("base", pin_digest=False).run_script("echo ho\n")
+        explicit_shell = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script("echo hi\n", shell="bash")
+        mounted = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "echo hi\n", mounts=[CacheMount("/var/cache/app")]
+        )
+
+        hashes = {
+            spec.content_hash(client=None) for spec in (base, other_body, explicit_shell, mounted)
+        }
+        assert len(hashes) == 4
+
+    def test_run_script_mount_order_is_semantic(self) -> None:
+        cache = CacheMount("/var/cache/app")
+        secret = SecretMount("build_token")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        cache_first = base.run_script("make\n", mounts=[cache, secret])
+        secret_first = base.run_script("make\n", mounts=[secret, cache])
+
+        assert cache_first.content_hash(client=None) != secret_first.content_hash(client=None)
+
+
+class TestStopsignalLayer:
+    def test_payload_records_the_canonical_signal(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).stopsignal("quit")
+        assert _layer_payload(spec, "stopsignal") == {"type": "stopsignal", "signal": "SIGQUIT"}
+
+    def test_numeric_signal_stays_numeric(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).stopsignal(9)
+        assert _layer_payload(spec, "stopsignal") == {"type": "stopsignal", "signal": "9"}
+
+    def test_direct_construction_canonicalizes(self) -> None:
+        assert Stopsignal("term").signal == "SIGTERM"
+        assert Stopsignal(9).signal == "9"  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_an_unknown_signal_name(self) -> None:
+        with pytest.raises(ValueError, match="stopsignal"):
+            Stopsignal("SIGNOPE")
+
+
+class TestShellLayer:
+    def test_payload_records_the_command_array_in_caller_order(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).shell(
+            ["/bin/bash", "-euo", "pipefail", "-c"]
+        )
+        assert _layer_payload(spec, "shell") == {
+            "type": "shell",
+            "commands": ["/bin/bash", "-euo", "pipefail", "-c"],
+        }
+
+    def test_direct_construction_stores_a_tuple(self) -> None:
+        assert Shell(["/bin/sh", "-c"]).commands == (  # type: ignore[arg-type]  # runtime type boundary
+            "/bin/sh",
+            "-c",
+        )
+
+    def test_rejects_a_bare_string(self) -> None:
+        with pytest.raises(TypeError, match="sequence of str"):
+            Shell("/bin/sh")  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestRunScriptLayer:
+    def test_direct_construction_canonicalizes_the_script_and_shell(self) -> None:
+        layer = RunScript(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "echo hi",
+            shell="python3",  # type: ignore[arg-type]  # runtime type boundary
+        )
+
+        assert layer.script == "echo hi\n"
+        assert layer.shell == ("python3",)
+        assert layer.mounts == ()
+
+    @pytest.mark.parametrize(
+        "script",
+        [
+            pytest.param("", id="empty"),
+            pytest.param(" \n\t", id="blank"),
+            pytest.param("echo hi\r\n", id="carriage-return"),
+        ],
+    )
+    def test_rejects_a_script_the_heredoc_cannot_carry(self, script: str) -> None:
+        with pytest.raises(ValueError, match="run_script script"):
+            RunScript(script)
+
+    @pytest.mark.parametrize(
+        "mounts",
+        [
+            pytest.param([CacheMount("/var/cache/app")], id="list"),
+            pytest.param(("not-a-mount",), id="not-a-mount"),
+        ],
+    )
+    def test_rejects_mount_containers_the_run_layer_does_not_accept(self, mounts: object) -> None:
+        with pytest.raises(TypeError, match=r"run_script mounts"):
+            RunScript("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
 
 
 class TestLayerPayloadUnknown:

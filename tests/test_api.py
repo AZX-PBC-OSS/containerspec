@@ -12,6 +12,7 @@ from containerspec import (
     AptInstall,
     Arg,
     BrewInstall,
+    CacheMount,
     Chown,
     Cmd,
     Copy,
@@ -30,6 +31,9 @@ from containerspec import (
     PipInstall,
     PnpmInstall,
     RunCommands,
+    RunScript,
+    Shell,
+    Stopsignal,
     SwitchUser,
     User,
     UvPipInstall,
@@ -371,6 +375,47 @@ class TestImageSpecFluentApi:
         assert isinstance(spec.layers[0], DnfInstall)
         assert spec.layers[0].packages == ("curl", "git")
 
+    def test_stopsignal_appends_a_canonical_layer(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).stopsignal("quit")
+
+        assert isinstance(spec.layers[0], Stopsignal)
+        assert spec.layers[0].signal == "SIGQUIT"
+
+    def test_shell_appends_a_layer_and_keeps_argv_order(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).shell(
+            ["/bin/bash", "-euo", "pipefail", "-c"]
+        )
+
+        assert isinstance(spec.layers[0], Shell)
+        assert spec.layers[0].commands == ("/bin/bash", "-euo", "pipefail", "-c")
+
+    def test_stopsignal_and_shell_chain_without_mutating_the_original(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        updated = base.stopsignal(9).shell(["/bin/sh", "-c"])
+
+        assert base.layers == ()
+        assert [type(layer) for layer in updated.layers] == [Stopsignal, Shell]
+
+    def test_run_script_appends_a_layer_with_a_canonical_script(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script("echo hi")
+
+        layer = spec.layers[0]
+        assert isinstance(layer, RunScript)
+        assert layer.script == "echo hi\n"
+        assert layer.shell is None
+        assert layer.mounts == ()
+
+    def test_run_script_normalizes_a_string_shell_and_keeps_mounts(self) -> None:
+        mount = CacheMount("/var/cache/app")
+        spec = ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "base", pin_digest=False
+        ).run_script("print(1)\n", shell="python3", mounts=[mount])
+
+        layer = spec.layers[0]
+        assert isinstance(layer, RunScript)
+        assert layer.shell == ("python3",)
+        assert layer.mounts == (mount,)
+
 
 class TestInputValidation:
     def test_apt_install_empty_raises(self) -> None:
@@ -403,6 +448,26 @@ class TestInputValidation:
     def test_run_commands_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="at least one command"):
             ImageSpec.from_registry("base").run_commands()
+
+    def test_run_script_blank_script_raises(self) -> None:
+        with pytest.raises(ValueError, match="run_script script cannot be blank"):
+            ImageSpec.from_registry("base").run_script(" \n\t")
+
+    def test_run_script_rejects_a_non_sequence_shell(self) -> None:
+        with pytest.raises(TypeError, match="run_script shell"):
+            ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
+                "base"
+            ).run_script(
+                "echo hi",
+                shell=42,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_run_script_rejects_a_mount_that_is_not_a_run_mount(self) -> None:
+        with pytest.raises(TypeError, match=r"run_script mounts\[0\]"):
+            ImageSpec.from_registry("base").run_script(
+                "echo hi",
+                mounts=["--mount=type=cache"],  # type: ignore[list-item]  # runtime type boundary
+            )
 
     def test_copy_empty_source_sequence_raises(self) -> None:
         stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
@@ -1052,6 +1117,40 @@ class TestFluentEagerValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match="expose port must be an int"):
             base.expose(8080, "8000")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "signal",
+        [
+            pytest.param(True, id="bool"),
+            pytest.param(0, id="zero"),
+            pytest.param(65, id="too-high"),
+            pytest.param("SIG", id="sig-alone"),
+            pytest.param("RTMIN+16", id="realtime-overflow"),
+        ],
+    )
+    def test_stopsignal_rejects_invalid_input_before_appending(self, signal: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="stopsignal"):
+            base.stopsignal(signal)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("commands", ["/bin/sh", b"/bin/sh"], ids=["str", "bytes"])
+    def test_shell_rejects_a_bare_string(self, commands: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(TypeError, match="sequence of str"):
+            base.shell(commands)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    @pytest.mark.parametrize(
+        "commands",
+        [[], [""], ["/bin/sh", "a\nb"]],
+        ids=["empty", "blank-executable", "newline"],
+    )
+    def test_shell_rejects_invalid_argv_before_appending(self, commands: list[str]) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="shell"):
+            base.shell(commands)
+        assert base.layers == ()
 
     @pytest.mark.parametrize("content_hash", [0, False], ids=["int", "bool"])
     def test_copy_rejects_a_non_str_content_hash_before_disk_access(

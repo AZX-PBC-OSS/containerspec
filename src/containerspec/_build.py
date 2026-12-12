@@ -70,7 +70,7 @@ from containerspec.backends import (
     ensure_no_cache_filter_supported,
     open_docker_client,
 )
-from containerspec.layers import Arg, Copy, Env, Label, RunCommands, SecretMount
+from containerspec.layers import Arg, Copy, Env, Label, RunCommands, RunScript, SecretMount
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
 from containerspec.targets import (
@@ -509,7 +509,7 @@ def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
     """Reject specs containing ``SecretMount`` before ``build()`` opens clients or stages."""
     for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
         for layer in candidate.layers:
-            if isinstance(layer, RunCommands):
+            if isinstance(layer, RunCommands | RunScript):
                 for mount in layer.mounts:
                     if isinstance(mount, SecretMount):
                         raise SpecValidationError(

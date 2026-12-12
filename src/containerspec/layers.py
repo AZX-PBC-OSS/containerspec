@@ -1,8 +1,9 @@
 """Frozen layer dataclasses, typed BuildKit mounts, and canonical payload serialization.
 
 The closed ``AnyLayer`` union collects every layer kind. ``CacheMount`` and
-``SecretMount`` are not layers — they attach to a ``RunCommands`` layer and are
-kept here so payload serialization and rendering share one definition.
+``SecretMount`` are not layers — they attach to a ``RunCommands`` or
+``RunScript`` layer and are kept here so payload serialization and rendering
+share one definition.
 """
 
 from __future__ import annotations
@@ -42,8 +43,12 @@ from containerspec.validation import (
     validate_python_find_links,
     validate_python_index_url,
     validate_python_requirement,
+    validate_run_script_shell,
+    validate_script,
     validate_secret_mount_id,
+    validate_shell_commands,
     validate_stage_name,
+    validate_stopsignal,
     validate_str,
     validate_tuple,
     validate_user_spec,
@@ -312,7 +317,7 @@ def _validate_mount_ownership(uid: object, gid: object, *, kind: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class CacheMount:
-    """A BuildKit ``--mount=type=cache`` for a ``run_commands()`` layer.
+    """A BuildKit ``--mount=type=cache`` for a ``run_commands()`` or ``run_script()`` layer.
 
     ``target`` is the absolute container directory the persistent cache mounts
     at. ``sharing`` sets BuildKit's cache sharing mode, and ``id`` selects the
@@ -353,7 +358,7 @@ class CacheMount:
 
 @dataclass(frozen=True, slots=True)
 class SecretMount:
-    """A BuildKit ``--mount=type=secret`` for a ``run_commands()`` layer.
+    """A BuildKit ``--mount=type=secret`` for a ``run_commands()`` or ``run_script()`` layer.
 
     ``id`` names the secret the caller passes to the builder with ``docker
     buildx build --secret id=<id>,src=<file>`` (or ``buildah build --secret
@@ -393,6 +398,16 @@ class SecretMount:
 type RunMount = CacheMount | SecretMount
 
 
+def _validate_run_mounts(mounts: object, *, field: str) -> None:
+    """Require the mount tuple shape every ``RUN`` layer shares."""
+    validate_tuple(mounts, field=field)
+    for index, mount in enumerate(cast(tuple[object, ...], mounts)):
+        if not isinstance(mount, CacheMount | SecretMount):
+            raise TypeError(
+                f"{field}[{index}] must be a CacheMount or SecretMount, got {type(mount).__name__}"
+            )
+
+
 @dataclass(frozen=True)
 class RunCommands(Layer):
     """Chain commands into one ``RUN``, optionally with BuildKit mounts.
@@ -416,13 +431,29 @@ class RunCommands(Layer):
                 raise SpecValidationError(f"run_commands command {index} cannot be blank")
             validated.append(command)
         object.__setattr__(self, "commands", tuple(validated))
-        validate_tuple(self.mounts, field="run_commands mounts")
-        for index, mount in enumerate(cast(tuple[object, ...], self.mounts)):
-            if not isinstance(mount, CacheMount | SecretMount):
-                raise TypeError(
-                    f"run_commands mounts[{index}] must be a CacheMount or SecretMount, "
-                    f"got {type(mount).__name__}"
-                )
+        _validate_run_mounts(self.mounts, field="run_commands mounts")
+
+
+@dataclass(frozen=True)
+class RunScript(Layer):
+    """Run a multiline script as one ``RUN`` layer, optionally with BuildKit mounts.
+
+    ``script`` is stored verbatim with a trailing newline ensured, because the
+    same text is rendered as a BuildKit heredoc body and as a portable shell
+    script argument; normalizing there keeps equal scripts hashing equally.
+    ``shell`` names the interpreter argv that reads the script from stdin, or
+    ``None`` to use the active ``SHELL``; ``mounts`` keeps the caller's order for
+    the same reason as :class:`RunCommands`.
+    """
+
+    script: str
+    shell: tuple[str, ...] | None = None
+    mounts: tuple[RunMount, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "script", validate_script(self.script))
+        object.__setattr__(self, "shell", validate_run_script_shell(self.shell))
+        _validate_run_mounts(self.mounts, field="run_script mounts")
 
 
 @dataclass(frozen=True)
@@ -571,6 +602,37 @@ class Volume(Layer):
             raise SpecValidationError("volume requires at least one path")
         for path in cast(tuple[object, ...], self.paths):
             validate_volume_path(path, field="volume path")
+
+
+@dataclass(frozen=True)
+class Stopsignal(Layer):
+    """Set the signal the runtime sends to stop the container (``STOPSIGNAL``).
+
+    ``signal`` is stored in canonical form: a numeric signal (``"9"``) or a
+    ``SIG``-prefixed Linux signal name (``"SIGTERM"``). Construction rejects a
+    boolean, an out-of-range number, an unknown name, and any value that would
+    break out of the directive.
+    """
+
+    signal: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "signal", validate_stopsignal(self.signal))
+
+
+@dataclass(frozen=True)
+class Shell(Layer):
+    """Override the shell for later shell-form instructions (``SHELL``).
+
+    ``commands`` is the interpreter argv, rendered as a JSON exec-form array. It
+    applies to every later shell-form ``RUN``, ``CMD``, and ``ENTRYPOINT``; the
+    built-in POSIX layers insulate themselves by running under ``/bin/sh``.
+    """
+
+    commands: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "commands", validate_shell_commands(self.commands))
 
 
 @dataclass(frozen=True)
@@ -830,6 +892,7 @@ type AnyLayer = (
     | Arg
     | Label
     | RunCommands
+    | RunScript
     | Workdir
     | Chown
     | User
@@ -838,6 +901,8 @@ type AnyLayer = (
     | Expose
     | Cmd
     | Volume
+    | Stopsignal
+    | Shell
     | Healthcheck
     | Copy
     | NvmInstall
@@ -855,12 +920,25 @@ type AnyLayer = (
 )
 
 
+def _require_buildkit_for_secret_mounts(method: str, mounts: tuple[RunMount, ...]) -> None:
+    """Reject a portable render that cannot pass a secret, naming the fluent method."""
+    if not any(isinstance(mount, SecretMount) for mount in mounts):
+        return
+    raise SpecValidationError(
+        f"{method}(mounts=[SecretMount(...)]) requires BuildKit: portable "
+        "(buildkit=False) rendering has no way to pass the secret. Render with "
+        "buildkit=True and build externally with docker buildx build --secret or "
+        "buildah build --secret, or omit the secret mount."
+    )
+
+
 def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
     """Reject a layer that portable rendering cannot express.
 
     Portable (``buildkit=False``) rendering has no BuildKit frontend, so a
-    custom uv pin, a secret mount, or ``COPY --chmod`` would silently change
-    meaning or fail deep inside the builder. Both Dockerfile rendering and
+    custom uv pin, a secret mount, an implicit-interpreter shebang script, or
+    ``COPY --chmod`` would silently change meaning or fail deep inside the
+    builder. Both Dockerfile rendering and
     unpinned-reference collection call this, so a digest lookup or staging step
     can never run for a spec that cannot be built.
     """
@@ -870,12 +948,15 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
         case AddPython():
             require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
         case RunCommands():
-            if any(isinstance(mount, SecretMount) for mount in layer.mounts):
+            _require_buildkit_for_secret_mounts("run_commands", layer.mounts)
+        case RunScript():
+            _require_buildkit_for_secret_mounts("run_script", layer.mounts)
+            if layer.shell is None and layer.script.startswith("#!"):
                 raise SpecValidationError(
-                    "run_commands(mounts=[SecretMount(...)]) requires BuildKit: portable "
-                    "(buildkit=False) rendering has no way to pass the secret. Render with "
-                    "buildkit=True and build externally with docker buildx build --secret or "
-                    "buildah build --secret, or omit the secret mount."
+                    "run_script() with a leading '#!' shebang requires BuildKit: portable "
+                    "(buildkit=False) rendering hands the script to the active shell, which "
+                    "treats the shebang as a comment and never starts the interpreter it "
+                    "names. Pass an explicit shell=... argv, or build with BuildKit."
                 )
         case Copy() | CopyFromStage() | CopyFromImage():
             if layer.chmod is not None:
@@ -890,7 +971,7 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
 
 
 def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
-    """Serialize a ``run_commands()`` mount for the canonical hashing payload."""
+    """Serialize a run layer's mount for the canonical hashing payload."""
     payload: dict[str, Any]
     match mount:
         case CacheMount():
@@ -1000,6 +1081,13 @@ def layer_payload(
             if layer.mounts:
                 run_payload["mounts"] = [_run_mount_payload(mount) for mount in layer.mounts]
             return run_payload
+        case RunScript():
+            script_payload: dict[str, Any] = {"type": "run_script", "script": layer.script}
+            if layer.shell is not None:
+                script_payload["shell"] = list(layer.shell)
+            if layer.mounts:
+                script_payload["mounts"] = [_run_mount_payload(mount) for mount in layer.mounts]
+            return script_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
         case Chown():
@@ -1045,6 +1133,10 @@ def layer_payload(
             }
         case Volume():
             return {"type": "volume", "paths": list(layer.paths)}
+        case Stopsignal():
+            return {"type": "stopsignal", "signal": layer.signal}
+        case Shell():
+            return {"type": "shell", "commands": list(layer.commands)}
         case Healthcheck():
             hc_payload: dict[str, Any] = {
                 "type": "healthcheck",

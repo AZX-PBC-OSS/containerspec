@@ -493,6 +493,83 @@ the Dockerfile, staged names, or content hash, so identical trees from two
 checkouts build and cache identically — while two stages copying the same
 relative source from different roots are a real stage-name conflict.
 
+### Sharing BuildKit layers with raw `docker buildx build`
+
+Every build runs against an isolated temporary context, never the caller's
+checkout. With `context_dir=` set, a source whose repository-relative path can
+be placed unambiguously is staged at that exact path inside the temporary
+context, so the generated `COPY` and bind `source=` selectors are the ones a
+raw `docker buildx build -f <spec.to_dockerfile()> <repo>` emits. BuildKit keys
+`COPY` and `RUN` layers on those selectors and the selected file contents, so
+`ImageSpec.build()` and a direct Buildx build of the same rendered Dockerfile
+can share one external `type=local,mode=max` cache in either direction. No
+public flag turns this on: it follows from `context_dir=` and keeps the
+isolated temp-context guarantees, so the host directory is never handed to a
+builder.
+
+Sources without a `context_dir` keep synthetic `ctx_<sha256>` names, and a
+source that cannot be placed unambiguously at its repository path (a path
+conflict, a differing copy selection, or a reserved `Dockerfile` path) also
+falls back. A context-root source falls back when any sibling does, so `COPY .`
+never captures synthetic siblings. Those names do not match a raw Buildx
+context, so set `context_dir=` for the sources you want to share.
+
+Layer cache sharing also needs LLB parity from the caller, because `build()`
+only controls the spec and the staged context:
+
+- **Identical copy selection.** Pass the repository's `.dockerignore` rules to
+  `copy(ignore=...)` (with `subdir=` for a subdirectory source) so `build()`
+  stages exactly the files a raw Buildx build of the same context copies. A
+  source filtered differently produces a different `COPY` layer even when the
+  Dockerfile matches.
+- **Identical frontend, platform, and build arguments.** Pass the same
+  `syntax=` (the `# syntax=` frontend is part of LLB), `platform=`, and
+  `build_args=` to `build()` and to the raw Buildx invocation.
+- **A shared external cache exported in `mode=max`.** Configure the cache on
+  both sides: `BuildKitBackend(cache_from=(...), cache_to=(...))` for `build()`
+  and `--cache-from` / `--cache-to type=local,...,mode=max` for the raw build.
+  Exporting needs a `docker-container` or `remote` driver, and `mode=max` is
+  what exports the intermediate layers that `RUN` cache hits rely on.
+
+```python
+import asyncio
+from containerspec import BuildKitBackend, ImageSpec, load_dockerignore
+
+repo = "./repo"
+
+
+def make_spec() -> ImageSpec:
+    return ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo).copy(
+        ".", "/app", ignore=load_dockerignore(f"{repo}/.dockerignore")
+    )
+
+
+# Render with the frontend the raw build will also use, then pass the same
+# syntax= to build() so both sides produce the same LLB.
+syntax = "docker/dockerfile:1.7"
+with open(f"{repo}/Dockerfile", "w") as handle:
+    handle.write(make_spec().to_dockerfile(syntax=syntax))
+
+# Dockerfile is now part of the COPY . input, so hash a fresh spec after writing it.
+spec = make_spec()
+built = asyncio.run(
+    spec.build(
+        "myapp",
+        backend=BuildKitBackend(
+            builder="ci-builder",
+            cache_from=("type=local,src=/mnt/buildkit-cache",),
+            cache_to=("type=local,dest=/mnt/buildkit-cache,mode=max",),
+        ),
+        syntax=syntax,
+        pull=False,
+    )
+)
+# A raw build then shares the same cache with:
+# docker buildx build --builder ci-builder -f repo/Dockerfile repo \
+#   --cache-from type=local,src=/mnt/buildkit-cache \
+#   --cache-to type=local,dest=/mnt/buildkit-cache,mode=max
+```
+
 ### Loading .dockerignore rules
 
 `load_dockerignore()` translates a Docker-style `.dockerignore` file into
@@ -615,6 +692,53 @@ pinned_tag = spec.tag("myapp", resolved_digests=digests)
 Every entry in `resolved_digests` is validated as a safe image reference and
 OCI digest, and every eligible unpinned reference in the spec must be present
 (extra valid entries are allowed so related specs can share one resolved map).
+
+#### Reading digest pins from a Dockerfile
+
+When a Dockerfile rendered from the spec is committed with its pins,
+read them back instead of resolving anything. `load_dockerfile_pins(path)`
+reads a file and `parse_dockerfile_pins(text)` reads the same content from
+memory; both return the mapping `build()`, `to_dockerfile()`, `content_hash()`,
+and `tag()` accept:
+
+```python
+import asyncio
+from containerspec import ImageSpec, load_dockerfile_pins
+
+spec = ImageSpec.from_registry("python:3.12-slim").copy_from_image(
+    "ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool"
+)
+pins = load_dockerfile_pins("Dockerfile")
+
+built = asyncio.run(spec.build("myapp", resolved_digests=pins))
+print(spec.to_dockerfile(resolved_digests=pins))
+```
+
+The loader reads `FROM [--platform=...] <ref> [AS <stage>]`, `COPY --from=<ref>`,
+and `RUN --mount=...,from=<ref>`, follows Docker's lexical rules (parser
+directives, comments, line continuations, and BuildKit heredoc bodies are never
+mistaken for instructions), and keys each entry by the reference exactly as
+written before the `@`. Unpinned references, stage names, and `$VAR` references
+are skipped, identical pins are deduplicated in first-seen order, and two
+different digests for one reference fail with `SpecValidationError` naming both
+line numbers. `ONBUILD` instructions are ignored by contract. A file larger
+than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
+also fail closed.
+
+Dependabot does not refresh every location this loader reads. Current
+`dependabot-core` updates `FROM` pins natively, `COPY --from` support is tracked
+upstream, and `RUN --mount=...,from=` is unsupported. The loader therefore reads
+a superset of the locations Dependabot rewrites, which is safe because a stale
+tool-image pin simply stays at its committed digest. A team that needs
+Dependabot to keep a tool image fresh should give it a named stage and copy
+from that stage instead of mounting the image directly:
+
+```dockerfile
+FROM ghcr.io/acme/tools:1.2@sha256:... AS tools
+FROM python:3.12-slim@sha256:...
+COPY --from=tools /bin/tool /usr/local/bin/tool
+```
+
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,

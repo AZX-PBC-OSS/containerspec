@@ -52,6 +52,10 @@ _DOCKER_CHECK_TIMEOUT_SECONDS = 15
 _BUILDAH_CHECK_TIMEOUT_SECONDS = 15
 _E2E_DOCKERFILE_SYNTAX = "docker/dockerfile:1.7"
 _DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS = 15
+# A nondeterministic value written by a RUN layer. A cached layer replays the
+# first build's value, so an equal marker across two builders proves the layer
+# came from the exported cache instead of being rebuilt.
+_CACHE_MARKER_COMMAND = "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
 _PIN_DIGEST_TIMEOUT_SECONDS = 30
 _PIN_DIGEST_ATTEMPTS = 3
 _SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -402,17 +406,33 @@ def _docker_inspect(tag: str, *, timeout: int = 30) -> list[dict[str, object]]:
     return json.loads(result.stdout.decode())
 
 
-def _buildx_build_dockerfile(
-    context: Path, tag: str, *, timeout: int = 300
+def _buildx_build_rendered_dockerfile(
+    *,
+    context: Path,
+    dockerfile: Path,
+    tag: str,
+    builder: str | None = None,
+    cache_from: Path | None = None,
+    cache_to: Path | None = None,
+    timeout: int = 300,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Build a ``Dockerfile`` already written into ``context`` with the real BuildKit CLI."""
+    """Build a rendered Dockerfile against ``context`` with the real BuildKit CLI.
+
+    ``cache_from`` and ``cache_to`` export or import a Buildx ``type=local`` cache
+    directory, which is how a build shares layers with another isolated builder.
+    """
     cmd = ["docker", "buildx", "build"]
-    builder = os.environ.get("BUILDX_BUILDER")
-    if builder:
-        cmd.extend(["--builder", builder])
-    cmd.extend(["--load", "--tag", tag, "--file", "Dockerfile", "."])
+    selected_builder = builder or os.environ.get("BUILDX_BUILDER")
+    if selected_builder:
+        cmd.extend(["--builder", selected_builder])
+    cmd.extend(["--load", "--tag", tag])
+    if cache_from is not None:
+        cmd.extend(["--cache-from", f"type=local,src={cache_from}"])
+    if cache_to is not None:
+        cmd.extend(["--cache-to", f"type=local,dest={cache_to},mode=max"])
+    cmd.extend(["--file", str(dockerfile), str(context)])
     return subprocess.run(  # noqa: S603  # fixed argv list, never a shell string
-        cmd, cwd=context, capture_output=True, timeout=timeout, check=False
+        cmd, capture_output=True, timeout=timeout, check=False
     )
 
 
@@ -1767,9 +1787,7 @@ class TestBuildInvocationOptions:
         cache_dir.mkdir()
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
-            .run_commands(
-                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
-            )
+            .run_commands(_CACHE_MARKER_COMMAND)
             .entrypoint([])
         )
         syntax = _pin_e2e_syntax()
@@ -1903,9 +1921,7 @@ class TestBuildInvocationOptions:
 
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
-            .run_commands(
-                "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
-            )
+            .run_commands(_CACHE_MARKER_COMMAND)
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-no-cache")
@@ -1978,6 +1994,142 @@ class TestBuildInvocationOptions:
         # The filtered stage rebuilds; the upstream stage keeps BuildKit's cache.
         assert _marker(forced.tag, "/etc/runtime-marker") != warm_runtime
         assert _marker(forced.tag, "/etc/upstream-marker") == warm_upstream
+
+
+class TestBuildkitCacheSharing:
+    """Two isolated builders share layers between ``build()`` and raw ``buildx``.
+
+    The repository keeps a rendered Dockerfile whose base reference carries a
+    digest pin. Reading the pin back with ``load_dockerfile_pins()`` feeds both
+    ``build(resolved_digests=...)`` and ``to_dockerfile(resolved_digests=...)``,
+    and the repository-relative staging that ``context_dir=`` enables lets the
+    two builds emit matching ``COPY`` selectors. Each direction stamps a fresh
+    random marker in a ``RUN`` layer after that copy, so an equal marker on the
+    other builder can only come from the exported ``type=local,mode=max`` cache.
+    """
+
+    @pytest.mark.asyncio
+    async def test_buildkit_cache_sharing_between_build_and_raw_buildx(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import (
+            BuildKitBackend,
+            ImageSpec,
+            load_dockerfile_pins,
+            load_dockerignore,
+        )
+
+        repo = tmp_path / "repo"
+        (repo / "app" / "config").mkdir(parents=True)
+        (repo / "app" / "settings.txt").write_text("first direction\n", encoding="utf-8")
+        (repo / "app" / "config" / "values.txt").write_text("value\n", encoding="utf-8")
+        (repo / "app" / "debug.log").write_text("excluded from the build\n", encoding="utf-8")
+        (repo / ".dockerignore").write_text("**/*.log\n", encoding="utf-8")
+        syntax = _pin_e2e_syntax()
+        pinned_base = _pin_e2e_image("alpine:3.20")
+        base_ref, separator, base_digest = pinned_base.partition("@")
+        assert separator == "@", pinned_base
+
+        def build_spec() -> ImageSpec:
+            return (
+                ImageSpec.from_registry(base_ref, context_dir=repo)
+                .copy(
+                    "app",
+                    "/app",
+                    ignore=load_dockerignore(repo / ".dockerignore", subdir="app"),
+                )
+                .run_commands(_CACHE_MARKER_COMMAND)
+                .entrypoint([])
+            )
+
+        spec = build_spec()
+        spec_pins = {base_ref: base_digest}
+        dockerfile_path = repo / "Dockerfile"
+        dockerfile_path.write_text(
+            spec.to_dockerfile(resolved_digests=spec_pins, syntax=syntax), encoding="utf-8"
+        )
+        # The committed Dockerfile is what a team keeps on disk, so the pins both
+        # consumers act on are read back from it instead of carried in memory.
+        pins = load_dockerfile_pins(dockerfile_path)
+        assert pins == spec_pins
+        # The raw build consumes the loader's output too, not just the mapping
+        # used to create the committed file.
+        dockerfile_path.write_text(
+            spec.to_dockerfile(resolved_digests=pins, syntax=syntax), encoding="utf-8"
+        )
+
+        def read_marker(tag: str) -> bytes:
+            result = _docker_run(tag, "cat", "/etc/cache-marker", timeout=30)
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
+            marker = result.stdout.strip()
+            assert len(marker) == 32, marker
+            return marker
+
+        export_cache = tmp_path / "cache-exported-by-build"
+        export_cache.mkdir()
+        import_cache = tmp_path / "cache-exported-by-raw-buildx"
+        import_cache.mkdir()
+
+        with (
+            _temporary_buildx_container_builder() as spec_builder,
+            _temporary_buildx_container_builder() as raw_builder,
+        ):
+            built = await spec.build(
+                docker_tag_factory("containerspec-test-cache-from-build"),
+                backend=BuildKitBackend(
+                    builder=spec_builder,
+                    cache_to=(f"type=local,dest={export_cache},mode=max",),
+                ),
+                resolved_digests=pins,
+                syntax=syntax,
+            )
+            built_marker = read_marker(built.tag)
+            assert any(export_cache.iterdir()), "build() exported no local cache entries"
+
+            raw_with_build_cache = (
+                f"{docker_tag_factory('containerspec-test-cache-from-raw')}:latest"
+            )
+            raw_import = _buildx_build_rendered_dockerfile(
+                context=repo,
+                dockerfile=dockerfile_path,
+                tag=raw_with_build_cache,
+                builder=raw_builder,
+                cache_from=export_cache,
+            )
+            assert raw_import.returncode == 0, raw_import.stderr.decode(errors="replace")
+            assert read_marker(raw_with_build_cache) == built_marker, (
+                "raw docker buildx build did not reuse the cache exported by build()"
+            )
+
+            # A different copied file makes every layer below the COPY distinct,
+            # so the spec builder cannot answer this direction from its own cache.
+            (repo / "app" / "settings.txt").write_text("second direction\n", encoding="utf-8")
+            second_spec = build_spec()
+            raw_exported_tag = f"{docker_tag_factory('containerspec-test-cache-export-raw')}:latest"
+            raw_export = _buildx_build_rendered_dockerfile(
+                context=repo,
+                dockerfile=dockerfile_path,
+                tag=raw_exported_tag,
+                builder=raw_builder,
+                cache_to=import_cache,
+            )
+            assert raw_export.returncode == 0, raw_export.stderr.decode(errors="replace")
+            raw_marker = read_marker(raw_exported_tag)
+            assert raw_marker != built_marker, "the second direction reused the first marker"
+            assert any(import_cache.iterdir()), "raw docker buildx build exported no cache"
+
+            imported = await second_spec.build(
+                docker_tag_factory("containerspec-test-cache-from-raw"),
+                backend=BuildKitBackend(
+                    builder=spec_builder,
+                    cache_from=(f"type=local,src={import_cache}",),
+                ),
+                resolved_digests=pins,
+                syntax=syntax,
+            )
+            assert read_marker(imported.tag) == raw_marker, (
+                "build() did not reuse the cache exported by raw docker buildx build"
+            )
 
 
 class TestMultiStageBuild:
@@ -3649,7 +3801,9 @@ class TestPresentationFormattingBuild:
 
         (tmp_path / "Dockerfile").write_text(dockerfile, encoding="utf-8")
         tag = docker_tag_factory("containerspec-test-presentation")
-        built = _buildx_build_dockerfile(tmp_path, tag)
+        built = _buildx_build_rendered_dockerfile(
+            context=tmp_path, dockerfile=tmp_path / "Dockerfile", tag=tag
+        )
         assert built.returncode == 0, built.stderr.decode()
 
         config = _docker_inspect(tag, timeout=30)[0]["Config"]

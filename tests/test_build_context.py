@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from docker.errors import ImageNotFound
@@ -23,12 +23,14 @@ from docker.errors import ImageNotFound
 from containerspec import (
     BindMount,
     BuildError,
+    BuildKitBackend,
     CacheMount,
     ImageSpec,
     MissingToolError,
     SpecValidationError,
+    load_dockerignore,
 )
-from tests.conftest import cleanup_build_context
+from tests.conftest import FakeDockerClient, cleanup_build_context
 
 _CONTEXT_PREFIX = "containerspec-context-"
 
@@ -2571,6 +2573,43 @@ class TestRepoRelativeContextStaging:
             assert not (staged / "Dockerfile").exists()
         finally:
             cleanup_build_context(context_dir)
+
+    @pytest.mark.asyncio
+    async def test_rendered_dockerfile_in_context_root_can_be_built_with_cache_parity(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._repo(tmp_path)
+        (root / ".dockerignore").write_text("**/*.log\n", encoding="utf-8")
+
+        def make_spec() -> ImageSpec:
+            return ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+                ".", "/app", ignore=load_dockerignore(root / ".dockerignore")
+            )
+
+        rendered = make_spec().to_dockerfile()
+        (root / "Dockerfile").write_text(rendered, encoding="utf-8")
+        # Writing into a COPY . input changes its hash, so build from a fresh spec.
+        spec = make_spec()
+        observed: dict[str, object] = {}
+
+        async def record_export(*_args: object, **kwargs: object) -> None:
+            observed["dockerfile"] = str(kwargs["dockerfile"])
+            observed["pull"] = kwargs["pull"]
+            context = Path(str(kwargs["context_path"]))
+            observed["staged_dockerfile"] = (context / "Dockerfile").read_text(encoding="utf-8")
+
+        client = FakeDockerClient()
+        with patch.object(
+            BuildKitBackend, "solve_and_export", autospec=True, side_effect=record_export
+        ):
+            await spec.build("warden/test", client=client, backend=BuildKitBackend(), pull=False)
+
+        assert observed == {
+            "dockerfile": rendered,
+            "staged_dockerfile": rendered,
+            "pull": False,
+        }
+        assert client.images.registry_calls == []
 
     def test_context_root_bind_mount_covers_a_file_copied_on_its_own(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

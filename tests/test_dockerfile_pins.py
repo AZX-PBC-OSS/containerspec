@@ -91,6 +91,27 @@ class TestParseDockerfilePins:
 
         assert parse_dockerfile_pins(text) == {"tool:1": _TOOL}
 
+    @pytest.mark.parametrize(
+        ("instruction", "expected"),
+        [
+            pytest.param(
+                f"FROM -- python:3.12-slim@{_BASE}",
+                {"python:3.12-slim": _BASE},
+                id="from",
+            ),
+            pytest.param(f"COPY -- --from=tool:1@{_TOOL} /a /b", {}, id="copy"),
+            pytest.param(
+                f"RUN -- --mount=type=bind,from=tool:1@{_TOOL},target=/x",
+                {},
+                id="run",
+            ),
+        ],
+    )
+    def test_flag_sentinel_ends_option_scanning(
+        self, instruction: str, expected: dict[str, str]
+    ) -> None:
+        assert parse_dockerfile_pins(f"{instruction}\n") == expected
+
     def test_reads_a_flag_value_written_as_a_separate_word(self) -> None:
         text = (
             f"COPY --from tool:1@{_TOOL} /a /b\n"
@@ -115,6 +136,14 @@ class TestParseDockerfilePins:
             pytest.param(
                 'RUN --mount=type="bind",from=tool:1@' + _TOOL + ",target=/x true",
                 id="run-mount-type",
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,'from=tool:1@" + _TOOL + "',target=/x true",
+                id="run-mount-quoted-from-field",
+            ),
+            pytest.param(
+                "RUN --mount='type=bind,from=tool:1@" + _TOOL + "',target=/x true",
+                id="run-mount-quoted-leading-fields",
             ),
         ],
     )
@@ -154,6 +183,11 @@ class TestParseDockerfilePins:
     @pytest.mark.parametrize("mount_type", ["secret", "ssh", "tmpfs", "unknown"])
     def test_ignores_mount_types_that_carry_no_image_source(self, mount_type: str) -> None:
         text = f"RUN --mount=type={mount_type},from=evil:1@{_EVIL},target=/x true\n"
+
+        assert parse_dockerfile_pins(text) == {}
+
+    def test_ignores_a_single_quoted_mount_type_field(self) -> None:
+        text = f"RUN --mount='type=secret',from=evil:1@{_EVIL},target=/x true\n"
 
         assert parse_dockerfile_pins(text) == {}
 

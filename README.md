@@ -889,10 +889,10 @@ public flag turns this on: it follows from `context_dir=` and keeps the
 isolated temp-context guarantees, so the host directory is never handed to a
 builder.
 
-Sources without a `context_dir` keep synthetic `ctx_<sha256>` names, and a
-source that cannot be placed unambiguously at its repository path (a path
-conflict, a differing copy selection, or a reserved `Dockerfile` path) also
-falls back. A context-root source falls back when any sibling does, so `COPY .`
+Sources without a `context_dir` keep synthetic `ctx_<sha256>` names. A source
+also falls back for a path conflict or differing copy selection, or when its
+`Dockerfile` path is reserved by an embedded generated Dockerfile. A
+context-root source falls back when any sibling does, so `COPY .`
 never captures synthetic siblings. Those names do not match a raw Buildx
 context, so set `context_dir=` for the sources you want to share.
 

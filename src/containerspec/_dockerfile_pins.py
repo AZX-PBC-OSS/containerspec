@@ -420,6 +420,9 @@ def _from_reference(instruction: _Instruction) -> str | None:
     words = _shell_words(instruction.args)
     index = 0
     while index < len(words) and words[index].startswith("--"):
+        if words[index] == "--":
+            index += 1
+            break
         index += 1 if "=" in words[index] else 2
     if index >= len(words):
         return None
@@ -439,6 +442,8 @@ def _copy_from_reference(instruction: _Instruction) -> str | None:
     index = 0
     while index < len(words) and words[index].startswith("--"):
         word = words[index]
+        if word == "--":
+            break
         if word == "--from" or word.startswith("--from="):
             if reference is not None:
                 raise _line_error(instruction.line, "COPY has more than one --from flag")
@@ -469,6 +474,8 @@ def _run_mount_references(instruction: _Instruction) -> Iterator[str]:
     index = 0
     while index < len(words) and words[index].startswith("--"):
         word = words[index]
+        if word == "--":
+            break
         if word == "--mount" or word.startswith("--mount="):
             if word == "--mount":
                 index += 1
@@ -483,8 +490,42 @@ def _run_mount_references(instruction: _Instruction) -> Iterator[str]:
         index += 1
 
 
+def _strip_single_shell_quotes(specification: str, line: int) -> str:
+    """Remove shell single-quoted spans before the mount's CSV parse.
+
+    Double quotes belong to the CSV grammar too, so they and backslash-escaped
+    characters stay verbatim. Single quotes inside a double-quoted span are
+    ordinary characters and likewise stay untouched.
+    """
+    unquoted: list[str] = []
+    index = 0
+    double_quoted = False
+    while index < len(specification):
+        character = specification[index]
+        if character == "\\" and index + 1 < len(specification):
+            unquoted.append(specification[index : index + 2])
+            index += 2
+            continue
+        if character == '"':
+            double_quoted = not double_quoted
+            unquoted.append(character)
+            index += 1
+            continue
+        if character == "'" and not double_quoted:
+            closing = specification.find("'", index + 1)
+            if closing < 0:
+                raise _line_error(line, "the RUN --mount value has unmatched quoting")
+            unquoted.append(specification[index + 1 : closing])
+            index = closing + 1
+            continue
+        unquoted.append(character)
+        index += 1
+    return "".join(unquoted)
+
+
 def _mount_reference(specification: str, line: int) -> str | None:
     """Return the pinned image one mount specification copies from, if any."""
+    specification = _strip_single_shell_quotes(specification, line)
     if (
         len(specification) >= 2
         and specification[0] in "'\""

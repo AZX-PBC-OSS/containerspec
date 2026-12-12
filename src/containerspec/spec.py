@@ -1825,9 +1825,12 @@ class ImageSpec:
         attestations fail closed before staging.
 
         Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
-        unchanged on default builds: ``target_stage``, ``no_cache``, and
-        ``no_cache_filter`` are omitted from both calls when they hold their
-        defaults (``None``, ``False``, and empty).
+        unchanged with the other built-in targets on default builds:
+        ``target_stage``, ``no_cache``, and ``no_cache_filter`` are omitted from
+        both calls when they hold their defaults (``None``, ``False``, and
+        empty). A custom backend for ``RegistryTarget`` must also accept and
+        honour ``push=True`` and ``metadata_file``, plus ``oci_mediatypes``
+        when configured.
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:

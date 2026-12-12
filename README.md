@@ -443,9 +443,12 @@ backend's `supports_buildkit` setting (`True` by default for third-party
 `BuildBackend` implementations). Built-in targets omit `build_args`,
 `platform`, `target_stage`, `no_cache`, `no_cache_filter`, `push`,
 `oci_mediatypes`, and `metadata_file` when calling
-`BuildBackend.solve_and_export()` on default builds so existing custom backends
-remain runtime-compatible; custom `BuildBackend` implementers under strict
-static type checking should add optional keyword-only
+`BuildBackend.solve_and_export()` unless the target needs them, so existing
+custom backends remain runtime-compatible with the other built-in targets on
+default builds. A `RegistryTarget` always needs `push=True` and a
+`metadata_file`, and passes `oci_mediatypes` when configured; a custom backend
+for registry pushes must accept and honour those options. Custom `BuildBackend`
+implementers under strict static type checking should add optional keyword-only
 `build_args: Mapping[str, str] | None = None`,
 `platform: str | None = None`, `target_stage: str | None = None`,
 `no_cache: bool = False`, `no_cache_filter: Sequence[str] = ()`,
@@ -1303,6 +1306,7 @@ byte-identically to previous releases.
 |-----------|----------|----------------|
 | `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
+| `build(RegistryTarget)` | `docker buildx` CLI (BuildKit) + destination-registry credentials | A local builder needs one; a remote builder does not. No image is loaded locally |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image | Yes |
 | `build(OciTarget)` | `docker buildx` CLI or `buildah` | No |

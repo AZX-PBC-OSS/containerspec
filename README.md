@@ -5,8 +5,9 @@ Fluent, content-hashed image builder for Docker, Firecracker, and OCI.
 ContainerSpec gives you a fluent, immutable `ImageSpec` API that mirrors Modal's
 Image builder but targets any Docker daemon, BuildKit instance, or Buildah
 (daemonless) for producing Docker images, Firecracker rootfs ext4 images, and
-OCI tarballs. Every method returns a new frozen spec, and the spec is
-content-hashed so the same configuration never rebuilds from scratch.
+OCI tarballs, or for pushing an image straight to an OCI registry. Every method
+returns a new frozen spec, and the spec is content-hashed so the same
+configuration never rebuilds from scratch.
 
 ## Quick start
 
@@ -58,15 +59,16 @@ Building images for different package combinations (vLLM + flashinfer + torch
 pins, SGLang + custom kernels, Alpine + openrc rootfs images, Rust CLI tools,
 Node frontends, etc.) is repetitive. ContainerSpec gives you a fluent API that
 mirrors Modal's Image builder but targets any Docker daemon, BuildKit instance,
-or Buildah — and content-hashes the spec so the same configuration never
-rebuilds from scratch.
+or Buildah — and content-hashes the spec so cached targets can reuse the same
+configuration without rebuilding from scratch.
 
 Two specs that build the same layers in the same order produce the same content
 hash whenever `pin_digest` / `client` digest resolution, `buildkit` mode,
 `build_args`, `platform`, `target_stage`, and BuildKit `syntax` match (in portable
 `buildkit=False` mode, `# syntax=` is omitted so portable hashes stay
-syntax-neutral). The hash is the cache key for each target: `build()` skips the
-build entirely when the artifact already exists. Note that with default
+syntax-neutral). The hash is the cache key for each locally cached target:
+`build()` skips the build entirely when the artifact already exists, while a
+`RegistryTarget` push always exports fresh. Note that with default
 `pin_digest=True`, `DockerTarget` resolves the base image digest via the Docker
 client (unlike daemonless file targets or a bare `spec.tag()` without `client`,
 which hash the tag string), and `build()` derives `buildkit` from the selected
@@ -239,7 +241,7 @@ override is scoped to that one `pnpm add` command.
 | `to_dockerfile(*, buildkit=True, syntax="docker/dockerfile:1.7", resolved_digests=None, header=None, comments=True)` | `str` | Renders a Dockerfile. Pure — no Docker or network I/O. With `resolved_digests=None` (default), renders tag-only references; pass `resolved_digests=` (for example from `await spec.resolve_digests(...)`) to emit digest-pinned `FROM` and `COPY --from` lines across all stages and layers where `pin_digest=True` (validates every entry and requires coverage of all eligible unpinned refs; extra valid entries are allowed). Default `buildkit=True` emits `# syntax=docker/dockerfile:1.7`, BuildKit `--mount=type=cache` flags, and, for `add_python()` without a custom `uv_version`, `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...` (digest-pinned); pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`, omit `--mount=type=cache` flags, and switch `add_python()` from `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download (avoiding implicit BuildKit directives, external-image `COPY --from`, and an implicit multi-stage `uv` bootstrap for single-stage remote builders such as Modal `Image.from_dockerfile(..., registry_secret=...)`; explicit `with_stage()`/`copy_from_stage()` graphs still emit multi-stage `FROM` blocks). `syntax=` overrides the `# syntax=` parser directive (for example `syntax="docker/dockerfile:1.10"` or a digest-pinned `syntax="docker/dockerfile:1.7@sha256:..."`); `syntax=None` omits the directive entirely for air-gapped builds where BuildKit's built-in frontend already supports the emitted features. Non-`None` values are validated as image references in both `buildkit` modes and reject injection or malformed digests with `ValueError`; `buildkit=False` omits the directive regardless of `syntax`, so callers forwarding both flags never break when they toggle the portable switch. The same `syntax` value participates in `content_hash()`, `tag()`, and `build()` identity in BuildKit mode when passed to those methods; passing it here alone never changes a hash computed without it. Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`). `header=` prepends presentation-only comment lines (a `str` or a sequence of lines) once per Dockerfile: after `# syntax=` when it is emitted, otherwise at line 1, always followed by a blank line before the first `FROM`. Blank lines become a bare `#`, lines already starting with `#` are kept, all other lines are prefixed with `# `, and parser-directive lines (`syntax=`, `escape=`, `check=`) are rejected (pass `syntax=` for the real directive). `comments=False` drops the generated per-layer `# ...` annotations (including layers whose only output is one) while keeping `# syntax=`, the header, and `#`/`#!` lines inside a `run_script()` body. Both options are strictly presentation-only: they never reach `content_hash()`, `tag()`, the canonical payload, or `build()`. See [Build backends](#build-backends) for backend-selected rendering during `build()`. |
 | `content_hash(*, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)` | `str` | Full sha256 hex (64 chars) of the canonical payload. `client`/`resolved_digests` and `buildkit` affect the hash: when `pin_digest=True` (the default), passing a Docker `client` resolves registry digests (matching `DockerTarget`), passing `resolved_digests=` uses pre-resolved digests directly with no network I/O (producing the exact same hash as `client=` returning those digests; passing both raises `ValueError`), and omitting both degrades to the tag string (matching daemonless targets); `buildkit=True` is the default, while `buildkit=False` produces a distinct hash matching `DockerBackend` (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the **root** identity only: build-argument values enter as sorted `sha256:<hex>` fingerprints (never raw, so credentials do not land in labels or sidecars), `platform` enters verbatim, and `syntax` enters through the rendered `# syntax=` directive in BuildKit mode while portable (`buildkit=False`) hashes stay syntax-neutral (a non-`None` `syntax` is still validated). Nested stage hashes stay invocation-independent. `target_stage` selects one named stage for the identity: a valid selectable stage (looked up case-insensitively and recorded under its declared spelling) joins the root identity, so each stage and the untargeted full build get distinct hashes; an unknown or invalid stage raises `ValueError`. `build()` derives `buildkit` from the selected backend (`True` by default for third-party `BuildBackend` implementations). Callers needing an exact match with `build()` should pass the same `client` (or `resolved_digests`), `buildkit` mode, `build_args`, `platform`, `syntax`, and `target_stage`, or read `BuiltImage.tag` directly. |
 | `tag(name, *, client=None, buildkit=True, resolved_digests=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", target_stage=None)` | `str` | `{name}:sha-{hash[:16]}` without building. `name` must be an untagged repository name (`distribution/reference` grammar: lowercase path components, optional registry domain, at most 255 characters), so tags and digests are rejected with `ValueError`. Accepts the same `client`, `buildkit`, `resolved_digests`, `build_args`, `platform`, `syntax`, and `target_stage` inputs as `content_hash()` (`client` and `resolved_digests` are mutually exclusive), so `tag(name, ...)` matches `build(target, ...).tag` when given the same invocation inputs. |
-| `build(target, *, client=None, backend=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", resolved_digests=None, pull=None, target_stage=None, no_cache=False, no_cache_filter=())` | awaitable | **Async.** Builds a Docker image, rootfs, or OCI tarball. Skips the build when the artifact already exists. `build_args` are forwarded as `--build-arg` values (or docker-py `buildargs`) and change the root identity by value fingerprint only; they are **not** a secret channel, so use `SecretMount` with an external `--secret` for build secrets. `platform` selects the build platform for `--platform`-capable builders and joins the root identity. `syntax` stages the Dockerfile with the same `# syntax=` directive whose identity `tag()`/`content_hash()` compute. `resolved_digests` supplies pre-resolved manifests and, unlike `tag()`/`content_hash()`, may be combined with `client`: the digests replace `get_registry_data()` while the client still serves cache lookup, inspection, and `DockerBackend`, and a complete mapping pins daemonless `OciTarget`/`FirecrackerRootfsTarget` builds too. `pull=True`/`False` governs `--pull` when a build runs (on cache misses), overriding the default policy (pull only when the rendered Dockerfile still carries a tag-only external reference); `pull=None` keeps that policy. Because `pull` never affects identity, cache hits still return the existing artifact — use `pin_digest=True` (or `resolved_digests`) to invalidate caches on moving base tags. `target_stage` builds one named stage of a multi-stage spec, joins the root identity exactly as in `tag()`, and enriches the returned `BuiltImage` (`uid`, `hf_home`) from that stage instead of the final runtime stage. `no_cache=True` and `no_cache_filter=(...)` bypass ContainerSpec's target cache and force a fresh export without changing the tag; they are mutually exclusive, and `BuildahBackend`/`DockerBackend` reject a non-empty `no_cache_filter` with `ValueError` because `BuildKitBackend` is the only built-in backend that supports per-stage cache bypass. Invalid invocation values (`build_args`, `platform`, `syntax`, `pull`, `target_stage`, `no_cache`, and `no_cache_filter`) and malformed `resolved_digests` entries raise `ValueError`/`TypeError` before a Docker client is opened or a backend is detected; incomplete `resolved_digests` fails once the backend's rendering mode is known. If auto-detection selects `BuildahBackend` or `DockerBackend`, an unsupported non-empty `no_cache_filter` is rejected immediately afterwards, and any client the build created is closed. Raises `ValueError` immediately if the spec (or any transitive stage) contains a `SecretMount`, because `build()` does not forward build secrets — render with `to_dockerfile()` and build externally with `docker buildx build --secret ...` or `buildah build --secret ...`. A client `build()` creates for a client-requiring target is closed on every exit path, after any in-flight Docker worker still leasing it finishes; a caller-supplied client (or one held by a supplied `DockerBackend`) is reused and never closed, and conflicting clients raise `ValueError`. Every build, including one with no `copy()` sources, runs against an isolated temporary build context that is removed afterwards. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
+| `build(target, *, client=None, backend=None, build_args=None, platform=None, syntax="docker/dockerfile:1.7", resolved_digests=None, pull=None, target_stage=None, no_cache=False, no_cache_filter=())` | awaitable | **Async.** Builds a Docker image, rootfs, OCI tarball, or registry-pushed image. Skips the build when a locally cached artifact already exists; registry pushes always export fresh. `build_args` are forwarded as `--build-arg` values (or docker-py `buildargs`) and change the root identity by value fingerprint only; they are **not** a secret channel, so use `SecretMount` with an external `--secret` for build secrets. `platform` selects the build platform for `--platform`-capable builders and joins the root identity. `syntax` stages the Dockerfile with the same `# syntax=` directive whose identity `tag()`/`content_hash()` compute. `resolved_digests` supplies pre-resolved manifests and, unlike `tag()`/`content_hash()`, may be combined with `client`: the digests replace `get_registry_data()` while the client still serves cache lookup, inspection, and `DockerBackend`, and a complete mapping pins daemonless `OciTarget`/`FirecrackerRootfsTarget` builds too. `pull=True`/`False` governs `--pull` when a build runs (on cache misses), overriding the default policy (pull only when the rendered Dockerfile still carries a tag-only external reference); `pull=None` keeps that policy. Because `pull` never affects identity, cache hits still return the existing artifact — use `pin_digest=True` (or `resolved_digests`) to invalidate caches on moving base tags. `target_stage` builds one named stage of a multi-stage spec, joins the root identity exactly as in `tag()`, and enriches the returned `BuiltImage` (`uid`, `hf_home`) from that stage instead of the final runtime stage. `no_cache=True` and `no_cache_filter=(...)` bypass ContainerSpec's target cache and force a fresh export without changing the tag; they are mutually exclusive, and `BuildahBackend`/`DockerBackend` reject a non-empty `no_cache_filter` with `ValueError` because `BuildKitBackend` is the only built-in backend that supports per-stage cache bypass. Invalid invocation values (`build_args`, `platform`, `syntax`, `pull`, `target_stage`, `no_cache`, and `no_cache_filter`) and malformed `resolved_digests` entries raise `ValueError`/`TypeError` before a Docker client is opened or a backend is detected; incomplete `resolved_digests` fails once the backend's rendering mode is known. If auto-detection selects `BuildahBackend` or `DockerBackend`, an unsupported non-empty `no_cache_filter` is rejected immediately afterwards, and any client the build created is closed. Raises `ValueError` immediately if the spec (or any transitive stage) contains a `SecretMount`, because `build()` does not forward build secrets — render with `to_dockerfile()` and build externally with `docker buildx build --secret ...` or `buildah build --secret ...`. A client `build()` creates for a client-requiring target is closed on every exit path, after any in-flight Docker worker still leasing it finishes; a caller-supplied client (or one held by a supplied `DockerBackend`) is reused and never closed, and conflicting clients raise `ValueError`. Every build, including one with no `copy()` sources, runs against an isolated temporary build context that is removed afterwards. See [Build targets](#build-targets) and [Error handling](#error-handling-and-debugging). |
 
 ### `StageSpec`
 
@@ -266,12 +268,15 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 | Target | Constructor | Result type | Fields |
 |--------|-------------|-------------|--------|
 | `DockerTarget` | `DockerTarget(name, labels=None)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
+| `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True)` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached` |
 | `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb`, `cached` |
 | `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash`, `cached` |
 
 Targets validate their inputs when constructed: `DockerTarget.name` must be an
 untagged repository name and its optional runtime `labels` must be a valid label
-mapping outside the reserved `containerspec*` namespace, `path` must be a
+mapping outside the reserved `containerspec*` namespace, `RegistryTarget.name`
+must be an untagged repository name (a registry host and `:port` are allowed),
+its optional `tag` must be a valid OCI tag, `path` must be a
 non-blank artifact path whose final component is not `.` or `..` and that
 contains no NUL/CR/LF characters, and
 `FirecrackerRootfsTarget.converter_image` must be a valid image reference. On a
@@ -297,6 +302,72 @@ They are applied when the image is exported, but never enter the content hash or
 tag, so changing them alone reuses the cached image without relabeling it; the
 canonical `containerspec.image_spec` label (exported as `SPEC_LABEL`) is always
 applied last and cannot be overridden.
+
+`PushedImage` describes a registry push. `tag` is the full pushed reference
+(`{name}:{tag}`), `digest` is the manifest or image-index digest Buildx reported
+for the push, and `digest_ref` pins that digest as `{name}@{digest}` for
+reproducible deploys; `spec_hash` is the 16-character content hash the image was
+built from (the same value `content_hash()[:16]` returns for the same inputs).
+`hf_home` and `uid` follow the same enrichment and `None` semantics as
+`BuiltImage`. A `RegistryTarget` push is never served from ContainerSpec's local
+target cache, so those results always report `cached=False`.
+
+## Push to a registry
+
+`RegistryTarget` pushes the built image straight to an OCI registry instead of
+loading it into the local Docker daemon. The digest is read back from an
+isolated, bounded Buildx `--metadata-file` that is removed on success, error,
+and cancellation, so callers get a verified, immutable reference rather than a
+tag they would have to resolve themselves:
+
+```python
+import asyncio
+from containerspec import BuildKitBackend, ImageSpec, RegistryTarget
+
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).entrypoint([])
+
+pushed = asyncio.run(
+    spec.build(
+        RegistryTarget(
+            "registry.example.com/team/app",
+            tag="1.4.0",
+            oci_mediatypes=False,
+            labels={"org.opencontainers.image.revision": "3f9a1c"},
+        ),
+        backend=BuildKitBackend(provenance=False, sbom=False),
+    )
+)
+
+print(pushed.tag)  # registry.example.com/team/app:1.4.0
+print(pushed.digest)  # sha256:...
+print(pushed.digest_ref)  # registry.example.com/team/app@sha256:...
+```
+
+- **Backend**: through the built-in backends, a registry push runs only on
+  `BuildKitBackend` (`docker buildx`).
+  `auto_detect_backend()` selects it when `docker buildx version` succeeds and
+  raises an actionable `BuildError` otherwise; a push never falls back to
+  `BuildahBackend` or `DockerBackend`, which cannot publish an image reference.
+- **Tag**: `tag=` names the pushed reference explicitly. When it is omitted the
+  image is pushed as `sha-{hash[:16]}`, matching `DockerTarget`'s naming, and
+  `PushedImage.tag` is the full pushed reference either way.
+- **`oci_mediatypes`**: `None` (the default) keeps Buildx's media types, `True`
+  forces OCI media types, and `False` forces a single Docker v2 manifest. A
+  single manifest cannot carry attestations, so `oci_mediatypes=False` requires
+  `BuildKitBackend(provenance=False, sbom=False)` and fails with
+  `SpecValidationError` otherwise.
+- **Attestations**: `BuildKitBackend(provenance=..., sbom=...)` controls the
+  Buildx attestation flags. Attestations change the exported artifact, so a
+  build that requests them bypasses ContainerSpec's local target cache without
+  changing `content_hash()` or `tag()`; omitting both keeps Buildx's default and
+  leaves the cache alone.
+- **`attach_spec_label`**: `True` (the default) attaches the canonical
+  `containerspec.image_spec` label last so it cannot be overridden; `False`
+  pushes only `labels`. As with `DockerTarget.labels`, runtime labels never
+  enter `content_hash()` or `tag()`.
+- **No local cache**: a `RegistryTarget` push always exports fresh
+  (`PushedImage.cached` is `False`), because the registry, not the local daemon,
+  owns the artifact.
 
 `FirecrackerRootfsTarget` and `OciTarget` write a sidecar
 `{artifact}.containerspec.json` recording the hash, canonical spec, artifact
@@ -331,9 +402,10 @@ Custom output targets can implement the `BuildTarget` protocol (`name`,
 `AtomicCacheTarget` (which adds `lookup_cache(*, hash, client) -> result | None`)
 so cache lookup and result construction are race-free without a check-then-read
 race between `exists()` and `result_from_cache()` (returned filesystem paths
-remain mutable on disk after return). All built-in targets implement
-`AtomicCacheTarget`; legacy `BuildTarget` implementations without
-`lookup_cache()` continue to work via `exists()` + `result_from_cache()`.
+remain mutable on disk after return). The locally cached built-in targets implement
+`AtomicCacheTarget`; `RegistryTarget` always exports fresh and has no local lookup.
+Legacy `BuildTarget` implementations without `lookup_cache()` continue to work
+via `exists()` + `result_from_cache()`.
 `BuildTarget.export()` also defines optional keyword-only `build_args`,
 `platform`, `target_stage`, `no_cache`, and `no_cache_filter` parameters;
 `build()` omits every one of them at its default (`None`, `False`, or empty) at
@@ -352,7 +424,7 @@ when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Notes |
 |---------|---------------|-------------|-------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`, `image`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=(), provenance=None, sbom=None)`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. `provenance`/`sbom` are Buildx attestation policies: `None` keeps Buildx's default, a `bool` toggles the attestation, and a string is a CSV record of attestation attributes; a build that requests them bypasses the local target cache without changing the tag. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` and `RegistryTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`, `image`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=(), provenance=None, sbom=None)`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. `provenance`/`sbom` are Buildx attestation policies: `None` keeps Buildx's default, a `bool` toggles the attestation, and a string is a CSV record of attestation attributes; a build that requests them bypasses the local target cache without changing the tag. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`; `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 
@@ -382,7 +454,9 @@ static type checking should add optional keyword-only
 For non-Docker targets, `auto_detect_backend()`
 prefers `BuildahBackend`, then `BuildKitBackend` (when `docker buildx version`
 succeeds), then `DockerBackend` (which will error for non-Docker output types —
-install `buildah` or `docker buildx`).
+install `buildah` or `docker buildx`). `RegistryTarget` is the exception: it
+requires `BuildKitBackend` and raises an actionable `BuildError` instead of
+falling back.
 
 ## Build invocation options
 
@@ -443,8 +517,9 @@ assert built.tag == spec.tag(
   (or `resolved_digests`) to invalidate caches when a moving base tag updates.
 - **`target_stage=`** builds one named stage of a multi-stage spec, forwarding
   `--target` (or docker-py's `target=`) and enriching `BuiltImage.uid` /
-  `BuiltImage.hf_home` from that stage. The stage joins the root identity, so a
-  targeted build gets its own tag. See [Stage targeting and cache
+  `BuiltImage.hf_home` (and the same fields on `PushedImage` for a registry
+  push) from that stage. The stage joins the root identity, so a targeted build
+  gets its own tag. See [Stage targeting and cache
   bypass](#stage-targeting-and-cache-bypass).
 - **`no_cache=True`** and **`no_cache_filter=(...)`** force a fresh export
   instead of serving ContainerSpec's cached artifact. Neither changes
@@ -1400,11 +1475,11 @@ instructions rather than running directly without recreating the build context.
 > backend output (`BuildError` and build logs), `containerspec.image_spec` label
 > payloads and rendered `ENV`/`ARG` directive assignments are always redacted;
 > command arguments likewise mask every non-empty `--build-arg KEY=VALUE` value
-> and sensitive `--cache-from`/`--cache-to` option values. Build stderr and
-> `BuildError` diagnostics scrub `build_args` values (including
-> `--build-arg KEY=VALUE`, `KEY=VALUE`, `ARG KEY=VALUE`, and JSON forms),
-> sensitive `DockerTarget.labels`, and credential-shaped external cache spec
-> values;
+> and sensitive `--cache-from`/`--cache-to`/`--output`/`--provenance`/`--sbom`
+> option values. Build stderr and `BuildError` diagnostics scrub `build_args`
+> values (including `--build-arg KEY=VALUE`, `KEY=VALUE`, `ARG KEY=VALUE`, and
+> JSON forms), sensitive `DockerTarget.labels` and `RegistryTarget.labels`, and
+> credential-shaped Buildx CSV values;
 > bare `ENV`/`ARG` values echoed outside directive lines are scrubbed when the
 > variable name contains, ASCII case-insensitively, one of `secret`, `token`,
 > `key`, `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie`

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -25,13 +26,17 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import pytest
 
@@ -426,36 +431,28 @@ def _default_buildkit_backend() -> BuildBackend:
 
 
 @contextlib.contextmanager
-def _temporary_buildx_container_builder() -> Iterator[str]:
-    """Create and bootstrap an isolated ``docker-container`` buildx builder."""
+def _temporary_buildx_container_builder(
+    *, network: str | None = None, config_path: Path | None = None
+) -> Iterator[str]:
+    """Create and bootstrap an isolated ``docker-container`` buildx builder.
+
+    ``network`` attaches the builder container to a private bridge network so it
+    can reach services there by name, and ``config_path`` installs a buildkitd
+    configuration file, which is how a plain-HTTP registry is declared.
+    """
     name = f"containerspec-e2e-{uuid.uuid4().hex[:8]}"
+    command = ["buildx", "create", "--driver", "docker-container", "--bootstrap", "--name", name]
+    if network is not None:
+        command.extend(["--driver-opt", f"network={network}"])
+    if config_path is not None:
+        command.extend(["--config", str(config_path)])
+    unreclaimed: list[str] = []
     try:
-        created = subprocess.run(  # noqa: S603
-            [  # noqa: S607
-                "docker",
-                "buildx",
-                "create",
-                "--driver",
-                "docker-container",
-                "--bootstrap",
-                "--name",
-                name,
-            ],
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
-        if created.returncode != 0:
-            detail = created.stderr.decode(errors="replace").strip()
-            pytest.fail(f"`docker buildx create` exited {created.returncode}: {detail}")
+        _require_docker_ok(_docker(*command, timeout=120), action="`docker buildx create`")
         yield name
     finally:
-        subprocess.run(  # noqa: S603
-            ["docker", "buildx", "rm", "--force", name],  # noqa: S607
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+        _reclaim_builder(unreclaimed, name)
+        _report_reclaim_failures(unreclaimed, context="the ephemeral buildx builder")
 
 
 def _make_backend(backend_name: str) -> BuildBackend:
@@ -614,6 +611,342 @@ def _write_minimal_wheel(
         archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
         archive.writestr(f"{dist_info}/RECORD", f"{record}\n")
     return wheel_path
+
+
+_REGISTRY_IMAGE = "registry:2"
+_REGISTRY_PORT = 5000
+_REGISTRY_NETWORK_ALIAS = "registry"
+_REGISTRY_READY_TIMEOUT_SECONDS = 60
+_DOCKER_V2_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
+_OCI_IMAGE_INDEX = "application/vnd.oci.image.index.v1+json"
+_MANIFEST_ACCEPT = (
+    _OCI_IMAGE_INDEX,
+    "application/vnd.oci.image.manifest.v1+json",
+    _DOCKER_V2_MANIFEST,
+)
+
+
+class _ManifestResponse(NamedTuple):
+    """The manifest a registry served, with its content type and digest header."""
+
+    content_type: str
+    body: bytes
+    digest: str
+
+
+@dataclass(frozen=True)
+class _EphemeralRegistry:
+    """A private ``registry:2`` plus the builder reference and HTTP inspection API.
+
+    The builder reaches the registry by its in-network alias, while inspection
+    talks to the registry's ephemeral loopback port. Every pushed reference is
+    built from ``registry_ref``, so the API paths are derived from it rather
+    than from a hardcoded host or port.
+    """
+
+    host_port: int
+    builder: str
+    registry_ref: str
+
+    def image_ref(self, repository: str) -> str:
+        """Return the untagged push reference for ``repository``."""
+        return f"{self.registry_ref}/{repository}"
+
+    def manifest(self, image_ref: str) -> _ManifestResponse:
+        """Fetch the manifest document the registry serves for ``image_ref``."""
+        repository, tag = self._split_reference(image_ref)
+        return self._manifest_response(repository, tag)
+
+    def manifest_by_digest(self, image_ref: str, digest: str) -> _ManifestResponse:
+        """Fetch the manifest stored under ``digest`` in ``image_ref``'s repository."""
+        return self._manifest_response(self._split_reference(image_ref)[0], digest)
+
+    def blob(self, image_ref: str, digest: str) -> bytes:
+        """Fetch one blob of the pushed repository by digest."""
+        repository = self._split_reference(image_ref)[0]
+        _content_type, body, _digest = self._get(f"/v2/{repository}/blobs/{digest}")
+        return body
+
+    def _manifest_response(self, repository: str, reference: str) -> _ManifestResponse:
+        content_type, body, digest = self._get(
+            f"/v2/{repository}/manifests/{reference}", accept=_MANIFEST_ACCEPT
+        )
+        return _ManifestResponse(content_type=content_type, body=body, digest=digest)
+
+    def _split_reference(self, image_ref: str) -> tuple[str, str]:
+        prefix = f"{self.registry_ref}/"
+        assert image_ref.startswith(prefix), f"{image_ref!r} is not in {self.registry_ref}"
+        repository, separator, tag = image_ref[len(prefix) :].rpartition(":")
+        assert separator, f"{image_ref!r} is not a tagged reference"
+        return repository, tag
+
+    def _get(self, path: str, *, accept: Sequence[str] = ()) -> tuple[str, bytes, str]:
+        """Return ``(content type, body, digest header)`` for a registry API path."""
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.host_port}{path}",
+            headers={"Accept": ", ".join(accept)} if accept else {},
+        )
+        try:
+            # The URL is a fixed loopback address on the plain HTTP scheme.
+            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+                return (
+                    response.headers.get_content_type(),
+                    response.read(),
+                    response.headers.get("Docker-Content-Digest", ""),
+                )
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace").strip()
+            exc.close()
+            pytest.fail(f"registry {path} returned HTTP {exc.code}: {detail}")
+
+
+def _docker(*args: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
+    """Run a ``docker`` command and return its completed process."""
+    return subprocess.run(  # noqa: S603
+        ["docker", *args],  # noqa: S607
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _require_docker_ok(result: subprocess.CompletedProcess[bytes], *, action: str) -> None:
+    """Fail the test with the daemon's own message when ``action`` failed."""
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        pytest.fail(f"{action} exited {result.returncode}: {detail}")
+
+
+def _run_reclaim_command(
+    failures: list[str], command: Sequence[str]
+) -> subprocess.CompletedProcess[bytes] | None:
+    """Run one inventory or removal command, recording every way it can fail."""
+    rendered = f"`docker {' '.join(command)}`"
+    try:
+        result = _docker(*command)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failures.append(f"{rendered} could not complete: {exc}")
+        return None
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        failures.append(f"{rendered} exited {result.returncode}: {detail}")
+        return None
+    return result
+
+
+def _remove_and_record_failure(failures: list[str], remove: Sequence[str]) -> None:
+    """Run a reclaim command, recording the daemon's own diagnostic when it fails."""
+    _run_reclaim_command(failures, remove)
+
+
+def _reclaim_network(failures: list[str], network: str) -> None:
+    """Remove the private bridge network, leaving nothing behind when it is already gone."""
+    command = ("network", "ls", "--quiet", "--filter", f"name=^{network}$")
+    listed = _run_reclaim_command(failures, command)
+    if listed is not None and listed.stdout.strip():
+        _remove_and_record_failure(failures, ("network", "rm", network))
+
+
+def _reclaim_container(failures: list[str], container: str) -> None:
+    """Force-remove the registry container, leaving nothing behind when it is already gone."""
+    command = ("ps", "--all", "--quiet", "--filter", f"name=^{container}$")
+    listed = _run_reclaim_command(failures, command)
+    if listed is not None and listed.stdout.strip():
+        _remove_and_record_failure(failures, ("rm", "--force", container))
+
+
+def _reclaim_builder(failures: list[str], name: str) -> None:
+    """Remove the isolated buildx builder, leaving nothing behind when it is already gone."""
+    listed = _run_reclaim_command(failures, ("buildx", "ls", "--format", "{{.Name}}"))
+    if listed is not None and name in listed.stdout.decode(errors="replace").splitlines():
+        _remove_and_record_failure(failures, ("buildx", "rm", "--force", name))
+
+
+def _report_reclaim_failures(failures: Sequence[str], *, context: str) -> None:
+    """Fail on resources that could not be reclaimed after a test.
+
+    A failure the test already raised stays the reported one: the reclaim
+    problems are attached to it as a note instead of replacing it.
+    """
+    if not failures:
+        return
+    message = f"Could not remove {context}: " + "; ".join(failures)
+    in_flight = sys.exception()
+    if in_flight is None:
+        pytest.fail(message)
+    else:
+        in_flight.add_note(message)
+
+
+def _published_host_port(port_output: bytes) -> int:
+    """Return the host port Docker published for the registry's container port."""
+    lines = port_output.decode().splitlines()
+    if not lines:
+        pytest.fail("`docker port` published no host port for the registry")
+    _host, separator, port = lines[0].strip().rpartition(":")
+    if not separator or not port.isdigit():
+        pytest.fail(f"unexpected `docker port` output for the registry: {lines[0]!r}")
+    return int(port)
+
+
+def _wait_for_registry(host_port: int) -> None:
+    """Block until the registry answers its API version probe, or fail on the deadline."""
+    deadline = time.monotonic() + _REGISTRY_READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            # The URL is a fixed loopback address on the plain HTTP scheme.
+            with urllib.request.urlopen(f"http://127.0.0.1:{host_port}/v2/", timeout=5) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(0.2)
+    pytest.fail(f"registry on 127.0.0.1:{host_port} did not become ready")
+
+
+@contextlib.contextmanager
+def _provisioned_registry(tmp_path: Path) -> Iterator[_EphemeralRegistry]:
+    """Provision a private registry and a network-attached buildx builder for one push test.
+
+    Every resource gets a per-run name and is registered with the ``ExitStack``
+    before the command that creates it, so a failure at any point still reclaims
+    it, in reverse creation order. Reclaim failures are raised once the body has
+    unwound, so a teardown that leaves a resource behind cannot pass for success.
+    """
+    suffix = uuid.uuid4().hex[:8]
+    network = f"containerspec-e2e-registry-{suffix}"
+    container = f"containerspec-e2e-registry-{suffix}"
+    registry_ref = f"{_REGISTRY_NETWORK_ALIAS}:{_REGISTRY_PORT}"
+    unreclaimed: list[str] = []
+    try:
+        with contextlib.ExitStack() as stack:
+            # Record acquisition intent before the CLI call: a daemon may create the
+            # network even when the client reports a failure or times out.
+            stack.callback(_reclaim_network, unreclaimed, network)
+            _require_docker_ok(
+                _docker("network", "create", network), action="`docker network create`"
+            )
+            registry_image = _pin_e2e_image(_REGISTRY_IMAGE)
+            # The network callback was registered first, so the container is removed first.
+            stack.callback(_reclaim_container, unreclaimed, container)
+            _require_docker_ok(
+                _docker(
+                    "run",
+                    "--detach",
+                    "--name",
+                    container,
+                    "--network",
+                    network,
+                    "--network-alias",
+                    _REGISTRY_NETWORK_ALIAS,
+                    "--publish",
+                    f"127.0.0.1::{_REGISTRY_PORT}",
+                    registry_image,
+                    timeout=180,
+                ),
+                action=f"`docker run {registry_image}`",
+            )
+            published = _docker("port", container, f"{_REGISTRY_PORT}/tcp", timeout=30)
+            _require_docker_ok(published, action="`docker port`")
+            host_port = _published_host_port(published.stdout)
+            _wait_for_registry(host_port)
+            # A plain-HTTP registry is a buildkitd configuration concern; without
+            # this rule the builder would require TLS on the registry's port.
+            buildkitd_config = tmp_path / "buildkitd.toml"
+
+            def _reclaim_buildkitd_config() -> None:
+                try:
+                    buildkitd_config.unlink(missing_ok=True)
+                except OSError as exc:
+                    unreclaimed.append(f"could not remove {buildkitd_config}: {exc}")
+
+            stack.callback(_reclaim_buildkitd_config)
+            buildkitd_config.write_text(
+                f'[registry."{registry_ref}"]\n  http = true\n', encoding="utf-8"
+            )
+            builder = stack.enter_context(
+                _temporary_buildx_container_builder(network=network, config_path=buildkitd_config)
+            )
+            yield _EphemeralRegistry(
+                host_port=host_port, builder=builder, registry_ref=registry_ref
+            )
+    finally:
+        _report_reclaim_failures(unreclaimed, context="the ephemeral registry")
+
+
+@pytest.fixture
+def ephemeral_registry(tmp_path: Path) -> Iterator[_EphemeralRegistry]:
+    """Provide a private registry and a network-attached builder for one registry push test."""
+    with _provisioned_registry(tmp_path) as registry:
+        yield registry
+
+
+def _json_object(payload: bytes, *, context: str) -> dict[str, object]:
+    """Parse a JSON object from a registry response, naming it when it is not one."""
+    document = json.loads(payload)
+    assert isinstance(document, dict), f"{context} is not a JSON object"
+    return cast("dict[str, object]", document)
+
+
+def _descriptor_digest(descriptor: dict[str, object], *, context: str) -> str:
+    """Return the digest a manifest descriptor points at."""
+    digest = descriptor.get("digest")
+    assert isinstance(digest, str), f"{context} has no string digest"
+    return digest
+
+
+def _image_config_labels(
+    registry: _EphemeralRegistry, image_ref: str, image_manifest: dict[str, object]
+) -> dict[str, object]:
+    """Return the labels baked into a pushed image's config blob."""
+    config_descriptor = image_manifest.get("config")
+    assert isinstance(config_descriptor, dict), "image manifest has no config descriptor"
+    config_digest = _descriptor_digest(
+        cast("dict[str, object]", config_descriptor), context="config descriptor"
+    )
+    image_config = _json_object(
+        registry.blob(image_ref, config_digest), context=f"image config {config_digest}"
+    )
+    config = image_config.get("config")
+    assert isinstance(config, dict), "image config has no config object"
+    labels = cast("dict[str, object]", config).get("Labels")
+    assert isinstance(labels, dict), "image config has no Labels object"
+    return cast("dict[str, object]", labels)
+
+
+def _is_attestation_descriptor(descriptor: dict[str, object]) -> bool:
+    """Whether an index descriptor points at a Buildx attestation manifest."""
+    annotations = descriptor.get("annotations")
+    return isinstance(annotations, dict) and (
+        cast("dict[str, object]", annotations).get("vnd.docker.reference.type")
+        == "attestation-manifest"
+    )
+
+
+def _image_manifest_descriptor(index: dict[str, object]) -> dict[str, object]:
+    """Return the single image manifest descriptor from a pushed OCI image index.
+
+    A Buildx index also lists the attestation manifest, which carries the
+    ``attestation-manifest`` reference annotation rather than the image itself.
+    """
+    entries = index.get("manifests")
+    assert isinstance(entries, list), "image index has no manifests list"
+    image_entries: list[dict[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        descriptor = cast("dict[str, object]", entry)
+        if not _is_attestation_descriptor(descriptor):
+            image_entries.append(descriptor)
+    assert len(image_entries) == 1, f"expected one image manifest, found {len(image_entries)}"
+    return image_entries[0]
+
+
+def _local_docker_tags() -> set[str]:
+    """Return every ``repository:tag`` reference loaded in the local Docker daemon."""
+    listing = _docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", timeout=30)
+    _require_docker_ok(listing, action="`docker image ls`")
+    return set(listing.stdout.decode().splitlines())
 
 
 class TestDockerTargetBuild:
@@ -3357,6 +3690,349 @@ class TestBuildkitCopyChmodAndMounts:
 
         leaked = _docker_run(tag, "sh", "-c", "test ! -e /run/secrets/build_token")
         assert leaked.returncode == 0, leaked.stderr.decode()
+
+
+class TestRegistryPushIntegrationLifecycle:
+    @pytest.fixture(autouse=True)
+    def _pin_registry_offline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep lifecycle double tests offline instead of querying registry digests."""
+        monkeypatch.setattr("tests.test_integration._pin_e2e_image", lambda ref: ref)
+
+    def test_failed_network_creation_still_releases_the_network(
+        self,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        commands: list[tuple[str, ...]] = []
+
+        def fail_network_create(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            commands.append(args)
+            # The daemon created the network even though the client saw a failure.
+            stdout = b"created-server-side\n" if args[:2] == ("network", "ls") else b""
+            returncode = 1 if args[:2] == ("network", "create") else 0
+            return subprocess.CompletedProcess(
+                ["docker", *args], returncode, stdout=stdout, stderr=b"network create failed"
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fail_network_create)
+
+        with pytest.raises(pytest.fail.Exception, match="network create"):
+            request.getfixturevalue("ephemeral_registry")
+
+        network_create = next(args for args in commands if args[:2] == ("network", "create"))
+        assert ("network", "rm", network_create[2]) in commands
+
+    def test_failed_registry_container_creation_still_releases_the_container(
+        self,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        commands: list[tuple[str, ...]] = []
+
+        def fail_container_create(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            commands.append(args)
+            # Both resources exist on the daemon even though the client reported each
+            # creation as failed, which is the case reclaim has to cover.
+            present = args[:2] in {("network", "ls"), ("ps", "--all")}
+            returncode = 1 if args and args[0] == "run" else 0
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                returncode,
+                stdout=b"present\n" if present else b"",
+                stderr=b"container create failed",
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fail_container_create)
+
+        with pytest.raises(pytest.fail.Exception, match="docker run"):
+            request.getfixturevalue("ephemeral_registry")
+
+        network_create = next(args for args in commands if args[:2] == ("network", "create"))
+        container_create = next(args for args in commands if args and args[0] == "run")
+        container_name = container_create[container_create.index("--name") + 1]
+        container_removal = ("rm", "--force", container_name)
+        network_removal = ("network", "rm", network_create[2])
+        assert container_removal in commands
+        assert commands.index(container_removal) < commands.index(network_removal)
+
+    def test_unremovable_builder_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._fail_builder_removal(monkeypatch)
+
+        with (
+            pytest.raises(pytest.fail.Exception, match="a build is still running"),
+            _temporary_buildx_container_builder(),
+        ):
+            pass
+
+    def test_unremovable_builder_does_not_replace_a_test_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._fail_builder_removal(monkeypatch)
+
+        with (
+            pytest.raises(AssertionError, match="build failed") as excinfo,
+            _temporary_buildx_container_builder(),
+        ):
+            raise AssertionError("build failed")
+
+        assert any(
+            "a build is still running" in note for note in getattr(excinfo.value, "__notes__", [])
+        )
+
+    def test_unremovable_registry_container_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commands: list[tuple[str, ...]] = []
+        builder_name = ""
+
+        def fail_container_removal(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            nonlocal builder_name
+            commands.append(args)
+            if args[:2] == ("buildx", "create"):
+                builder_name = args[args.index("--name") + 1]
+            stdout = b""
+            if args[:2] in {("network", "ls"), ("ps", "--all")}:
+                stdout = b"present\n"
+            elif args[0] == "port":
+                stdout = b"127.0.0.1:5000/tcp -> 127.0.0.1:49153\n"
+            elif args[:2] == ("buildx", "ls"):
+                stdout = f"{builder_name}\n".encode()
+            returncode = 1 if args[:2] == ("rm", "--force") else 0
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                returncode,
+                stdout=stdout,
+                stderr=b"container is in use" if returncode else b"",
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fail_container_removal)
+        # The readiness probe waits on a real registry port; this test covers teardown.
+        monkeypatch.setattr("tests.test_integration._wait_for_registry", lambda host_port: None)
+
+        with (
+            pytest.raises(pytest.fail.Exception, match="container is in use"),
+            _provisioned_registry(tmp_path),
+        ):
+            pass
+
+        container_removal = next(args for args in commands if args[:2] == ("rm", "--force"))
+        assert container_removal[2].startswith("containerspec-e2e-registry-")
+        # A failed container removal must not stop the network from being reclaimed.
+        assert commands[-1] == ("network", "rm", container_removal[2])
+        assert not (tmp_path / "buildkitd.toml").exists()
+
+    def test_failed_builder_inventory_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail_builder_inventory(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            returncode = 1 if args[:2] in {("buildx", "inspect"), ("buildx", "ls")} else 0
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                returncode,
+                stderr=b"cannot connect to the Docker daemon" if returncode else b"",
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fail_builder_inventory)
+
+        with (
+            pytest.raises(pytest.fail.Exception, match="cannot connect to the Docker daemon"),
+            _temporary_buildx_container_builder(),
+        ):
+            pass
+
+    @pytest.mark.parametrize("resource", ["network", "container"])
+    def test_failed_registry_inventory_is_reported(
+        self, resource: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        builder_name = ""
+
+        def fail_resource_inventory(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            nonlocal builder_name
+            if args[:2] == ("buildx", "create"):
+                builder_name = args[args.index("--name") + 1]
+            failed_probe = (resource == "network" and args[:2] == ("network", "ls")) or (
+                resource == "container" and args[:2] == ("ps", "--all")
+            )
+            stdout = b""
+            if args[:2] in {("network", "ls"), ("ps", "--all")}:
+                stdout = b"present\n"
+            elif args[0] == "port":
+                stdout = b"127.0.0.1:5000/tcp -> 127.0.0.1:49153\n"
+            elif args[:2] == ("buildx", "ls"):
+                stdout = f"{builder_name}\n".encode()
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                1 if failed_probe else 0,
+                stdout=stdout,
+                stderr=b"cannot connect to the Docker daemon" if failed_probe else b"",
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fail_resource_inventory)
+        monkeypatch.setattr("tests.test_integration._wait_for_registry", lambda host_port: None)
+
+        with (
+            pytest.raises(pytest.fail.Exception, match="cannot connect to the Docker daemon"),
+            _provisioned_registry(tmp_path),
+        ):
+            pass
+
+    def test_builder_removal_timeout_does_not_replace_a_test_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        builder_name = ""
+
+        def timeout_builder_removal(
+            *args: str, timeout: int = 60
+        ) -> subprocess.CompletedProcess[bytes]:
+            nonlocal builder_name
+            if args[:2] == ("buildx", "create"):
+                builder_name = args[args.index("--name") + 1]
+            if args[:2] == ("buildx", "rm"):
+                raise subprocess.TimeoutExpired(["docker", *args], timeout)
+            stdout = f"{builder_name}\n".encode() if args[:2] == ("buildx", "ls") else b""
+            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout)
+
+        monkeypatch.setattr("tests.test_integration._docker", timeout_builder_removal)
+
+        with (
+            pytest.raises(AssertionError, match="build failed") as excinfo,
+            _temporary_buildx_container_builder(),
+        ):
+            raise AssertionError("build failed")
+
+        assert any("timed out" in note for note in getattr(excinfo.value, "__notes__", []))
+
+    @staticmethod
+    def _fail_builder_removal(monkeypatch: pytest.MonkeyPatch) -> None:
+        """Install a ``docker`` double whose builder removal fails while nothing else does."""
+
+        builder_name = ""
+
+        def fake_docker(*args: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
+            nonlocal builder_name
+            if args[:2] == ("buildx", "create"):
+                builder_name = args[args.index("--name") + 1]
+            returncode = 1 if args[:2] == ("buildx", "rm") else 0
+            stdout = f"{builder_name}\n".encode() if args[:2] == ("buildx", "ls") else b""
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                returncode,
+                stdout=stdout,
+                stderr=b"a build is still running" if returncode else b"",
+            )
+
+        monkeypatch.setattr("tests.test_integration._docker", fake_docker)
+
+
+class TestRegistryPushIntegration:
+    """Real Buildx pushes to an ephemeral registry through the production entry point.
+
+    These prove what subprocess doubles cannot: that the rendered export options
+    make a real registry serve the claimed manifest media types, digests, and
+    image-config labels, and that a push never loads the image locally.
+    """
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_push_publishes_one_docker_v2_manifest(
+        self, ephemeral_registry: _EphemeralRegistry
+    ) -> None:
+        from containerspec import SPEC_LABEL, BuildKitBackend, ImageSpec, RegistryTarget
+
+        spec = ImageSpec.from_registry("scratch", pin_digest=False).entrypoint([])
+        target = RegistryTarget(
+            name=ephemeral_registry.image_ref("single-manifest"),
+            tag=f"ci-{uuid.uuid4().hex[:8]}",
+            oci_mediatypes=False,
+            labels={"com.example.ci": "42"},
+            attach_spec_label=False,
+        )
+
+        pushed = await spec.build(
+            target,
+            backend=BuildKitBackend(
+                builder=ephemeral_registry.builder, provenance=False, sbom=False
+            ),
+            syntax=_pin_e2e_syntax(),
+            pull=False,
+        )
+
+        assert pushed.tag == f"{target.name}:{target.tag}"
+        manifest = ephemeral_registry.manifest(pushed.tag)
+        assert manifest.content_type == _DOCKER_V2_MANIFEST
+        document = _json_object(manifest.body, context="pushed manifest")
+        assert document.get("mediaType") == _DOCKER_V2_MANIFEST
+        assert "manifests" not in document
+        assert manifest.digest == f"sha256:{hashlib.sha256(manifest.body).hexdigest()}"
+        assert pushed.digest == manifest.digest
+        assert pushed.digest_ref == f"{target.name}@{pushed.digest}"
+
+        labels = _image_config_labels(ephemeral_registry, pushed.tag, document)
+        assert labels.get("com.example.ci") == "42"
+        assert SPEC_LABEL not in labels
+        assert pushed.tag not in _local_docker_tags()
+
+    @pytest.mark.asyncio
+    async def test_attested_push_publishes_an_oci_image_index_with_the_spec_label(
+        self, ephemeral_registry: _EphemeralRegistry, tmp_path: Path
+    ) -> None:
+        from containerspec import SPEC_LABEL, BuildKitBackend, ImageSpec, RegistryTarget
+
+        marker = tmp_path / "attested"
+        marker.write_text("attested\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("scratch", pin_digest=False)
+            .copy(str(marker), "/attested")
+            .entrypoint([])
+        )
+        target = RegistryTarget(
+            name=ephemeral_registry.image_ref("attested"),
+            oci_mediatypes=None,
+            attach_spec_label=True,
+        )
+
+        syntax = _pin_e2e_syntax()
+        pushed = await spec.build(
+            target,
+            backend=BuildKitBackend(builder=ephemeral_registry.builder, provenance=True),
+            syntax=syntax,
+            pull=False,
+        )
+
+        # With no explicit tag the pushed reference follows the content hash.
+        assert pushed.tag == spec.tag(target.name, syntax=syntax)
+        manifest = ephemeral_registry.manifest(pushed.tag)
+        assert manifest.content_type == _OCI_IMAGE_INDEX
+        index = _json_object(manifest.body, context="pushed image index")
+        assert index.get("mediaType") == _OCI_IMAGE_INDEX
+        assert pushed.digest == manifest.digest
+
+        descriptors = index.get("manifests")
+        assert isinstance(descriptors, list), "image index has no manifests list"
+        assert any(
+            _is_attestation_descriptor(cast("dict[str, object]", descriptor))
+            for descriptor in descriptors
+            if isinstance(descriptor, dict)
+        ), "provenance=True published no attestation manifest"
+
+        image_descriptor = _image_manifest_descriptor(index)
+        image_manifest = _json_object(
+            ephemeral_registry.manifest_by_digest(
+                pushed.tag, _descriptor_digest(image_descriptor, context="image descriptor")
+            ).body,
+            context="pushed image manifest",
+        )
+        labels = _image_config_labels(ephemeral_registry, pushed.tag, image_manifest)
+        spec_label = labels.get(SPEC_LABEL)
+        assert isinstance(spec_label, str), "pushed image config has no canonical spec label"
+        assert hashlib.sha256(spec_label.encode()).hexdigest()[:16] == pushed.spec_hash
 
 
 @pytest.mark.buildah_e2e

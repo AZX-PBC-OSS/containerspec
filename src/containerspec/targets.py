@@ -857,6 +857,15 @@ class RegistryTarget:
         meta_dir = tempfile.mkdtemp(prefix=_METADATA_FILE_PREFIX)
         meta_path = Path(meta_dir) / "metadata.json"
         primary_failed = False
+        metadata_read_abandoned = False
+
+        async def _read_metadata() -> str:
+            try:
+                return await asyncio.to_thread(_read_pushed_image_digest, meta_path)
+            finally:
+                if metadata_read_abandoned:
+                    await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
+
         try:
             await backend.solve_and_export(
                 dockerfile=dockerfile,
@@ -876,7 +885,20 @@ class RegistryTarget:
                     no_cache_filter=no_cache_filter,
                 ),
             )
-            digest = await asyncio.to_thread(_read_pushed_image_digest, meta_path)
+            read_task = asyncio.create_task(_read_metadata())
+            try:
+                digest = await asyncio.shield(read_task)
+            except BaseException as exc:
+                # A cancelled caller cannot stop the reader thread. Whichever side
+                # finishes second removes the directory, so cleanup never races an
+                # open metadata file (which Windows would refuse to unlink).
+                metadata_read_abandoned = observe_abandoned_task(
+                    read_task,
+                    exc,
+                    event="containerspec.metadata.read_failed",
+                    extra={"path": str(meta_path)},
+                )
+                raise
             return PushedImage(
                 tag=tag,
                 digest=digest,
@@ -889,11 +911,13 @@ class RegistryTarget:
         finally:
             # The builder's metadata is ephemeral verification material: remove it on
             # every path, but never mask the build's own failure with a cleanup one.
-            try:
-                await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
-            except asyncio.CancelledError:
-                if not primary_failed:
-                    raise
+            # An abandoned reader owns deferred cleanup in its own finally block.
+            if not metadata_read_abandoned:
+                try:
+                    await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
+                except asyncio.CancelledError:
+                    if not primary_failed:
+                        raise
 
 
 # Closed set of Firecracker rootfs conversion modes; runtime validation in

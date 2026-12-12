@@ -1109,6 +1109,54 @@ class TestRegistryTarget:
         assert not meta_dir.exists()
 
     @pytest.mark.asyncio
+    async def test_cancelling_metadata_read_defers_cleanup_until_the_worker_exits(self) -> None:
+        read_started = threading.Event()
+        release_read = threading.Event()
+        cleanup_done = threading.Event()
+        real_remove_tree_async = targets_mod.remove_tree_async
+
+        def blocking_read(meta_path: Path) -> str:
+            with meta_path.open("rb"):
+                read_started.set()
+                assert release_read.wait(timeout=5), "test did not release the metadata read"
+            return _DIGEST
+
+        async def record_cleanup(*args: Any, **kwargs: Any) -> None:
+            await real_remove_tree_async(*args, **kwargs)
+            cleanup_done.set()
+
+        backend = FakeBackend(on_export=_write_metadata)
+        target = RegistryTarget(name="registry.example.com/team/app")
+        with (
+            patch.object(targets_mod, "_read_pushed_image_digest", side_effect=blocking_read),
+            patch.object(targets_mod, "remove_tree_async", side_effect=record_cleanup),
+        ):
+            task = asyncio.create_task(
+                target.export(
+                    dockerfile="FROM base\n",
+                    tag="registry.example.com/team/app:v1",
+                    canonical_json='{"base": {}}',
+                    client=None,
+                    backend=backend,
+                    pull=False,
+                )
+            )
+            assert await asyncio.to_thread(read_started.wait, 5)
+            meta_dir = Path(backend.calls[0]["metadata_file"]).parent
+            try:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                # The worker still has the file open. In particular, Windows cannot
+                # reclaim this directory until that worker has exited.
+                assert meta_dir.exists()
+            finally:
+                release_read.set()
+                assert await asyncio.to_thread(cleanup_done.wait, 5)
+
+        assert not meta_dir.exists()
+
+    @pytest.mark.asyncio
     async def test_cleanup_cancellation_after_success_is_raised(self) -> None:
         async def cancel_cleanup(*args: Any, **kwargs: Any) -> None:
             raise asyncio.CancelledError

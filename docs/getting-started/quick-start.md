@@ -1,8 +1,8 @@
 # Quick Start
 
-This page builds a Docker image, a Firecracker rootfs, and an OCI tarball from a
-single `ImageSpec`, then covers multi-stage builds, content-hashed `copy()`, and
-error handling.
+This page builds a Docker image, a Firecracker rootfs, an OCI tarball, and a
+registry-pushed image from a single `ImageSpec`, then covers multi-stage builds,
+content-hashed `copy()`, and error handling.
 
 ## Install
 
@@ -17,10 +17,12 @@ and arm64), and other platforms need a Rust toolchain to build it from source.
 See [Installation](installation.md) for the full runtime requirements matrix
 (buildx, buildah, e2fsprogs, oci2rootfs).
 
-## One spec, three targets
+## One spec, four targets
 
 `ImageSpec` is target-agnostic: the same spec can be built as a Docker image, a
-Firecracker rootfs, or an OCI tarball, and each target caches independently.
+Firecracker rootfs, an OCI tarball, or pushed straight to an OCI registry. The
+local daemon and file targets cache independently; registry pushes always export
+fresh.
 The content hash is identical across targets whenever `pin_digest` / `client`
 digest resolution and `buildkit` mode match (for example, with
 `pin_digest=False` below when every target uses a BuildKit-capable backend).
@@ -37,9 +39,11 @@ pass the same `client`, `buildkit` mode, `build_args`, `platform`, `syntax`, and
 ```python
 import asyncio
 from containerspec import (
+    BuildKitBackend,
     ImageSpec,
     FirecrackerRootfsTarget,
     OciTarget,
+    RegistryTarget,
 )
 
 spec = (
@@ -60,6 +64,15 @@ print(oci.path, oci.hash)
 # 3. Firecracker rootfs — ext4 image, no Docker daemon (mke2fs converter).
 rootfs = asyncio.run(spec.build(FirecrackerRootfsTarget(path="./rootfs.ext4", size_mb=256)))
 print(rootfs.path, rootfs.hash, rootfs.size_mb)
+
+# 4. Registry push — Buildx publishes the image; nothing is loaded locally.
+pushed = asyncio.run(
+    spec.build(
+        RegistryTarget("registry.example.com/team/app", tag="1.4.0"),
+        backend=BuildKitBackend(),
+    )
+)
+print(pushed.tag, pushed.digest, pushed.digest_ref, pushed.spec_hash)
 ```
 
 `DockerTarget` returns a `BuiltImage` with `tag`, `digest` (the built image's ID
@@ -76,6 +89,20 @@ exported fresh).
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
 [Installation](installation.md).
+
+`RegistryTarget` returns a `PushedImage` with the full pushed reference `tag`,
+the manifest or image-index `digest` read and validated from an isolated Buildx
+`--metadata-file`, a pullable `digest_ref` (`{name}@{digest}`), and the
+16-character `spec_hash` the image was built from. The built-in backends push
+only through `BuildKitBackend`; `auto_detect_backend()` raises an actionable
+`BuildError` rather than falling back to Buildah or the classic Docker builder,
+and a push is never served from ContainerSpec's local cache. Omit `tag=` to push
+as `sha-{hash[:16]}`; `oci_mediatypes=False` forces a single Docker v2 manifest
+and therefore requires `BuildKitBackend(provenance=False, sbom=False)`, while
+`BuildKitBackend(provenance=True)` or `BuildKitBackend(sbom=True)` attaches
+attestations and publishes an OCI image index. `attach_spec_label=False` omits
+the canonical `containerspec.image_spec` label, and `labels={...}` attaches
+runtime-only labels that never enter the content hash or tag.
 
 ## Multi-stage builds
 
@@ -880,7 +907,8 @@ hash unchanged.
 ## Caching
 
 `build()` computes the content hash (including the backend's `supports_buildkit`
-setting) and skips the build when the artifact already exists. For
+setting) and skips the build when a locally cached artifact already exists.
+`RegistryTarget` never uses this local cache and always pushes fresh. For
 `DockerTarget` it checks the Docker daemon for an image tagged
 `{name}:sha-{hash[:16]}`; for `FirecrackerRootfsTarget` and `OciTarget` it
 checks a sidecar file (`{artifact}.containerspec.json`) recording the hash and

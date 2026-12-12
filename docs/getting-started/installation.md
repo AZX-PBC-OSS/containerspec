@@ -29,6 +29,7 @@ external tools depending on the target and backend.
 |-----------|----------|----------------|
 | `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
 | `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
+| `build(RegistryTarget)` | `docker buildx` CLI (BuildKit) + credentials for the destination registry | A local builder needs one; a remote builder does not. No image is loaded locally |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image (default `oci2rootfs:latest`) | Yes |
 | `build(OciTarget)` | `docker buildx` CLI or `buildah` | No |
@@ -42,14 +43,15 @@ The backend executes the build. If you do not pass `backend=` to `build()`,
 
 | Backend | How it builds | Default for | Requires |
 |---------|---------------|-------------|----------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` (when `docker buildx version` succeeds) | `docker` CLI with `buildx` |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` and `RegistryTarget` (when `docker buildx version` succeeds) | `docker` CLI with `buildx` |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | `buildah` (Linux, daemonless) |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | `containerspec[build]` (docker-py); declares `supports_buildkit = False` so `build()` automatically renders a non-BuildKit Dockerfile. `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 
 For non-Docker targets, `auto_detect_backend()` prefers `BuildahBackend`, then
 `BuildKitBackend` (when `docker buildx version` succeeds), then `DockerBackend`
 (which will error for non-Docker output types — install `buildah` or
-`docker buildx`).
+`docker buildx`). `RegistryTarget` is the exception: it requires
+`BuildKitBackend` and raises an actionable `BuildError` instead of falling back.
 
 On rootless Linux, `BuildahBackend` runs filesystem exports, `mke2fs` ext4
 creation, and temporary-tree cleanup inside a Buildah user namespace, so
@@ -82,6 +84,11 @@ image:
   Docker client is available), it gracefully degrades to the tag string; use
   `pin_digest=False` to disable digest resolution explicitly.
 - `build()` is `async` — `await` it or wrap with `asyncio.run()`.
+- `RegistryTarget` pushes through the built-in `BuildKitBackend` only: registry
+  credentials come from the same Docker config `docker push` uses
+  (`~/.docker/config.json`, or the `buildx` builder's own configuration), and
+  auto-detection raises a `BuildError` instead of falling back to Buildah or the
+  classic Docker builder.
 - `MissingToolError` is raised when `mke2fs` or `buildah` is required but not
   on `PATH`. On a cache miss, `build()` checks the target's prerequisites
   (file-target locking, `mke2fs` for the `mke2fs` converter, `buildah` for

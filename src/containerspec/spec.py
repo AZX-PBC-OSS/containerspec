@@ -172,7 +172,8 @@ class ImageSpec:
     """Fluent, immutable image specification.
 
     Build with ``ImageSpec.from_registry(base).apt_install(...).uv_pip_install(...)``
-    and call ``.build(target)`` to produce a Docker image, Firecracker rootfs, or OCI tarball.
+    and call ``.build(target)`` to produce a Docker image, Firecracker rootfs, OCI
+    tarball, or registry-pushed image.
 
     For multi-stage builds, use ``copy_from_stage()`` to compose a build stage
     into a runtime image.
@@ -1761,6 +1762,9 @@ class ImageSpec:
         no_cache_filter: Sequence[str] = (),
     ) -> object:
         """Build an artifact for the given target.
+
+        Locally cached targets skip a fresh export when their artifact already
+        exists; ``RegistryTarget`` always pushes fresh.
 
         The build's content hash and tag depend on several inputs that must match
         how you precompute a tag ahead of time:

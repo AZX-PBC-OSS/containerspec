@@ -1105,6 +1105,26 @@ class TestBindMountStageGraph:
         assert [collected.name for collected in spec._collect_stages()] == ["assets"]
         assert "FROM node:22 AS assets" in spec.to_dockerfile()
 
+    @pytest.mark.parametrize("source_kind", ["stage", "image"])
+    def test_spec_context_root_is_not_inherited_by_builder_backed_binds(
+        self, tmp_path: Path, source_kind: str
+    ) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        mount = BindMount(
+            "/assets",
+            from_stage=stage if source_kind == "stage" else None,
+            from_image="ghcr.io/acme/assets:1" if source_kind == "image" else None,
+        )
+
+        spec = ImageSpec.from_registry("base", pin_digest=False, context_dir=tmp_path).run_commands(
+            "ls /assets", mounts=[mount]
+        )
+
+        dockerfile = spec.to_dockerfile()
+        expected_from = "assets" if source_kind == "stage" else "ghcr.io/acme/assets:1"
+        assert f"--mount=type=bind,from={expected_from},target=/assets" in dockerfile
+        assert str(tmp_path) not in dockerfile
+
     def test_direct_spec_construction_collects_the_bind_stage(self) -> None:
         stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
         spec = ImageSpec(

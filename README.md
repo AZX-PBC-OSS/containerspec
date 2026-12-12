@@ -1547,17 +1547,16 @@ except BuildError as e:
 
 The saved Dockerfile lets you inspect the exact generated instructions. Failed-build
 debug Dockerfiles (`containerspec-failed-<hash>-*.Dockerfile`) are retained in the
-system temp directory until cleaned up by the operator or OS. When the Dockerfile
-contains no context-relative `COPY` instructions (for example a spec with no local
-`copy()` sources), you can reproduce the build directly:
+system temp directory until cleaned up by the operator or OS. When no local
+`copy()` or host `BindMount` sources were staged, you can reproduce the build directly:
 
 ```bash
 docker buildx build -f /tmp/containerspec-failed-<hash>-<suffix>.Dockerfile .
 ```
 
-When it does contain staged `copy()` sources, the isolated temporary build context
-is cleaned up on exit, so the saved Dockerfile is for inspecting the generated
-instructions rather than running directly without recreating the build context.
+When local sources were staged, the isolated temporary build context is cleaned up
+on exit, so the saved Dockerfile is for inspecting the generated instructions
+rather than running directly without recreating the build context.
 
 > **Security note:** Do not put secrets or credentials in `.env()`, `.arg()`,
 > `.label()`, or other build layers — values remain stored verbatim in image

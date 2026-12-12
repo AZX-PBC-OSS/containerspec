@@ -138,8 +138,8 @@ reuse the same configuration without rebuilding from scratch.
   `.returncode`; non-subprocess failures include `<Type>: <message>` in the
   message while keeping `__cause__` attached. The saved Dockerfile lets you
   inspect the exact generated instructions (and reproduce directly when no local
-  `copy()` sources were staged). Do not put secrets in `.env()` or build layers,
-  as Docker layers and saved debug Dockerfiles store values in plain text.
+  `copy()` or host `BindMount` sources were staged). Do not put secrets in `.env()`
+  or build layers, as Docker layers and saved debug Dockerfiles store values in plain text.
 
 ## Next steps
 

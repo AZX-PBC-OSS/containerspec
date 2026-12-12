@@ -231,8 +231,7 @@ class TestBindMountStaging:
             assert len(staged) == 1
             assert f"--mount=type=bind,source={staged[0]},target=/app/uv.lock" in dockerfile
             assert (
-                f'# run_script() mounts=[BindMount(target="/app/uv.lock", '
-                f'source="{staged[0]}")]'
+                f'# run_script() mounts=[BindMount(target="/app/uv.lock", source="{staged[0]}")]'
             ) in dockerfile
             assert str(lock) not in dockerfile
         finally:
@@ -312,6 +311,34 @@ class TestBindMountStaging:
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
+
+    def test_explicit_hash_defers_host_directory_io_until_staging(self, tmp_path: Path) -> None:
+        source = tmp_path / "pkg"
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).run_commands(
+            "ls /src",
+            mounts=[
+                BindMount(
+                    "/src",
+                    source=str(source),
+                    content_hash="sha256:abc",
+                    ignore=("*.pyc",),
+                )
+            ],
+        )
+        source.mkdir()
+        (source / "app.py").write_text("x = 1\n")
+        (source / "skip.pyc").write_bytes(b"pyc")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            staged = _staged_entries(context_dir)
+            assert len(staged) == 1
+            assert f"--mount=type=bind,source={staged[0]},target=/src" in dockerfile
+            assert (Path(context_dir) / staged[0] / "app.py").read_text() == "x = 1\n"
+            assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
+            assert str(source) not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
 
     def test_missing_bind_source_fails_at_build_time_with_the_content_hash_hint(
         self, tmp_path: Path
@@ -479,6 +506,30 @@ class TestBindMountStaging:
             staged = _staged_file_entries(context_dir)
             assert len(staged) == 1
             assert f"--mount=type=bind,source={staged[0]},target=/build/uv.lock" in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_bind_only_transitive_stage_stages_its_host_sources(self, tmp_path: Path) -> None:
+        lock = tmp_path / "uv.lock"
+        lock.write_text("lock = 1\n")
+        builder = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .run_commands(
+                "cat /build/uv.lock", mounts=[BindMount("/build/uv.lock", source=str(lock))]
+            )
+            .with_stage("builder")
+        )
+        runtime = ImageSpec.from_registry("python:3.12", pin_digest=False).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=builder)]
+        )
+
+        context_dir, dockerfile = runtime._prepare_build_context()
+        try:
+            staged = _staged_file_entries(context_dir)
+            assert len(staged) == 1
+            assert f"--mount=type=bind,source={staged[0]},target=/build/uv.lock" in dockerfile
+            assert "--mount=type=bind,from=builder,target=/assets" in dockerfile
+            assert (Path(context_dir) / staged[0]).read_text() == "lock = 1\n"
         finally:
             cleanup_build_context(context_dir)
 

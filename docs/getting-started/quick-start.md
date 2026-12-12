@@ -1052,17 +1052,17 @@ except BuildError as e:
     # e.__cause__ retains the original backend or target exception
 ```
 
-The saved Dockerfile lets you inspect the exact generated instructions. When the
-Dockerfile contains no context-relative `COPY` instructions (for example a spec
-with no local `copy()` sources), you can reproduce the build directly:
+The saved Dockerfile lets you inspect the exact generated instructions. When no
+local `copy()` or host `BindMount` sources were staged, you can reproduce the build
+directly:
 
 ```bash
 docker buildx build -f /tmp/containerspec-failed-<hash>-<random>.Dockerfile .
 ```
 
-When it does contain staged `copy()` sources, the isolated temporary build context
-is cleaned up on exit, so the saved Dockerfile is for inspecting instructions
-rather than running directly without recreating the build context.
+When local sources were staged, the isolated temporary build context is cleaned up
+on exit, so the saved Dockerfile is for inspecting instructions rather than running
+directly without recreating the build context.
 
 `MissingToolError` propagates raw (unwrapped) when `mke2fs` or `buildah` is
 required but not on `PATH`. Pre-build client setup, cache probes, and registry

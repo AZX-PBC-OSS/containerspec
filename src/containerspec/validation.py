@@ -342,10 +342,11 @@ def _reject_embedded_url_credentials(value: str, *, field: str) -> None:
                 trigger_pos = trigger_match.start() if trigger_match else token_len
             # Skip a pure-ASCII candidate whose authority has no ``@``, ``[`` or
             # ``]``: it cannot carry credentials and cannot make ``urlsplit``
-            # raise. Non-ASCII always parses so NFKC errors still surface. A
-            # candidate that ends at an already-inspected delimiter adds nothing
-            # (a nested slash would have moved the delimiter), which keeps a token
-            # with many nested schemes linear.
+            # raise. Non-ASCII always parses so NFKC errors still surface. Once
+            # a slice up to ``delim_pos`` (either a delimiter or ``token_len``
+            # when none follows) has been inspected, skip later starts that stop
+            # at the same ``delim_pos`` so repeated nested schemes stay linear;
+            # a new delimiter advances ``delim_pos`` past ``inspected_thru``.
             if (not ascii_token or trigger_pos < delim_pos) and delim_pos > inspected_thru:
                 _reject_url_credentials(token[match.start() : delim_pos], field=field)
                 inspected_thru = delim_pos
@@ -474,10 +475,7 @@ def _validate_python_index_url_text(value: str, *, field: str) -> str:
             f"presigned tokens and SAS keys would be baked into the image. "
             f"{_CREDENTIALS_HINT}"
         )
-    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise SpecValidationError(
-            f"Invalid {field}: a URL may not embed credentials. {_CREDENTIALS_HINT}"
-        )
+    _reject_url_credentials(value, field=field)
     if scheme == "file":
         if parsed.netloc.lower() not in ("", "localhost"):
             raise SpecValidationError(

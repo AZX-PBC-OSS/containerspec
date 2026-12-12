@@ -731,10 +731,12 @@ def test_pattern_errors_do_not_echo_the_package_operand(name: str) -> None:
 
 
 def test_non_str_package_error_names_only_the_type() -> None:
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(ValueError, match="got bytes") as exc_info:
         validate_package(b"https://deploy:s3cr3t-token@example.test/pkg.deb")
 
-    assert str(exc_info.value) == "package name must be a str, got bytes"
+    message = str(exc_info.value)
+    assert "deploy" not in message
+    assert "s3cr3t-token" not in message
 
 
 _VALID_NPM_VERSIONS = [

@@ -66,6 +66,8 @@ from containerspec.backends import (
     auto_detect_backend,
     bind_docker_client_owner,
     close_docker_client,
+    enabled_attestation_options,
+    ensure_attestations_supported_for_output,
     ensure_compatible_docker_clients,
     ensure_no_cache_filter_supported,
     ensure_registry_push_backend,
@@ -81,6 +83,7 @@ from containerspec.targets import (
     BuiltImage,
     DockerTarget,
     FirecrackerRootfs,
+    FirecrackerRootfsTarget,
     OciArtifact,
     PreflightTarget,
     PushedImage,
@@ -343,6 +346,26 @@ def _ensure_registry_push_supported(target: BuildTarget, backend: BuildBackend) 
     ensure_single_manifest_compatibility(backend, oci_mediatypes=target.oci_mediatypes)
 
 
+def _ensure_attestations_supported(target: BuildTarget, backend: BuildBackend) -> None:
+    """Fail closed before staging when ``backend`` enables attestations ``target`` cannot carry."""
+    if not isinstance(backend, BuildKitBackend):
+        return
+    if isinstance(target, DockerTarget):
+        ensure_attestations_supported_for_output(backend, output_type="docker")
+        return
+    if isinstance(target, FirecrackerRootfsTarget):
+        if target.converter == "mke2fs":
+            ensure_attestations_supported_for_output(backend, output_type="local")
+            return
+        if enabled := enabled_attestation_options(backend):
+            options_text = ", ".join(enabled)
+            raise SpecValidationError(
+                f"BuildKitBackend attestation option(s) ({options_text}) are not supported for "
+                "FirecrackerRootfsTarget: ext4 rootfs images cannot carry OCI attestations. "
+                "Pass provenance=False / sbom=False to disable BuildKit defaults."
+            )
+
+
 def prepare_build_context(
     spec: ImageSpec,
     *,
@@ -565,10 +588,13 @@ async def execute_build(
     cache and force a fresh export. A non-empty ``no_cache_filter`` also fails
     closed on a backend that cannot honour per-stage cache bypass, both before
     any Docker I/O when the backend is explicit and right after auto-detection
-    otherwise. A ``BuildKitBackend`` with ``provenance`` or ``sbom`` configured
+    otherwise. A ``BuildKitBackend`` with ``provenance`` or ``sbom`` enabled
     bypasses the same target cache because attestations change the exported
     artifact, although the content hash and tag still describe only image
-    content.
+    content; disabling defaults with ``False`` preserves local target caching.
+    Enabling attestations is supported only for ``RegistryTarget`` and
+    ``OciTarget`` and fails closed before staging on ``DockerTarget`` and
+    ``FirecrackerRootfsTarget``.
 
     A ``RegistryTarget`` build resolves its tag through ``resolve_tag()`` so an
     explicit registry tag wins, and rejects a built-in backend that cannot push
@@ -609,9 +635,10 @@ async def execute_build(
         cache_bypass_reasons.append("no_cache_filter")
     if backend is not None:
         # Fail before any Docker I/O when the caller named a backend that cannot
-        # honour per-stage cache bypass or a registry push.
+        # honour per-stage cache bypass, a registry push, or enabled attestations.
         ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
         _ensure_registry_push_supported(resolved_target, backend)
+        _ensure_attestations_supported(resolved_target, backend)
     prevalidated_digests = (
         _digests.validate_resolved_digest_entries(resolved_digests)
         if resolved_digests is not None
@@ -672,17 +699,16 @@ async def execute_build(
             if isinstance(backend, DockerBackend):
                 ensure_compatible_docker_clients(backend.client, client)
             # Auto-detection may have selected a backend without per-stage cache
-            # support or registry push support; reject before digest resolution or
-            # staging. The self-created client is closed by the outer finally on
-            # this exit path.
+            # support, registry push support, or attestation support for this target;
+            # reject before digest resolution or staging. The self-created client is
+            # closed by the outer finally on this exit path.
             ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
             _ensure_registry_push_supported(resolved_target, backend)
+            _ensure_attestations_supported(resolved_target, backend)
 
-            if isinstance(backend, BuildKitBackend) and (
-                backend.provenance is not None or backend.sbom is not None
-            ):
-                # Attestations change the exported artifact, so a local artifact cached
-                # under this content hash must not be returned for this build.
+            if isinstance(backend, BuildKitBackend) and enabled_attestation_options(backend):
+                # Enabled attestations change the exported artifact, so a local artifact
+                # cached under this content hash must not be returned for this build.
                 cache_bypass_reasons.append("attestations")
             cache_bypass_reason = "+".join(cache_bypass_reasons) or None
 
@@ -967,5 +993,8 @@ async def execute_build(
                 if deferred_client is not None:
                     await close_docker_client(deferred_client, primary_failed=primary_failed)
 
-    logger.info("containerspec.build.complete", extra={"hash": hash_16, "tag": redact_text(tag)})
-    return result
+        complete_extra: dict[str, Any] = {"hash": hash_16, "tag": redact_text(tag)}
+        if isinstance(result, PushedImage):
+            complete_extra["digest_ref"] = redact_text(result.digest_ref)
+        logger.info("containerspec.build.complete", extra=complete_extra)
+        return result

@@ -1022,7 +1022,7 @@ class TestBuildSecretRedaction:
             patch("asyncio.create_subprocess_exec", return_value=proc_fail),
             pytest.raises(BuildError) as exc_info,
         ):
-            await spec.build("myapp", client=FakeDockerClient(), backend=backend)
+            await spec.build(RegistryTarget("registry.example.com/team/myapp"), backend=backend)
 
         err = exc_info.value
         cmd = err.cmd

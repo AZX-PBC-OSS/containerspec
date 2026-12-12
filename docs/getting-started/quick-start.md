@@ -96,13 +96,20 @@ the manifest or image-index `digest` read and validated from an isolated Buildx
 16-character `spec_hash` the image was built from. The built-in backends push
 only through `BuildKitBackend`; `auto_detect_backend()` raises an actionable
 `BuildError` rather than falling back to Buildah or the classic Docker builder,
-and a push is never served from ContainerSpec's local cache. Omit `tag=` to push
-as `sha-{hash[:16]}`; `oci_mediatypes=False` forces a single Docker v2 manifest
-and therefore requires `BuildKitBackend(provenance=False, sbom=False)`, while
-`BuildKitBackend(provenance=True)` or `BuildKitBackend(sbom=True)` attaches
-attestations and publishes an OCI image index. `attach_spec_label=False` omits
-the canonical `containerspec.image_spec` label, and `labels={...}` attaches
-runtime-only labels that never enter the content hash or tag.
+and a push is never served from ContainerSpec's local cache. `RegistryTarget`
+does not open a Docker client (`needs_client=False`), so `pin_digest=True`
+degrades to the tag string unless `resolved_digests=` or `client=` is supplied.
+Omit `tag=` to push as `sha-{hash[:16]}`; `oci_mediatypes=False` forces a single
+Docker v2 manifest and therefore requires
+`BuildKitBackend(provenance=False, sbom=False)`, while enabling `provenance` or
+`sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
+and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`) and
+bypasses local target caching without changing `content_hash()` or `tag()`
+(passing `False` disables BuildKit defaults without bypassing local target
+caching). `attach_spec_label=False` omits the canonical
+`containerspec.image_spec` label, and `labels={...}` attaches runtime-only
+labels that never enter `content_hash()`, `spec_hash`, or the resolved tag,
+though changing them changes the pushed image config and manifest digest.
 
 ## Multi-stage builds
 

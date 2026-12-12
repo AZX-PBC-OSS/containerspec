@@ -779,10 +779,11 @@ class RegistryTarget:
     sbom=False)``.
 
     ``labels`` attach runtime-only image labels such as CI metadata. They are
-    applied to the pushed image config and never enter ``content_hash()`` or
-    ``tag()``, so changing them alone does not change the image identity.
-    ``attach_spec_label`` decides whether the canonical spec label is attached
-    last and made unoverridable; ``False`` publishes only ``labels``.
+    applied to the pushed image config and never enter ``content_hash()``,
+    ``spec_hash``, or the resolved tag, though changing them changes the pushed
+    image config and manifest digest. ``attach_spec_label`` decides whether the
+    canonical spec label is attached last and made unoverridable; ``False``
+    publishes only ``labels``.
 
     The pushed manifest digest is read from an isolated Buildx
     ``--metadata-file`` that is removed on success, error, and cancellation.
@@ -854,6 +855,7 @@ class RegistryTarget:
         export_options: dict[str, Any] = {"push": True}
         if self.oci_mediatypes is not None:
             export_options["oci_mediatypes"] = self.oci_mediatypes
+        spec_hash = hash_canonical_json(canonical_json)[:16]
         meta_dir = tempfile.mkdtemp(prefix=_METADATA_FILE_PREFIX)
         meta_path = Path(meta_dir) / "metadata.json"
         primary_failed = False
@@ -885,6 +887,10 @@ class RegistryTarget:
                     no_cache_filter=no_cache_filter,
                 ),
             )
+            logger.info(
+                "containerspec.build.pushed",
+                extra={"hash": spec_hash, "tag": redact_text(tag)},
+            )
             read_task = asyncio.create_task(_read_metadata())
             try:
                 digest = await asyncio.shield(read_task)
@@ -903,7 +909,7 @@ class RegistryTarget:
                 tag=tag,
                 digest=digest,
                 digest_ref=f"{self.name}@{digest}",
-                spec_hash=hash_canonical_json(canonical_json)[:16],
+                spec_hash=spec_hash,
             )
         except BaseException:
             primary_failed = True

@@ -113,7 +113,7 @@ Methods that take packages raise `ValueError` if called with no arguments.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string for daemonless targets). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources resolve against, so a monorepo service directory can be copied without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference — including a malformed `@<digest>` payload — or if `distro` is not a known family. |
+| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string when no client or `resolved_digests` is provided). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources resolve against, so a monorepo service directory can be copied without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference (including a malformed `@<digest>` payload) or if `distro` is not a known family. |
 | `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. Raises `TypeError` if `stage` is not a `StageSpec`. |
 | `with_stage(name)` | `StageSpec` | Create a named build stage (`StageSpec`) from this spec for use in multi-stage builds. See [Multi-stage builds](#multi-stage-builds). |
 
@@ -357,14 +357,21 @@ print(pushed.digest_ref)  # registry.example.com/team/app@sha256:...
   `BuildKitBackend(provenance=False, sbom=False)` and fails with
   `SpecValidationError` otherwise.
 - **Attestations**: `BuildKitBackend(provenance=..., sbom=...)` controls the
-  Buildx attestation flags. Attestations change the exported artifact, so a
-  build that requests them bypasses ContainerSpec's local target cache without
-  changing `content_hash()` or `tag()`; omitting both keeps Buildx's default and
-  leaves the cache alone.
+  Buildx attestation flags. Enabling `provenance` or `sbom` (`True` or an
+  attribute string) is supported only for `RegistryTarget` and `OciTarget`
+  (rejected on `DockerTarget` and `FirecrackerRootfsTarget`) and bypasses
+  ContainerSpec's local target cache without changing `content_hash()` or
+  `tag()`. Passing `False` disables BuildKit defaults without bypassing local
+  target caching, and omitting both (`None`) keeps BuildKit defaults without
+  bypassing caching.
+- **Base digest pinning**: `RegistryTarget` does not open a Docker client
+  (`needs_client=False`), so `pin_digest=True` degrades to the tag string unless
+  `resolved_digests=` or `client=` is supplied.
 - **`attach_spec_label`**: `True` (the default) attaches the canonical
   `containerspec.image_spec` label last so it cannot be overridden; `False`
-  pushes only `labels`. As with `DockerTarget.labels`, runtime labels never
-  enter `content_hash()` or `tag()`.
+  pushes only `labels`. Runtime `labels` never enter `content_hash()`,
+  `spec_hash`, or the resolved tag, though changing them changes the pushed
+  image config and manifest digest.
 - **No local cache**: a `RegistryTarget` push always exports fresh
   (`PushedImage.cached` is `False`), because the registry, not the local daemon,
   owns the artifact.
@@ -424,7 +431,7 @@ when `docker` or `buildx` is unavailable:
 
 | Backend | How it builds | Default for | Notes |
 |---------|---------------|-------------|-------|
-| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` and `RegistryTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`, `image`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=(), provenance=None, sbom=None)`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. `provenance`/`sbom` are Buildx attestation policies: `None` keeps Buildx's default, a `bool` toggles the attestation, and a string is a CSV record of attestation attributes; a build that requests them bypasses the local target cache without changing the tag. Passing `url=` raises `NotImplementedError` — configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
+| `BuildKitBackend` | `docker buildx build` CLI | `DockerTarget` and `RegistryTarget` (when `docker buildx version` succeeds) | Supports all output types (`docker`, `oci`, `local`, `image`). Constructor: `BuildKitBackend(builder=None, cache_from=(), cache_to=(), provenance=None, sbom=None)`; `cache_from`/`cache_to` take Buildx cache specifications (`type=...` CSV records or registry references) emitted as repeated `--cache-from` / `--cache-to` flags. Exporting caches with `cache_to` requires a `docker-container` or `remote` buildx driver rather than the stock `docker` driver. `provenance`/`sbom` are Buildx attestation policies: `None` omits the flag and keeps Buildx's default, `False` disables BuildKit defaults without bypassing local target caching, and `True` or a CSV attribute string enables attestations (supported only for `RegistryTarget` and `OciTarget`, rejected on `DockerTarget` and `FirecrackerRootfsTarget`, and bypasses local target caching without changing `content_hash()` or `tag()`). Passing `url=` raises `NotImplementedError`; configure a remote `docker buildx` builder (e.g. `docker buildx create --driver remote ...`) and pass its name via `builder=`. |
 | `BuildahBackend` | `buildah bud` + `buildah push` | `FirecrackerRootfsTarget`, `OciTarget` (when `buildah` is on `PATH`) | Daemonless. Does **not** support `output_type="docker"`. Linux-only. |
 | `DockerBackend` | docker-py `client.images.build` | `DockerTarget` fallback (when `docker` or `buildx` is unavailable) | Docker target only; raises `BuildError` for non-Docker output types. Declares `supports_buildkit = False`, so `build()` automatically renders a non-BuildKit Dockerfile (`buildkit=False`) and uses the matching `buildkit=False` content hash/tag. Constructor: `DockerBackend(client=None)`; `build()` reuses a client held here, forwards its own client when none is held, and raises `ValueError` if both are supplied and differ. |
 

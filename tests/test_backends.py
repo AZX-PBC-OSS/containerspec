@@ -577,17 +577,19 @@ class TestBuildxOutputEncoding:
 
 class TestBuildKitAttestations:
     @pytest.mark.parametrize(
+        ("output_type", "output_path"),
+        [
+            pytest.param("image", None, id="image"),
+            pytest.param("oci", "/tmp/out.tar", id="oci"),
+        ],
+    )
+    @pytest.mark.parametrize(
         ("backend_factory", "expected_flag"),
         [
             pytest.param(
                 lambda: BuildKitBackend(provenance=True),
                 "--provenance=true",
                 id="provenance-enabled",
-            ),
-            pytest.param(
-                lambda: BuildKitBackend(provenance=False),
-                "--provenance=false",
-                id="provenance-disabled",
             ),
             pytest.param(lambda: BuildKitBackend(sbom=True), "--sbom=true", id="sbom-enabled"),
             pytest.param(
@@ -609,19 +611,126 @@ class TestBuildKitAttestations:
         mock_exec: MagicMock,
         backend_factory: Callable[[], BuildKitBackend],
         expected_flag: str,
+        output_type: str,
+        output_path: str | None,
     ) -> None:
         mock_exec.side_effect = _ok_proc
         await backend_factory().solve_and_export(
             dockerfile="FROM base\n",
             tag="x:sha-abc",
-            output_type="docker",
-            output_path=None,
+            output_type=output_type,
+            output_path=output_path,
             labels={},
             pull=False,
         )
 
         cmd = list(mock_exec.call_args.args)
         assert expected_flag in cmd
+
+    @pytest.mark.parametrize(
+        ("output_type", "output_path"),
+        [
+            pytest.param("docker", None, id="docker"),
+            pytest.param("local", "/tmp/rootfs", id="local"),
+            pytest.param("tar", "/tmp/out.tar", id="tar"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("backend_factory", "option_name"),
+        [
+            pytest.param(lambda: BuildKitBackend(provenance=True), "provenance", id="provenance"),
+            pytest.param(
+                lambda: BuildKitBackend(provenance="mode=max"),
+                "provenance",
+                id="provenance-attributes",
+            ),
+            pytest.param(lambda: BuildKitBackend(sbom=True), "sbom", id="sbom"),
+            pytest.param(
+                lambda: BuildKitBackend(sbom="mode=max"),
+                "sbom",
+                id="sbom-attributes",
+            ),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_enabled_attestations_are_rejected_for_unsupported_output_types(
+        self,
+        mock_exec: MagicMock,
+        backend_factory: Callable[[], BuildKitBackend],
+        option_name: str,
+        output_type: str,
+        output_path: str | None,
+    ) -> None:
+        with (
+            patch(
+                "containerspec.backends._write_dockerfile_temp",
+                side_effect=AssertionError("temp Dockerfile must not be written"),
+            ) as write_temp,
+            pytest.raises(SpecValidationError, match=rf"{option_name}.*{output_type}"),
+        ):
+            await backend_factory().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type=output_type,
+                output_path=output_path,
+                labels={},
+                pull=False,
+            )
+
+        write_temp.assert_not_called()
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("output_type", "output_path"),
+        [
+            pytest.param("docker", None, id="docker"),
+            pytest.param("local", "/tmp/rootfs", id="local"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("backend_factory", "expected_flags"),
+        [
+            pytest.param(
+                lambda: BuildKitBackend(provenance=False),
+                ("--provenance=false",),
+                id="provenance-disabled",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(sbom=False),
+                ("--sbom=false",),
+                id="sbom-disabled",
+            ),
+            pytest.param(
+                lambda: BuildKitBackend(provenance=False, sbom=False),
+                ("--provenance=false", "--sbom=false"),
+                id="both-disabled",
+            ),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_disabled_attestations_are_accepted_on_local_and_docker_outputs(
+        self,
+        mock_exec: MagicMock,
+        backend_factory: Callable[[], BuildKitBackend],
+        expected_flags: tuple[str, ...],
+        output_type: str,
+        output_path: str | None,
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+        await backend_factory().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type=output_type,
+            output_path=output_path,
+            labels={},
+            pull=False,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        for expected_flag in expected_flags:
+            assert expected_flag in cmd
 
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio

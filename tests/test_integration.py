@@ -3998,10 +3998,14 @@ class TestRegistryPushIntegration:
             attach_spec_label=True,
         )
 
+        expected_builder_id = "https://containerspec.example/e2e"
         syntax = _pin_e2e_syntax()
         pushed = await spec.build(
             target,
-            backend=BuildKitBackend(builder=ephemeral_registry.builder, provenance=True),
+            backend=BuildKitBackend(
+                builder=ephemeral_registry.builder,
+                provenance=f"mode=max,builder-id={expected_builder_id}",
+            ),
             syntax=syntax,
             pull=False,
         )
@@ -4016,11 +4020,65 @@ class TestRegistryPushIntegration:
 
         descriptors = index.get("manifests")
         assert isinstance(descriptors, list), "image index has no manifests list"
-        assert any(
-            _is_attestation_descriptor(cast("dict[str, object]", descriptor))
+        attestation_descriptors = [
+            cast("dict[str, object]", descriptor)
             for descriptor in descriptors
             if isinstance(descriptor, dict)
-        ), "provenance=True published no attestation manifest"
+            and _is_attestation_descriptor(cast("dict[str, object]", descriptor))
+        ]
+        assert attestation_descriptors, "provenance published no attestation manifest"
+
+        attestation_manifest = _json_object(
+            ephemeral_registry.manifest_by_digest(
+                pushed.tag,
+                _descriptor_digest(attestation_descriptors[0], context="attestation descriptor"),
+            ).body,
+            context="attestation manifest",
+        )
+        attestation_layers = attestation_manifest.get("layers")
+        assert isinstance(attestation_layers, list), "attestation manifest has no layers list"
+        provenance_layers = [
+            cast("dict[str, object]", layer)
+            for layer in attestation_layers
+            if isinstance(layer, dict)
+            and isinstance(layer.get("annotations"), dict)
+            and isinstance(
+                cast("dict[str, object]", layer["annotations"]).get("in-toto.io/predicate-type"),
+                str,
+            )
+            and cast(
+                "str", cast("dict[str, object]", layer["annotations"])["in-toto.io/predicate-type"]
+            ).startswith("https://slsa.dev/provenance/")
+        ]
+        assert provenance_layers, "attestation manifest has no SLSA provenance layer"
+
+        statement = _json_object(
+            ephemeral_registry.blob(
+                pushed.tag,
+                _descriptor_digest(provenance_layers[0], context="provenance layer"),
+            ),
+            context="SLSA provenance statement",
+        )
+        predicate = statement.get("predicate")
+        assert isinstance(predicate, dict), "SLSA provenance statement has no predicate object"
+        predicate_map = cast("dict[str, object]", predicate)
+        run_details = predicate_map.get("runDetails")
+        run_details_builder = (
+            cast("dict[str, object]", run_details).get("builder")
+            if isinstance(run_details, dict)
+            else None
+        )
+        legacy_builder = predicate_map.get("builder")
+        builder_id = (
+            cast("dict[str, object]", run_details_builder).get("id")
+            if isinstance(run_details_builder, dict)
+            else None
+        ) or (
+            cast("dict[str, object]", legacy_builder).get("id")
+            if isinstance(legacy_builder, dict)
+            else None
+        )
+        assert builder_id == expected_builder_id
 
         image_descriptor = _image_manifest_descriptor(index)
         image_manifest = _json_object(

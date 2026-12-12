@@ -337,6 +337,42 @@ def ensure_registry_push_backend(backend: BuildBackend) -> None:
         )
 
 
+_ATTESTATION_SUPPORTED_OUTPUT_TYPES: Final[frozenset[str]] = frozenset({"image", "oci"})
+
+
+def enabled_attestation_options(backend: BuildKitBackend) -> tuple[str, ...]:
+    """Return the attestation option names that ``backend`` explicitly enables.
+
+    ``True`` and attribute strings enable an attestation. ``False`` disables
+    Buildx's default and ``None`` omits the flag, so neither is treated as
+    enabling an attestation.
+    """
+    return tuple(
+        option
+        for option, value in (("provenance", backend.provenance), ("sbom", backend.sbom))
+        if value is True or isinstance(value, str)
+    )
+
+
+def ensure_attestations_supported_for_output(backend: BuildKitBackend, *, output_type: str) -> None:
+    """Fail closed when ``backend`` enables attestations on an unsupported exporter.
+
+    Only ``image`` and ``oci`` exporters can attach provenance and SBOM
+    attestations. Other exporters such as ``docker``, ``local``, and ``tar``
+    cannot carry attestations, so enabling them fails before writing temporary
+    files or spawning Buildx.
+    """
+    enabled = enabled_attestation_options(backend)
+    if not enabled or output_type in _ATTESTATION_SUPPORTED_OUTPUT_TYPES:
+        return
+    options_text = ", ".join(enabled)
+    raise SpecValidationError(
+        f"BuildKitBackend attestation option(s) ({options_text}) are not supported for "
+        f"output_type={output_type!r}. Attestations require output_type='image' or "
+        "output_type='oci'; pass provenance=False / sbom=False to disable BuildKit defaults."
+    )
+
+
 def ensure_single_manifest_compatibility(
     backend: BuildBackend, *, oci_mediatypes: bool | None
 ) -> None:
@@ -660,12 +696,13 @@ class BuildKitBackend:
     driver rather than the stock ``docker`` driver.
 
     ``provenance`` and ``sbom`` are Buildx attestation policies. ``None`` omits
-    the flag and keeps Buildx's default, an actual ``bool`` emits
-    ``--provenance=true|false`` / ``--sbom=true|false``, and a string travels
-    verbatim as a CSV record of attestation attributes. Attestations change the
-    exported artifact without changing image content, so they never affect the
-    content hash or tag, but a build that requests them bypasses ContainerSpec's
-    local target cache.
+    the flag and keeps Buildx's default, ``False`` emits
+    ``--provenance=false`` / ``--sbom=false`` to disable Buildx's default
+    without bypassing local target caching, and ``True`` or a CSV attribute
+    string enables attestations. Enabling attestations is supported only for
+    ``RegistryTarget`` (``output_type="image"``) and ``OciTarget``
+    (``output_type="oci"``) and bypasses ContainerSpec's local target cache
+    without changing ``content_hash()`` or ``tag()``.
     """
 
     url: str | None = None
@@ -757,6 +794,7 @@ class BuildKitBackend:
                     f"got {output_type!r}"
                 )
             output_val = _format_buildx_output(output_type, output_path)
+        ensure_attestations_supported_for_output(self, output_type=output_type)
         dockerfile_path = _write_dockerfile_temp(dockerfile)
         dockerfile_bytes = len(dockerfile.encode("utf-8"))
         try:

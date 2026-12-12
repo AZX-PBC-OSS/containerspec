@@ -74,8 +74,11 @@ reuse the same configuration without rebuilding from scratch.
   `digest_ref` pins it as `{name}@{digest}`. Pushes accept an explicit `tag`
   (default `sha-{hash[:16]}`), `oci_mediatypes` (including a forced single
   Docker v2 manifest), and `attach_spec_label`; `BuildKitBackend(provenance=...,
-  sbom=...)` controls the Buildx attestation flags, and a build that requests
-  attestations bypasses the local target cache without changing `tag()`.
+  sbom=...)` controls the Buildx attestation flags: enabling `provenance` or
+  `sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
+  and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`)
+  and bypasses local target caching without changing `tag()`, while `False`
+  disables BuildKit defaults without bypassing local target caching.
   Registry pushes are Buildx-only: auto-detection never falls back to Buildah or
   the classic Docker builder.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI

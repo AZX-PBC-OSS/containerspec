@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -23,7 +25,9 @@ from containerspec import (
     DockerBackend,
     DockerTarget,
     FirecrackerRootfsTarget,
+    ImageSpec,
     MissingToolError,
+    OciTarget,
     RegistryTarget,
     SpecValidationError,
 )
@@ -136,6 +140,72 @@ class TestBuildKitBackend:
             pull=False,
         )
         assert built_content == ["FROM rendered:latest\n"]
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_direct_solve_and_export_omits_neutral_ignorefile_sidecar(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        observed_sidecar_exists: list[bool] = []
+        observed_temp_dirs: list[Path] = []
+
+        def capture(*cmd: str, **kwargs: object) -> MagicMock:
+            dockerfile_path = Path(cmd[cmd.index("-f") + 1])
+            observed_sidecar_exists.append(Path(f"{dockerfile_path}.dockerignore").exists())
+            observed_temp_dirs.append(dockerfile_path.parent)
+            return _ok_proc()
+
+        mock_exec.side_effect = capture
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="x:sha-abc",
+            output_type="docker",
+            output_path=None,
+            labels={},
+            pull=False,
+            context_path=str(tmp_path),
+        )
+
+        assert observed_sidecar_exists == [False]
+        assert not observed_temp_dirs[0].exists()
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_staged_build_writes_neutral_ignorefile_sidecar(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        (repo / ".dockerignore").write_text("app.py\n", encoding="utf-8")
+
+        observed_sidecars: list[tuple[Path, str]] = []
+
+        def capture(*cmd: str, **kwargs: object) -> MagicMock:
+            dockerfile_path = Path(cmd[cmd.index("-f") + 1])
+            sidecar_path = Path(f"{dockerfile_path}.dockerignore")
+            assert sidecar_path.is_file()
+            observed_sidecars.append((sidecar_path, sidecar_path.read_text(encoding="utf-8")))
+            output_spec = cmd[cmd.index("--output") + 1]
+            dest = output_spec.split("dest=", 1)[1]
+            Path(dest).write_bytes(b"oci-tar")
+            return _ok_proc()
+
+        mock_exec.side_effect = capture
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, context_dir=repo)
+            .copy(".", "/app", ignore=())
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "out.tar"
+        await spec.build(OciTarget(path=str(oci_path)), backend=BuildKitBackend())
+
+        assert len(observed_sidecars) == 1
+        sidecar_path, ignore_text = observed_sidecars[0]
+        assert ignore_text.strip() != ""
+        assert all(line.startswith("#") for line in ignore_text.splitlines())
+        assert not sidecar_path.exists()
+        assert not sidecar_path.parent.exists()
 
     @patch("containerspec.backends.asyncio.create_subprocess_exec")
     @pytest.mark.asyncio
@@ -664,7 +734,7 @@ class TestBuildKitAttestations:
     ) -> None:
         with (
             patch(
-                "containerspec.backends._write_dockerfile_temp",
+                "containerspec.backends._temp_dockerfile",
                 side_effect=AssertionError("temp Dockerfile must not be written"),
             ) as write_temp,
             pytest.raises(SpecValidationError, match=rf"{option_name}.*{output_type}"),
@@ -1089,54 +1159,104 @@ class TestImageExportOptionsOnLocalBackends:
             )
 
 
-class TestWriteDockerfileTemp:
-    def test_writes_non_ascii_utf8_content(
+class TestTempDockerfile:
+    def test_writes_utf8_dockerfile_without_sidecar_by_default_in_private_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import tempfile
 
-        from containerspec.backends import _write_dockerfile_temp
+        from containerspec.backends import _temp_dockerfile
 
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         content = "# café 日本語\nFROM alpine:3.20\nENV GREETING=héllo\n"
-        path = _write_dockerfile_temp(content)
-        try:
-            assert Path(path).read_bytes() == content.encode("utf-8")
-        finally:
-            Path(path).unlink(missing_ok=True)
+        with _temp_dockerfile(content) as (path, ignorefile):
+            dockerfile_path = Path(path)
+            temp_dir = dockerfile_path.parent
+            assert temp_dir.parent == tmp_path
+            assert temp_dir.name.startswith("containerspec-dockerfile-")
+            assert stat.S_IMODE(os.lstat(temp_dir).st_mode) == 0o700
+            assert dockerfile_path.name == "Dockerfile"
+            assert dockerfile_path.read_bytes() == content.encode("utf-8")
+            assert ignorefile is None
+            assert not (temp_dir / "Dockerfile.dockerignore").exists()
 
-    def test_unlinks_temp_file_when_write_fails(
+        assert not temp_dir.exists()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_writes_neutral_ignorefile_sidecar_when_requested(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import tempfile
 
-        from containerspec.backends import _write_dockerfile_temp
+        from containerspec.backends import _temp_dockerfile
 
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        real_ntf = tempfile.NamedTemporaryFile
+        with _temp_dockerfile("FROM alpine:3.20\n", neutralize_ignorefile=True) as (
+            path,
+            ignorefile,
+        ):
+            dockerfile_path = Path(path)
+            temp_dir = dockerfile_path.parent
+            assert stat.S_IMODE(os.lstat(temp_dir).st_mode) == 0o700
+            assert ignorefile is not None
+            ignorefile_path = Path(ignorefile)
+            assert ignorefile_path == temp_dir / "Dockerfile.dockerignore"
+            assert ignorefile_path.is_file()
+            ignore_text = ignorefile_path.read_text(encoding="utf-8")
+            assert ignore_text.strip() != ""
+            assert all(line.startswith("#") for line in ignore_text.splitlines())
 
-        def failing_ntf(*args: Any, **kwargs: Any) -> Any:
-            handle = real_ntf(*args, **kwargs)
+        assert not temp_dir.exists()
+        assert list(tmp_path.iterdir()) == []
 
-            class _FailingWriter:
-                name = handle.name
+    def test_removes_temp_dir_on_body_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tempfile
 
-                def __enter__(self) -> _FailingWriter:
-                    return self
+        from containerspec.backends import _temp_dockerfile
 
-                def __exit__(self, *exc: object) -> None:
-                    handle.close()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        temp_dir: Path | None = None
+        with (
+            pytest.raises(RuntimeError, match="build failed"),
+            _temp_dockerfile("FROM alpine:3.20\n", neutralize_ignorefile=True) as (
+                path,
+                _ignorefile,
+            ),
+        ):
+            temp_dir = Path(path).parent
+            assert temp_dir.is_dir()
+            raise RuntimeError("build failed")
 
-                def write(self, _data: str) -> int:
-                    raise OSError("disk full")
+        assert temp_dir is not None
+        assert not temp_dir.exists()
+        assert list(tmp_path.iterdir()) == []
 
-            return _FailingWriter()
+    def test_removes_temp_dir_when_write_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tempfile
+
+        from containerspec.backends import _temp_dockerfile
+
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        real_write_text = Path.write_text
+        calls = 0
+
+        def failing_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("disk full")
+            return real_write_text(self, data, *args, **kwargs)
 
         with (
-            patch("containerspec.backends.tempfile.NamedTemporaryFile", side_effect=failing_ntf),
+            patch.object(Path, "write_text", failing_write_text),
             pytest.raises(OSError, match="disk full"),
+            _temp_dockerfile("FROM alpine:3.20\n", neutralize_ignorefile=True),
         ):
-            _write_dockerfile_temp("FROM alpine:3.20\n")
+            pass
 
         assert list(tmp_path.iterdir()) == []
 
@@ -1171,6 +1291,7 @@ class TestBuildahBackend:
         assert bud_cmd[0] == "buildah"
         assert "bud" in bud_cmd
         assert "-f" in bud_cmd
+        assert "--ignorefile" not in bud_cmd
         t_idx = bud_cmd.index("-t")
         temp_tag = bud_cmd[t_idx + 1]
         assert _TEMP_BUILDAH_TAG_RE.fullmatch(temp_tag)
@@ -1282,6 +1403,80 @@ class TestBuildahBackend:
         assert built_content == ["FROM rendered:latest\n"]
         bud_cmd = list(mock_exec.call_args_list[0].args)
         assert bud_cmd[-1] == str(tmp_path)
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_direct_solve_and_export_omits_ignorefile_and_sidecar(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        observed_bud_cmds: list[list[str]] = []
+        observed_sidecar_exists: list[bool] = []
+        observed_temp_dirs: list[Path] = []
+
+        def capture(*cmd: str, **kwargs: object) -> MagicMock:
+            if "bud" in cmd:
+                observed_bud_cmds.append(list(cmd))
+                dockerfile_path = Path(cmd[cmd.index("-f") + 1])
+                observed_sidecar_exists.append(Path(f"{dockerfile_path}.dockerignore").exists())
+                observed_temp_dirs.append(dockerfile_path.parent)
+            return _ok_proc()
+
+        mock_exec.side_effect = capture
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await BuildahBackend().solve_and_export(
+                dockerfile="FROM rendered:latest\n",
+                tag="x:sha-abc",
+                output_type="oci",
+                output_path="/tmp/tar.tar",
+                labels={},
+                pull=False,
+                context_path=str(tmp_path),
+            )
+
+        assert len(observed_bud_cmds) == 1
+        assert "--ignorefile" not in observed_bud_cmds[0]
+        assert observed_sidecar_exists == [False]
+        assert not observed_temp_dirs[0].exists()
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_staged_build_passes_neutral_ignorefile_sidecar_to_buildah_bud(
+        self, mock_exec: MagicMock, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        (repo / ".dockerignore").write_text("app.py\n", encoding="utf-8")
+        observed_ignorefile: list[tuple[Path, str]] = []
+
+        def capture(*cmd: str, **kwargs: object) -> MagicMock:
+            if "bud" in cmd:
+                dockerfile_path = Path(cmd[cmd.index("-f") + 1])
+                ignorefile_path = Path(cmd[cmd.index("--ignorefile") + 1])
+                assert ignorefile_path == Path(f"{dockerfile_path}.dockerignore")
+                observed_ignorefile.append(
+                    (ignorefile_path, ignorefile_path.read_text(encoding="utf-8"))
+                )
+            elif "push" in cmd:
+                dest = next(arg for arg in cmd if arg.startswith("oci-archive:"))
+                Path(dest.removeprefix("oci-archive:")).write_bytes(b"oci-tar")
+            return _ok_proc()
+
+        mock_exec.side_effect = capture
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, context_dir=repo)
+            .copy(".", "/app", ignore=())
+            .entrypoint([])
+        )
+        with patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"):
+            await spec.build(OciTarget(path=str(tmp_path / "out.tar")), backend=BuildahBackend())
+
+        assert len(observed_ignorefile) == 1
+        ignorefile_path, ignore_text = observed_ignorefile[0]
+        assert ignore_text.strip() != ""
+        assert all(line.startswith("#") for line in ignore_text.splitlines())
+        assert not ignorefile_path.exists()
+        assert not ignorefile_path.parent.exists()
 
     @patch("asyncio.create_subprocess_exec")
     @pytest.mark.asyncio

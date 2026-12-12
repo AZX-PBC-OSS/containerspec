@@ -14,6 +14,7 @@ For custom tooling, use ``run_commands()`` directly.
 
 from __future__ import annotations
 
+from containerspec._dockerfile_pins import load_dockerfile_pins, parse_dockerfile_pins
 from containerspec._staging import load_dockerignore
 from containerspec.backends import (
     BuildahBackend,
@@ -153,7 +154,9 @@ __all__ = [
     "Workdir",
     "YarnInstall",
     "ZypperInstall",
+    "load_dockerfile_pins",
     "load_dockerignore",
+    "parse_dockerfile_pins",
 ]
 
 __version__ = "0.6.0"  # x-release-please-version

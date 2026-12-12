@@ -93,6 +93,24 @@ reuse the same configuration without rebuilding from scratch.
   against an explicit host root (inherited by `from_stage()`, overridable per
   call), so a service directory is copied without `os.chdir()` while hashes,
   staged names, and Dockerfiles stay independent of where the checkout lives.
+- **Dependabot-maintained digest pins** — `load_dockerfile_pins(path)` and
+  `parse_dockerfile_pins(text)` read `@sha256:` pins out of `FROM`,
+  `COPY --from=`, and `RUN --mount=...,from=` instructions into the
+  `resolved_digests` mapping that `build()`, `to_dockerfile()`,
+  `content_hash()`, and `tag()` already accept, with no registry I/O and no new
+  dependency. The reader follows Docker's lexical rules, including parser
+  directives, line continuations, and BuildKit heredocs, and fails closed on
+  conflicting pins. Current Dependabot updates `FROM` pins natively (with
+  `COPY --from` tracked upstream and `RUN --mount` unsupported), so give a tool
+  image a named stage when Dependabot should keep it fresh.
+- **BuildKit cache sharing with raw Buildx builds** — with `context_dir=` set,
+  conflict-free sources are staged at their repository-relative paths inside the
+  isolated temporary build context, so `build()` emits the same `COPY` and bind
+  `source=` selectors as `docker buildx build -f <to_dockerfile()> <repo>` and
+  the two can share an external `type=local,mode=max` layer cache in either
+  direction. Matching `.dockerignore` selection
+  (`copy(ignore=load_dockerignore(...))`), `syntax=`, `platform=`, and
+  `build_args=` are still required for LLB parity.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).

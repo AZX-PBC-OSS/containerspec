@@ -392,30 +392,60 @@ def ensure_single_manifest_compatibility(
         )
 
 
-def _write_dockerfile_temp(dockerfile: str) -> str:
-    """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
-    path: str | None = None
+_DOCKERFILE_TEMP_DIR_PREFIX: Final[str] = "containerspec-dockerfile-"
+# Non-empty comment-only ignorefile: parsed as zero exclusions by BuildKit and
+# Buildah across versions, including BuildKit versions that skip empty sidecars.
+_NEUTRAL_IGNOREFILE_CONTENT: Final[str] = (
+    "# containerspec: build context selection is applied during staging\n"
+)
+
+_neutralize_context_ignorefile: ContextVar[bool] = ContextVar(
+    "containerspec_neutralize_context_ignorefile", default=False
+)
+
+
+@contextlib.contextmanager
+def bind_staged_context_ignorefile_neutralization() -> Generator[None]:
+    """Scope neutral ignorefile generation to staged ``ImageSpec.build()`` exports.
+
+    Staging has already applied each layer's ``ignore=`` selection to the build
+    context, so BuildKit and Buildah must not re-filter the staged tree through
+    a ``.dockerignore`` file staged alongside a root ``COPY .``. Direct calls to
+    ``BuildKitBackend.solve_and_export()`` and ``BuildahBackend.solve_and_export()``
+    leave this unset and preserve normal builder ``.dockerignore`` /
+    ``.containerignore`` handling.
+    """
+    token = _neutralize_context_ignorefile.set(True)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix="containerspec-",
-            suffix="Dockerfile",
-            delete=False,
-        ) as f:
-            path = f.name
-            f.write(dockerfile)
-    except BaseException:
-        if path is not None:
-            Path(path).unlink(missing_ok=True)
-        raise
-    logger.debug("containerspec.dockerfile.temp", extra={"path": path})
-    return path
+        yield
+    finally:
+        _neutralize_context_ignorefile.reset(token)
 
 
-def _remove_dockerfile_temp(path: str) -> None:
-    """Remove a temporary Dockerfile created by ``_write_dockerfile_temp``."""
-    Path(path).unlink(missing_ok=True)
+@contextlib.contextmanager
+def _temp_dockerfile(
+    dockerfile: str, *, neutralize_ignorefile: bool = False
+) -> Generator[tuple[str, str | None]]:
+    """Write ``dockerfile`` in a private temp directory, optionally with a neutral ignorefile.
+
+    Yields ``(dockerfile_path, ignorefile_path)``. ``ignorefile_path`` is written
+    and returned only when ``neutralize_ignorefile`` is true. The private
+    directory and its contents are removed on every exit path.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix=_DOCKERFILE_TEMP_DIR_PREFIX, ignore_cleanup_errors=True
+    ) as temp_dir_name:
+        temp_dir = Path(temp_dir_name)
+        dockerfile_path = temp_dir / "Dockerfile"
+        dockerfile_path.write_text(dockerfile, encoding="utf-8")
+        ignorefile_path: str | None = None
+        if neutralize_ignorefile:
+            sidecar_path = temp_dir / "Dockerfile.dockerignore"
+            sidecar_path.write_text(_NEUTRAL_IGNOREFILE_CONTENT, encoding="utf-8")
+            ignorefile_path = str(sidecar_path)
+        path = str(dockerfile_path)
+        logger.debug("containerspec.dockerfile.temp", extra={"path": path})
+        yield path, ignorefile_path
 
 
 def _parse_single_line_output(stdout: bytes, *, label: str) -> str:
@@ -795,9 +825,10 @@ class BuildKitBackend:
                 )
             output_val = _format_buildx_output(output_type, output_path)
         ensure_attestations_supported_for_output(self, output_type=output_type)
-        dockerfile_path = _write_dockerfile_temp(dockerfile)
         dockerfile_bytes = len(dockerfile.encode("utf-8"))
-        try:
+        with _temp_dockerfile(
+            dockerfile, neutralize_ignorefile=_neutralize_context_ignorefile.get()
+        ) as (dockerfile_path, _ignorefile_path):
             cmd: list[str] = ["docker", "buildx", "build"]
             if self.builder:
                 cmd.extend(["--builder", self.builder])
@@ -850,8 +881,6 @@ class BuildKitBackend:
                     },
                 )
                 raise
-        finally:
-            _remove_dockerfile_temp(dockerfile_path)
 
 
 @dataclass(frozen=True)
@@ -953,29 +982,39 @@ class BuildahBackend:
                 f"(the oci-archive transport reserves ':'): {output_path!r}"
             )
 
-        dockerfile_path = _write_dockerfile_temp(dockerfile)
         temp_tag = f"localhost/containerspec-build:{uuid.uuid4().hex[:12]}"
         bud_attempted = False
         bud_completed = False
         primary_failed = False
         try:
-            build_cmd: list[str] = ["buildah", "bud", "-f", dockerfile_path, "-t", temp_tag]
-            if pull:
-                build_cmd.append("--pull")
-            if options.platform is not None:
-                build_cmd.extend(["--platform", options.platform])
-            if options.target_stage is not None:
-                build_cmd.extend(["--target", options.target_stage])
-            if options.no_cache:
-                build_cmd.append("--no-cache")
-            for k, v in labels.items():
-                build_cmd.extend(["--label", f"{k}={v}"])
-            for k, v in options.build_args.items():
-                build_cmd.extend(["--build-arg", f"{k}={v}"])
-            build_cmd.append(context_path)
-            bud_attempted = True
-            await run_command(build_cmd, label="buildah.bud")
-            bud_completed = True
+            with _temp_dockerfile(
+                dockerfile, neutralize_ignorefile=_neutralize_context_ignorefile.get()
+            ) as (dockerfile_path, ignorefile_path):
+                build_cmd: list[str] = [
+                    "buildah",
+                    "bud",
+                    "-f",
+                    dockerfile_path,
+                ]
+                if ignorefile_path is not None:
+                    build_cmd.extend(["--ignorefile", ignorefile_path])
+                build_cmd.extend(["-t", temp_tag])
+                if pull:
+                    build_cmd.append("--pull")
+                if options.platform is not None:
+                    build_cmd.extend(["--platform", options.platform])
+                if options.target_stage is not None:
+                    build_cmd.extend(["--target", options.target_stage])
+                if options.no_cache:
+                    build_cmd.append("--no-cache")
+                for k, v in labels.items():
+                    build_cmd.extend(["--label", f"{k}={v}"])
+                for k, v in options.build_args.items():
+                    build_cmd.extend(["--build-arg", f"{k}={v}"])
+                build_cmd.append(context_path)
+                bud_attempted = True
+                await run_command(build_cmd, label="buildah.bud")
+                bud_completed = True
 
             if output_type == "oci":
                 # -f takes a manifest type (oci|v2s2|v2s1); the destination needs
@@ -988,7 +1027,6 @@ class BuildahBackend:
             primary_failed = True
             raise
         finally:
-            _remove_dockerfile_temp(dockerfile_path)
             rmi_err: Exception | None = None
             cancelled_during_cleanup = False
             if bud_attempted:

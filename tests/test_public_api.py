@@ -56,6 +56,8 @@ _PUBLIC_EXPORTS = frozenset(
         "BuildError",
         "MissingToolError",
         "load_dockerignore",
+        "load_dockerfile_pins",
+        "parse_dockerfile_pins",
         "AurInstall",
         "BrewInstall",
         "CargoInstall",

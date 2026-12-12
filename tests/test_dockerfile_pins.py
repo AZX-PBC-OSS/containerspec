@@ -1,0 +1,597 @@
+"""Behavioural tests for reading Dockerfile digest pins into ``resolved_digests``."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from containerspec import SpecValidationError, load_dockerfile_pins, parse_dockerfile_pins
+from containerspec._dockerfile_pins import _MAX_DOCKERFILE_BYTES, _MAX_SHELL_WORD_CHARS
+from tests.conftest import _sha256_digest
+
+_BASE = _sha256_digest("a1")
+_TOOL = _sha256_digest("b2")
+_CACHE = _sha256_digest("c3")
+_EVIL = _sha256_digest("ff")
+
+
+class TestParseDockerfilePins:
+    def test_extracts_from_copy_and_mount_pins_in_first_seen_order(self) -> None:
+        text = (
+            "# syntax=docker/dockerfile:1.7\n"
+            f"FROM python:3.12-slim@{_BASE} AS base\n"
+            f"COPY --from=ghcr.io/acme/tools:1.2@{_TOOL} /bin/tool /usr/local/bin/tool\n"
+            f"RUN --mount=type=cache,target=/root/.cache,from=ghcr.io/acme/cache:1@{_CACHE} true\n"
+        )
+
+        pins = parse_dockerfile_pins(text)
+
+        assert pins == {
+            "python:3.12-slim": _BASE,
+            "ghcr.io/acme/tools:1.2": _TOOL,
+            "ghcr.io/acme/cache:1": _CACHE,
+        }
+        assert list(pins) == [
+            "python:3.12-slim",
+            "ghcr.io/acme/tools:1.2",
+            "ghcr.io/acme/cache:1",
+        ]
+
+    @pytest.mark.parametrize(
+        ("reference", "expected_key"),
+        [
+            pytest.param(f"python@{_BASE}", "python", id="repository-without-tag"),
+            pytest.param(f"python:3.12-slim@{_BASE}", "python:3.12-slim", id="tagged"),
+            pytest.param(
+                f"docker.io/library/python:3.12-slim@{_BASE}",
+                "docker.io/library/python:3.12-slim",
+                id="registry-qualified",
+            ),
+            pytest.param(
+                f"localhost:5000/team/app:1@{_BASE}", "localhost:5000/team/app:1", id="host-port"
+            ),
+        ],
+    )
+    def test_keeps_the_reference_spelling_before_the_digest(
+        self, reference: str, expected_key: str
+    ) -> None:
+        assert parse_dockerfile_pins(f"FROM {reference}\n") == {expected_key: _BASE}
+
+    def test_ignores_unpinned_stage_numeric_and_variable_references(self) -> None:
+        text = (
+            "FROM python:3.12-slim\n"
+            "FROM builder AS second\n"
+            "COPY --from=0 /a /b\n"
+            "COPY --from=builder /a /b\n"
+            "COPY --from=${TOOLS_IMAGE} /a /b\n"
+            "RUN --mount=type=bind,from=${TOOLS_IMAGE},target=/tools true\n"
+            "ONBUILD COPY --from=tool:1 /a /b\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {}
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            pytest.param("", id="no-flags"),
+            pytest.param("--platform=linux/amd64 ", id="inline-platform"),
+            pytest.param("--platform linux/arm64 ", id="separate-platform-value"),
+        ],
+    )
+    def test_reads_a_pinned_image_after_from_flags(self, flags: str) -> None:
+        text = f"FROM {flags}python:3.12-slim@{_BASE} AS base\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_reads_copy_from_alongside_the_other_copy_flags(self) -> None:
+        text = f"COPY --chown=1000:1000 --chmod=0755 --link --from=tool:1@{_TOOL} /a /b\n"
+
+        assert parse_dockerfile_pins(text) == {"tool:1": _TOOL}
+
+    @pytest.mark.parametrize(
+        ("instruction", "expected"),
+        [
+            pytest.param(
+                f"FROM -- python:3.12-slim@{_BASE}",
+                {"python:3.12-slim": _BASE},
+                id="from",
+            ),
+            pytest.param(f"COPY -- --from=tool:1@{_TOOL} /a /b", {}, id="copy"),
+            pytest.param(
+                f"RUN -- --mount=type=bind,from=tool:1@{_TOOL},target=/x",
+                {},
+                id="run",
+            ),
+        ],
+    )
+    def test_flag_sentinel_ends_option_scanning(
+        self, instruction: str, expected: dict[str, str]
+    ) -> None:
+        assert parse_dockerfile_pins(f"{instruction}\n") == expected
+
+    def test_reads_a_flag_value_written_as_a_separate_word(self) -> None:
+        text = (
+            f"COPY --from tool:1@{_TOOL} /a /b\n"
+            f"RUN --mount type=bind,from=asset:1@{_CACHE},target=/x true\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"tool:1": _TOOL, "asset:1": _CACHE}
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param('FROM "tool:1@' + _TOOL + '"', id="from"),
+            pytest.param('COPY --from="tool:1@' + _TOOL + '" /a /b', id="copy"),
+            pytest.param(
+                'RUN --mount="type=bind,from=tool:1@' + _TOOL + ',target=/x" true',
+                id="run-mount",
+            ),
+            pytest.param(
+                'RUN --mount=type=bind,from="tool:1@' + _TOOL + '",target=/x true',
+                id="run-mount-from",
+            ),
+            pytest.param(
+                'RUN --mount=type="bind",from=tool:1@' + _TOOL + ",target=/x true",
+                id="run-mount-type",
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,'from=tool:1@" + _TOOL + "',target=/x true",
+                id="run-mount-quoted-from-field",
+            ),
+            pytest.param(
+                "RUN --mount='type=bind,from=tool:1@" + _TOOL + "',target=/x true",
+                id="run-mount-quoted-leading-fields",
+            ),
+        ],
+    )
+    def test_reads_shell_quoted_pin_values(self, instruction: str) -> None:
+        assert parse_dockerfile_pins(f"{instruction}\n") == {"tool:1": _TOOL}
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            pytest.param("COPY --from= /a /b", id="empty-inline-value"),
+            pytest.param("COPY --from", id="missing-value"),
+            pytest.param("COPY --from=a:1 --from=b:2 /a /b", id="repeated-flag"),
+        ],
+    )
+    def test_rejects_duplicate_or_valueless_copy_from(self, line: str) -> None:
+        with pytest.raises(SpecValidationError, match="--from"):
+            parse_dockerfile_pins(f"{line}\n")
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param("type=bind,from={ref}", id="bind"),
+            pytest.param("from={ref}", id="defaults-to-bind"),
+            pytest.param("type=cache,target=/cache,from={ref}", id="cache"),
+            pytest.param("type=BIND,from={ref}", id="uppercase-bind"),
+            pytest.param("type=CACHE,target=/cache,from={ref}", id="uppercase-cache"),
+            pytest.param("type=bind,from={ref},source=.,target=/src,rw", id="bare-rw-option"),
+        ],
+    )
+    def test_reads_the_mount_source_for_bind_and_cache_mounts(self, options: str) -> None:
+        reference = f"tool:1@{_TOOL}"
+
+        assert parse_dockerfile_pins(f"RUN --mount={options.format(ref=reference)} true\n") == {
+            "tool:1": _TOOL
+        }
+
+    @pytest.mark.parametrize("mount_type", ["secret", "ssh", "tmpfs", "unknown"])
+    def test_ignores_mount_types_that_carry_no_image_source(self, mount_type: str) -> None:
+        text = f"RUN --mount=type={mount_type},from=evil:1@{_EVIL},target=/x true\n"
+
+        assert parse_dockerfile_pins(text) == {}
+
+    def test_ignores_a_single_quoted_mount_type_field(self) -> None:
+        text = f"RUN --mount='type=secret',from=evil:1@{_EVIL},target=/x true\n"
+
+        assert parse_dockerfile_pins(text) == {}
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param("type=cache,target=/root/.cache", id="cache-without-source"),
+            pytest.param("type=bind,source=.,target=/src", id="host-bind"),
+        ],
+    )
+    def test_ignores_mounts_that_name_no_source_image(self, options: str) -> None:
+        assert parse_dockerfile_pins(f"RUN --mount={options} true\n") == {}
+
+    def test_reads_a_mount_listed_after_another_run_flag(self) -> None:
+        text = f"RUN --network=host --mount=type=bind,from=tool:1@{_TOOL},target=/x true\n"
+
+        assert parse_dockerfile_pins(text) == {"tool:1": _TOOL}
+
+    def test_stops_scanning_flags_at_the_first_command_word(self) -> None:
+        text = f"RUN echo --mount=type=bind,from=evil:1@{_EVIL},target=/x\n"
+
+        assert parse_dockerfile_pins(text) == {}
+
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            pytest.param(
+                f"type=cache,target=/a,target=/b,from=tool:1@{_TOOL}",
+                {"tool:1": _TOOL},
+                id="duplicate-target-last-wins",
+            ),
+            pytest.param(
+                f"type=cache,type=none,from=tool:1@{_TOOL}",
+                {},
+                id="repeated-type-last-none-wins",
+            ),
+            pytest.param(
+                f"type=none,type=cache,from=tool:1@{_TOOL}",
+                {"tool:1": _TOOL},
+                id="repeated-type-last-cache-wins",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=tool:1@{_TOOL},target=/x",
+                {"tool:1": _TOOL},
+                id="repeated-identical-pinned-from",
+            ),
+            pytest.param(
+                "type=bind,from=stage1,from=stage2,target=/x",
+                {},
+                id="repeated-unpinned-from",
+            ),
+            pytest.param("type=cache,from=,target=/x", {}, id="empty-from"),
+            pytest.param('type=bind,from="",target=/x', {}, id="quoted-empty-from"),
+        ],
+    )
+    def test_follows_buildkit_mount_option_semantics(
+        self, options: str, expected: dict[str, str]
+    ) -> None:
+        assert parse_dockerfile_pins(f"RUN --mount={options} true\n") == expected
+
+    @pytest.mark.parametrize(
+        ("options", "problem"),
+        [
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=tool:2@{_CACHE},target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-from",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=builder,target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-and-stage-from",
+            ),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=,target=/x",
+                "repeats 'from'",
+                id="conflicting-pinned-and-empty-from",
+            ),
+            pytest.param("type=cache,,target=/x", "empty name", id="empty-option"),
+            pytest.param('"type=cache"x,target=/x', "malformed option list", id="bad-csv"),
+        ],
+    )
+    def test_rejects_malformed_mount_options(self, options: str, problem: str) -> None:
+        with pytest.raises(SpecValidationError, match=problem):
+            parse_dockerfile_pins(f"RUN --mount={options} true\n")
+
+    def test_rejects_a_mount_flag_without_its_specification(self) -> None:
+        with pytest.raises(SpecValidationError, match="missing its mount options"):
+            parse_dockerfile_pins("RUN --mount\n")
+
+    @pytest.mark.parametrize("marker", ["<<EOF", "3<<EOF", "<<-EOF", "<< EOF"])
+    def test_skips_heredoc_bodies_instead_of_reading_them_as_instructions(
+        self, marker: str
+    ) -> None:
+        text = f"RUN cat {marker}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_skips_multiple_heredocs_and_tab_stripped_terminators(self) -> None:
+        text = (
+            "RUN <<-FIRST cat <<SECOND\n"
+            f"FROM evil:1@{_EVIL}\n"
+            "\tFIRST\n"
+            "body\n"
+            "SECOND\n"
+            f"FROM python:3.12-slim@{_BASE}\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            pytest.param("<<'EOF'", id="single-quoted"),
+            pytest.param('<<"EOF"', id="double-quoted"),
+            pytest.param("<<EO'F'", id="partially-single-quoted"),
+            pytest.param('<<E"OF"', id="partially-double-quoted"),
+            pytest.param("<<\\EOF", id="escaped"),
+        ],
+    )
+    def test_reads_quoted_and_escaped_heredoc_delimiters(self, marker: str) -> None:
+        text = f"RUN cat {marker}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            pytest.param('RUN cat <<< "from evil:1"', id="herestring"),
+            pytest.param('RUN echo "<<EOF"', id="quoted-marker"),
+            pytest.param('RUN ["sh", "-c", "cat <<EOF"]', id="json-exec-form"),
+        ],
+    )
+    def test_does_not_open_a_heredoc_for_herestrings_quoted_markers_or_exec_form(
+        self, line: str
+    ) -> None:
+        text = f"{line}\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize("instruction", ["COPY", "ADD"])
+    def test_skips_heredoc_bodies_of_copy_and_add(self, instruction: str) -> None:
+        text = (
+            f"{instruction} <<EOF /app/generated.txt\n"
+            f"FROM evil:1@{_EVIL}\n"
+            "EOF\n"
+            f"FROM python:3.12-slim@{_BASE}\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("RUN <<EOF\nbody\n", id="run"),
+            pytest.param("ONBUILD COPY <<EOF /app/x\nbody\n", id="onbuild"),
+            pytest.param("RUN <<-\n\t\n", id="missing-delimiter"),
+            pytest.param("RUN <<''\nbody\n", id="empty-delimiter"),
+        ],
+    )
+    def test_rejects_an_unterminated_or_malformed_heredoc(self, text: str) -> None:
+        with pytest.raises(SpecValidationError, match="heredoc"):
+            parse_dockerfile_pins(text)
+
+    def test_ignores_onbuild_instructions_but_still_skips_their_heredoc_bodies(self) -> None:
+        text = (
+            "ONBUILD RUN <<EOF\n"
+            f"FROM evil:1@{_EVIL}\n"
+            "EOF\n"
+            f"ONBUILD COPY --from=tool:1@{_TOOL} /a /b\n"
+            f"ONBUILD RUN --mount=type=bind,from=tool:2@{_TOOL},target=/x true\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {}
+
+    def test_skips_comments_including_comments_between_continued_lines(self) -> None:
+        text = (
+            "# a comment before any instruction\n"
+            "# syntax=docker/dockerfile:1.7\n"
+            f"# FROM evil:1@{_EVIL}\n"
+            "FROM \\\n"
+            f"    # a comment inside the continuation\n"
+            f"    python:3.12-slim@{_BASE} AS base\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_continues_an_instruction_across_blank_lines(self) -> None:
+        text = f"FROM \\\n\n   \n# comment\npython:3.12-slim@{_BASE} AS base\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_does_not_continue_after_an_escaped_escape_character(self) -> None:
+        text = f"RUN echo \\\\\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_reads_a_backtick_escape_directive(self) -> None:
+        continued = f"# escape=`\nRUN echo hi `\n    && echo bye\nFROM python:3.12-slim@{_BASE}\n"
+        default_escape = f"RUN echo hi \\\nFROM evil:1@{_EVIL}\n"
+        backtick_escape = f"# escape=`\n{default_escape}"
+
+        assert parse_dockerfile_pins(continued) == {"python:3.12-slim": _BASE}
+        assert parse_dockerfile_pins(backtick_escape) == {"evil:1": _EVIL}
+        assert parse_dockerfile_pins(default_escape) == {}
+
+    def test_rejects_an_escape_directive_with_an_unsupported_character(self) -> None:
+        with pytest.raises(SpecValidationError, match="escape directive"):
+            parse_dockerfile_pins(f"# escape=x\nFROM python:3.12-slim@{_BASE}\n")
+
+    def test_reads_a_dockerfile_that_ends_mid_continuation(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE} \\"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_reads_a_dockerfile_with_crlf_line_endings(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE} AS base\r\nCOPY --from=tool:1@{_TOOL} /a /b\r\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE, "tool:1": _TOOL}
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                f"\ufeffFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-from",
+            ),
+            pytest.param(
+                f"\ufeff# escape=`\nRUN echo hi \\\nFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-escape-directive",
+            ),
+        ],
+    )
+    def test_strips_leading_utf8_byte_order_mark(self, text: str, expected: dict[str, str]) -> None:
+        assert parse_dockerfile_pins(text) == expected
+
+    def test_deduplicates_repeated_identical_pins(self) -> None:
+        text = (
+            f"FROM python:3.12-slim@{_BASE}\n"
+            f"RUN --mount=type=bind,from=python:3.12-slim@{_BASE},target=/x true\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_rejects_conflicting_digests_naming_the_image_both_digests_and_lines(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE}\nRUN echo hi\nFROM python:3.12-slim@{_EVIL}\n"
+
+        with pytest.raises(SpecValidationError) as exc_info:
+            parse_dockerfile_pins(text)
+
+        message = str(exc_info.value)
+        assert "python:3.12-slim" in message
+        assert _BASE in message
+        assert _EVIL in message
+        assert "line 1" in message
+        assert "line 3" in message
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            pytest.param(f"@sha256:{_EVIL}", id="no-image-name"),
+            pytest.param("tool:1@sha256:abc123", id="truncated-digest"),
+            pytest.param("tool:1@" + "A" * 64, id="missing-algorithm"),
+            pytest.param(f"tool:1@{_TOOL}@sha256:{_EVIL}", id="two-digests"),
+        ],
+    )
+    def test_rejects_a_malformed_pinned_reference(self, reference: str) -> None:
+        with pytest.raises(SpecValidationError, match=r"image reference|image name"):
+            parse_dockerfile_pins(f"FROM {reference}\n")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                'FROM "' + "\\a" * (_MAX_SHELL_WORD_CHARS // 2 + 1) + "\n",
+                id="overlong-from-token",
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,from=" + "a" * (_MAX_SHELL_WORD_CHARS + 1) + " true\n",
+                id="overlong-run-mount-unquoted",
+            ),
+            pytest.param(
+                'RUN --mount="' + "\\a" * (_MAX_SHELL_WORD_CHARS // 2 + 1) + '" true\n',
+                id="overlong-run-mount-quoted",
+            ),
+        ],
+    )
+    def test_rejects_overlong_shell_tokens_before_unquoting(self, text: str) -> None:
+        with pytest.raises(SpecValidationError, match="character limit"):
+            parse_dockerfile_pins(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("\n\n", id="blank-lines"),
+            pytest.param("# only a comment\n", id="comment-only"),
+            pytest.param("# syntax=docker/dockerfile:1.7\n# check=error=true\n", id="directives"),
+            pytest.param("FROM --platform=linux/amd64\n", id="from-without-image"),
+        ],
+    )
+    def test_returns_an_empty_mapping_for_text_without_pins(self, text: str) -> None:
+        assert parse_dockerfile_pins(text) == {}
+
+    @pytest.mark.parametrize(
+        "value", [pytest.param(b"FROM base\n", id="bytes"), pytest.param(None, id="none")]
+    )
+    def test_rejects_non_text_input(self, value: object) -> None:
+        with pytest.raises(TypeError, match="expects the Dockerfile contents as str"):
+            parse_dockerfile_pins(value)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_returns_a_fresh_mapping_on_every_call(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE}\n"
+
+        first = parse_dockerfile_pins(text)
+        first["python:3.12-slim"] = _EVIL
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+
+class TestLoadDockerfilePins:
+    @pytest.mark.parametrize("path_kind", ["str", "path"])
+    def test_reads_pins_from_a_str_or_path_object(self, tmp_path: Path, path_kind: str) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text(f"FROM python:3.12-slim@{_BASE}\n", encoding="utf-8")
+
+        loaded = load_dockerfile_pins(str(path) if path_kind == "str" else path)
+
+        assert loaded == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                f"FROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-from",
+            ),
+            pytest.param(
+                f"# escape=`\nRUN echo hi \\\nFROM python:3.12-slim@{_BASE}\n",
+                {"python:3.12-slim": _BASE},
+                id="before-escape-directive",
+            ),
+        ],
+    )
+    def test_accepts_a_utf8_byte_order_mark(
+        self, tmp_path: Path, content: str, expected: dict[str, str]
+    ) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_bytes(b"\xef\xbb\xbf" + content.encode("utf-8"))
+
+        assert load_dockerfile_pins(path) == expected
+
+    @pytest.mark.parametrize(
+        ("size", "accepted"),
+        [
+            pytest.param(_MAX_DOCKERFILE_BYTES, True, id="at-limit"),
+            pytest.param(_MAX_DOCKERFILE_BYTES + 1, False, id="over-limit"),
+        ],
+    )
+    def test_bounds_the_read_size(self, tmp_path: Path, size: int, accepted: bool) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_bytes(b"#" * size)
+
+        if accepted:
+            assert load_dockerfile_pins(path) == {}
+            return
+        with pytest.raises(SpecValidationError, match="byte limit"):
+            load_dockerfile_pins(path)
+
+    def test_rejects_a_file_that_is_not_utf8(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_bytes(b"FROM python:3.12-slim\n# \xff\n")
+
+        with pytest.raises(UnicodeDecodeError):
+            load_dockerfile_pins(path)
+
+    def test_propagates_missing_file_and_directory_errors(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            load_dockerfile_pins(tmp_path / "missing.Dockerfile")
+
+        with pytest.raises(IsADirectoryError):
+            load_dockerfile_pins(tmp_path)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    def test_propagates_permission_errors(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text(f"FROM python:3.12-slim@{_BASE}\n", encoding="utf-8")
+        path.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                load_dockerfile_pins(path)
+        finally:
+            path.chmod(0o644)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(b"Dockerfile", id="bytes-path"),
+            pytest.param(42, id="integer"),
+            pytest.param(None, id="none"),
+        ],
+    )
+    def test_rejects_non_path_arguments(self, value: object) -> None:
+        with pytest.raises(TypeError, match=r"os\.PathLike path|text path"):
+            load_dockerfile_pins(value)  # type: ignore[arg-type]  # runtime type boundary

@@ -533,24 +533,90 @@ def cleanup_build_context(context_dir: str) -> None:
 
 
 def staged_relative_tree(spec: ImageSpec) -> tuple[set[str], set[str]]:
-    """``(files, directories)`` staged under the build context's ``ctx_*`` tree, relative to it.
+    """``(files, directories)`` staged for the spec's source, relative to that root.
 
-    Directories are reported too so lazily synthesized ancestors of re-included
-    files are observable alongside the staged files themselves.
+    Stages without an embedded Dockerfile so a synthetic ``Dockerfile`` never
+    appears in the root. A single directory source with an explicit
+    ``context_dir`` is rooted at its repository-relative path (including ``.``,
+    ``web``, and nested paths such as ``a/b``); a single directory source
+    without ``context_dir`` is rooted at its ``ctx_*`` directory; multi-source
+    or file-only specs are read from the staged context root. Directories are
+    reported too so lazily synthesized ancestors of re-included files are
+    observable alongside the staged files themselves.
     """
-    context_dir, _ = spec._prepare_build_context()
+    context_dir, _ = spec._prepare_build_context(embed_dockerfile=False)
     try:
-        ctx_root = next(Path(context_dir).glob("ctx_*"))
-        entries = list(ctx_root.rglob("*"))
-        files = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_file()}
-        dirs = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_dir()}
+        staged_root = _staged_source_root(spec, Path(context_dir))
+        entries = list(staged_root.rglob("*"))
+        files = {p.relative_to(staged_root).as_posix() for p in entries if p.is_file()}
+        dirs = {p.relative_to(staged_root).as_posix() for p in entries if p.is_dir()}
         return files, dirs
     finally:
         cleanup_build_context(context_dir)
 
 
+def _local_staged_sources(spec: ImageSpec) -> list[tuple[str, str | None, bool]]:
+    """Return ``(src, context_dir, is_dir)`` for every local source ``spec`` stages."""
+    from containerspec import _graph
+    from containerspec._staging import resolve_copy_host_path
+    from containerspec.layers import BindMount, Copy, layer_mounts
+
+    sources: list[tuple[str, str | None, bool]] = []
+    for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
+        for layer in candidate.layers:
+            if isinstance(layer, Copy):
+                for idx, src in enumerate(layer.src_paths):
+                    is_dir = (
+                        layer.src_is_dir[idx]
+                        if idx < len(layer.src_is_dir)
+                        else resolve_copy_host_path(src, layer.context_dir).is_dir()
+                    )
+                    sources.append((src, layer.context_dir, is_dir))
+                continue
+            for mount in layer_mounts(layer):
+                if (
+                    isinstance(mount, BindMount)
+                    and mount.from_stage is None
+                    and mount.from_image is None
+                    and mount.source is not None
+                ):
+                    is_dir = resolve_copy_host_path(
+                        mount.source, mount.context_dir, label="bind mount"
+                    ).is_dir()
+                    sources.append((mount.source, mount.context_dir, is_dir))
+    return sources
+
+
+def _staged_source_root(spec: ImageSpec, context_dir: Path) -> Path:
+    """Derive the staged root directory from ``spec``'s local sources.
+
+    When ``spec`` stages a single directory source with ``context_dir`` set,
+    returns ``context_dir / context_relative_path(src)`` (supporting ``.``,
+    ``web``, and nested paths such as ``a/b``). When ``spec`` stages a single
+    directory source without ``context_dir``, returns the single ``ctx_*``
+    directory. Otherwise returns ``context_dir``.
+    """
+    from containerspec._staging import context_relative_path
+
+    sources = _local_staged_sources(spec)
+    if len(sources) == 1:
+        src, source_context_dir, is_dir = sources[0]
+        if is_dir and source_context_dir is not None:
+            rel = context_relative_path(src)
+            return context_dir / rel if rel else context_dir
+        if is_dir:
+            ctx_dirs = [
+                entry
+                for entry in context_dir.iterdir()
+                if entry.name.startswith("ctx_") and entry.is_dir()
+            ]
+            if len(ctx_dirs) == 1:
+                return ctx_dirs[0]
+    return context_dir
+
+
 def staged_relative_files(spec: ImageSpec) -> set[str]:
-    """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
+    """Files staged for the spec's source, relative to that staged root."""
     return staged_relative_tree(spec)[0]
 
 

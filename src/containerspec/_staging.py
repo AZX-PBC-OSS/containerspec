@@ -1,4 +1,4 @@
-"""Build-context hashing, ignore matching, ``.dockerignore`` loading, symlink validation, staging handoff, and cleanup."""
+"""Build-context hashing, ignore matching, ``.dockerignore`` loading, symlink validation, context layout planning, staging handoff, and cleanup."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from containerspec._process import (
     current_clock,
@@ -916,22 +916,16 @@ def iter_tree_entries(
     return entries
 
 
-def stage_directory_tree(
-    src_root: Path, dst_root: Path, ignore: tuple[str, ...], *, label: str = "copy()"
-) -> None:
-    """Stage exactly the entries ``iter_tree_entries`` selects into ``dst_root``.
-
-    The selection is computed once and then enforced by a pure membership
-    callback, so staging and hashing agree by construction and the callback needs
-    no ``lstat`` or regex work. Every selected symlink is containment-validated
-    and any selected special file is rejected before ``shutil.copytree`` runs,
-    which also keeps native ``copystat`` ordering for read-only directories.
-    Materialized symlinks inside ``dst_root`` are re-validated after copying so
-    a selected path replaced by an escaping symlink mid-copy still fails closed.
-    """
+def validate_tree_selection(
+    src_root: Path,
+    selection: Sequence[tuple[str, Path, os.stat_result]],
+    *,
+    label: str,
+) -> set[str]:
+    """Validate one tree's entries against its own root and return their relative paths."""
     selected: set[str] = set()
     root_real = os.path.realpath(src_root)
-    for rel_posix, entry_path, entry_st in iter_tree_entries(src_root, ignore):
+    for rel_posix, entry_path, entry_st in selection:
         if stat.S_ISLNK(entry_st.st_mode):
             validate_intra_tree_symlink(
                 root_real, rel_posix, entry_path, os.readlink(entry_path), label=label
@@ -939,6 +933,34 @@ def stage_directory_tree(
         elif not (stat.S_ISDIR(entry_st.st_mode) or stat.S_ISREG(entry_st.st_mode)):
             raise ValueError(f"Unsupported file type for {label} staging: {entry_path}")
         selected.add(rel_posix)
+    return selected
+
+
+def stage_directory_tree(
+    src_root: Path,
+    dst_root: Path,
+    ignore: tuple[str, ...],
+    *,
+    label: str = "copy()",
+    entries: Sequence[tuple[str, Path, os.stat_result]] | None = None,
+    dirs_exist_ok: bool = False,
+) -> None:
+    """Stage exactly the entries ``iter_tree_entries`` selects into ``dst_root``.
+
+    The selection is computed once and then enforced by a pure membership
+    callback, so staging and hashing agree by construction and the callback needs
+    no ``lstat`` or regex work. ``entries`` lets a caller that already walked the
+    tree (for collision analysis or hashing) reuse that selection instead of
+    walking it again; omitted, the walk happens here. Every selected symlink is
+    containment-validated and any selected special file is rejected before
+    ``shutil.copytree`` runs, which also keeps native ``copystat`` ordering for
+    read-only directories. ``dirs_exist_ok`` merges into an existing destination,
+    which a context-root copy needs. Materialized symlinks inside ``dst_root`` are
+    re-validated after copying so a selected path replaced by an escaping symlink
+    mid-copy still fails closed.
+    """
+    selection = iter_tree_entries(src_root, ignore) if entries is None else entries
+    selected = validate_tree_selection(src_root, selection, label=label)
 
     src = os.fspath(src_root)
 
@@ -947,7 +969,26 @@ def stage_directory_tree(
         prefix = "" if rel_dir == "." else f"{Path(rel_dir).as_posix()}/"
         return {name for name in names if f"{prefix}{name}" not in selected}
 
-    shutil.copytree(src_root, dst_root, symlinks=True, ignore=_ignore_unselected)
+    existing_mode: int | None = None
+    if dirs_exist_ok:
+        try:
+            existing_mode = stat.S_IMODE(os.lstat(dst_root).st_mode)
+        except FileNotFoundError:
+            existing_mode = None
+
+    try:
+        shutil.copytree(
+            src_root,
+            dst_root,
+            symlinks=True,
+            ignore=_ignore_unselected,
+            dirs_exist_ok=dirs_exist_ok,
+        )
+    finally:
+        if existing_mode is not None:
+            # shutil.copytree(dirs_exist_ok=True) copies stat bits onto dst_root,
+            # which would widen a private 0700 temp context root to the host mode.
+            os.chmod(dst_root, existing_mode)
 
     dst_real = os.path.realpath(dst_root)
     for rel_posix, staged_path, staged_st in iter_tree_entries(dst_root, ()):
@@ -955,6 +996,315 @@ def stage_directory_tree(
             validate_intra_tree_symlink(
                 dst_real, rel_posix, staged_path, os.readlink(staged_path), label=label
             )
+
+
+type ContextFallbackReason = Literal[
+    "missing_context_dir",
+    "path_conflict",
+    "ignore_conflict",
+    "dockerfile_reserved",
+    "root_exclusivity",
+]
+
+FALLBACK_MISSING_CONTEXT_DIR: Final[ContextFallbackReason] = "missing_context_dir"
+FALLBACK_PATH_CONFLICT: Final[ContextFallbackReason] = "path_conflict"
+FALLBACK_IGNORE_CONFLICT: Final[ContextFallbackReason] = "ignore_conflict"
+FALLBACK_DOCKERFILE_RESERVED: Final[ContextFallbackReason] = "dockerfile_reserved"
+FALLBACK_ROOT_EXCLUSIVITY: Final[ContextFallbackReason] = "root_exclusivity"
+
+
+def context_relative_path(source: str) -> str:
+    """Normalize an explicit-root source spelling into a repository-relative path.
+
+    The caller's source is already validated as a relative path inside the
+    context root, so only the spelling differs: ``"."``, ``"./"``, empty
+    segments, and trailing separators all denote the root itself (``""``), and
+    ``"./web/"`` or ``"web"`` both denote ``"web"``.
+    """
+    return "/".join(segment for segment in source.split("/") if segment not in ("", "."))
+
+
+def context_paths_overlap(left: str, right: str) -> bool:
+    """Whether two context-relative paths name the same entry or nest one inside the other.
+
+    The context root (``""``) contains every path, so it overlaps all of them.
+    """
+    left_path, right_path = PurePosixPath(left), PurePosixPath(right)
+    return left_path.is_relative_to(right_path) or right_path.is_relative_to(left_path)
+
+
+@dataclass(frozen=True, slots=True)
+class ContextSource:
+    """One local source offered for staging inside an isolated build context.
+
+    ``context_root`` is the real path of the explicit host root the source was
+    resolved against, or ``None`` when the caller gave no root and the source
+    must keep a synthetic ``ctx_<sha256>`` path. ``relative_path`` is the
+    source's normalized path inside that root (``""`` is the root itself) and
+    ``entries`` is the selection ``iter_tree_entries`` made once for a directory
+    source, reused for collision analysis and staging.
+    """
+
+    real_path: str
+    context_root: str | None
+    relative_path: str
+    is_dir: bool
+    entries: tuple[tuple[str, Path, os.stat_result], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContextPlacement:
+    """Where one offered source lands inside the isolated build context.
+
+    ``destination`` is the source's normalized repository-relative path, or
+    ``None`` when the source falls back to a synthetic ``ctx_<sha256>`` path for
+    ``fallback_reason``. ``writes_content`` is ``False`` for a placement whose
+    destination already holds exactly this selection, so staging reuses those
+    bytes instead of copying them a second time.
+    """
+
+    destination: str | None
+    writes_content: bool
+    fallback_reason: ContextFallbackReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextLayout:
+    """The context-relative layout a build's local sources were assigned."""
+
+    placements: tuple[ContextPlacement, ...]
+
+    @property
+    def relative_source_count(self) -> int:
+        """How many sources keep their repository-relative path."""
+        return sum(1 for placement in self.placements if placement.destination is not None)
+
+    @property
+    def fallback_source_count(self) -> int:
+        """How many sources fall back to a synthetic ``ctx_<sha256>`` path."""
+        return len(self.placements) - self.relative_source_count
+
+    @property
+    def fallback_reasons(self) -> tuple[ContextFallbackReason, ...]:
+        """Sorted unique fallback reason codes, the bounded telemetry vocabulary."""
+        reasons: set[ContextFallbackReason] = set()
+        for placement in self.placements:
+            if placement.fallback_reason is not None:
+                reasons.add(placement.fallback_reason)
+        return tuple(sorted(reasons))
+
+    def staging_order(self) -> tuple[tuple[int, ContextPlacement], ...]:
+        """Placements in the order they must be staged.
+
+        Repository-relative destinations go shallowest first, so an ancestor's
+        copy lands before the descendants it covers, and all of them land before
+        a synthetic name is allocated, so no generated name can collide with a
+        real repository path. The sort is stable, so placements at the same
+        depth and path keep the caller's layer order.
+        """
+        relative: list[tuple[int, str, ContextPlacement]] = []
+        fallback: list[tuple[int, ContextPlacement]] = []
+        for index, placement in enumerate(self.placements):
+            if placement.destination is None:
+                fallback.append((index, placement))
+            else:
+                relative.append((index, placement.destination, placement))
+        relative.sort(key=lambda entry: (_context_depth(entry[1]), entry[1]))
+        return tuple((index, placement) for index, _destination, placement in relative) + tuple(
+            fallback
+        )
+
+
+def plan_context_layout(
+    sources: Sequence[ContextSource], *, embed_dockerfile: bool
+) -> ContextLayout:
+    """Assign each local source a repository-relative path inside the build context.
+
+    A source keeps the path it has in its ``context_dir`` only when every other
+    source in the build agrees about what that path holds: the same real root,
+    the same kind, and exactly the same selected entries, or a strict subtree
+    that the descendant's own selection reproduces. Anything ambiguous falls back
+    to a synthetic ``ctx_<sha256>`` path, because a wrong guess would ship the
+    wrong bytes or let ``COPY .`` capture synthetic siblings.
+
+    ``embed_dockerfile`` reserves the context root and the root-level
+    ``Dockerfile``, ``.dockerignore``, and ``.containerignore`` paths because
+    an embedded-Dockerfile build writes its generated Dockerfile at the root
+    and classic builders read root ignorefiles from the context directory. Names
+    are compared case-folded, since the staged destination may sit on a
+    case-insensitive filesystem. Nested paths such as ``any/Dockerfile`` or
+    ``any/.dockerignore`` do not collide and keep their path.
+
+    Args:
+        sources: Every local source the build must place, in layer order.
+        embed_dockerfile: Whether the rendered Dockerfile is written into the
+            context root, which reserves that path and its own name.
+
+    Returns:
+        One placement per source, parallel to ``sources``.
+    """
+    selections = tuple(
+        frozenset(relative for relative, _path, _stat in source.entries) for source in sources
+    )
+    destinations: list[str | None] = []
+    reasons: list[ContextFallbackReason | None] = []
+    for source in sources:
+        if source.context_root is None:
+            destinations.append(None)
+            reasons.append(FALLBACK_MISSING_CONTEXT_DIR)
+        elif embed_dockerfile and _reserves_dockerfile_path(source.relative_path):
+            destinations.append(None)
+            reasons.append(FALLBACK_DOCKERFILE_RESERVED)
+        else:
+            destinations.append(source.relative_path)
+            reasons.append(None)
+
+    relative = [index for index, destination in enumerate(destinations) if destination is not None]
+    for position, left in enumerate(relative):
+        for right in relative[position + 1 :]:
+            reason = _context_conflict(
+                sources[left], selections[left], sources[right], selections[right]
+            )
+            if reason is None:
+                continue
+            # A conflict is symmetric: each side stages its own synthetic copy
+            # rather than guessing what the other side meant.
+            for index in (left, right):
+                if reasons[index] is None:
+                    destinations[index] = None
+                    reasons[index] = reason
+
+    if any(reason is not None for reason in reasons):
+        # ``COPY .`` must never capture a synthetic sibling, so the context root
+        # falls back as soon as anything else in the build does.
+        for index, source in enumerate(sources):
+            if reasons[index] is None and source.relative_path == "":
+                destinations[index] = None
+                reasons[index] = FALLBACK_ROOT_EXCLUSIVITY
+
+    writes = _context_writers(sources, selections, destinations)
+    return ContextLayout(
+        placements=tuple(
+            ContextPlacement(
+                destination=destinations[index],
+                writes_content=writes[index],
+                fallback_reason=reasons[index],
+            )
+            for index in range(len(sources))
+        ),
+    )
+
+
+def _context_conflict(
+    left: ContextSource,
+    left_selection: frozenset[str],
+    right: ContextSource,
+    right_selection: frozenset[str],
+) -> ContextFallbackReason | None:
+    """Return why two repository-relative sources cannot share a context, if they cannot."""
+    if left.relative_path == right.relative_path:
+        if left.context_root != right.context_root or left.is_dir != right.is_dir:
+            return FALLBACK_PATH_CONFLICT
+        return None if left_selection == right_selection else FALLBACK_IGNORE_CONFLICT
+
+    if _strict_subpath(left.relative_path, right.relative_path) is not None:
+        ancestor, ancestor_selection = left, left_selection
+        descendant, descendant_selection = right, right_selection
+    elif _strict_subpath(right.relative_path, left.relative_path) is not None:
+        ancestor, ancestor_selection = right, right_selection
+        descendant, descendant_selection = left, left_selection
+    else:
+        case_fold_collides = _case_fold_collides(left.relative_path, right.relative_path)
+        return FALLBACK_PATH_CONFLICT if case_fold_collides else None
+
+    if ancestor.context_root != descendant.context_root or not ancestor.is_dir:
+        return FALLBACK_PATH_CONFLICT
+    if _covers(ancestor, ancestor_selection, descendant, descendant_selection):
+        return None
+    return FALLBACK_IGNORE_CONFLICT
+
+
+def _covers(
+    ancestor: ContextSource,
+    ancestor_selection: frozenset[str],
+    descendant: ContextSource,
+    descendant_selection: frozenset[str],
+) -> bool:
+    """Whether ``ancestor``'s staged tree already holds exactly ``descendant``'s selection."""
+    if not ancestor.is_dir:
+        return False
+    subpath = _strict_subpath(ancestor.relative_path, descendant.relative_path)
+    if subpath is None or subpath not in ancestor_selection:
+        return False
+    if not descendant.is_dir:
+        return True
+    return _subtree(ancestor_selection, subpath) == descendant_selection
+
+
+def _context_writers(
+    sources: Sequence[ContextSource],
+    selections: Sequence[frozenset[str]],
+    destinations: Sequence[str | None],
+) -> list[bool]:
+    """Mark which placements must write, so identical and covered selections stage once."""
+    writes = [True] * len(sources)
+    staged: dict[str, int] = {}
+    order = sorted(
+        (
+            (index, destination)
+            for index, destination in enumerate(destinations)
+            if destination is not None
+        ),
+        key=lambda entry: (_context_depth(entry[1]), entry[1]),
+    )
+    for index, destination in order:
+        covered = destination in staged or any(
+            _covers(sources[ancestor], selections[ancestor], sources[index], selections[index])
+            for ancestor in staged.values()
+        )
+        writes[index] = not covered
+        staged[destination] = index
+    return writes
+
+
+_EMBEDDED_RESERVED_TOP_LEVEL_NAMES: Final[frozenset[str]] = frozenset(
+    {"dockerfile", ".dockerignore", ".containerignore"}
+)
+
+
+def _reserves_dockerfile_path(relative_path: str) -> bool:
+    """Whether this path collides with an embedded Dockerfile or root ignorefile."""
+    return (
+        relative_path == ""
+        or relative_path.split("/", 1)[0].casefold() in _EMBEDDED_RESERVED_TOP_LEVEL_NAMES
+    )
+
+
+def _context_depth(relative_path: str) -> int:
+    """Directory depth of a normalized relative path, with ``""`` at the root."""
+    return 0 if not relative_path else relative_path.count("/") + 1
+
+
+def _strict_subpath(ancestor: str, descendant: str) -> str | None:
+    """Return ``descendant`` relative to a strict segment-wise ``ancestor``, if nested."""
+    if not ancestor:
+        return descendant or None
+    if descendant.startswith(f"{ancestor}/"):
+        return descendant[len(ancestor) + 1 :]
+    return None
+
+
+def _subtree(selection: frozenset[str], subpath: str) -> frozenset[str]:
+    """The part of a source's selection below ``subpath``, rebased onto it."""
+    prefix = f"{subpath}/"
+    return frozenset(
+        relative[len(prefix) :] for relative in selection if relative.startswith(prefix)
+    )
+
+
+def _case_fold_collides(left: str, right: str) -> bool:
+    """Whether two distinct relative paths could land on one destination when case-folded."""
+    return left != right and context_paths_overlap(left.casefold(), right.casefold())
 
 
 def hash_source_into(

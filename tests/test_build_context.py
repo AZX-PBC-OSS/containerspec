@@ -15,7 +15,8 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from docker.errors import ImageNotFound
@@ -23,12 +24,14 @@ from docker.errors import ImageNotFound
 from containerspec import (
     BindMount,
     BuildError,
+    BuildKitBackend,
     CacheMount,
     ImageSpec,
     MissingToolError,
     SpecValidationError,
+    load_dockerignore,
 )
-from tests.conftest import cleanup_build_context
+from tests.conftest import FakeDockerClient, cleanup_build_context
 
 _CONTEXT_PREFIX = "containerspec-context-"
 
@@ -118,6 +121,30 @@ def _staged_file_entries(context_dir: str) -> list[str]:
                 continue
         entries.append(top.name)
     return sorted(entries)
+
+
+def _spy_single_file_copies(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Spy on single-file staging copies, forwarding to the real ``shutil.copy2``."""
+    spy: MagicMock = MagicMock(wraps=shutil.copy2)
+    monkeypatch.setattr(shutil, "copy2", spy)
+    return spy
+
+
+def _staging_complete_record(caplog: pytest.LogCaptureFixture) -> logging.LogRecord:
+    """The single ``containerspec.staging.complete`` record captured so far."""
+    (record,) = [rec for rec in caplog.records if rec.message == "containerspec.staging.complete"]
+    return record
+
+
+def _staging_telemetry(
+    spec: ImageSpec, caplog: pytest.LogCaptureFixture, *, embed_dockerfile: bool = True
+) -> logging.LogRecord:
+    """Stage ``spec`` and return the single ``containerspec.staging.complete`` record."""
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="containerspec"):
+        context_dir, _ = spec._prepare_build_context(embed_dockerfile=embed_dockerfile)
+    cleanup_build_context(context_dir)
+    return _staging_complete_record(caplog)
 
 
 class TestStagedContextDeterminism:
@@ -1049,9 +1076,12 @@ class TestStagedContextSymlinksAndIntegrity:
             *,
             symlinks: bool,
             ignore: Callable[[str, list[str]], set[str]],
+            dirs_exist_ok: bool = False,
         ) -> Path:
             (root / "late-link").symlink_to("../outside.txt")
-            return real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+            return real_copytree(
+                src, dst, symlinks=symlinks, ignore=ignore, dirs_exist_ok=dirs_exist_ok
+            )
 
         monkeypatch.setattr(shutil, "copytree", copy_with_late_link)
         context_dir, dockerfile = spec._prepare_build_context()
@@ -1088,10 +1118,13 @@ class TestStagedContextSymlinksAndIntegrity:
             *,
             symlinks: bool,
             ignore: Callable[[str, list[str]], set[str]],
+            dirs_exist_ok: bool = False,
         ) -> Path:
             (root / "app.py").unlink()
             (root / "app.py").symlink_to("../outside.txt")
-            return real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+            return real_copytree(
+                src, dst, symlinks=symlinks, ignore=ignore, dirs_exist_ok=dirs_exist_ok
+            )
 
         monkeypatch.setattr(shutil, "copytree", copytree_after_replacement)
         before = _leaked_context_dirs()
@@ -1120,8 +1153,11 @@ class TestStagedContextSymlinksAndIntegrity:
             *,
             symlinks: bool,
             ignore: Callable[[str, list[str]], set[str]],
+            dirs_exist_ok: bool = False,
         ) -> Path:
-            staged_dir = real_copytree(src, dst, symlinks=symlinks, ignore=ignore)
+            staged_dir = real_copytree(
+                src, dst, symlinks=symlinks, ignore=ignore, dirs_exist_ok=dirs_exist_ok
+            )
             (Path(staged_dir) / "leak.secret").write_text("top-secret\n")
             return staged_dir
 
@@ -2456,6 +2492,787 @@ class TestStagedContextWithExplicitRoot:
         before = _leaked_context_dirs()
 
         with pytest.raises(ValueError, match="outside copy\\(\\) context_dir"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+
+class TestRepoRelativeContextStaging:
+    """A source with an explicit context root keeps its repository-relative path.
+
+    The staged path is what BuildKit folds into its layer cache key, so keeping
+    the source's repository path is what lets a build share layers with a raw
+    ``docker buildx build -f <spec.to_dockerfile()> <repo>``. Anything the build
+    cannot place unambiguously falls back to a synthetic ``ctx_<sha256>`` path.
+    """
+
+    @staticmethod
+    def _repo(tmp_path: Path) -> Path:
+        root = tmp_path / "repo"
+        (root / "web" / "public").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n", encoding="utf-8")
+        (root / "web" / "public" / "logo.png").write_bytes(b"logo")
+        (root / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho deploy\n", encoding="utf-8")
+        (root / "uv.lock").write_text("lock = 1\n", encoding="utf-8")
+        return root
+
+    def test_copy_and_host_bind_keep_their_repository_paths(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/srv/web")
+            .copy("scripts/deploy.sh", "/usr/local/bin/deploy.sh")
+            .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="uv.lock")])
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "COPY web /srv/web" in dockerfile
+            assert "COPY scripts/deploy.sh /usr/local/bin/deploy.sh" in dockerfile
+            assert "--mount=type=bind,source=uv.lock,target=/app/uv.lock" in dockerfile
+            staged = Path(context_dir)
+            assert (staged / "web" / "index.html").read_text(encoding="utf-8") == "<h1>web</h1>\n"
+            assert (staged / "scripts" / "deploy.sh").is_file()
+            assert (staged / "uv.lock").read_text(encoding="utf-8") == "lock = 1\n"
+            assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+            # Still an isolated copy of the sources, never the caller's tree.
+            assert not os.path.samefile(staged / "web" / "index.html", root / "web" / "index.html")
+            assert str(root) not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_lockfile_layer_host_binds_keep_their_repository_paths(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "frontend").mkdir(parents=True)
+        (root / "backend" / "pyproject.toml").write_text(
+            "[project]\nname = 'demo'\n", encoding="utf-8"
+        )
+        (root / "backend" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (root / "frontend" / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+        (root / "frontend" / "pnpm-lock.yaml").write_text(
+            "lockfileVersion: '9.0'\n", encoding="utf-8"
+        )
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=root)
+            .workdir("/app")
+            .uv_sync(
+                no_install_project=True,
+                mounts=[
+                    BindMount("/app/pyproject.toml", source="backend/pyproject.toml"),
+                    BindMount("/app/uv.lock", source="backend/uv.lock"),
+                ],
+            )
+            .pnpm_install_lockfile(
+                mounts=[
+                    BindMount("/app/package.json", source="frontend/package.json"),
+                    BindMount("/app/pnpm-lock.yaml", source="frontend/pnpm-lock.yaml"),
+                ]
+            )
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert (
+                "--mount=type=bind,source=backend/pyproject.toml,target=/app/pyproject.toml"
+                in dockerfile
+            )
+            assert "--mount=type=bind,source=backend/uv.lock,target=/app/uv.lock" in dockerfile
+            assert (
+                "--mount=type=bind,source=frontend/package.json,target=/app/package.json"
+                in dockerfile
+            )
+            assert (
+                "--mount=type=bind,source=frontend/pnpm-lock.yaml,target=/app/pnpm-lock.yaml"
+                in dockerfile
+            )
+            staged = Path(context_dir)
+            assert (staged / "backend" / "uv.lock").read_text(encoding="utf-8") == "version = 1\n"
+            assert (staged / "frontend" / "pnpm-lock.yaml").read_text(
+                encoding="utf-8"
+            ) == "lockfileVersion: '9.0'\n"
+            assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+            assert not os.path.samefile(
+                staged / "backend" / "uv.lock", root / "backend" / "uv.lock"
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_source_without_a_context_dir_keeps_a_synthetic_path(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(root / "web"), "/srv/web"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            target = _copy_targets(dockerfile)["/srv/web"]
+            assert target.startswith("ctx_")
+            assert (Path(context_dir) / target / "index.html").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_context_root_stages_at_the_root_without_an_embedded_dockerfile(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._repo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ".", "/app", ignore=("*.png",)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "COPY . /app" in dockerfile
+            staged = Path(context_dir)
+            assert (staged / "web" / "index.html").is_file()
+            assert (staged / "uv.lock").is_file()
+            assert not (staged / "web" / "public" / "logo.png").exists()
+            assert not (staged / "Dockerfile").exists()
+        finally:
+            cleanup_build_context(context_dir)
+
+    @pytest.mark.asyncio
+    async def test_rendered_dockerfile_in_context_root_preserves_copy_root_selector(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._repo(tmp_path)
+        (root / ".dockerignore").write_text("**/*.log\n", encoding="utf-8")
+
+        def make_spec() -> ImageSpec:
+            return ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+                ".", "/app", ignore=load_dockerignore(root / ".dockerignore")
+            )
+
+        rendered = make_spec().to_dockerfile()
+        assert "COPY . /app" in rendered
+        (root / "Dockerfile").write_text(rendered, encoding="utf-8")
+        # Writing into a COPY . input changes its hash, so build from a fresh spec.
+        spec = make_spec()
+        observed: dict[str, object] = {}
+
+        async def record_export(*_args: object, **kwargs: object) -> None:
+            observed["dockerfile"] = str(kwargs["dockerfile"])
+            observed["pull"] = kwargs["pull"]
+
+        client = FakeDockerClient()
+        with patch.object(
+            BuildKitBackend, "solve_and_export", autospec=True, side_effect=record_export
+        ):
+            await spec.build("warden/test", client=client, backend=BuildKitBackend(), pull=False)
+
+        assert observed == {
+            "dockerfile": rendered,
+            "pull": False,
+        }
+        assert client.images.registry_calls == []
+
+    def test_context_root_staging_preserves_private_temp_dir_mode(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        root.chmod(0o755)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ".", "/app"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "COPY . /app" in dockerfile
+            assert stat.S_IMODE(os.lstat(context_dir).st_mode) == 0o700
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_context_root_bind_mount_covers_a_file_copied_on_its_own(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .run_commands("ls /src", mounts=[BindMount("/src", source=".")])
+            .copy("uv.lock", "/app/uv.lock")
+        )
+        file_copies = _spy_single_file_copies(monkeypatch)
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "--mount=type=bind,source=.,target=/src" in dockerfile
+            assert "COPY uv.lock /app/uv.lock" in dockerfile
+            # The root bind already staged every selected source.
+            assert file_copies.call_count == 0
+            assert (Path(context_dir) / "uv.lock").is_file()
+            assert (Path(context_dir) / "web" / "index.html").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_context_root_falls_back_when_the_dockerfile_is_embedded(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ".", "/app"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
+            assert staged_root.parent == Path(context_dir)
+            assert staged_root.name.startswith("ctx_")
+            assert (staged_root / "web" / "index.html").is_file()
+            # The generated Dockerfile never leaks into the copied tree.
+            assert not (staged_root / "Dockerfile").exists()
+            assert (Path(context_dir) / "Dockerfile").read_text(encoding="utf-8") == dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    @pytest.mark.parametrize(
+        ("source", "embed", "expected"),
+        [
+            pytest.param("Dockerfile", True, None, id="root-dockerfile-embedded"),
+            pytest.param("dockerfile", True, None, id="root-dockerfile-case-folded"),
+            pytest.param("Dockerfile", False, "Dockerfile", id="root-dockerfile-separate"),
+            pytest.param(
+                "Dockerfile/child.txt", True, None, id="root-dockerfile-directory-embedded"
+            ),
+            pytest.param(
+                "Dockerfile/child.txt",
+                False,
+                "Dockerfile/child.txt",
+                id="root-dockerfile-directory-separate",
+            ),
+            pytest.param("pkg/Dockerfile", True, "pkg/Dockerfile", id="nested-dockerfile"),
+            pytest.param(".dockerignore", True, None, id="root-dockerignore-embedded"),
+            pytest.param(".DOCKERIGNORE", True, None, id="root-dockerignore-case-folded"),
+            pytest.param(".dockerignore", False, ".dockerignore", id="root-dockerignore-separate"),
+            pytest.param(
+                ".dockerignore/child.txt",
+                True,
+                None,
+                id="root-dockerignore-directory-embedded",
+            ),
+            pytest.param(".containerignore", True, None, id="root-containerignore-embedded"),
+            pytest.param(
+                ".containerignore",
+                False,
+                ".containerignore",
+                id="root-containerignore-separate",
+            ),
+            pytest.param("pkg/.dockerignore", True, "pkg/.dockerignore", id="nested-dockerignore"),
+        ],
+    )
+    def test_root_level_dockerfile_is_reserved_only_while_it_is_embedded(
+        self, tmp_path: Path, source: str, embed: bool, expected: str | None
+    ) -> None:
+        root = tmp_path / "repo"
+        target = root / source
+        target.parent.mkdir(parents=True)
+        target.write_text("FROM scratch\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            source, f"/app/{Path(source).name}"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=embed)
+        try:
+            staged = _copy_targets(dockerfile)[f"/app/{Path(source).name}"]
+            if expected is None:
+                assert staged.startswith("ctx_")
+            else:
+                assert staged == expected
+            assert (Path(context_dir) / staged).read_text(encoding="utf-8") == "FROM scratch\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_directory_covers_its_own_files_and_stages_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec._staging import load_dockerignore
+
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "backend" / "pyproject.toml").write_text("name = 'demo'\n", encoding="utf-8")
+        (root / "backend" / "uv.lock").write_text("lock = 1\n", encoding="utf-8")
+        (root / "backend" / "main.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "backend" / "notes.md").write_text("# notes\n", encoding="utf-8")
+        (root / ".dockerignore").write_text("backend/notes.md\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(["backend/pyproject.toml", "backend/uv.lock"], "./")
+            .copy(
+                "backend",
+                "/app/backend",
+                ignore=load_dockerignore(root / ".dockerignore", subdir="backend"),
+            )
+        )
+        file_copies = _spy_single_file_copies(monkeypatch)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "COPY backend/pyproject.toml backend/uv.lock ./" in dockerfile
+            assert "COPY backend /app/backend" in dockerfile
+            # The rebased directory selection already holds both manifest files.
+            assert file_copies.call_count == 0
+            assert (Path(context_dir) / "backend" / "pyproject.toml").is_file()
+            assert (Path(context_dir) / "backend" / "main.py").is_file()
+            assert not (Path(context_dir) / "backend" / "notes.md").exists()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_context_root_covers_a_subdirectory_staged_on_its_own(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "backend" / "main.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "README.md").write_text("# docs\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/app")
+            .copy("backend", "/srv/backend")
+        )
+
+        # A second copy of an already-staged directory would fail closed, so the
+        # staged tree below is the proof that the covered descendant was reused.
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "COPY . /app" in dockerfile
+            assert "COPY backend /srv/backend" in dockerfile
+            assert (Path(context_dir) / "backend" / "main.py").is_file()
+            assert (Path(context_dir) / "README.md").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_same_relative_source_copied_twice_stages_once(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/one")
+            .copy("web", "/two")
+        )
+
+        # Re-staging the same destination would fail closed, so building at all
+        # proves the ledger stages one copy for both layers.
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/one"] == targets["/two"] == "web"
+            assert (Path(context_dir) / "web" / "index.html").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_shared_directory_referenced_across_layers_and_bind_walks_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._repo(tmp_path)
+        web_real = Path(os.path.realpath(root / "web"))
+        single_spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=root
+        ).copy("web", "/one")
+        multi_spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/one")
+            .copy("./web", "/two")
+            .run_commands("ls /mounted", mounts=[BindMount("/mounted", source="web")])
+        )
+
+        real_scandir = os.scandir
+
+        def count_host_scans(spec: ImageSpec) -> tuple[int, str]:
+            scans = 0
+
+            def counting_scandir(path: Any = ".") -> Any:
+                nonlocal scans
+                if isinstance(path, str | os.PathLike):
+                    raw = os.fspath(path)
+                    if isinstance(raw, str):
+                        candidate = Path(os.path.realpath(raw))
+                        if candidate == web_real or candidate.is_relative_to(web_real):
+                            scans += 1
+                return real_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", counting_scandir)
+            context_dir, dockerfile = spec._prepare_build_context()
+            try:
+                assert (Path(context_dir) / "web" / "index.html").is_file()
+            finally:
+                cleanup_build_context(context_dir)
+            return scans, dockerfile
+
+        single_scans, _ = count_host_scans(single_spec)
+        multi_scans, multi_dockerfile = count_host_scans(multi_spec)
+
+        assert single_scans > 0
+        assert multi_scans == single_scans
+        assert "COPY web /one" in multi_dockerfile
+        assert "COPY ./web /two" in multi_dockerfile
+        assert "--mount=type=bind,source=web,target=/mounted" in multi_dockerfile
+
+    def test_directory_selection_mismatch_falls_back_for_both_sources(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "backend" / "pyproject.toml").write_text("name = 'demo'\n", encoding="utf-8")
+        (root / "backend" / "uv.lock").write_text("lock = 1\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("backend/pyproject.toml", "./")
+            .copy("backend", "/app/backend", ignore=("pyproject.toml",))
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["./"].startswith("ctx_")
+            assert targets["/app/backend"].startswith("ctx_")
+            # Each side keeps exactly the bytes its own selection describes.
+            assert (Path(context_dir) / targets["./"]).read_text(encoding="utf-8") == (
+                "name = 'demo'\n"
+            )
+            staged_backend = Path(context_dir) / targets["/app/backend"]
+            assert not (staged_backend / "pyproject.toml").exists()
+            assert (staged_backend / "uv.lock").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_root_ignore_that_filters_a_subdirectory_falls_back_for_both(
+        self, tmp_path: Path
+    ) -> None:
+        """An ancestor copy that drops bytes from a subdirectory cannot cover it."""
+        root = self._repo(tmp_path)
+        (root / "web" / "debug.log").write_text("noise\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/app", ignore=("*.log",))
+            .copy("web", "/srv/web")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/app"].startswith("ctx_")
+            assert targets["/srv/web"].startswith("ctx_")
+            # Each copy keeps exactly the bytes its own selection describes.
+            assert not (Path(context_dir) / targets["/app"] / "web" / "debug.log").exists()
+            assert (Path(context_dir) / targets["/srv/web"] / "debug.log").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_case_folded_destinations_fall_back(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, source, name in ((first, "web", "one.txt"), (second, "Web", "two.txt")):
+            (root / source).mkdir(parents=True)
+            (root / source / name).write_text(root.name, encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=first)
+            .copy("web", "/one")
+            .copy("Web", "/two", context_dir=second)
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="containerspec"):
+            context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/one"].startswith("ctx_")
+            assert targets["/two"].startswith("ctx_")
+            assert (Path(context_dir) / targets["/one"] / "one.txt").is_file()
+            assert (Path(context_dir) / targets["/two"] / "two.txt").is_file()
+            complete = _staging_complete_record(caplog)
+            assert getattr(complete, "fallback_reasons", None) == "path_conflict"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_context_root_falls_back_when_a_sibling_source_falls_back(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        outside = tmp_path / "outside.lock"
+        outside.write_text("outside\n", encoding="utf-8")
+        assets = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(outside), "/srv/outside.lock")
+            .with_stage("assets")
+        )
+        spec = ImageSpec.from_stage(assets, context_dir=root).copy(".", "/app")
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/app"].startswith("ctx_")
+            assert targets["/srv/outside.lock"].startswith("ctx_")
+            # ``COPY .`` never captures the synthetic sibling.
+            staged_root = Path(context_dir) / targets["/app"]
+            assert not [
+                entry.name for entry in staged_root.iterdir() if entry.name.startswith("ctx_")
+            ]
+            assert (staged_root / "web" / "index.html").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_covered_descendant_still_reverifies_mutation_after_spec_construction(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "main.js").write_text("console.log('v1')\n", encoding="utf-8")
+        (root / "README.md").write_text("# docs\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/srv/web")
+            .copy(".", "/app")
+        )
+        (root / "web" / "main.js").write_text("console.log('v2')\n", encoding="utf-8")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(
+            ValueError, match=r"copy\(\) source 'web' changed after spec construction"
+        ):
+            spec._prepare_build_context(embed_dockerfile=False)
+
+        assert _leaked_context_dirs() == before
+
+    def test_covered_bind_mount_still_reverifies_mutation_after_spec_construction(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "main.js").write_text("console.log('v1')\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/app", content_hash="sha256:explicit")
+            .run_commands("cat /src/main.js", mounts=[BindMount("/src", source="web")])
+        )
+        (root / "web" / "main.js").write_text("console.log('v2')\n", encoding="utf-8")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(
+            ValueError, match=r"BindMount source 'web' changed after spec construction"
+        ):
+            spec._prepare_build_context(embed_dockerfile=False)
+
+        assert _leaked_context_dirs() == before
+
+    def test_callers_source_spelling_is_rendered_for_relative_sources(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n", encoding="utf-8")
+        (root / "-assets").mkdir()
+        (root / "-assets" / "logo.txt").write_text("logo\n", encoding="utf-8")
+        (root / "notes[1].txt").write_text("notes\n", encoding="utf-8")
+        (root / "uv.lock").write_text("lock = 1\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("./web/", "/srv/web")
+            .copy("./-assets", "/srv/assets")
+            .copy("notes[1].txt", "/app/notes[1].txt")
+            .run_commands(
+                "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="./uv.lock")]
+            )
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "COPY ./web/ /srv/web" in dockerfile
+            # ``./`` keeps a sign-prefixed name from reading as a COPY flag.
+            assert "COPY ./-assets /srv/assets" in dockerfile
+            # A COPY selector escapes glob syntax; a bind source is copied literally.
+            assert "COPY notes[[]1].txt /app/notes[1].txt" in dockerfile
+            assert "source=uv.lock,target=/app/uv.lock" in dockerfile
+            assert (Path(context_dir) / "web" / "index.html").is_file()
+            assert (Path(context_dir) / "-assets" / "logo.txt").is_file()
+            assert (Path(context_dir) / "notes[1].txt").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_build_dockerfile_matches_the_rendered_dockerfile(self, tmp_path: Path) -> None:
+        """A context-root build emits exactly the Dockerfile ``to_dockerfile()`` renders."""
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/srv/web")
+            .copy("scripts/deploy.sh", "/usr/local/bin/deploy.sh")
+            .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="uv.lock")])
+            .run_commands("ls /src", mounts=[BindMount("/src", source=".")])
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert dockerfile == spec.to_dockerfile()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_literal_glob_filename_keeps_its_path_and_is_escaped(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        root.mkdir()
+        (root / "artifact[1].whl").write_bytes(b"wheel")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "artifact[1].whl", "/app/"
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "COPY artifact[[]1].whl /app/" in dockerfile
+            assert (Path(context_dir) / "artifact[1].whl").read_bytes() == b"wheel"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_synthetic_fallback_avoids_case_folded_repository_path(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "payload.txt").write_text("outside\n", encoding="utf-8")
+        standalone = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            str(outside), "/outside"
+        )
+        standalone_context, standalone_dockerfile = standalone._prepare_build_context()
+        try:
+            synthetic = _copy_targets(standalone_dockerfile)["/outside"]
+        finally:
+            cleanup_build_context(standalone_context)
+
+        # The staging directory may be on APFS, where these names are one path.
+        relative = synthetic.upper()
+        root = tmp_path / "repo"
+        (root / relative).mkdir(parents=True)
+        (root / relative / "payload.txt").write_text("repository\n", encoding="utf-8")
+        assets = standalone.with_stage("assets")
+        spec = ImageSpec.from_stage(assets, context_dir=root).copy(relative, "/repository")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert targets["/repository"] == relative
+            assert targets["/outside"].casefold() != relative.casefold()
+            assert (Path(context_dir) / targets["/repository"] / "payload.txt").read_text(
+                encoding="utf-8"
+            ) == "repository\n"
+            assert (Path(context_dir) / targets["/outside"] / "payload.txt").read_text(
+                encoding="utf-8"
+            ) == "outside\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_staging_telemetry_reports_legacy_relative_and_fallback_sources(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        root = self._repo(tmp_path)
+        outside = tmp_path / "outside.lock"
+        outside.write_text("outside\n", encoding="utf-8")
+        assets = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(outside), "/srv/outside.lock")
+            .with_stage("assets")
+        )
+        spec = ImageSpec.from_stage(assets, context_dir=root).copy("web", "/srv/web")
+
+        complete = _staging_telemetry(spec, caplog)
+
+        assert getattr(complete, "relative_source_count", None) == 1
+        assert getattr(complete, "fallback_source_count", None) == 1
+        assert getattr(complete, "fallback_reasons", None) == "missing_context_dir"
+
+    def test_nested_sources_from_different_roots_fall_back(self, tmp_path: Path) -> None:
+        roots = [tmp_path / name for name in ("first", "second", "third")]
+        for root in roots:
+            (root / "web").mkdir(parents=True)
+            (root / "web" / "index.html").write_text(f"{root.name}\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=roots[0])
+            .copy("web", "/srv/web")
+            .copy("web/index.html", "/srv/index.html", context_dir=roots[1])
+            .copy("web", "/srv/web-again", context_dir=roots[2])
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            for destination in ("/srv/web", "/srv/web-again", "/srv/index.html"):
+                assert targets[destination].startswith("ctx_")
+            assert (Path(context_dir) / targets["/srv/web"] / "index.html").read_text(
+                encoding="utf-8"
+            ) == "first\n"
+            assert (Path(context_dir) / targets["/srv/web-again"] / "index.html").read_text(
+                encoding="utf-8"
+            ) == "third\n"
+            assert (Path(context_dir) / targets["/srv/index.html"]).read_text(
+                encoding="utf-8"
+            ) == "second\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_staging_telemetry_reports_a_reserved_dockerfile_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/app")
+            .copy("web", "/srv/web")
+        )
+
+        complete = _staging_telemetry(spec, caplog)
+
+        assert getattr(complete, "relative_source_count", None) == 1
+        assert getattr(complete, "fallback_source_count", None) == 1
+        assert getattr(complete, "fallback_reasons", None) == "dockerfile_reserved"
+
+    def test_staging_telemetry_reports_root_exclusivity(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        root = self._repo(tmp_path)
+        outside = tmp_path / "outside.lock"
+        outside.write_text("outside\n", encoding="utf-8")
+        assets = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy(str(outside), "/srv/outside.lock")
+            .with_stage("assets")
+        )
+        spec = ImageSpec.from_stage(assets, context_dir=root).copy(".", "/app")
+
+        complete = _staging_telemetry(spec, caplog, embed_dockerfile=False)
+
+        assert getattr(complete, "relative_source_count", None) == 0
+        assert getattr(complete, "fallback_source_count", None) == 2
+        assert getattr(complete, "fallback_reasons", None) == "missing_context_dir,root_exclusivity"
+
+    def test_staging_telemetry_reports_an_ignore_conflict(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        root = self._repo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("web", "/srv/web")
+            .copy("web", "/srv/web-filtered", ignore=("index.html",))
+        )
+
+        complete = _staging_telemetry(spec, caplog)
+
+        assert getattr(complete, "relative_source_count", None) == 0
+        assert getattr(complete, "fallback_source_count", None) == 2
+        assert getattr(complete, "fallback_reasons", None) == "ignore_conflict"
+
+    def test_covered_directory_keeps_its_own_symlink_containment(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "shared.txt").write_text("shared\n", encoding="utf-8")
+        (root / "backend" / "link.txt").symlink_to("../shared.txt")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/app", content_hash="sha256:root")
+            .copy("backend", "/srv/backend", content_hash="sha256:backend")
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
+            spec._prepare_build_context(embed_dockerfile=False)
+
+        assert _leaked_context_dirs() == before
+
+    def test_failed_relative_staging_leaves_no_context_directory(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "main.js").write_text("x = 1\n", encoding="utf-8")
+        (tmp_path / "outside.txt").write_text("host secret\n", encoding="utf-8")
+        (root / "web" / "leak").symlink_to("../../outside.txt")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "web", "/srv/web", content_hash="sha256:abc"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="cannot be staged inside the copied tree"):
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before

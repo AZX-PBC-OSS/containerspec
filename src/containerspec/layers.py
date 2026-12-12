@@ -751,16 +751,18 @@ class UvSync(Layer):
     when the build must resolve nothing but the lockfile.
 
     With BuildKit and a statically known home directory, the layer mounts
-    ``$HOME/.cache/uv`` as a cache and syncs with ``--link-mode=copy`` so the
-    cache never enters an image layer. Without a place to cache (portable
-    rendering, an unknown non-root user, or ``create_home=False``), it passes
-    ``--no-cache`` instead.
+    ``$HOME/.cache/uv`` as a cache and syncs with ``--link-mode=copy`` and an
+    explicit ``--cache-dir`` pointing at that mount, so image-level
+    ``UV_CACHE_DIR`` or ``XDG_CACHE_HOME`` settings cannot redirect uv into an
+    image layer. Without a place to cache (portable rendering, an unknown
+    non-root user, or ``create_home=False``), it passes ``--no-cache`` instead.
 
     Args:
         locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
             (the default) keeps that check whenever ``frozen`` is off, matching
-            the fail-closed CI default; ``False`` lets uv update the lockfile
-            during the build.
+            the fail-closed CI default; ``False`` passes ``--no-locked`` and
+            ``--no-frozen`` so uv can update the lockfile even when the image
+            sets ``UV_LOCKED`` or ``UV_FROZEN``.
         frozen: Install the lockfile exactly as written (``--frozen``) without
             checking whether it is up to date. This implies ``locked=False`` and
             conflicts with ``locked=True``.
@@ -1424,12 +1426,12 @@ type AnyLayer = (
 def layer_mounts(layer: AnyLayer) -> tuple[RunMount, ...]:
     """Return the BuildKit mounts a layer attaches to its ``RUN``, if any.
 
-    One seam answers "which mounts does this layer carry?" for stage-graph
-    discovery and shadowing checks, unpinned image digest collection, build-time
-    secret rejection, and host bind staging, so a new mount-bearing layer extends
-    this function instead of each traversal site. Portable-render enforcement
-    keeps its own case per run layer because its error message names the fluent
-    method that was called.
+    One seam answers "which mounts does this layer carry?" for canonical payload
+    serialization, stage-graph discovery and shadowing checks, unpinned image
+    digest collection, build-time secret rejection, and host bind staging, so a
+    new mount-bearing layer extends this function instead of each traversal
+    site. Portable-render enforcement keeps its own case per run layer because
+    its error message names the fluent method that was called.
     """
     match layer:
         case RunCommands() | RunScript() | UvSync() | PnpmInstallLockfile():
@@ -1609,18 +1611,13 @@ def _python_install_payload(layer_type: str, layer: _PythonPackageInstall) -> di
     return payload
 
 
-def layer_payload(
+def _layer_base_payload(
     layer: AnyLayer,
     *,
-    resolved_digests: Mapping[str, str] | None = None,
-    pin_digest: bool = False,
+    resolved_digests: Mapping[str, str] | None,
+    pin_digest: bool,
 ) -> dict[str, Any]:
-    """Serialize a layer to its semantic canonical dict for hashing.
-
-    Renderer-derived output (constants, distro profiles, cache mounts, and
-    expanded directives) is captured systematically by the top-level
-    ``render_sha256`` field of the canonical payload.
-    """
+    """Serialize a layer's non-mount fields to its canonical dict for hashing."""
     match layer:
         case AddPython():
             add_python_payload: dict[str, Any] = {"type": "add_python", "version": layer.version}
@@ -1675,26 +1672,11 @@ def layer_payload(
                 label_payload["expand"] = True
             return label_payload
         case RunCommands():
-            run_payload: dict[str, Any] = {"type": "run_commands", "commands": list(layer.commands)}
-            if layer.mounts:
-                run_payload["mounts"] = [
-                    _run_mount_payload(
-                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
-                    )
-                    for mount in layer.mounts
-                ]
-            return run_payload
+            return {"type": "run_commands", "commands": list(layer.commands)}
         case RunScript():
             script_payload: dict[str, Any] = {"type": "run_script", "script": layer.script}
             if layer.shell is not None:
                 script_payload["shell"] = list(layer.shell)
-            if layer.mounts:
-                script_payload["mounts"] = [
-                    _run_mount_payload(
-                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
-                    )
-                    for mount in layer.mounts
-                ]
             return script_payload
         case UvSync():
             uv_sync_payload: dict[str, Any] = {"type": "uv_sync"}
@@ -1726,13 +1708,6 @@ def layer_payload(
                 uv_sync_payload["extra"] = list(layer.extra)
             if layer.all_extras:
                 uv_sync_payload["all_extras"] = True
-            if layer.mounts:
-                uv_sync_payload["mounts"] = [
-                    _run_mount_payload(
-                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
-                    )
-                    for mount in layer.mounts
-                ]
             return uv_sync_payload
         case PnpmInstallLockfile():
             lockfile_payload: dict[str, Any] = {"type": "pnpm_install_lockfile"}
@@ -1744,13 +1719,6 @@ def layer_payload(
                 lockfile_payload["offline"] = True
             if layer.ignore_scripts:
                 lockfile_payload["ignore_scripts"] = True
-            if layer.mounts:
-                lockfile_payload["mounts"] = [
-                    _run_mount_payload(
-                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
-                    )
-                    for mount in layer.mounts
-                ]
             return lockfile_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
@@ -1902,3 +1870,24 @@ def layer_payload(
             return image_copy_payload
         case _:
             assert_never(layer)
+
+
+def layer_payload(
+    layer: AnyLayer,
+    *,
+    resolved_digests: Mapping[str, str] | None = None,
+    pin_digest: bool = False,
+) -> dict[str, Any]:
+    """Serialize a layer to its semantic canonical dict for hashing.
+
+    Renderer-derived output (constants, distro profiles, cache mounts, and
+    expanded directives) is captured systematically by the top-level
+    ``render_sha256`` field of the canonical payload.
+    """
+    payload = _layer_base_payload(layer, resolved_digests=resolved_digests, pin_digest=pin_digest)
+    if mounts := layer_mounts(layer):
+        payload["mounts"] = [
+            _run_mount_payload(mount, resolved_digests=resolved_digests, pin_digest=pin_digest)
+            for mount in mounts
+        ]
+    return payload

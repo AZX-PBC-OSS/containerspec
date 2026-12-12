@@ -135,7 +135,7 @@ Methods that take packages raise `ValueError` if called with no arguments.
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Accepts PEP 508 requirements (specifiers, extras, markers), local wheel/directory specs, and direct URL/VCS references, sorted within the layer. `index_url`, `extra_index_url`, and URL `find_links` entries must be absolute `http`/`https`/`file` URLs without embedded userinfo, query strings, or fragments; `extra_index_url` and `find_links` keep the caller's order and duplicates. Renders `--index-url`, `--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then `--prerelease=allow` when `pre=True`. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
 | `pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Standard `pip install` with the same requirement and option contract as `uv_pip_install()`, rendering `--pre` instead of `--prerelease=allow`. Uses a pip cache mount when BuildKit is enabled and the active home is known; passes `--no-cache-dir` whenever no mount is emitted. |
-| `uv_sync(*, locked=None, frozen=False, no_dev=False, no_install_project=False, no_install_workspace=False, no_editable=False, compile_bytecode=False, active=False, group=None, only_group=None, no_group=None, extra=None, all_extras=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `uv sync`, run from the `WORKDIR` that holds `pyproject.toml` and `uv.lock`. Renders one exec-form `RUN ["uv", "sync", ...]`, so an active `SHELL` cannot change it. `locked` defaults to `--locked` (requiring an up-to-date lockfile) unless `frozen=True` selects `--frozen` instead; `locked=False` lets uv update the lockfile during the build. Rejects the three uv flag conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra` with `all_extras`) at construction. `group`/`only_group`/`no_group`/`extra` accept a name or a sequence, are validated against the PEP 508/735 name grammar, and are sorted and deduplicated so reordering never changes the argv or hash. Never bootstraps `uv` and never adds `--active` implicitly. Uses a uv cache mount and `--link-mode=copy` when BuildKit is enabled and the active home is known; a caller `CacheMount` on that same directory replaces the derived mount, and `--no-cache` is passed whenever no uv cache mount is emitted. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `uv_sync(*, locked=None, frozen=False, no_dev=False, no_install_project=False, no_install_workspace=False, no_editable=False, compile_bytecode=False, active=False, group=None, only_group=None, no_group=None, extra=None, all_extras=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `uv sync`, run from the `WORKDIR` that holds `pyproject.toml` and `uv.lock`. Renders one exec-form `RUN ["uv", "sync", ...]`, so an active `SHELL` cannot change it. `locked` defaults to `--locked` (requiring an up-to-date lockfile) unless `frozen=True` selects `--frozen` instead; `locked=False` passes `--no-locked --no-frozen` so uv can update the lockfile even when `UV_LOCKED` or `UV_FROZEN` is set on the image. Rejects the three uv flag conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra` with `all_extras`) at construction. `group`/`only_group`/`no_group`/`extra` accept a name or a sequence, are validated against the PEP 508/735 name grammar, and are sorted and deduplicated so reordering never changes the argv or hash. Never bootstraps `uv` and never adds `--active` implicitly. Uses a uv cache mount with `--link-mode=copy` and an explicit `--cache-dir` pointing at that mount when BuildKit is enabled and the active home is known (so `UV_CACHE_DIR` or `XDG_CACHE_HOME` cannot redirect uv into an image layer); a caller `CacheMount` on that same directory replaces the derived mount, and `--no-cache` is passed whenever no uv cache mount is emitted. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 
 Python requirements and indexes. `uv_pip_install()` and `pip_install()` pass
 each requirement to `pip`/`uv` as a single exec-form argument, so PEP 508
@@ -181,8 +181,8 @@ For a project that already pins its dependencies in `pyproject.toml` and
 |--------|---------|-------|
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
-| `pnpm_setup(pnpm_version=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and `/opt/pnpm/bin` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. A non-root account whose home cannot be resolved fails closed at render time. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
-| `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
+| `pnpm_setup(pnpm_version=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and both `/opt/pnpm/bin` and `/opt/pnpm` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix` and puts `{home}/.local/share/pnpm/bin`, `{home}/.local/share/pnpm`, and `{home}/.local/bin` on `PATH`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. A non-root account whose home cannot be resolved fails closed at render time. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted with an explicit `--store-dir` in BuildKit mode. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
 | `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; a caller `CacheMount` on that same directory replaces the derived mount, and pnpm's own store default applies whenever no store mount is emitted. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
@@ -1344,15 +1344,18 @@ spec = (
     )
 )
 print(spec.to_dockerfile())
-# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml --mount=type=bind,source=uv.lock,target=/app/uv.lock ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--no-install-project"]
+# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml --mount=type=bind,source=uv.lock,target=/app/uv.lock ["uv", "sync", "--link-mode=copy", "--cache-dir", "/root/.cache/uv", "--locked", "--no-dev", "--no-install-project"]
 ```
 
 `locked` defaults to `--locked`, which fails the build when `uv.lock` is out of
 date with `pyproject.toml`. `frozen=True` installs the lockfile as written
-(`--frozen`) instead, and `locked=False` lets uv update it. `group`,
-`only_group`, `no_group`, and `extra` take a name or a sequence, are validated
-against the PEP 508/735 name grammar, and are sorted and deduplicated, so
-equivalent requests share one argv and one content hash. uv's own conflicts
+(`--frozen`) instead, and `locked=False` passes `--no-locked --no-frozen` so uv
+can update it even when `UV_LOCKED` or `UV_FROZEN` is set on the image. When
+BuildKit mounts the cache, `--cache-dir` points directly at that mount so
+`UV_CACHE_DIR` or `XDG_CACHE_HOME` cannot redirect uv into an image layer.
+`group`, `only_group`, `no_group`, and `extra` take a name or a sequence, are
+validated against the PEP 508/735 name grammar, and are sorted and deduplicated,
+so equivalent requests share one argv and one content hash. uv's own conflicts
 (`locked=True` with `frozen`, `group` with `only_group`, `extra` with
 `all_extras`) are rejected when the layer is constructed. `no_dev`,
 `no_install_project`, `no_install_workspace`, `no_editable`, and
@@ -1379,7 +1382,7 @@ spec = (
 )
 print(spec.to_dockerfile())
 # ... ENV VIRTUAL_ENV=/opt/venv (from add_python()) ...
-# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--active"]
+# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync", "--link-mode=copy", "--cache-dir", "/root/.cache/uv", "--locked", "--no-dev", "--active"]
 ```
 
 `--active` is never implied: without it uv manages the project's own `.venv`.
@@ -1401,7 +1404,7 @@ spec = (
 print(spec.to_dockerfile())
 # RUN ["npm", "install", "-g", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
-# ENV PATH=/opt/pnpm/bin:$PATH
+# ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store"]
 ```
@@ -1440,7 +1443,7 @@ spec = (
 # ... ENV HOME=/home/node (from user(on_conflict="reuse")) ...
 # RUN ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
-# ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/bin:$PATH
+# ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
 # RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store"]
 ```

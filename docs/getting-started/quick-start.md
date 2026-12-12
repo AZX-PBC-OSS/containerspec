@@ -1022,17 +1022,21 @@ print(spec.to_dockerfile())
 # RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
 #     --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
 #     --mount=type=bind,source=uv.lock,target=/app/uv.lock \
-#     ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--no-install-project"]
+#     ["uv", "sync", "--link-mode=copy", "--cache-dir", "/root/.cache/uv", "--locked", "--no-dev", "--no-install-project"]
 ```
 
 `locked` defaults to `--locked`, so a stale `uv.lock` fails the build;
-`frozen=True` installs the lockfile as written and `locked=False` lets uv update
-it. `no_dev`, `no_install_project`, `no_install_workspace`, `no_editable`, and
-`compile_bytecode` pass the matching `uv sync` flag, while `group`,
-`only_group`, `no_group`, and `extra` accept a name or a sequence and are
-validated, sorted, and deduplicated so equivalent requests hash the same. uv's
-own conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra`
-with `all_extras`) are rejected when the layer is built.
+`frozen=True` installs the lockfile as written and `locked=False` passes
+`--no-locked --no-frozen` so uv can update it even when `UV_LOCKED` or
+`UV_FROZEN` is set on the image. When BuildKit mounts the cache, `--cache-dir`
+points directly at that mount so `UV_CACHE_DIR` or `XDG_CACHE_HOME` cannot
+redirect uv into an image layer. `no_dev`, `no_install_project`,
+`no_install_workspace`, `no_editable`, and `compile_bytecode` pass the matching
+`uv sync` flag, while `group`, `only_group`, `no_group`, and `extra` accept a
+name or a sequence and are validated, sorted, and deduplicated so equivalent
+requests hash the same. uv's own conflicts (`locked=True` with `frozen`, `group`
+with `only_group`, `extra` with `all_extras`) are rejected when the layer is
+built.
 
 The bind mounts keep both manifests out of the final image while `uv sync` still
 reads them, and their host bytes are hashed into the spec, so editing either
@@ -1050,7 +1054,7 @@ spec = (
     .copy(("pyproject.toml", "uv.lock"), "/app/")
     .uv_sync(active=True, no_dev=True)
 )
-# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync", "--link-mode=copy", "--locked", "--no-dev", "--active"]
+# RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync", "--link-mode=copy", "--cache-dir", "/root/.cache/uv", "--locked", "--no-dev", "--active"]
 ```
 
 ### Node: `pnpm_setup()` and `pnpm_install_lockfile()`
@@ -1073,7 +1077,7 @@ spec = (
 print(spec.to_dockerfile())
 # RUN ["npm", "install", "-g", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
-# ENV PATH=/opt/pnpm/bin:$PATH
+# ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store"]
@@ -1107,7 +1111,7 @@ spec = (
 )
 # RUN ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
-# ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/bin:$PATH
+# ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
 # RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store"]

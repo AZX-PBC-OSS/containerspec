@@ -631,17 +631,19 @@ class ImageSpec:
 
         With BuildKit and a statically known home directory the layer mounts
         ``$HOME/.cache/uv`` as a build cache and syncs with
-        ``--link-mode=copy``, keeping the package cache out of the image layer.
-        Without a usable cache (portable rendering, an unknown non-root user, or
-        ``create_home=False`` without a home) it passes ``--no-cache`` instead.
-        A caller ``CacheMount`` on that same directory replaces the derived
-        mount, so its ``id``, ``sharing``, and ownership win without duplicating
-        the target.
+        ``--link-mode=copy`` and an explicit ``--cache-dir`` pointing at that
+        mount, keeping the package cache out of the image layer even when
+        ``UV_CACHE_DIR`` or ``XDG_CACHE_HOME`` is set. Without a usable cache
+        (portable rendering, an unknown non-root user, or ``create_home=False``
+        without a home) it passes ``--no-cache`` instead. A caller
+        ``CacheMount`` on that same directory replaces the derived mount, so its
+        ``id``, ``sharing``, and ownership win without duplicating the target.
 
         Args:
             locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
                 (default) keeps that check unless ``frozen`` is set; ``False``
-                lets uv update the lockfile during the build.
+                passes ``--no-locked`` and ``--no-frozen`` so uv can update the
+                lockfile even when the image sets ``UV_LOCKED`` or ``UV_FROZEN``.
             frozen: Use the lockfile exactly as written (``--frozen``) without
                 checking it, which implies ``locked=False`` and conflicts with
                 ``locked=True``.
@@ -1453,12 +1455,13 @@ class ImageSpec:
         and installs it too.
 
         The rendered install follows the active user. As root, pnpm lands in the
-        image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and
-        ``/opt/pnpm/bin`` on ``PATH``. As a non-root user, it installs under
-        ``{home}/.local`` with an explicit ``--prefix``, so it works on an
-        official ``node:*-slim`` image after :meth:`user` without
+        image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and both
+        ``/opt/pnpm/bin`` and ``/opt/pnpm`` on ``PATH``. As a non-root user, it
+        installs under ``{home}/.local`` with an explicit ``--prefix``, so it
+        works on an official ``node:*-slim`` image after :meth:`user` without
         :meth:`nvm_install`, and points ``PNPM_HOME`` and ``PATH`` at that
-        user's own directories.
+        user's own directories (both ``PNPM_HOME/bin`` and ``PNPM_HOME``, plus
+        ``{home}/.local/bin``).
 
         Args:
             pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as

@@ -10,7 +10,17 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import BindMount, CacheMount, ImageSpec, SecretMount, SpecValidationError
-from containerspec.layers import Chown, PnpmInstallLockfile, PnpmSetup, RunCommands, UvSync
+from containerspec.layers import (
+    AnyLayer,
+    Chown,
+    PnpmInstallLockfile,
+    PnpmSetup,
+    RunCommands,
+    RunMount,
+    RunScript,
+    UvSync,
+    layer_payload,
+)
 from tests.conftest import _sha256_digest
 
 
@@ -1145,6 +1155,79 @@ class TestRunScriptHash:
 
         assert len(spec.content_hash(client=None)) == 64
         assert spec.tag("app", client=None).startswith("app:sha-")
+
+
+class TestMountBearingLayerPayloadAndHash:
+    """Mount serialization and hashing behave identically across every mount-bearing layer."""
+
+    @pytest.mark.parametrize(
+        ("make_spec", "make_layer"),
+        [
+            pytest.param(
+                lambda mounts: ImageSpec.from_registry("base", pin_digest=False).run_commands(
+                    "echo hi", mounts=mounts
+                ),
+                lambda mounts: RunCommands(("echo hi",), mounts=mounts),
+                id="run_commands",
+            ),
+            pytest.param(
+                lambda mounts: ImageSpec.from_registry("base", pin_digest=False).run_script(
+                    "echo hi\n", mounts=mounts
+                ),
+                lambda mounts: RunScript("echo hi\n", mounts=mounts),
+                id="run_script",
+            ),
+            pytest.param(
+                lambda mounts: ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+                    mounts=mounts
+                ),
+                lambda mounts: UvSync(mounts=mounts),
+                id="uv_sync",
+            ),
+            pytest.param(
+                lambda mounts: ImageSpec.from_registry(
+                    "base", pin_digest=False
+                ).pnpm_install_lockfile(mounts=mounts),
+                lambda mounts: PnpmInstallLockfile(mounts=mounts),
+                id="pnpm_install_lockfile",
+            ),
+        ],
+    )
+    def test_mounts_serialize_and_hash_identically_across_layer_types(
+        self,
+        make_spec: Callable[[tuple[RunMount, ...]], ImageSpec],
+        make_layer: Callable[[tuple[RunMount, ...]], AnyLayer],
+    ) -> None:
+        digest = _sha256_digest("42")
+        locked_cache = (CacheMount("/var/cache/shared"),)
+        shared_cache = (CacheMount("/var/cache/shared", sharing="shared"),)
+        image_bind = (BindMount("/assets", from_image="ghcr.io/acme/assets:1"),)
+
+        assert "mounts" not in layer_payload(make_layer(()))
+        assert layer_payload(make_layer(locked_cache))["mounts"] == [
+            {"type": "cache", "target": "/var/cache/shared", "sharing": "locked"}
+        ]
+        assert layer_payload(make_layer(shared_cache))["mounts"] == [
+            {"type": "cache", "target": "/var/cache/shared", "sharing": "shared"}
+        ]
+        assert layer_payload(
+            make_layer(image_bind),
+            resolved_digests={"ghcr.io/acme/assets:1": digest},
+            pin_digest=True,
+        )["mounts"] == [
+            {
+                "type": "bind",
+                "target": "/assets",
+                "from_image": "ghcr.io/acme/assets:1",
+                "image_digest": digest,
+            }
+        ]
+
+        unmounted_hash = make_spec(()).content_hash(client=None)
+        locked_hash = make_spec(locked_cache).content_hash(client=None)
+        shared_hash = make_spec(shared_cache).content_hash(client=None)
+        bind_hash = make_spec(image_bind).content_hash(client=None)
+        assert len({unmounted_hash, locked_hash, shared_hash, bind_hash}) == 4
 
 
 class TestPresentationOnlyFormattingHash:

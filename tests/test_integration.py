@@ -368,9 +368,12 @@ def _buildah_mount_entries() -> set[str]:
     }
 
 
-def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
+def _docker_run(
+    tag: str, *cmd: str, timeout: int = 60, user: str | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    user_args = ["--user", user] if user is not None else []
     return subprocess.run(  # noqa: S603
-        ["docker", "run", "--rm", tag, *cmd],  # noqa: S607
+        ["docker", "run", "--rm", *user_args, tag, *cmd],  # noqa: S607
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -1480,6 +1483,16 @@ class TestRootlessToolInstalls:
             assert reported == pnpm_version
         else:
             assert reported
+        # Neither PNPM_HOME nor /root's store path may remain baked into the
+        # image; run as uid 0 so /root's 0700 mode cannot mask a leaked store.
+        leftover = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store",
+            user="0",
+        )
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
     async def test_pinned_pnpm_install_builds_and_runs_after_user(
@@ -4190,6 +4203,62 @@ class TestLockfileDependencyLayers:
         assert project_venv.returncode == 1, project_venv.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
+    async def test_uv_sync_locked_false_overrides_env_lock_flags_and_cache_dir(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        # Omit uv.lock so UV_LOCKED=1 or UV_FROZEN=1 would fail unless
+        # locked=False emits explicit --no-locked --no-frozen flags.
+        project = _write_project_files(
+            tmp_path / "project",
+            {"pyproject.toml": _UV_SYNC_PROJECT_FILES["pyproject.toml"]},
+        )
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+            .copy_from_image(
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"), "/uv", "/usr/local/bin/uv"
+            )
+            .env(
+                {
+                    "UV_PYTHON_DOWNLOADS": "never",
+                    "UV_LOCKED": "1",
+                    "UV_FROZEN": "1",
+                    "UV_CACHE_DIR": "/tmp/custom-uv-cache",
+                }
+            )
+            .copy("pyproject.toml", "/app/", context_dir=str(project))
+            .workdir("/app")
+            .uv_sync(locked=False, no_dev=True, no_install_project=True)
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-uv-sync-editable"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        installed = _docker_run(
+            built.tag,
+            "/app/.venv/bin/python",
+            "-c",
+            "import six; print(six.__version__)",
+            timeout=60,
+        )
+        assert installed.returncode == 0, installed.stderr.decode(errors="replace")
+        assert installed.stdout.decode().strip() == "1.17.0"
+
+        # Editable sync wrote uv.lock, and explicit --cache-dir kept both the
+        # overridden UV_CACHE_DIR and /root/.cache/uv out of the image layer.
+        cache_check = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "test -s /app/uv.lock && test ! -e /tmp/custom-uv-cache && test ! -e /root/.cache/uv",
+        )
+        assert cache_check.returncode == 0, cache_check.stderr.decode(errors="replace")
+
+    @pytest.mark.asyncio
     async def test_pnpm_setup_and_pnpm_install_lockfile_install_prod_dependencies_as_root(
         self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
     ) -> None:
@@ -4255,6 +4324,54 @@ class TestLockfileDependencyLayers:
             errors="replace"
         )
         assert node_modules_owner.stdout.decode().strip() == "1000"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_non_root", [False, True], ids=["root", "non-root"])
+    async def test_pnpm_setup_places_global_cli_binaries_on_path(
+        self,
+        as_non_root: bool,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        cli_dir = tmp_path / "demo-cli"
+        bin_dir = cli_dir / "bin"
+        bin_dir.mkdir(parents=True)
+        (cli_dir / "package.json").write_text(
+            '{"name": "demo-cli", "version": "1.0.0", "bin": {"demo-cli": "bin/demo-cli.js"}}\n',
+            encoding="utf-8",
+        )
+        cli_script = bin_dir / "demo-cli.js"
+        cli_script.write_text(
+            '#!/usr/bin/env node\nconsole.log("demo-cli-ok");\n', encoding="utf-8"
+        )
+        cli_script.chmod(0o755)
+
+        spec = ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+        if as_non_root:
+            spec = spec.user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+        spec = (
+            spec.pnpm_setup(pnpm_version="9.12.3")
+            .copy(
+                str(cli_dir),
+                "/tmp/demo-cli",
+                chown="1000:1000" if as_non_root else None,
+            )
+            .run_commands("pnpm add -g /tmp/demo-cli")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-setup-global-path"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        # pnpm 9.x installs global binaries directly into PNPM_HOME rather than
+        # PNPM_HOME/bin, so resolving `demo-cli` via PATH proves PNPM_HOME is exposed.
+        ran = _docker_run(built.tag, "demo-cli", timeout=60)
+        assert ran.returncode == 0, ran.stderr.decode(errors="replace")
+        assert ran.stdout.decode().strip() == "demo-cli-ok"
 
 
 class TestRegistryPushIntegrationLifecycle:

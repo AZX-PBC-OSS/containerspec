@@ -463,7 +463,7 @@ class TestBindMountStaging:
                 f"--mount=type=bind,source={sources[0]},target=/app/uv.lock "
                 "--mount=type=cache,target=/app/.cache,sharing=locked "
                 f"--mount=type=bind,source={sources[1]},target=/app/pyproject.toml "
-                '["uv", "sync", "--link-mode=copy", "--locked"]'
+                '["uv", "sync", "--link-mode=copy", "--cache-dir", "/root/.cache/uv", "--locked"]'
             ) in dockerfile
             assert (
                 f'# uv_sync() mounts=[BindMount(target="/app/uv.lock", source="{sources[0]}"), '

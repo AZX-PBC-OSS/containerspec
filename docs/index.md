@@ -100,9 +100,11 @@ reuse the same configuration without rebuilding from scratch.
   `uv_sync()` from `pyproject.toml` + `uv.lock` (including `active=True` into
   `add_python()`'s `/opt/venv`), and `pnpm_setup()` + `pnpm_install_lockfile()`
   from `package.json` + `pnpm-lock.yaml`. The two install layers keep the
-  package-manager cache in a BuildKit cache mount, name their lockfile mode
-  explicitly, and accept the same typed `mounts=` as `run_commands()` so host
-  lockfiles can be bind-mounted instead of copied into the image;
+  package-manager cache in a BuildKit cache mount (naming `--cache-dir` /
+  `--store-dir` explicitly so environment overrides cannot redirect it into an
+  image layer), name their lockfile mode explicitly (including negative flags
+  when editable), and accept the same typed `mounts=` as `run_commands()` so
+  host lockfiles can be bind-mounted instead of copied into the image;
   `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
   user.
 - **Context-aware rendering** — cache mounts follow the active `USER`, including

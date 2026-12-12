@@ -1390,12 +1390,19 @@ def _render_uv_sync(
     )
     cache = _resolve_home_cache_mount(_UV_CACHE_REL_PATH, ctx, resolved_mounts)
 
-    cache_args = ["--link-mode=copy"] if cache.mounted else ["--no-cache"]
+    cache_dir = cache.mounted_target
+    cache_args = (
+        ["--link-mode=copy", "--cache-dir", cache_dir] if cache_dir is not None else ["--no-cache"]
+    )
     args = ["uv", "sync", *cache_args]
     if layer.frozen:
         args.append("--frozen")
     elif layer.locked:
         args.append("--locked")
+    else:
+        # Always name editable lockfile mode explicitly so image-level
+        # UV_LOCKED / UV_FROZEN environment variables cannot override locked=False.
+        args.extend(("--no-locked", "--no-frozen"))
     if layer.no_dev:
         args.append("--no-dev")
     if layer.no_install_project:
@@ -2297,7 +2304,18 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     # non-root installs under its own writable home directory.
     pnpm_home = "/opt/pnpm" if ctx.is_root else f"{ctx.home}/.local/share/pnpm"
     pnpm_bin = f"{pnpm_home}/bin"
+    store_target = _home_cache_target(_PNPM_STORE_REL_PATH, ctx)
     cache_mount = _home_cache_mount(_PNPM_STORE_REL_PATH, ctx)
+    # Name the store directory explicitly when BuildKit mounts it, because
+    # PNPM_HOME=/opt/pnpm would otherwise move the store out of the mount and
+    # into the image layer. Disable the global virtual store alongside it so
+    # pnpm >= 11 keeps global package files inside PNPM_HOME rather than
+    # symlinking them into the BuildKit cache mount (which unmounts after RUN).
+    store_args = (
+        ["--store-dir", store_target, "--config.enable-global-virtual-store=false"]
+        if cache_mount and store_target is not None
+        else []
+    )
     # BuildKit creates missing parent directories of a cache mount as root,
     # leaving non-root PNPM_HOME unwritable by the active user unless the
     # directory tree already exists before the mounted RUN executes.
@@ -2316,6 +2334,7 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
                 "add",
                 "-g",
                 *_pnpm_global_bin_dir_args(pnpm_bin, layer.pnpm_version),
+                *store_args,
                 *layer.packages,
             ],
         ),
@@ -2333,8 +2352,10 @@ def _pnpm_bootstrap_lines(
 
     ``install_prefix`` names where npm places pnpm and its launcher, which is what
     lets a non-root user install outside the image's root-owned global prefix.
-    ``extra_path_dirs`` follow pnpm's own ``bin`` directory on ``PATH``, for the
-    ``{home}/.local/bin`` an explicit ``--prefix`` install writes the launcher to.
+    ``extra_path_dirs`` follow pnpm's own ``bin`` directory on ``PATH``, for
+    ``PNPM_HOME`` itself (where pnpm releases before 11 place global binaries)
+    and the ``{home}/.local/bin`` an explicit ``--prefix`` install writes the
+    launcher to.
     """
     args = ["npm", "install", "-g"]
     if install_prefix is not None:
@@ -2352,18 +2373,26 @@ def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
     version_arg = "" if layer.pnpm_version is None else json.dumps(layer.pnpm_version)
     comment = f"# pnpm_setup({version_arg})"
     if ctx.is_root:
-        return [comment, *_pnpm_bootstrap_lines("/opt/pnpm", layer.pnpm_version)]
+        return [
+            comment,
+            *_pnpm_bootstrap_lines(
+                "/opt/pnpm",
+                layer.pnpm_version,
+                extra_path_dirs=("/opt/pnpm",),
+            ),
+        ]
     # A non-root user cannot write the image's root-owned npm global prefix, so
     # install under its own home. ``ctx.home`` fails closed when that home cannot
     # be resolved at render time.
     home = ctx.home.rstrip("/")
+    pnpm_home = f"{home}/.local/share/pnpm"
     return [
         comment,
         *_pnpm_bootstrap_lines(
-            f"{home}/.local/share/pnpm",
+            pnpm_home,
             layer.pnpm_version,
             install_prefix=f"{home}/.local",
-            extra_path_dirs=(f"{home}/.local/bin",),
+            extra_path_dirs=(pnpm_home, f"{home}/.local/bin"),
         ),
     ]
 

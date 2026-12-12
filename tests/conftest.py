@@ -533,24 +533,44 @@ def cleanup_build_context(context_dir: str) -> None:
 
 
 def staged_relative_tree(spec: ImageSpec) -> tuple[set[str], set[str]]:
-    """``(files, directories)`` staged under the build context's ``ctx_*`` tree, relative to it.
+    """``(files, directories)`` staged for the spec's source, relative to that root.
 
+    A source with an explicit context root keeps its repository-relative path, so
+    the staged root is the single entry the isolated context holds beside the
+    generated Dockerfile. Relocated sources land under their own ``ctx_*`` root.
     Directories are reported too so lazily synthesized ancestors of re-included
     files are observable alongside the staged files themselves.
     """
     context_dir, _ = spec._prepare_build_context()
     try:
-        ctx_root = next(Path(context_dir).glob("ctx_*"))
-        entries = list(ctx_root.rglob("*"))
-        files = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_file()}
-        dirs = {p.relative_to(ctx_root).as_posix() for p in entries if p.is_dir()}
+        staged_root = _staged_source_root(Path(context_dir))
+        entries = list(staged_root.rglob("*"))
+        files = {p.relative_to(staged_root).as_posix() for p in entries if p.is_file()}
+        dirs = {p.relative_to(staged_root).as_posix() for p in entries if p.is_dir()}
         return files, dirs
     finally:
         cleanup_build_context(context_dir)
 
 
+def _staged_source_root(context_dir: Path) -> Path:
+    """The one directory a spec's staged sources can be read from.
+
+    A spec that stages a single tree leaves exactly that entry beside the
+    generated Dockerfile. Otherwise the first relocated ``ctx_*`` tree is the
+    one a single-source spec staged, and a multi-source spec is read from the
+    context root itself.
+    """
+    entries = [entry for entry in context_dir.iterdir() if entry.name != "Dockerfile"]
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    for entry in entries:
+        if entry.name.startswith("ctx_"):
+            return entry
+    return context_dir
+
+
 def staged_relative_files(spec: ImageSpec) -> set[str]:
-    """Files staged directly under the build context's ``ctx_*`` tree, relative to it."""
+    """Files staged for the spec's source, relative to that staged root."""
     return staged_relative_tree(spec)[0]
 
 

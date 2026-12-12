@@ -454,10 +454,14 @@ source keeps its basename. Identical inputs staged from different scratch
 directories (`/tmp/run-123/app.whl` vs `/tmp/run-456/app.whl`) share one
 content hash and tag, so a build whose tag already exists returns that image
 after canonical rendering without staging a build context or exporting an
-image. When a build does run, the staged build context also uses
-host-path-independent paths (`ctx_<sha256>` for directories and
+image. When a build does run, a source with no explicit `context_dir` stages at
+a host-path-independent path (`ctx_<sha256>` for directories and
 `ctx_<sha256>/<basename>` for files), so relocated identical sources emit
-byte-identical `COPY` instructions for BuildKit layer cache reuse across runs.
+byte-identical `COPY` instructions for BuildKit layer cache reuse across runs. A
+source resolved against an explicit `context_dir` keeps its repository-relative
+path instead whenever the build can place it unambiguously, so its `COPY` and
+bind `source=` selectors match the ones a raw `docker buildx build ... <repo>`
+emits and can share BuildKit layers with it.
 For an auto-hashed source in
 an otherwise unchanged copy layer, changing its content, kind, image-facing
 basename, or mode bits does recalculate it, except that a directory source's own

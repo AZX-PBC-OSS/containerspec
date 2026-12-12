@@ -797,24 +797,18 @@ class TestMonorepoContextWorkflow:
 
         context_dir, dockerfile = spec._prepare_build_context()
         try:
-            staged_roots = sorted(
-                entry.name for entry in Path(context_dir).iterdir() if entry.name.startswith("ctx_")
-            )
-            trees = [
-                {
-                    path.relative_to(Path(context_dir) / name).as_posix()
-                    for path in (Path(context_dir) / name).rglob("*")
-                    if path.is_file()
-                }
-                for name in staged_roots
-            ]
-            assert {"index.html", "main.js", "public/brand/logo.png"} in trees
-            assert {"deploy.sh"} in trees
-            assert "dist/bundle.js" not in set().union(*trees)
-            assert "public/hero.png" not in set().union(*trees)
-            # COPY reads the staged context, never the caller's checkout path.
-            assert "COPY --chmod=0755 ctx_" in dockerfile
-            assert "COPY --chmod=0700 ctx_" in dockerfile
+            staged = Path(context_dir)
+            web_files = {
+                path.relative_to(staged / "web").as_posix()
+                for path in (staged / "web").rglob("*")
+                if path.is_file()
+            }
+            assert web_files == {"index.html", "main.js", "public/brand/logo.png"}
+            assert (staged / "scripts" / "deploy.sh").is_file()
+            # COPY reads the staged context at each source's repository-relative
+            # path, and never the caller's checkout path.
+            assert "COPY --chmod=0755 web /srv/web" in dockerfile
+            assert "COPY --chmod=0700 scripts/deploy.sh /usr/local/bin/deploy.sh" in dockerfile
             assert str(root) not in dockerfile
         finally:
             cleanup_build_context(context_dir)
@@ -841,7 +835,7 @@ class TestMonorepoContextWorkflow:
         assert built.hf_home == "/home/app/.cache/huggingface"
         assert len(backend.calls) == 1
         build_dockerfile = backend.calls[0]["dockerfile"]
-        assert "COPY --chmod=0755 ctx_" in build_dockerfile
-        assert "COPY --chmod=0700 ctx_" in build_dockerfile
+        assert "COPY --chmod=0755 web /srv/web" in build_dockerfile
+        assert "COPY --chmod=0700 scripts/deploy.sh /usr/local/bin/deploy.sh" in build_dockerfile
         assert "USER app" in build_dockerfile
         assert str(root) not in build_dockerfile

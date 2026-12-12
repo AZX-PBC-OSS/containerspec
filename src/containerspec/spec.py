@@ -1935,13 +1935,21 @@ class ImageSpec:
         buildkit: bool = True,
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
+        embed_dockerfile: bool = True,
     ) -> tuple[str, str]:
         """Stage local copy and host bind sources and render the build Dockerfile.
+
+        ``embed_dockerfile=False`` leaves the generated Dockerfile out of the
+        staged context, for a backend that receives it separately.
 
         Returns ``(context_path, effective_dockerfile)``.
         """
         return _build.prepare_build_context(
-            self, buildkit=buildkit, syntax=syntax, resolved_digests=resolved_digests
+            self,
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=resolved_digests,
+            embed_dockerfile=embed_dockerfile,
         )
 
     def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:

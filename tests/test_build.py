@@ -35,6 +35,7 @@ from containerspec import (
     MissingToolError,
     OciArtifact,
     OciTarget,
+    RegistryTarget,
     SecretMount,
     SpecValidationError,
 )
@@ -423,6 +424,113 @@ class TestZeroCopyBuildContext:
         staged = Path(backend.calls[0]["context_path"])
         assert staged != Path(".")
         assert not _path_exists(staged)
+
+
+class TestBuildContextDockerfileEmbedding:
+    """Only a backend that reads the Dockerfile from the context gets it embedded.
+
+    The classic builder resolves the Dockerfile inside the uploaded context, so a
+    context-root ``COPY .`` must fall back to a synthetic path. BuildKit and
+    Buildah hand the staged Dockerfile to the builder themselves, so the context
+    root stays free and ``COPY .`` keeps its repository path.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("backend_name", "embedded"),
+        [
+            pytest.param("docker", True, id="classic-docker"),
+            pytest.param("custom", True, id="custom-backend"),
+            pytest.param("buildkit", False, id="buildkit"),
+            pytest.param("buildah", False, id="buildah"),
+        ],
+    )
+    async def test_sets_the_embed_flag_for_each_backend_kind(
+        self, tmp_path: Path, backend_name: str, embedded: bool
+    ) -> None:
+        root = tmp_path / "repo"
+        root.mkdir()
+        (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ".", "/app"
+        )
+        observed: list[tuple[bool, str]] = []
+
+        async def record_export(*_args: Any, **kwargs: Any) -> None:
+            context_path = Path(str(kwargs["context_path"]))
+            observed.append(
+                (
+                    (context_path / "Dockerfile").is_file(),
+                    str(kwargs["dockerfile"]),
+                )
+            )
+            output_path = kwargs.get("output_path")
+            if output_path is not None:
+                await asyncio.to_thread(Path(str(output_path)).write_bytes, OCI_ARCHIVE_BYTES)
+
+        client = FakeDockerClient()
+        match backend_name:
+            case "custom":
+                await spec.build(
+                    "warden/test", client=client, backend=FakeBackend(on_export=record_export)
+                )
+            case "docker":
+                with patch.object(
+                    DockerBackend, "solve_and_export", autospec=True, side_effect=record_export
+                ):
+                    await spec.build(
+                        "warden/test", client=client, backend=DockerBackend(client=client)
+                    )
+            case "buildkit":
+                with patch.object(
+                    BuildKitBackend, "solve_and_export", autospec=True, side_effect=record_export
+                ):
+                    await spec.build("warden/test", client=client, backend=BuildKitBackend())
+            case _:
+                with (
+                    patch.object(
+                        BuildahBackend, "solve_and_export", autospec=True, side_effect=record_export
+                    ),
+                    patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+                ):
+                    await spec.build(
+                        OciTarget(path=str(tmp_path / "image.tar")),
+                        client=None,
+                        backend=BuildahBackend(),
+                    )
+
+        ((context_has_dockerfile, dockerfile),) = observed
+        assert context_has_dockerfile is embedded
+        if embedded:
+            # The Dockerfile occupies the context root, so ``COPY .`` falls back.
+            assert "COPY ctx_" in dockerfile
+        else:
+            assert "COPY . /app" in dockerfile
+
+    @pytest.mark.asyncio
+    async def test_the_embedding_switch_is_not_a_public_flag(self) -> None:
+        """Automatic staging stays internal: no public build surface accepts its switch."""
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+
+        # Each call is a deliberate type error: the switch must stay internal.
+        with pytest.raises(TypeError):
+            await spec.build(
+                "warden/test",
+                client=None,
+                embed_dockerfile=False,  # pyright: ignore[reportCallIssue]
+            )
+        with pytest.raises(TypeError):
+            BuildKitBackend(embed_dockerfile=False)  # pyright: ignore[reportCallIssue]
+        with pytest.raises(TypeError):
+            DockerTarget(
+                name="warden/test",
+                embed_dockerfile=False,  # pyright: ignore[reportCallIssue]
+            )
+        with pytest.raises(TypeError):
+            RegistryTarget(
+                name="warden/test",
+                embed_dockerfile=False,  # pyright: ignore[reportCallIssue]
+            )
 
 
 class TestBuildStagingCancellation:

@@ -27,7 +27,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -44,9 +44,15 @@ from containerspec._process import (
     redact_text,
 )
 from containerspec._staging import (
+    ContextPlacement,
+    ContextSource,
     StagingHandoff,
     bind_staging_handoff,
+    context_paths_overlap,
+    context_relative_path,
     hash_staged_copy_sources,
+    iter_tree_entries,
+    plan_context_layout,
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
@@ -55,6 +61,7 @@ from containerspec._staging import (
     stage_directory_tree,
     staged_name,
     symlinked_source_error,
+    validate_tree_selection,
 )
 from containerspec.backends import (
     BuildahBackend,
@@ -113,93 +120,262 @@ logger = logging.getLogger("containerspec")
 # Memoization key for staged content hashes: the (source, staged name) pairs plus
 # the layer's ignore patterns. The same sources staged to several destinations
 # hash once.
-type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
+type _StagedHashKey = tuple[tuple[tuple[str, Path], ...], tuple[str, ...]]
 # One staged source's identity: the resolved real host path, its kind, and the
 # ignore rules applied. Distinct host paths (including same relative names under
 # different context roots) stage separately, while equivalent spellings of the
 # same real host path (such as "./pkg" and "pkg") stage once.
 type _StagedSourceKey = tuple[str, bool, tuple[str, ...]]
+# A ledger key: one source's identity plus the destination it was placed at, so
+# a repository-relative reference and a relocated one stage their own copies
+# instead of silently sharing whichever path was claimed first.
+type _StagedPlacementKey = tuple[_StagedSourceKey, str | None]
 # Staged bind sources by spec index, then layer index, then mount index.
 type _StagedBindSources = dict[int, dict[int, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StagingRequest:
+    """One local source a build must place inside its isolated context.
+
+    Carries the layer's staging inputs beside the repository-relative facts the
+    layout planner needs, so a source's selection is walked and its identity
+    resolved exactly once per build.
+    """
+
+    source: str
+    host_path: Path
+    source_stat: os.stat_result
+    ignore: tuple[str, ...]
+    source_hash: str | None
+    content_hash: str
+    label: str
+    context: ContextSource
+
+    @property
+    def identity(self) -> _StagedSourceKey:
+        """The staging identity: real host path, kind, and ignore rules."""
+        return (self.context.real_path, self.context.is_dir, self.ignore)
 
 
 class _StagedSources:
     """Build-context staging ledger that stages each distinct source once.
 
-    ``Copy`` and host ``BindMount`` sources share one ledger, so the same host
-    path referenced by both reaches the build context exactly once. A staged
-    name is derived from content and canonical identity, never from a host
-    parent, so relocating a checkout keeps the emitted Dockerfile stable.
+    ``Copy`` and host ``BindMount`` sources share one ledger, so equivalent
+    references at the same destination reuse their staged content. A source
+    whose layout placement is repository-relative keeps that path; the rest get
+    a name derived from content and canonical identity, never from a host parent,
+    so relocating a checkout keeps the emitted Dockerfile stable.
     """
 
-    __slots__ = ("_key_by_name", "_name_by_key", "context_dir")
+    __slots__ = ("_name_by_placement", "_taken", "context_dir")
 
-    def __init__(self, context_dir: str) -> None:
+    def __init__(self, context_dir: str, *, reserved: Sequence[str] = ()) -> None:
         self.context_dir = context_dir
-        self._key_by_name: dict[str, _StagedSourceKey] = {}
-        self._name_by_key: dict[_StagedSourceKey, str] = {}
+        self._name_by_placement: dict[_StagedPlacementKey, str] = {}
+        # Every context-relative name in use: the repository paths this build
+        # reserves plus each generated name handed out below. Generated names
+        # avoid all of them, so a synthetic root can never shadow a real path.
+        self._taken: set[str] = {name for name in reserved if name}
 
     def __len__(self) -> int:
-        return len(self._key_by_name)
+        return len(self._name_by_placement)
 
-    def stage(
-        self,
-        *,
-        source: str,
-        source_path: Path,
-        source_stat: os.stat_result,
-        ignore: tuple[str, ...],
-        source_hash: str | None,
-        content_hash: str,
-        label: str,
-    ) -> str:
-        """Stage one source, returning its context-relative path.
+    def stage(self, request: _StagingRequest, placement: ContextPlacement) -> str:
+        """Stage one source, returning the context-relative path the build reads.
 
-        The same identity (resolved real host path, kind, ignore rules) stages
-        once even when several layers reference it with different relative
-        spellings. Distinct sources that collide on the content-addressed name
-        get deterministic duplicate slots, so each keeps its own metadata for
-        mutation re-verification.
+        A repository-relative placement is already planned: copy into that path
+        when ``writes_content`` is set, and otherwise record the path an ancestor
+        already staged. A synthetic placement allocates ``ctx_<sha256>`` and
+        stages there. The same source placed at the same destination always
+        resolves to the same name, so a source read by several layers, or by both
+        a copy and a bind mount, is staged once.
         """
-        if stat.S_ISLNK(source_stat.st_mode):
-            raise symlinked_source_error(source, label=label)
-        is_dir = stat.S_ISDIR(source_stat.st_mode)
-        if not is_dir and not stat.S_ISREG(source_stat.st_mode):
-            raise ValueError(f"Unsupported file type for {label} staging: {source_path}")
+        if stat.S_ISLNK(request.source_stat.st_mode):
+            raise symlinked_source_error(request.source, label=request.label)
+        is_dir = request.context.is_dir
+        if not is_dir and not stat.S_ISREG(request.source_stat.st_mode):
+            raise ValueError(
+                f"Unsupported file type for {request.label} staging: {request.host_path}"
+            )
 
-        key: _StagedSourceKey = (os.path.realpath(source_path), is_dir, ignore)
-        existing = self._name_by_key.get(key)
+        key: _StagedPlacementKey = (request.identity, placement.destination)
+        existing = self._name_by_placement.get(key)
         if existing is not None:
             return existing
 
-        dest_name: str | None = None
-        for duplicate_index in range(len(self._key_by_name) + 1):
+        name = placement.destination
+        if name is None:
+            name = self._allocate(request)
+        self._name_by_placement[key] = name
+        if name:
+            self._taken.add(name)
+        if not placement.writes_content:
+            if is_dir:
+                # Reusing an ancestor's bytes must not widen this source's own
+                # symlink containment boundary or skip its special-file checks.
+                staged_root = Path(self.context_dir) / name
+                validate_tree_selection(
+                    staged_root, iter_tree_entries(staged_root, ()), label=request.label
+                )
+            return name
+
+        destination = Path(self.context_dir) / name if name else Path(self.context_dir)
+        if is_dir:
+            stage_directory_tree(
+                request.host_path,
+                destination,
+                request.ignore,
+                label=request.label,
+                entries=request.context.entries,
+                dirs_exist_ok=name == "",
+            )
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(request.host_path, destination)
+        return name
+
+    def _allocate(self, request: _StagingRequest) -> str:
+        """Allocate a deterministic synthetic name that collides with nothing in use."""
+        for duplicate_index in range(len(self._taken) + 1):
             candidate = staged_name(
-                source,
-                basename=source_path.name,
-                is_dir=is_dir,
-                src_hash=source_hash,
-                content_hash=content_hash,
-                ignore=ignore,
+                request.source,
+                basename=request.host_path.name,
+                is_dir=request.context.is_dir,
+                src_hash=request.source_hash,
+                content_hash=request.content_hash,
+                ignore=request.ignore,
                 duplicate_index=duplicate_index,
             )
-            if candidate not in self._key_by_name:
-                dest_name = candidate
-                break
-        if dest_name is None:  # pragma: no cover - pigeonhole bound guarantees a slot
-            raise RuntimeError(f"Failed to allocate staged path for {source!r}")
+            if not any(
+                context_paths_overlap(candidate.casefold(), taken.casefold())
+                for taken in self._taken
+            ):
+                return candidate
+        raise RuntimeError(  # pragma: no cover - pigeonhole bound guarantees a slot
+            f"Failed to allocate staged path for {request.source!r}"
+        )
 
-        self._name_by_key[key] = dest_name
-        self._key_by_name[dest_name] = key
-        ctx_dest = Path(self.context_dir) / dest_name
-        ctx_dest.parent.mkdir(parents=True, exist_ok=True)
-        if is_dir:
-            # Staging and hashing share one ordered selection, so a
-            # denied-by-default tree stages exactly what it hashed.
-            stage_directory_tree(source_path, ctx_dest, ignore, label=label)
-        else:
-            shutil.copy2(source_path, ctx_dest)
-        return dest_name
+
+def _staging_request(
+    *,
+    source: str,
+    host_path: Path,
+    source_stat: os.stat_result,
+    ignore: tuple[str, ...],
+    source_hash: str | None,
+    content_hash: str,
+    label: str,
+    context_dir: str | None,
+) -> _StagingRequest:
+    """Build one staging request, walking a directory source's selection once."""
+    is_dir = stat.S_ISDIR(source_stat.st_mode)
+    entries: tuple[tuple[str, Path, os.stat_result], ...] = ()
+    if is_dir:
+        # This selection decides both collision analysis and the copy, so it is
+        # walked once here and reused by the ledger instead of walked twice.
+        entries = tuple(iter_tree_entries(host_path, ignore))
+    return _StagingRequest(
+        source=source,
+        host_path=host_path,
+        source_stat=source_stat,
+        ignore=ignore,
+        source_hash=source_hash,
+        content_hash=content_hash,
+        label=label,
+        context=ContextSource(
+            real_path=os.path.realpath(host_path),
+            context_root=os.path.realpath(context_dir) if context_dir is not None else None,
+            relative_path=context_relative_path(source) if context_dir is not None else "",
+            is_dir=is_dir,
+            entries=entries,
+        ),
+    )
+
+
+def _copy_requests(layer: Copy) -> list[_StagingRequest]:
+    """Resolve every source of one ``Copy`` layer into a staging request."""
+    requests: list[_StagingRequest] = []
+    for source_index, source in enumerate(layer.src_paths):
+        try:
+            host_path = resolve_copy_host_path(source, layer.context_dir)
+            source_stat = os.lstat(host_path)
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileNotFoundError(
+                f"copy() source {source!r} does not exist at build time. "
+                "build() stages every copy() source into the build context, so "
+                "each one must exist locally; only ignore= accepts glob "
+                "patterns. Use content_hash= to render a Dockerfile without "
+                "local sources."
+            ) from None
+        requests.append(
+            _staging_request(
+                source=source,
+                host_path=host_path,
+                source_stat=source_stat,
+                ignore=layer.ignore,
+                source_hash=(
+                    layer.src_hashes[source_index]
+                    if layer.auto_hashed and source_index < len(layer.src_hashes)
+                    else None
+                ),
+                content_hash=layer.content_hash,
+                label="copy()",
+                context_dir=layer.context_dir,
+            )
+        )
+    if layer.ignore:
+        require_ignore_directory([request.source_stat for request in requests])
+    return requests
+
+
+def _bind_request(mount: BindMount) -> _StagingRequest:
+    """Resolve one host ``BindMount`` source into a staging request."""
+    expected_hash = mount.require_content_hash()
+    source = mount.source
+    if source is None:  # pragma: no cover - construction requires a host source
+        raise SpecValidationError("bind mount host source cannot be empty")
+    try:
+        host_path = resolve_copy_host_path(source, mount.context_dir, label="bind mount")
+        source_stat = os.lstat(host_path)
+    except (FileNotFoundError, NotADirectoryError):
+        raise FileNotFoundError(
+            f"BindMount source {source!r} does not exist at build time. build() "
+            "stages every host bind source into the build context, so each one "
+            "must exist locally; pass content_hash= to render a Dockerfile "
+            "without local sources."
+        ) from None
+    if mount.ignore:
+        require_ignore_directory([source_stat], label="bind mount")
+    return _staging_request(
+        source=source,
+        host_path=host_path,
+        source_stat=source_stat,
+        ignore=cast(tuple[str, ...], mount.ignore),
+        source_hash=mount.src_hash,
+        content_hash=expected_hash,
+        label="bind mount",
+        context_dir=mount.context_dir,
+    )
+
+
+def _rendered_source(
+    request: _StagingRequest, placement: ContextPlacement, staged_name: str
+) -> str:
+    """Return the selector the build Dockerfile carries for one staged source.
+
+    A repository-relative source keeps the caller's spelling, so the emitted
+    ``COPY`` and bind ``source=`` read exactly as ``to_dockerfile()`` wrote them
+    and the builder resolves them against the same relative path. That spelling
+    is already validated as a relative path whose first character cannot be
+    ``-`` or ``+``, so it can never be mistaken for a directive flag.
+    """
+    return request.source if placement.destination is not None else staged_name
+
+
+def _staged_path(context_dir: str, staged_name: str) -> str:
+    """Absolute path of a context-relative staged name, with ``""`` the context root."""
+    return str(Path(context_dir) / staged_name) if staged_name else context_dir
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -461,6 +637,7 @@ def prepare_build_context(
     buildkit: bool = True,
     syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
+    embed_dockerfile: bool = True,
 ) -> tuple[str, str]:
     """Stage local copy and host bind sources and render the build Dockerfile.
 
@@ -470,6 +647,17 @@ def prepare_build_context(
     was hashed), verifies auto-hashed sources have not changed since spec
     construction, and renders the build Dockerfile directly from the domain model
     with those staged context-relative source paths.
+
+    A source given an explicit ``context_dir`` keeps its repository-relative path
+    inside the staged context whenever every other source in the build agrees on
+    what that path holds, so the emitted ``COPY`` and bind ``source=`` selectors
+    match the ones a raw ``docker buildx build ... <repo>`` emits and BuildKit
+    layer caches can be shared. Every conflict, and every source without a
+    ``context_dir``, falls back to a synthetic ``ctx_<sha256>`` path.
+
+    ``embed_dockerfile`` writes the rendered Dockerfile into the staged context
+    and reserves the paths it occupies. A backend that receives the Dockerfile
+    separately passes ``False`` so a context-root ``COPY .`` keeps its path.
 
     A build context can only be staged from real local paths, so every source
     must exist on disk. An explicit ``content_hash=`` skips construction-time
@@ -524,119 +712,87 @@ def prepare_build_context(
     )
 
     context_dir = tempfile.mkdtemp(prefix="containerspec-context-")
-    staged = _StagedSources(context_dir)
-    staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
-    staged_bind_by_spec: list[_StagedBindSources] = [{} for _ in all_specs]
-    staged_hashes: dict[_StagedHashKey, str] = {}
-    staged_bind_hashes: dict[tuple[str, str], str] = {}
-
     try:
+        requests: list[_StagingRequest] = []
+        copy_groups: list[tuple[int, int, Copy, tuple[int, ...]]] = []
         for spec_idx, layer_idx, layer in copy_entries:
-            src_stats: list[tuple[str, Path, os.stat_result]] = []
-            for src in layer.src_paths:
-                try:
-                    src_path = resolve_copy_host_path(src, layer.context_dir)
-                    st = os.lstat(src_path)
-                except (FileNotFoundError, NotADirectoryError):
-                    raise FileNotFoundError(
-                        f"copy() source {src!r} does not exist at build time. "
-                        "build() stages every copy() source into the build context, so "
-                        "each one must exist locally; only ignore= accepts glob "
-                        "patterns. Use content_hash= to render a Dockerfile without "
-                        "local sources."
-                    ) from None
-                src_stats.append((src, src_path, st))
-
-            if layer.ignore:
-                require_ignore_directory([st for _, _, st in src_stats])
-
-            layer_staged: list[str] = []
-            for source_idx, (src, src_path, st) in enumerate(src_stats):
-                src_hash = (
-                    layer.src_hashes[source_idx]
-                    if layer.auto_hashed and source_idx < len(layer.src_hashes)
-                    else None
-                )
-                layer_staged.append(
-                    staged.stage(
-                        source=src,
-                        source_path=src_path,
-                        source_stat=st,
-                        ignore=layer.ignore,
-                        source_hash=src_hash,
-                        content_hash=layer.content_hash,
-                        label="copy()",
-                    )
-                )
-
-            if layer.auto_hashed:
-                hash_key = (
-                    tuple(zip(layer.src_paths, layer_staged, strict=True)),
-                    layer.ignore,
-                )
-                staged_hash = staged_hashes.get(hash_key)
-                if staged_hash is None:
-                    staged_pairs = [
-                        (src, Path(context_dir) / dest_name)
-                        for src, dest_name in zip(layer.src_paths, layer_staged, strict=True)
-                    ]
-                    # Hash every staged byte without re-filtering so any over-staged
-                    # excluded file fails verification.
-                    staged_hash = hash_staged_copy_sources(staged_pairs)
-                    staged_hashes[hash_key] = staged_hash
-                if staged_hash != layer.content_hash:
-                    raise ValueError(
-                        f"copy() source {layer.src!r} changed after spec construction "
-                        f"(expected {layer.content_hash[:16]}, got {staged_hash[:16]}). "
-                        "Reconstruct the ImageSpec to include the updated files."
-                    )
-
-            staged_by_spec[spec_idx][layer_idx] = tuple(layer_staged)
-
+            layer_requests = _copy_requests(layer)
+            start = len(requests)
+            requests.extend(layer_requests)
+            copy_groups.append((spec_idx, layer_idx, layer, tuple(range(start, len(requests)))))
+        bind_groups: list[tuple[int, int, int, BindMount, int]] = []
         for spec_idx, layer_idx, mount_idx, mount in bind_entries:
-            expected_hash = mount.require_content_hash()
-            source = mount.source
-            if source is None:  # pragma: no cover - construction requires a host source
-                raise SpecValidationError("bind mount host source cannot be empty")
-            try:
-                source_path = resolve_copy_host_path(source, mount.context_dir, label="bind mount")
-                source_stat = os.lstat(source_path)
-            except (FileNotFoundError, NotADirectoryError):
-                raise FileNotFoundError(
-                    f"BindMount source {source!r} does not exist at build time. build() "
-                    "stages every host bind source into the build context, so each one "
-                    "must exist locally; pass content_hash= to render a Dockerfile "
-                    "without local sources."
-                ) from None
+            bind_groups.append((spec_idx, layer_idx, mount_idx, mount, len(requests)))
+            requests.append(_bind_request(mount))
 
-            if mount.ignore:
-                require_ignore_directory([source_stat], label="bind mount")
+        layout = plan_context_layout(
+            [request.context for request in requests], embed_dockerfile=embed_dockerfile
+        )
+        staged = _StagedSources(
+            context_dir,
+            reserved=[
+                placement.destination
+                for placement in layout.placements
+                if placement.destination is not None
+            ],
+        )
+        staged_names: list[str] = [""] * len(requests)
+        for index, placement in layout.staging_order():
+            staged_names[index] = staged.stage(requests[index], placement)
 
-            dest_name = staged.stage(
-                source=source,
-                source_path=source_path,
-                source_stat=source_stat,
-                ignore=cast(tuple[str, ...], mount.ignore),
-                source_hash=mount.src_hash,
-                content_hash=expected_hash,
-                label="bind mount",
+        staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
+        staged_bind_by_spec: list[_StagedBindSources] = [{} for _ in all_specs]
+        staged_hashes: dict[_StagedHashKey, str] = {}
+        staged_bind_hashes: dict[tuple[str, str], str] = {}
+
+        for spec_idx, layer_idx, layer, indices in copy_groups:
+            staged_by_spec[spec_idx][layer_idx] = tuple(
+                _rendered_source(requests[index], layout.placements[index], staged_names[index])
+                for index in indices
             )
-            staged_bind_by_spec[spec_idx].setdefault(layer_idx, {})[mount_idx] = dest_name
+            if not layer.auto_hashed:
+                continue
+            # Every staged byte is hashed again without re-filtering, so any
+            # over-staged excluded file fails verification even when an ancestor
+            # copy already placed this source.
+            staged_pairs = tuple(
+                (requests[index].source, Path(_staged_path(context_dir, staged_names[index])))
+                for index in indices
+            )
+            hash_key = (staged_pairs, layer.ignore)
+            staged_hash = staged_hashes.get(hash_key)
+            if staged_hash is None:
+                staged_hash = hash_staged_copy_sources(staged_pairs)
+                staged_hashes[hash_key] = staged_hash
+            if staged_hash != layer.content_hash:
+                raise ValueError(
+                    f"copy() source {layer.src!r} changed after spec construction "
+                    f"(expected {layer.content_hash[:16]}, got {staged_hash[:16]}). "
+                    "Reconstruct the ImageSpec to include the updated files."
+                )
 
-            if mount.auto_hashed:
-                bind_hash_key = (source, dest_name)
-                staged_hash = staged_bind_hashes.get(bind_hash_key)
-                if staged_hash is None:
-                    staged_hash = hash_staged_copy_sources(
-                        [(source, Path(context_dir) / dest_name)], label="bind mount"
-                    )
-                    staged_bind_hashes[bind_hash_key] = staged_hash
-                if staged_hash != expected_hash:
-                    raise ValueError(
-                        f"BindMount source {source!r} changed after spec construction "
-                        f"(expected {expected_hash[:16]}, got {staged_hash[:16]}). "
-                        "Reconstruct the ImageSpec to include the updated files."
-                    )
+        for spec_idx, layer_idx, mount_idx, mount, index in bind_groups:
+            expected_hash = mount.require_content_hash()
+            source = requests[index].source
+            staged_bind_by_spec[spec_idx].setdefault(layer_idx, {})[mount_idx] = _rendered_source(
+                requests[index], layout.placements[index], staged_names[index]
+            )
+            if not mount.auto_hashed:
+                continue
+            staged_path = _staged_path(context_dir, staged_names[index])
+            bind_hash_key = (source, staged_path)
+            staged_hash = staged_bind_hashes.get(bind_hash_key)
+            if staged_hash is None:
+                staged_hash = hash_staged_copy_sources(
+                    [(source, Path(staged_path))], label="bind mount"
+                )
+                staged_bind_hashes[bind_hash_key] = staged_hash
+            if staged_hash != expected_hash:
+                raise ValueError(
+                    f"BindMount source {source!r} changed after spec construction "
+                    f"(expected {expected_hash[:16]}, got {staged_hash[:16]}). "
+                    "Reconstruct the ImageSpec to include the updated files."
+                )
 
         dockerfile = _graph.render_dockerfile(
             spec,
@@ -646,8 +802,8 @@ def prepare_build_context(
             staged_copy_sources=staged_by_spec,
             staged_bind_sources=staged_bind_by_spec,
         )
-        df_path = Path(context_dir) / "Dockerfile"
-        df_path.write_text(dockerfile, encoding="utf-8")
+        if embed_dockerfile:
+            (Path(context_dir) / "Dockerfile").write_text(dockerfile, encoding="utf-8")
     except BaseException:
         remove_tree(context_dir)
         raise
@@ -657,6 +813,9 @@ def prepare_build_context(
         extra={
             "layer_count": staged_layer_count,
             "staged_count": len(staged),
+            "relative_source_count": layout.relative_source_count,
+            "fallback_source_count": layout.fallback_source_count,
+            "fallback_reasons": ",".join(layout.fallback_reasons),
             "elapsed_seconds": round(time.monotonic() - started, 3),
         },
     )
@@ -1051,6 +1210,13 @@ async def execute_build(
                                 buildkit=use_buildkit,
                                 syntax=validated_syntax,
                                 resolved_digests=effective_digests,
+                                # Only the classic builder reads the Dockerfile out of
+                                # the context; BuildKit and Buildah receive it as their
+                                # own temporary file, so reserving the root Dockerfile
+                                # path would needlessly cost a context-root ``COPY .``.
+                                embed_dockerfile=not isinstance(
+                                    backend, BuildKitBackend | BuildahBackend
+                                ),
                             ),
                         ),
                         abandoned_extra={"operation": "stage_build_context"},

@@ -267,6 +267,34 @@ class TestParentsCopyCanonicalIdentity:
         assert self._source_identity(first) != self._source_identity(second)
         assert first.content_hash(client=None) != second.content_hash(client=None)
 
+    def test_parent_preserved_directory_root_mode_changes_identity(self, tmp_path: Path) -> None:
+        """Unlike a flat directory copy, --parents places the source directory itself."""
+        repo = self._workspace(tmp_path)
+        package = repo / "packages" / "a"
+        package.chmod(0o700)
+        base = self._base(repo)
+        original = base.copy("packages/a", "/app/", parents=True)
+
+        package.chmod(0o755)
+        changed = base.copy("packages/a", "/app/", parents=True)
+
+        assert changed.content_hash(client=None) != original.content_hash(client=None)
+
+    @pytest.mark.parametrize("ancestor", ["packages", "packages/a"])
+    def test_preserved_parent_directory_mode_changes_identity(
+        self, tmp_path: Path, ancestor: str
+    ) -> None:
+        """BuildKit carries every preserved ancestor's mode, not only the source root's."""
+        repo = self._workspace(tmp_path)
+        (repo / ancestor).chmod(0o700)
+        base = self._base(repo)
+        original = base.copy("packages/a/pyproject.toml", "/app/", parents=True)
+
+        (repo / ancestor).chmod(0o755)
+        changed = base.copy("packages/a/pyproject.toml", "/app/", parents=True)
+
+        assert changed.content_hash(client=None) != original.content_hash(client=None)
+
     def test_relative_spelling_and_relocated_context_share_one_identity(
         self, tmp_path: Path
     ) -> None:
@@ -483,6 +511,18 @@ class TestValidationErrors:
 
         with pytest.raises(FileNotFoundError, match="does not exist"):
             ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app")
+
+    def test_copy_missing_parent_preserving_source_raises_file_not_found(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing parents source keeps the same absent-source diagnostic."""
+        from containerspec import ImageSpec
+
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                "missing/pyproject.toml", "/app/", parents=True
+            )
 
     @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
     def test_copy_symlinked_source_root_raises(self, tmp_path: Path, target_exists: bool) -> None:

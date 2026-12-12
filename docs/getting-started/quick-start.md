@@ -464,8 +464,10 @@ bind `source=` selectors match the ones a raw `docker buildx build ... <repo>`
 emits and can share BuildKit layers with it.
 For an auto-hashed source in
 an otherwise unchanged copy layer, changing its content, kind, image-facing
-basename, or mode bits does recalculate it, except that a directory source's own
-root mode is ignored because Docker copies only its contents. A source passed
+basename, or mode bits does recalculate it. A flat directory copy ignores its
+own root mode because Docker copies only its contents; with `parents=True`, the
+source directory itself reaches the image, so its root mode participates in the
+hash, as does the mode of every parent directory preserved above it. A source passed
 with an explicit `content_hash=` is never statted, so it canonicalises as a file:
 a directory
 keeps its basename instead of `"."`, and a glob-like name keeps its full source
@@ -492,6 +494,59 @@ directory fails closed; the root itself may be a symlink. The root never reaches
 the Dockerfile, staged names, or content hash, so identical trees from two
 checkouts build and cache identically — while two stages copying the same
 relative source from different roots are a real stage-name conflict.
+
+### Preserving parent directories with `copy(parents=True)`
+
+Plain `COPY` flattens basenames into the destination, so one layer holding
+`packages/a/pyproject.toml` and `packages/b/pyproject.toml` would collide.
+`parents=True` renders `COPY --parents`, which keeps each source's relative
+directories under the destination:
+
+```python
+from pathlib import Path
+
+from containerspec import ImageSpec
+
+repo = "./repo"
+manifests = sorted(
+    path.relative_to(repo).as_posix()
+    for path in (Path(repo) / "packages").glob("*/pyproject.toml")
+)
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+    .workdir("/app")
+    .copy(manifests, "./", parents=True)
+)
+```
+
+The rendered instruction is `COPY --parents packages/a/pyproject.toml ... ./`,
+so both manifests keep their workspace paths. `--parents` needs a directory
+destination ending in `/` even for one source, and every source must be a
+relative path below the context root: absolute paths, `..` segments,
+an internal or trailing `.` segment, and the context root itself (`.`/`./`)
+raise `ValueError`, while a leading `./` stays valid and normalizes away.
+
+`--parents` is stable from `docker/dockerfile:1.20`, so an omitted `syntax=`
+promotes the `# syntax=` directive to that frontend across `to_dockerfile()`,
+`content_hash()`, `tag()`, and `build()`; an explicit value or `syntax=None`
+is honoured verbatim and becomes the caller's responsibility. `buildkit=False`
+rejects the layer, and so does `BuildahBackend` (before digest lookup, cache
+lookup, or staging) because stable Buildah `COPY` cannot preserve parent
+directories; `BuildKitBackend` supports it.
+
+Staging keeps the image layout correct without exposing the host tree. A source
+with `context_dir=` is staged at its repository-relative path whenever the
+layout allows it, so the emitted selector matches a raw Buildx build of the
+same Dockerfile and the staged bytes are shared with a covering `COPY .` of the
+same root. A fallback source (no `context_dir`, a path conflict, or a differing
+selection) lives under a deterministic `ctx_<sha256>` prefix and renders
+`COPY --parents ctx_<sha256>/./packages/a/pyproject.toml /app/`; BuildKit strips
+the prefix at the `/./` pivot, so the image gets
+`/app/packages/a/pyproject.toml` with no `ctx_*` wrapper. Each preserved parent
+directory is staged with its host mode, so directory permissions match a raw
+build of the same repository. Build-time re-verification hashes staged bytes
+with the same parent-aware identity, so a manifest, directory, or preserved
+parent directory's mode edited after spec construction still fails loudly.
 
 ### Sharing BuildKit layers with raw `docker buildx build`
 
@@ -915,6 +970,9 @@ image is fetched. Non-`None` values are validated as image references (in both
 portable switch. In BuildKit mode the effective `syntax` is part of the root
 `render_sha256`/tag, so `build(syntax=s).tag == tag(..., syntax=s)`; portable
 hashes stay syntax-neutral, and a non-`None` `syntax` is still validated there.
+When `syntax=` is omitted, a spec that copies with `parents=True` promotes the
+directive to `docker/dockerfile:1.20`, the first frontend where `COPY --parents`
+is stable; an explicit value (including `syntax=None`) is never promoted.
 
 ```python
 from containerspec import ImageSpec

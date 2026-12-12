@@ -3978,6 +3978,44 @@ class TestPresentationFormattingBuild:
         assert script.stdout.decode().splitlines() == ["one", "two"]
 
 
+class TestCopyParentsBuildkitSemantics:
+    @pytest.mark.asyncio
+    async def test_copy_parents_directory_modes_match_a_raw_buildx_build(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        (repo / "packages" / "a").mkdir(parents=True)
+        (repo / "packages").chmod(0o701)
+        (repo / "packages" / "a").chmod(0o700)
+        (repo / "packages" / "a" / "pyproject.toml").write_text("name = 'a'\n")
+        syntax = _pin_e2e_image("docker/dockerfile:1.20")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("packages/a/", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        staged = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-staged-modes"),
+            backend=_default_buildkit_backend(),
+            syntax=syntax,
+        )
+        raw_tag = docker_tag_factory("containerspec-test-copy-parents-raw-modes")
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(spec.to_dockerfile(syntax=syntax))
+        raw = _buildx_build_rendered_dockerfile(context=repo, dockerfile=dockerfile, tag=raw_tag)
+        assert raw.returncode == 0, raw.stderr.decode(errors="replace")
+
+        for path in ("/app/packages", "/app/packages/a"):
+            staged_mode = _docker_run(staged.tag, "stat", "-c", "%a", path)
+            raw_mode = _docker_run(raw_tag, "stat", "-c", "%a", path)
+            assert staged_mode.returncode == 0, staged_mode.stderr.decode(errors="replace")
+            assert raw_mode.returncode == 0, raw_mode.stderr.decode(errors="replace")
+            assert staged_mode.stdout == raw_mode.stdout, path
+
+
 class TestBuildkitCopyChmodAndMounts:
     """Real BuildKit builds for ``COPY --chmod``, cache mounts, bind mounts, and secret mounts.
 

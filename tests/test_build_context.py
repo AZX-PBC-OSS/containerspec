@@ -103,6 +103,17 @@ def _copy_targets(dockerfile: str) -> dict[str, str]:
     return targets
 
 
+def _copy_parents_sources(dockerfile: str, dest: str) -> list[str]:
+    """The ``COPY --parents`` sources rendered for ``dest``."""
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY --parents "):
+            continue
+        source_text, target = line.removeprefix("COPY --parents ").rsplit(" ", 1)
+        if target == dest:
+            return source_text.split()
+    raise AssertionError(f"No 'COPY --parents ... {dest}' line in:\n{dockerfile}")
+
+
 def _staged_entries(context_dir: str) -> list[str]:
     """Top-level staged ``ctx_*`` roots inside ``context_dir``."""
     return sorted(top.name for top in Path(context_dir).iterdir() if top.name != "Dockerfile")
@@ -3276,3 +3287,488 @@ class TestRepoRelativeContextStaging:
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
+
+
+class TestCopyParentsStaging:
+    """``Copy(parents=True)`` stages each source under its own relative path."""
+
+    def test_flat_staged_names_are_unchanged_by_the_parents_parameter(self) -> None:
+        """A ``parents=False`` name stays byte-identical to its pre-parents value.
+
+        Stable staged names are part of the cross-release cache contract: a
+        ``parents=False`` spec must keep producing the same context path, so an
+        unchanged copy layer still shares BuildKit cache with earlier releases.
+        """
+        from containerspec._staging import staged_name
+
+        assert staged_name(
+            "packages/a/pyproject.toml", basename="pyproject.toml", src_hash="a" * 64
+        ) == ("ctx_7fa13a53bcaf9e89d22beefe28e8060b008477b03cd7ae76369b9489e80be5e9/pyproject.toml")
+        assert staged_name("packages/a", basename="a", is_dir=True, src_hash="b" * 64) == (
+            "ctx_e248096a75b746be2aebc8ca4cc09238685b59f71489da2ff05679bcc91519b8"
+        )
+
+    @staticmethod
+    def _monorepo(tmp_path: Path) -> Path:
+        root = tmp_path / "repo"
+        (root / "packages" / "a").mkdir(parents=True)
+        (root / "packages" / "b").mkdir()
+        (root / "packages" / "a" / "pyproject.toml").write_text(
+            "[project]\nname = 'a'\n", encoding="utf-8"
+        )
+        (root / "packages" / "b" / "pyproject.toml").write_text(
+            "[project]\nname = 'b'\n", encoding="utf-8"
+        )
+        return root
+
+    def test_repository_relative_sources_keep_their_parent_directories(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ["packages/a/pyproject.toml", "packages/b/pyproject.toml"], "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert (
+                "COPY --parents packages/a/pyproject.toml packages/b/pyproject.toml /app/"
+                in dockerfile
+            )
+            staged = Path(context_dir)
+            assert (staged / "packages" / "a" / "pyproject.toml").read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+            assert (staged / "packages" / "b" / "pyproject.toml").read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'b'\n"
+            # Repository-relative placement never adds a synthetic wrapper.
+            assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_repository_relative_staging_materializes_preserved_directory_modes(
+        self, tmp_path: Path
+    ) -> None:
+        """BuildKit copies each preserved ancestor's mode out of the staged context."""
+        root = self._monorepo(tmp_path)
+        (root / "packages").chmod(0o701)
+        (root / "packages" / "a").chmod(0o700)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+
+        context_dir, _ = spec._prepare_build_context()
+        try:
+            staged = Path(context_dir)
+            assert stat.S_IMODE((staged / "packages").stat().st_mode) == 0o701
+            assert stat.S_IMODE((staged / "packages" / "a").stat().st_mode) == 0o700
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_synthetic_fallback_staging_materializes_preserved_directory_modes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The synthetic pivot carries preserved ancestor modes just like a raw build."""
+        root = self._monorepo(tmp_path)
+        (root / "packages").chmod(0o750)
+        (root / "packages" / "a").chmod(0o700)
+        monkeypatch.chdir(root)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (selector,) = _copy_parents_sources(dockerfile, "/app/")
+            prefix, _, _ = selector.partition("/./")
+            staged = Path(context_dir) / prefix
+            assert stat.S_IMODE((staged / "packages").stat().st_mode) == 0o750
+            assert stat.S_IMODE((staged / "packages" / "a").stat().st_mode) == 0o700
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_repository_relative_parents_copy_shares_bytes_with_a_root_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy(".", "/src")
+            .copy("packages/a/pyproject.toml", "/app/", parents=True)
+        )
+        file_copies = _spy_single_file_copies(monkeypatch)
+
+        context_dir, dockerfile = spec._prepare_build_context(embed_dockerfile=False)
+        try:
+            assert "COPY . /src" in dockerfile
+            assert "COPY --parents packages/a/pyproject.toml /app/" in dockerfile
+            # The root copy already staged the manifest; the parents copy reuses it.
+            assert file_copies.call_count == 0
+            assert (Path(context_dir) / "packages" / "a" / "pyproject.toml").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_synthetic_fallback_hides_the_prefix_behind_the_parent_pivot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        monkeypatch.chdir(root)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (selector,) = _copy_parents_sources(dockerfile, "/app/")
+            prefix, pivot, preserved = selector.partition("/./")
+            assert pivot == "/./"
+            assert re.fullmatch(r"ctx_[0-9a-f]{64}", prefix)
+            assert preserved == "packages/a/pyproject.toml"
+            # BuildKit reads up to the pivot and appends the preserved path, so the
+            # staged bytes must sit under the prefix at that same relative path.
+            assert (Path(context_dir) / prefix / "packages" / "a" / "pyproject.toml").read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_synthetic_fallback_directory_keeps_its_own_directory_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        monkeypatch.chdir(root)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "packages/a", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (selector,) = _copy_parents_sources(dockerfile, "/app/")
+            prefix, _, preserved = selector.partition("/./")
+            assert preserved == "packages/a"
+            assert (Path(context_dir) / prefix / "packages" / "a" / "pyproject.toml").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_flat_and_parents_copies_of_one_file_stage_separately(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        monkeypatch.chdir(root)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy("packages/a/pyproject.toml", "/flat/")
+            .copy("packages/a/pyproject.toml", "/app/", parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            flat = _copy_targets(dockerfile)["/flat/"]
+            (parents_selector,) = _copy_parents_sources(dockerfile, "/app/")
+            prefix, _, preserved = parents_selector.partition("/./")
+            assert flat != parents_selector
+            assert flat.endswith("/pyproject.toml")
+            assert preserved == "packages/a/pyproject.toml"
+            assert (Path(context_dir) / flat).read_text(encoding="utf-8") == (
+                "[project]\nname = 'a'\n"
+            )
+            assert (Path(context_dir) / prefix / "packages" / "a" / "pyproject.toml").read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+            assert (
+                len(
+                    [
+                        entry
+                        for entry in Path(context_dir).iterdir()
+                        if entry.name.startswith("ctx_")
+                    ]
+                )
+                == 2
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
+    @pytest.mark.parametrize("parents_first", [False, True], ids=["flat-first", "parents-first"])
+    def test_mixed_modes_share_repo_bytes_without_sharing_hash_results(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parents_first: bool
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        base = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+        if parents_first:
+            spec = base.copy("packages/a/pyproject.toml", "/app/", parents=True).copy(
+                "packages/a/pyproject.toml", "/flat/"
+            )
+        else:
+            spec = base.copy("packages/a/pyproject.toml", "/flat/").copy(
+                "packages/a/pyproject.toml", "/app/", parents=True
+            )
+        file_copies = _spy_single_file_copies(monkeypatch)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "COPY packages/a/pyproject.toml /flat/" in dockerfile
+            assert "COPY --parents packages/a/pyproject.toml /app/" in dockerfile
+            assert file_copies.call_count == 1
+            assert (Path(context_dir) / "packages" / "a" / "pyproject.toml").is_file()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_fallbacks_preserving_different_paths_from_one_file_do_not_alias(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        (root / "alias").symlink_to("packages", target_is_directory=True)
+        monkeypatch.chdir(root)
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy("packages/a/pyproject.toml", "/one/", parents=True)
+            .copy("alias/a/pyproject.toml", "/two/", parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (first_selector,) = _copy_parents_sources(dockerfile, "/one/")
+            (second_selector,) = _copy_parents_sources(dockerfile, "/two/")
+            first_prefix, _, first_preserved = first_selector.partition("/./")
+            second_prefix, _, second_preserved = second_selector.partition("/./")
+            assert first_prefix != second_prefix
+            assert first_preserved == "packages/a/pyproject.toml"
+            assert second_preserved == "alias/a/pyproject.toml"
+            assert (Path(context_dir) / first_prefix / first_preserved).read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+            assert (Path(context_dir) / second_prefix / second_preserved).read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_parent_aware_reverification_catches_a_mutated_file(self, tmp_path: Path) -> None:
+        root = self._monorepo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+        (root / "packages" / "a" / "pyproject.toml").write_text(
+            "[project]\nname = 'changed'\n", encoding="utf-8"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_parent_aware_reverification_catches_a_mutated_directory(self, tmp_path: Path) -> None:
+        root = self._monorepo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a", "/app/", parents=True
+        )
+        (root / "packages" / "a" / "pyproject.toml").write_text(
+            "[project]\nname = 'changed'\n", encoding="utf-8"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_parent_aware_reverification_catches_a_mutated_directory_root_mode(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        package = root / "packages" / "a"
+        package.chmod(0o700)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a", "/app/", parents=True
+        )
+        package.chmod(0o755)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize("ancestor", ["packages", "packages/a"])
+    def test_parent_aware_reverification_catches_a_mutated_parent_directory_mode(
+        self, tmp_path: Path, ancestor: str
+    ) -> None:
+        root = self._monorepo(tmp_path)
+        (root / ancestor).chmod(0o700)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+        (root / ancestor).chmod(0o755)
+        before = _leaked_context_dirs()
+        context_dir: str | None = None
+
+        try:
+            with pytest.raises(ValueError, match="changed after spec construction"):
+                context_dir, _ = spec._prepare_build_context()
+        finally:
+            if context_dir is not None:
+                cleanup_build_context(context_dir)
+
+        assert _leaked_context_dirs() == before
+
+    def test_literal_glob_characters_in_the_preserved_path_are_escaped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "packages" / "a").mkdir(parents=True)
+        (root / "packages" / "a" / "artifact[1].toml").write_text("literal\n", encoding="utf-8")
+        monkeypatch.chdir(root)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "packages/a/artifact[1].toml", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (selector,) = _copy_parents_sources(dockerfile, "/app/")
+            prefix, _, preserved = selector.partition("/./")
+            assert preserved == "packages/a/artifact[[]1].toml"
+            assert (Path(context_dir) / prefix / "packages" / "a" / "artifact[1].toml").read_text(
+                encoding="utf-8"
+            ) == "literal\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_ignore_conflict_preserves_each_parent_copy_selection(self, tmp_path: Path) -> None:
+        root = self._monorepo(tmp_path)
+        (root / "packages" / "a" / "ignored.txt").write_text("excluded\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root)
+            .copy("packages/a", "/all/", parents=True)
+            .copy("packages/a", "/filtered/", parents=True, ignore=["ignored.txt"])
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (all_selector,) = _copy_parents_sources(dockerfile, "/all/")
+            (filtered_selector,) = _copy_parents_sources(dockerfile, "/filtered/")
+            all_prefix, all_pivot, all_preserved = all_selector.partition("/./")
+            filtered_prefix, filtered_pivot, filtered_preserved = filtered_selector.partition("/./")
+            assert all_pivot == filtered_pivot == "/./"
+            assert all_prefix != filtered_prefix
+            assert all_preserved == filtered_preserved == "packages/a"
+            assert (Path(context_dir) / all_prefix / all_preserved / "ignored.txt").is_file()
+            assert not (
+                Path(context_dir) / filtered_prefix / filtered_preserved / "ignored.txt"
+            ).exists()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_conflicting_roots_fall_back_with_the_preserved_relative_path(
+        self, tmp_path: Path
+    ) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, name in ((first, "a"), (second, "b")):
+            (root / "packages" / "a").mkdir(parents=True)
+            (root / "packages" / "a" / "pyproject.toml").write_text(
+                f"[project]\nname = '{name}'\n", encoding="utf-8"
+            )
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=first)
+            .copy("packages/a/pyproject.toml", "/one/", parents=True)
+            .copy("packages/a/pyproject.toml", "/two/", context_dir=second, parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (first_selector,) = _copy_parents_sources(dockerfile, "/one/")
+            (second_selector,) = _copy_parents_sources(dockerfile, "/two/")
+            first_prefix, _, first_preserved = first_selector.partition("/./")
+            second_prefix, _, second_preserved = second_selector.partition("/./")
+            assert first_prefix != second_prefix
+            assert first_preserved == second_preserved == "packages/a/pyproject.toml"
+            assert (Path(context_dir) / first_prefix / first_preserved).read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+            assert (Path(context_dir) / second_prefix / second_preserved).read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'b'\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_differing_ancestor_modes_from_two_roots_fall_back_to_synthetic_paths(
+        self, tmp_path: Path
+    ) -> None:
+        """One staged ancestor path cannot carry two roots' directory modes."""
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, mode, package in ((first, 0o701, "one"), (second, 0o755, "two")):
+            (root / "packages" / package).mkdir(parents=True)
+            (root / "packages").chmod(mode)
+            (root / "packages" / package / "pyproject.toml").write_text(
+                f"[project]\nname = '{package}'\n", encoding="utf-8"
+            )
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=first)
+            .copy("packages/one/pyproject.toml", "/one/", parents=True)
+            .copy("packages/two/pyproject.toml", "/two/", context_dir=second, parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            (first_selector,) = _copy_parents_sources(dockerfile, "/one/")
+            (second_selector,) = _copy_parents_sources(dockerfile, "/two/")
+            first_prefix, first_pivot, first_preserved = first_selector.partition("/./")
+            second_prefix, second_pivot, second_preserved = second_selector.partition("/./")
+            assert first_pivot == second_pivot == "/./"
+            assert first_prefix != second_prefix
+            assert first_preserved == "packages/one/pyproject.toml"
+            assert second_preserved == "packages/two/pyproject.toml"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_matching_ancestor_modes_keep_repository_relative_paths(self, tmp_path: Path) -> None:
+        """Agreeing ancestor modes stay shareable, so the fallback is not blanket."""
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, package in ((first, "one"), (second, "two")):
+            (root / "packages" / package).mkdir(parents=True)
+            (root / "packages").chmod(0o755)
+            (root / "packages" / package / "pyproject.toml").write_text(
+                f"[project]\nname = '{package}'\n", encoding="utf-8"
+            )
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=first)
+            .copy("packages/one/pyproject.toml", "/one/", parents=True)
+            .copy("packages/two/pyproject.toml", "/two/", context_dir=second, parents=True)
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/one/") == ["packages/one/pyproject.toml"]
+            assert _copy_parents_sources(dockerfile, "/two/") == ["packages/two/pyproject.toml"]
+            staged = Path(context_dir)
+            assert (staged / "packages" / "one" / "pyproject.toml").is_file()
+            assert (staged / "packages" / "two" / "pyproject.toml").is_file()
+            assert stat.S_IMODE((staged / "packages").stat().st_mode) == 0o755
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_synthetic_prefix_is_host_path_independent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        selectors: list[list[str]] = []
+        for name in ("first", "second"):
+            root = tmp_path / name / "repo"
+            (root / "packages" / "a").mkdir(parents=True)
+            (root / "packages" / "a" / "pyproject.toml").write_text(
+                "[project]\nname = 'demo'\n", encoding="utf-8"
+            )
+            monkeypatch.chdir(root)
+            spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+                "packages/a/pyproject.toml", "/app/", parents=True
+            )
+            context_dir, dockerfile = spec._prepare_build_context()
+            try:
+                selectors.append(_copy_parents_sources(dockerfile, "/app/"))
+            finally:
+                cleanup_build_context(context_dir)
+
+        assert selectors[0] == selectors[1]

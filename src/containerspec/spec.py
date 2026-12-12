@@ -1283,7 +1283,9 @@ class ImageSpec:
         the context root itself (``.``/``./``) are rejected at construction. A
         leading ``./`` stays valid. The parent directories are part of image
         identity, so the same bytes at ``packages/a/pyproject.toml`` and
-        ``packages/b/pyproject.toml`` produce different hashes.
+        ``packages/b/pyproject.toml`` produce different hashes; so does each
+        preserved directory's mode, because BuildKit copies those directories
+        into the image with it.
 
         ``COPY --parents`` is BuildKit-only: :meth:`to_dockerfile` promotes an
         omitted ``syntax=`` to ``docker/dockerfile:1.20``, the first frontend
@@ -2280,11 +2282,27 @@ class ImageSpec:
         ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
         ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
         ``run_script()`` body with a leading
-        ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
-        backend and raises ``ValueError`` before staging or backend execution
+        ``#!`` shebang and no explicit interpreter, ``COPY --chmod``, or
+        ``COPY --parents`` requires a BuildKit-capable backend and raises
+        ``ValueError`` before staging or backend execution
         otherwise. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
         Docker client is opened or a backend is detected.
+
+        A ``copy(parents=True)`` layer keeps each source's relative directories
+        under its destination. The build stages those sources at their
+        repository-relative paths when ``context_dir=`` allows an unambiguous
+        placement, sharing bytes and BuildKit layers with a ``COPY .`` of the
+        same root; otherwise it stages them under a deterministic
+        ``ctx_<digest>`` prefix and renders ``COPY --parents
+        ctx_<digest>/./<relative path> ...`` so the prefix never reaches the
+        image. Each preserved directory is staged with its host mode, so image
+        directory permissions match a raw build of the same repository. An
+        omitted ``syntax=`` is promoted to
+        ``docker/dockerfile:1.20`` (where ``COPY --parents`` is stable), while
+        an explicit ``syntax=`` or ``syntax=None`` is honoured verbatim. A
+        ``BuildahBackend`` build of such a spec fails closed before digest
+        resolution, cache lookup, or staging; ``BuildKitBackend`` supports it.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same invocation inputs to ``tag()`` / ``content_hash()``).

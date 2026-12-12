@@ -264,6 +264,23 @@ def ensure_no_cache_filter_supported(backend: BuildBackend, no_cache_filter: Seq
         )
 
 
+def ensure_copy_parents_supported(backend: BuildBackend, *, uses_copy_parents: bool) -> None:
+    """Fail closed when ``backend`` cannot honour ``COPY --parents``.
+
+    Buildah's stable ``COPY`` has no parent-preserving mode (safe support needs
+    Buildah >= 1.46), so emitting the instruction would flatten sources into the
+    destination or fail deep inside the builder. Custom backends validate their
+    own capabilities; only the built-in Buildah backend is rejected here.
+    """
+    if not uses_copy_parents:
+        return
+    if isinstance(backend, BuildahBackend):
+        raise SpecValidationError(
+            "BuildahBackend does not support Copy(parents=True); use BuildKitBackend "
+            "(safe Buildah pivot support requires Buildah >= 1.46)"
+        )
+
+
 def _validated_export_controls(*, push: object, oci_mediatypes: object) -> tuple[bool, bool | None]:
     """Require actual ``bool`` values for the image-export toggles.
 

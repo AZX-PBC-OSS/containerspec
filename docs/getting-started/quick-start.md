@@ -1136,6 +1136,23 @@ implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
 
+## Upgrading from 0.6.x to 0.7.0
+
+If you are upgrading from `0.6.x`, note these intentional mount-hygiene changes (see also
+[Upgrading from 0.6.x to 0.7.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-06x-to-070)
+in the README):
+
+- **Mounted `RUN` content-hash and tag recalculation:** `run_commands(..., mounts=...)`
+  and `run_script(..., mounts=...)` now annotate configured mounts (`mounts=[...]`)
+  in their generated layer comments. Because `render_sha256` hashes the canonical
+  rendered output, pre-existing `0.6.x` specs using `CacheMount` or `SecretMount`
+  recalculate their `:sha-...` tags and trigger a one-time rebuild; unmounted
+  `run_commands()` and `run_script()` layers keep identical hashes.
+- **Raw `--mount` flags rejected in `run_commands()`:** Leading `--mount` and
+  `--mount=...` tokens in `run_commands()` now raise `SpecValidationError`
+  (`ValueError`). Migrate raw mount flags to typed
+  `mounts=[CacheMount(...), SecretMount(...), BindMount(...)]`.
+
 ## Upgrading from 0.1.x to 0.2.0
 
 If you are upgrading from `0.1.x`, note these intentional changes (see also

@@ -1712,6 +1712,15 @@ class TestBindMountValidation:
             {"type": "bind", "target": "/app", "from_image": "ghcr.io/acme/assets:1"}
         ]
 
+    def test_require_content_hash_fails_closed_for_stage_and_image_mounts(self) -> None:
+        stage_mount = BindMount("/app", from_stage=self._stage())
+        image_mount = BindMount("/app", from_image="alpine:3.20")
+
+        with pytest.raises(SpecValidationError, match="no host content hash"):
+            stage_mount.require_content_hash()
+        with pytest.raises(SpecValidationError, match="no host content hash"):
+            image_mount.require_content_hash()
+
     def test_run_script_accepts_a_bind_mount(self) -> None:
         mount = BindMount("/app", from_image="ghcr.io/acme/assets:1")
         spec = ImageSpec.from_registry("base", pin_digest=False).run_script(

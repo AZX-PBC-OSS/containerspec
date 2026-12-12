@@ -720,11 +720,14 @@ class TestBindMountImageDigests:
             is False
         )
 
-    def test_bind_mount_fails_closed_for_portable_digest_resolution(self) -> None:
-        from containerspec._digests import collect_unpinned_refs
+    @pytest.mark.asyncio
+    async def test_bind_mount_fails_closed_for_portable_digest_resolution(self) -> None:
+        client = FakeDockerClient(registry_error=_CustomRegistryError("should not run"))
 
         with pytest.raises(SpecValidationError, match="BindMount"):
-            collect_unpinned_refs(self._spec(), buildkit=False)
+            await self._spec().resolve_digests(client=client, buildkit=False)
+
+        assert client.images.registry_calls == []
 
     @pytest.mark.asyncio
     async def test_daemonless_build_warns_once_for_an_unpinned_bind_image(

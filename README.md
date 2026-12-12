@@ -1275,7 +1275,7 @@ so a committed Dockerfile can be audited without the spec:
 
 ```text
 # run_commands("cat /app/uv.lock") mounts=[BindMount(target="/app/uv.lock", source="uv.lock")]
-# RUN --mount=type=bind,source=uv.lock,target=/app/uv.lock cat /app/uv.lock
+RUN --mount=type=bind,source=uv.lock,target=/app/uv.lock cat /app/uv.lock
 ```
 
 **`COPY --chmod` sets the mode as the file lands.** `copy()`,
@@ -1622,6 +1622,13 @@ process is hard-killed (`SIGKILL` or host crash), leftover
 `containerspec-context-*` (in the system temp dir) or `.containerspec-export-*`
 (beside the target artifact) directories can be deleted safely once the process
 has exited and no build or abandoned worker is running.
+
+## Upgrading from 0.6.x to 0.7.0
+
+`0.7.0` introduces two intentional mount-hygiene changes that may affect existing `0.6.x` specs or build caches:
+
+- **Mounted `RUN` content-hash and tag recalculation:** `run_commands(..., mounts=...)` and `run_script(..., mounts=...)` now annotate configured mounts (`mounts=[...]`) in their generated layer comments. Because `render_sha256` hashes the canonical rendered output, pre-existing `0.6.x` specs using `CacheMount` or `SecretMount` recalculate their `:sha-...` tags and trigger a one-time rebuild; unmounted `run_commands()` and `run_script()` layers keep identical hashes.
+- **Raw `--mount` flags rejected in `run_commands()`:** Leading `--mount` and `--mount=...` tokens in `run_commands()` now raise `SpecValidationError` (`ValueError`). Migrate raw mount flags to typed `mounts=[CacheMount(...), SecretMount(...), BindMount(...)]`.
 
 ## Upgrading from 0.1.x to 0.2.0
 

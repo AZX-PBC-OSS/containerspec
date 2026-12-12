@@ -100,7 +100,9 @@ def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) 
     return f"./{name}" if name.startswith(("-", "+")) else name
 
 
-def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result) -> None:
+def hash_entry(
+    h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result, label: str = "copy()"
+) -> None:
     """Hash a single filesystem entry with kind tag, mode, framed path, and content."""
     mode = struct.pack(">I", stat.S_IMODE(st.st_mode))
     rel_bytes = frame(os.fsencode(rel_path))
@@ -135,7 +137,7 @@ def hash_entry(h: Hasher, *, rel_path: str, full_path: Path, st: os.stat_result)
             )
         return
 
-    raise ValueError(f"Unsupported file type for copy() hashing: {full_path}")
+    raise ValueError(f"Unsupported file type for {label} hashing: {full_path}")
 
 
 def normalize_glob_pattern(pattern: str) -> tuple[str, bool, bool, bool]:
@@ -989,7 +991,7 @@ def hash_source_into(
         h.update(b"D")
         h.update(frame(b""))
     else:
-        hash_entry(h, rel_path="", full_path=p, st=st)
+        hash_entry(h, rel_path="", full_path=p, st=st, label=label)
     if not is_dir:
         return False
 
@@ -999,14 +1001,14 @@ def hash_source_into(
             validate_intra_tree_symlink(
                 root_real, rel, entry_path, os.readlink(entry_path), label=label
             )
-        hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
+        hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st, label=label)
     return True
 
 
-def hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
+def hash_path(path: str, *, ignore: tuple[str, ...] = (), label: str = "copy()") -> str:
     """Compute a length-framed, mode-aware sha256 of a file or directory tree."""
     h = hashlib.sha256()
-    hash_source_into(path, h, ignore=ignore)
+    hash_source_into(path, h, ignore=ignore, label=label)
     return h.hexdigest()
 
 
@@ -1090,7 +1092,7 @@ def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]], *, label: str = 
     its own identity, so its staged content digest is compared directly.
     """
     if len(pairs) == 1:
-        return hash_path(str(pairs[0][1]))
+        return hash_path(str(pairs[0][1]), label=label)
     sources = [
         (original_src, *_hash_source(str(staged_path), ignore=(), label=label))
         for original_src, staged_path in pairs

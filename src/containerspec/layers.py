@@ -582,9 +582,11 @@ class BindMount:
     def canonical_source(self) -> str | None:
         """Source with host parents removed, for hashing and canonical rendering.
 
-        A host directory source has no parent path in the image, so its canonical
-        identity is ``.``; a host file keeps its basename. Stage and image
-        sources are already relative to their own root and stay as recorded.
+        An auto-hashed host directory canonicalizes to ``.`` and a host file
+        keeps its basename. An explicit ``content_hash=`` host source is never
+        statted, so it canonicalises as a file (reducing to its basename). Stage
+        and image sources are already relative to their own root and stay as
+        recorded.
         """
         if self.from_stage is not None or self.from_image is not None:
             return self.source
@@ -593,15 +595,20 @@ class BindMount:
         return canonical_copy_src(self.source, is_dir=self.src_is_dir, is_glob=False)
 
     def require_content_hash(self) -> str:
-        """Return the recorded host content hash, failing closed when absent."""
-        if self.from_stage is None and self.from_image is None and self.content_hash is None:
+        """Return the recorded host content hash, failing closed when absent or non-host."""
+        if self.from_stage is not None or self.from_image is not None:
+            raise SpecValidationError(
+                f"BindMount({self.target!r}) with from_stage or from_image has no host content "
+                "hash."
+            )
+        if self.content_hash is None:
             raise SpecValidationError(
                 f"BindMount({self.target!r}) with a host source has no recorded content "
                 "hash. Attach it with ImageSpec.run_commands(mounts=[...]) or "
                 "ImageSpec.run_script(mounts=[...]) so its source is hashed, or pass "
                 "content_hash= explicitly."
             )
-        return self.content_hash or ""
+        return self.content_hash
 
 
 type RunMount = CacheMount | SecretMount | BindMount
@@ -627,18 +634,10 @@ def _leading_run_option_tokens(command: str) -> Iterator[str]:
     ``--mount`` argument (``echo --mount=foo``) as command data rather than an
     option.
     """
-    position = 0
-    length = len(command)
-    while position < length:
-        while position < length and command[position].isspace():
-            position += 1
-        if not command.startswith("--", position):
+    for token in command.split():
+        if not token.startswith("--"):
             return
-        end = position
-        while end < length and not command[end].isspace():
-            end += 1
-        yield command[position:end]
-        position = end
+        yield token
 
 
 def _reject_raw_run_mount_flags(commands: tuple[str, ...]) -> None:

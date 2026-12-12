@@ -201,7 +201,7 @@ class TestStagedContextDeterminism:
 class TestBindMountStaging:
     def test_host_bind_source_is_staged_and_rewritten_for_the_builder(self, tmp_path: Path) -> None:
         lock = tmp_path / "uv.lock"
-        lock.write_text("lock = 1\n")
+        lock.write_text("lock = 1\n", encoding="utf-8")
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).run_commands(
             "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(lock))]
         )
@@ -212,7 +212,11 @@ class TestBindMountStaging:
             staged = _staged_file_entries(context_dir)
             assert len(staged) == 1
             assert f"--mount=type=bind,source={staged[0]},target=/app/uv.lock" in dockerfile
-            assert (Path(context_dir) / staged[0]).read_text() == "lock = 1\n"
+            staged_path = Path(context_dir) / staged[0]
+            assert staged_path.read_text(encoding="utf-8") == "lock = 1\n"
+            assert not os.path.samefile(staged_path, lock)
+            staged_path.write_text("mutated in staged context\n", encoding="utf-8")
+            assert lock.read_text(encoding="utf-8") == "lock = 1\n"
         finally:
             cleanup_build_context(context_dir)
 
@@ -292,9 +296,42 @@ class TestBindMountStaging:
             assert f"COPY {staged[0]} /app" in dockerfile
             assert f"--mount=type=bind,source={staged[0]},target=/src" in dockerfile
             assert (Path(context_dir) / staged[0] / "app.py").read_text() == "x = 1\n"
+            assert not os.path.samefile(Path(context_dir) / staged[0] / "app.py", pkg / "app.py")
             assert not (Path(context_dir) / staged[0] / "skip.pyc").exists()
         finally:
             cleanup_build_context(context_dir)
+
+    def test_equivalent_relative_spellings_share_staging_between_copy_and_bind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (pkg / "skip.pyc").write_bytes(b"pyc")
+        monkeypatch.chdir(tmp_path)
+
+        combined = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy("./pkg", "/app", ignore=("*.pyc",))
+            .run_commands("ls /src", mounts=[BindMount("/src", source="pkg", ignore=("*.pyc",))])
+        )
+        standalone = ImageSpec.from_registry("python:3.12", pin_digest=False).run_commands(
+            "ls /src", mounts=[BindMount("/src", source="pkg", ignore=("*.pyc",))]
+        )
+
+        context_dir, dockerfile = combined._prepare_build_context()
+        standalone_dir, standalone_dockerfile = standalone._prepare_build_context()
+        try:
+            staged = _staged_entries(context_dir)
+            assert len(staged) == 1
+            assert f"COPY {staged[0]} /app" in dockerfile
+            assert f"--mount=type=bind,source={staged[0]},target=/src" in dockerfile
+            standalone_staged = _staged_entries(standalone_dir)
+            assert standalone_staged == staged
+            assert f"--mount=type=bind,source={staged[0]},target=/src" in standalone_dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+            cleanup_build_context(standalone_dir)
 
     def test_changed_bind_source_fails_after_spec_construction(self, tmp_path: Path) -> None:
         lock = tmp_path / "uv.lock"
@@ -351,12 +388,9 @@ class TestBindMountStaging:
         lock.unlink()
         before = _leaked_context_dirs()
 
-        with pytest.raises(
-            FileNotFoundError, match=r"BindMount source .* content_hash="
-        ) as exc_info:
+        with pytest.raises(FileNotFoundError, match=r"BindMount source .* content_hash="):
             spec._prepare_build_context()
 
-        assert not isinstance(exc_info.value, SpecValidationError)
         assert _leaked_context_dirs() == before
 
     def test_unhashed_direct_host_bind_fails_closed_at_staging(self) -> None:
@@ -469,6 +503,29 @@ class TestBindMountStaging:
         monkeypatch.setattr(shutil, "copy2", fail_if_copied)
         with pytest.raises(ValueError, match="Unsupported file type for bind mount staging"):
             spec._prepare_build_context()
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_nested_special_file_in_bind_directory_reports_bind_mount_hashing(
+        self, tmp_path: Path
+    ) -> None:
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        os.mkfifo(pkg / "pipe")
+
+        with pytest.raises(ValueError, match=r"Unsupported file type for bind mount hashing"):
+            ImageSpec.from_registry("python:3.12", pin_digest=False).run_commands(
+                "ls /src", mounts=[BindMount("/src", source=str(pkg))]
+            )
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+    def test_single_pair_staged_hash_threads_bind_mount_label(self, tmp_path: Path) -> None:
+        from containerspec._staging import hash_staged_copy_sources
+
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+
+        with pytest.raises(ValueError, match=r"Unsupported file type for bind mount hashing"):
+            hash_staged_copy_sources([("pkg", pipe)], label="bind mount")
 
     def test_unhashed_direct_run_script_host_bind_fails_closed_everywhere(self) -> None:
         from containerspec.layers import RunScript

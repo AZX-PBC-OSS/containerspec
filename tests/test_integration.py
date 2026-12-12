@@ -3686,7 +3686,7 @@ class TestBuildkitCopyChmodAndMounts:
         from containerspec import BindMount, ImageSpec
 
         lock = tmp_path / "uv.lock"
-        lock.write_text("relative-target-ok\\n", encoding="utf-8")
+        lock.write_text("relative-target-ok\n", encoding="utf-8")
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .workdir("/app")
@@ -3814,6 +3814,8 @@ class TestBuildkitCopyChmodAndMounts:
 
         baked = _docker_run(built.tag, "sh", "-c", "test ! -e /scratch", timeout=30)
         assert baked.returncode == 0, baked.stderr.decode()
+        assert not (scratch / "written.txt").exists()
+        assert (scratch / "seed.txt").read_text(encoding="utf-8") == "seed\n"
 
     def test_secret_mount_is_available_to_the_run_and_absent_from_the_image(
         self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
@@ -4355,6 +4357,8 @@ class TestBuildahIntegration:
             )
             assert _read_file_from_oci_tar(oci_path, "/scratch/written.txt") is None
             assert _read_file_from_oci_tar(oci_path, "/scratch/seed.txt") is None
+            assert not (scratch / "written.txt").exists()
+            assert (scratch / "seed.txt").read_text(encoding="utf-8") == "seed\n"
 
             leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
             assert not leaked_temp_images, (

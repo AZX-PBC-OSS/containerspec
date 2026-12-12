@@ -115,11 +115,11 @@ logger = logging.getLogger("containerspec")
 # the layer's ignore patterns. The same sources staged to several destinations
 # hash once.
 type _StagedHashKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
-# One staged source's identity: the host root it was resolved from, the
-# context-relative source, its kind, and the ignore rules applied. Two layers
-# referencing the same relative source from different roots stage separately,
-# while the same source referenced by several layers stages once.
-type _StagedSourceKey = tuple[str | None, str, bool, tuple[str, ...]]
+# One staged source's identity: the resolved real host path, its kind, and the
+# ignore rules applied. Distinct host paths (including same relative names under
+# different context roots) stage separately, while equivalent spellings of the
+# same real host path (such as "./pkg" and "pkg") stage once.
+type _StagedSourceKey = tuple[str, bool, tuple[str, ...]]
 # Staged bind sources by spec index, then layer index, then mount index.
 type _StagedBindSources = dict[int, dict[int, str]]
 
@@ -146,7 +146,6 @@ class _StagedSources:
     def stage(
         self,
         *,
-        root: str | None,
         source: str,
         source_path: Path,
         source_stat: os.stat_result,
@@ -157,10 +156,11 @@ class _StagedSources:
     ) -> str:
         """Stage one source, returning its context-relative path.
 
-        The same identity (root, source, kind, ignore rules) stages once even
-        when several layers reference it. Distinct sources that collide on the
-        content-addressed name get deterministic duplicate slots, so each keeps
-        its own metadata for mutation re-verification.
+        The same identity (resolved real host path, kind, ignore rules) stages
+        once even when several layers reference it with different relative
+        spellings. Distinct sources that collide on the content-addressed name
+        get deterministic duplicate slots, so each keeps its own metadata for
+        mutation re-verification.
         """
         if stat.S_ISLNK(source_stat.st_mode):
             raise symlinked_source_error(source, label=label)
@@ -168,7 +168,7 @@ class _StagedSources:
         if not is_dir and not stat.S_ISREG(source_stat.st_mode):
             raise ValueError(f"Unsupported file type for {label} staging: {source_path}")
 
-        key: _StagedSourceKey = (root, source, is_dir, ignore)
+        key: _StagedSourceKey = (os.path.realpath(source_path), is_dir, ignore)
         existing = self._name_by_key.get(key)
         if existing is not None:
             return existing
@@ -561,7 +561,6 @@ def prepare_build_context(
                 )
                 layer_staged.append(
                     staged.stage(
-                        root=layer.context_dir,
                         source=src,
                         source_path=src_path,
                         source_stat=st,
@@ -616,7 +615,6 @@ def prepare_build_context(
                 require_ignore_directory([source_stat], label="bind mount")
 
             dest_name = staged.stage(
-                root=mount.context_dir,
                 source=source,
                 source_path=source_path,
                 source_stat=source_stat,

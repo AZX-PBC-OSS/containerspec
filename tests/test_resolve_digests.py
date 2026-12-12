@@ -20,6 +20,8 @@ from containerspec import (
     OciTarget,
     SecretMount,
     SpecValidationError,
+    load_dockerfile_pins,
+    parse_dockerfile_pins,
 )
 from tests.conftest import (
     FakeBackend,
@@ -774,3 +776,65 @@ class TestBindMountImageDigests:
             await spec.build(OciTarget(path=str(tmp_path / "app.tar")), backend=backend)
 
         assert len(log_records(caplog, "containerspec.hash.pin_digest_skipped")) == 1
+
+
+_PINNED_DOCKERFILE = (
+    "# syntax=docker/dockerfile:1.7\n"
+    f"FROM python:3.12-slim@{_sha256_digest('c1')} AS runtime\n"
+    "RUN echo ready\n"
+    f"COPY --from=ghcr.io/acme/tools:1.2@{_sha256_digest('c2')} /bin/tool /usr/local/bin/tool\n"
+    f"RUN --mount=type=bind,from=ghcr.io/acme/assets:3@{_sha256_digest('c3')},target=/assets true\n"
+)
+
+_PINNED_DOCKERFILE_DIGESTS = {
+    "python:3.12-slim": _sha256_digest("c1"),
+    "ghcr.io/acme/tools:1.2": _sha256_digest("c2"),
+    "ghcr.io/acme/assets:3": _sha256_digest("c3"),
+}
+
+
+def _dockerfile_pin_consumer() -> ImageSpec:
+    """Build the spec whose rendered references the pinned Dockerfile names."""
+    return (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+        .copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool")
+        .run_commands(
+            "true", mounts=[BindMount(target="/assets", from_image="ghcr.io/acme/assets:3")]
+        )
+    )
+
+
+class TestDockerfilePinsFeedResolvedDigests:
+    """Pins read from a Dockerfile are a complete, ready-to-use ``resolved_digests``."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["text", "file"])
+    async def test_pins_render_hash_and_build_without_registry_io(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        spec = _dockerfile_pin_consumer()
+        if source == "text":
+            pins = parse_dockerfile_pins(_PINNED_DOCKERFILE)
+        else:
+            dockerfile = tmp_path / "Dockerfile"
+            dockerfile.write_text(_PINNED_DOCKERFILE, encoding="utf-8")
+            pins = load_dockerfile_pins(dockerfile)
+
+        assert pins == _PINNED_DOCKERFILE_DIGESTS
+
+        dockerfile_text = spec.to_dockerfile(resolved_digests=pins)
+        content_hash = spec.content_hash(resolved_digests=pins)
+        backend = FakeBackend(supports_buildkit=True)
+        client = FakeDockerClient(registry_error=_CustomRegistryError("registry must not be read"))
+        built = await spec.build("app", client=client, backend=backend, resolved_digests=pins)
+
+        assert f"FROM python:3.12-slim@{_sha256_digest('c1')}\n" in dockerfile_text
+        assert (
+            f"COPY --from=ghcr.io/acme/tools:1.2@{_sha256_digest('c2')} "
+            "/bin/tool /usr/local/bin/tool\n" in dockerfile_text
+        )
+        assert f"from=ghcr.io/acme/assets:3@{_sha256_digest('c3')}" in dockerfile_text
+        assert len(content_hash) == 64
+        assert backend.calls[0]["dockerfile"] == dockerfile_text
+        assert built.tag == spec.tag("app", resolved_digests=pins)
+        assert client.images.registry_calls == []

@@ -1,0 +1,599 @@
+"""Read image digest pins out of a Dockerfile into a ``resolved_digests`` mapping.
+
+A Dockerfile with maintained digest pins names the exact manifest digest of
+every base and tool image. Reading those pins back lets an :class:`ImageSpec`
+rendered from the same references hash and build without contacting a registry.
+
+The reader follows Docker's own lexical rules for the instruction forms that
+carry an external image reference (``FROM``, ``COPY --from=``, and
+``RUN --mount=...,from=``) and skips everything else, including build content
+that only looks like an instruction: comments, continued lines, and BuildKit
+heredoc bodies. Keys keep the caller's spelling before the ``@`` because that is
+the spelling rendering looks up in ``resolved_digests``.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shlex
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from containerspec.validation import SpecValidationError, validate_image_ref
+
+_MAX_DOCKERFILE_BYTES: Final[int] = 16 * 1024 * 1024
+
+# BuildKit reads ``syntax=``, ``escape=``, and ``check=`` from the leading comment
+# block only; any other first line closes that block. ``escape`` is the only
+# directive that changes how the rest of the file is tokenized.
+_PARSER_DIRECTIVE_RE: Final[re.Pattern[str]] = re.compile(
+    r"#\s*(?P<name>syntax|escape|check)\s*=\s*(?P<value>\S.*?)\s*$", re.IGNORECASE
+)
+_ESCAPE_CHARACTERS: Final[frozenset[str]] = frozenset({"\\", "`"})
+
+# ``[fd]<<[-][ \t]*word``: an optional file descriptor, the marker, an optional
+# ``-`` for tab stripping, then the delimiter word (which may be quoted).
+_HEREDOC_MARKER_RE: Final[re.Pattern[str]] = re.compile(r"\d*<<(?P<chomp>-?)(?P<word>.*)")
+
+# Instructions that may be followed by a heredoc body instead of (or as well as)
+# ordinary arguments. ``ONBUILD`` is unwrapped in ``_heredocs`` so a nested
+# ``RUN``/``COPY``/``ADD`` body is skipped rather than misread as instructions.
+_HEREDOC_INSTRUCTIONS: Final[frozenset[str]] = frozenset({"RUN", "COPY", "ADD"})
+
+# BuildKit mount types whose ``from=`` names an image or stage to copy from.
+# ``secret``, ``ssh``, and ``tmpfs`` mounts carry no external image reference.
+_MOUNT_TYPES_WITH_SOURCE: Final[frozenset[str]] = frozenset({"bind", "cache"})
+
+
+def parse_dockerfile_pins(text: str) -> dict[str, str]:
+    """Extract the digest pins from Dockerfile text into a ``resolved_digests`` mapping.
+
+    Reads ``@<digest>`` pins from ``FROM``, ``COPY --from=<image>``, and
+    ``RUN --mount=...,from=<image>`` instructions. Each key is the image
+    reference exactly as written before the ``@`` (no ``docker.io/`` or
+    ``:latest`` normalization), which is the spelling rendering looks up in
+    ``resolved_digests``, so the result can be passed straight to
+    :meth:`ImageSpec.to_dockerfile`, :meth:`ImageSpec.content_hash`, and
+    :meth:`ImageSpec.build`.
+
+    The text is tokenized the way Docker tokenizes it: top-of-file
+    ``# escape=``, ``# syntax=``, and ``# check=`` directives, comments
+    (including comments interleaved between continued lines), and BuildKit
+    heredoc bodies, which are skipped instead of being read as instructions.
+    Unpinned references, stage and numeric aliases, and references containing
+    ``$`` are ignored.
+
+    Dependabot refreshes ``FROM`` pins natively, with ``COPY --from`` support
+    tracked upstream, but does not update ``RUN --mount=...,from=``.
+    This loader therefore reads a superset of the locations Dependabot rewrites.
+    A team that needs Dependabot to keep a tool image fresh should give that
+    image a named stage (``FROM tool:1.2@sha256:... AS tool``) and copy from the
+    stage rather than mounting the image directly.
+
+    Args:
+        text: Dockerfile contents.
+
+    Returns:
+        Image reference to OCI digest, in the order the pins first appear.
+
+    Raises:
+        TypeError: If ``text`` is not a :class:`str`.
+        SpecValidationError: If the text pins one image to two different
+            digests, names a malformed or nameless pinned reference, repeats or
+            leaves a ``COPY --from`` or ``RUN --mount`` value empty, has a
+            malformed mount specification, or opens a heredoc it never closes.
+
+    Example:
+        Pins read from a committed, Dependabot-maintained Dockerfile hash the
+        same image a registry lookup would::
+
+            spec = ImageSpec.from_registry("python:3.12-slim")
+            pins = parse_dockerfile_pins(Path("Dockerfile").read_text())
+            print(spec.to_dockerfile(resolved_digests=pins))
+    """
+    text = _require_text(
+        text,
+        function="parse_dockerfile_pins",
+        expected="the Dockerfile contents as str",
+    )
+    pins: dict[str, _Pin] = {}
+    for instruction in _iter_instructions(_physical_lines(text)):
+        _collect_pins(instruction, pins)
+    return {reference: pin.digest for reference, pin in pins.items()}
+
+
+def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
+    """Read a Dockerfile file and return its digest pins as ``resolved_digests``.
+
+    Parses exactly like :func:`parse_dockerfile_pins`, with the file handling a
+    build needs: the file is read as bytes and rejected once it exceeds 16 MiB
+    (a real Dockerfile is far smaller, so an oversized file is refused instead of
+    buffered), and a UTF-8 byte-order mark is accepted.
+
+    Args:
+        path: Path to the Dockerfile.
+
+    Returns:
+        Image reference to OCI digest, in the order the pins first appear.
+
+    Raises:
+        TypeError: If ``path`` is neither a :class:`str` nor an
+            :class:`os.PathLike` producing a text path.
+        SpecValidationError: If the file exceeds 16 MiB or violates the parsing
+            contract of :func:`parse_dockerfile_pins`.
+        UnicodeDecodeError: If the file is not valid UTF-8.
+        OSError: ``FileNotFoundError``, ``IsADirectoryError``, and
+            ``PermissionError`` from opening or reading the file propagate
+            unchanged.
+
+    Example:
+        Feed the pins into a build without any registry lookup::
+
+            pins = load_dockerfile_pins("Dockerfile")
+            await spec.build("app:latest", resolved_digests=pins)
+    """
+    try:
+        resolved = os.fspath(path)
+    except TypeError as error:
+        raise TypeError(
+            f"load_dockerfile_pins() expects a str or os.PathLike path, got {type(path).__name__}"
+        ) from error
+    file_path = _require_text(resolved, function="load_dockerfile_pins", expected="a text path")
+    with Path(file_path).open("rb") as handle:
+        contents = handle.read(_MAX_DOCKERFILE_BYTES + 1)
+    if len(contents) > _MAX_DOCKERFILE_BYTES:
+        raise SpecValidationError(
+            f"Dockerfile {file_path} is larger than the {_MAX_DOCKERFILE_BYTES} byte limit"
+        )
+    return parse_dockerfile_pins(contents.decode("utf-8-sig"))
+
+
+@dataclass(frozen=True, slots=True)
+class _Pin:
+    """One accepted digest pin, with the line it was first seen on."""
+
+    digest: str
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Instruction:
+    """One logical Dockerfile instruction: keyword, arguments, and first line."""
+
+    keyword: str
+    args: str
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Heredoc:
+    """A heredoc opened by an instruction: its delimiter and tab-stripping mode."""
+
+    delimiter: str
+    tab_stripped: bool
+
+
+def _require_text(value: object, *, function: str, expected: str) -> str:
+    """Reject a wrong runtime type at a public entry point with a clear TypeError.
+
+    Both functions annotate text arguments, but untyped callers pass bytes,
+    integers, or ``None``; failing here beats an ``AttributeError`` from inside
+    the lexer. It also rejects the bytes paths ``os.fspath`` accepts, because a
+    bytes path cannot name a Dockerfile this function can read.
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"{function}() expects {expected}, got {type(value).__name__}")
+    return value
+
+
+def _physical_lines(text: str) -> list[str]:
+    """Split on LF only, dropping the CR of a CRLF line ending."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _line_error(line: int, message: str) -> SpecValidationError:
+    """Build the error type every rejected Dockerfile raises, naming its line."""
+    return SpecValidationError(f"Dockerfile line {line}: {message}")
+
+
+def _parser_directives(lines: Sequence[str]) -> tuple[str, int]:
+    """Return the active escape character and the first line after the directive block.
+
+    Only a directive recognised by BuildKit continues the block; any other
+    comment, blank line, or instruction ends it, so a later directive spelling
+    stays an ordinary comment.
+    """
+    escape = "\\"
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        match = _PARSER_DIRECTIVE_RE.match(stripped)
+        if match is None:
+            break
+        if match.group("name").lower() == "escape":
+            value = match.group("value")
+            if value not in _ESCAPE_CHARACTERS:
+                raise _line_error(
+                    index + 1,
+                    f"the escape directive must be a backslash or a backtick, got {value!r}",
+                )
+            escape = value
+        index += 1
+    return escape, index
+
+
+def _iter_instructions(lines: Sequence[str]) -> Iterator[_Instruction]:
+    """Yield each instruction in Dockerfile order, consuming its heredoc bodies."""
+    escape, index = _parser_directives(lines)
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if not stripped or stripped.startswith("#"):
+            index += 1
+            continue
+        line = index + 1
+        text, index = _logical_line(lines, index, escape)
+        parts = text.split(None, 1)
+        if not parts:
+            continue
+        instruction = _Instruction(
+            keyword=parts[0].upper(),
+            args=parts[1] if len(parts) > 1 else "",
+            line=line,
+        )
+        index = _skip_heredoc_bodies(lines, index, _heredocs(instruction), instruction.line)
+        yield instruction
+
+
+def _logical_line(lines: Sequence[str], index: int, escape: str) -> tuple[str, int]:
+    """Join a continued instruction and return it with the next unconsumed line index.
+
+    Docker drops comment and blank lines that sit between continued lines, so
+    neither one ends the logical instruction.
+    """
+    pieces: list[str] = []
+    current = lines[index]
+    index += 1
+    while True:
+        continued, piece = _split_continuation(current, escape)
+        pieces.append(piece)
+        if not continued:
+            return "".join(pieces), index
+        while index < len(lines):
+            stripped = lines[index].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            index += 1
+        if index >= len(lines):
+            return "".join(pieces), index
+        current = lines[index]
+        index += 1
+
+
+def _split_continuation(line: str, escape: str) -> tuple[bool, str]:
+    """Whether ``line`` continues onto the next line, and the line without its marker.
+
+    Docker permits spaces or tabs after the escape character and drops both, so a
+    trailing-whitespace edit cannot silently turn one instruction into two. An
+    escape character preceded by another escape is literal, not a continuation.
+    """
+    trimmed = line.rstrip(" \t")
+    if not trimmed.endswith(escape) or (len(trimmed) > 1 and trimmed[-2] == escape):
+        return False, line
+    return True, trimmed[: -len(escape)]
+
+
+def _heredocs(instruction: _Instruction) -> tuple[_Heredoc, ...]:
+    """Return the heredocs the instruction opens, honouring the heredoc-capable forms.
+
+    Only shell-form ``RUN``, ``COPY``, ``ADD``, and an ``ONBUILD`` wrapper around
+    one of those can open a heredoc; a JSON exec-form array is argument data, so
+    a ``"<<EOF"`` element inside it never starts one.
+    """
+    keyword, args = instruction.keyword, instruction.args
+    if keyword == "ONBUILD":
+        nested = args.split(None, 1) or [""]
+        keyword = nested[0].upper()
+        args = nested[1] if len(nested) > 1 else ""
+    if keyword not in _HEREDOC_INSTRUCTIONS or _is_json_exec_form(args):
+        return ()
+    return _heredoc_markers(_shell_words(args), instruction.line)
+
+
+def _is_json_exec_form(args: str) -> bool:
+    """Whether Docker reads the arguments as a JSON exec-form array.
+
+    Docker tries to JSON-decode the arguments and falls back to shell form when
+    that fails, so ``RUN [ -f /x ]`` stays shell form while ``RUN ["sh"]`` does
+    not. Leading ``--flag`` tokens are skipped first because flags precede the
+    command in either form.
+    """
+    stripped = args.lstrip()
+    while stripped.startswith("--"):
+        parts = stripped.split(None, 1)
+        stripped = parts[1].lstrip() if len(parts) > 1 else ""
+    if not stripped:
+        return False
+    try:
+        parsed: object = json.loads(stripped)
+    except ValueError:
+        return False
+    return isinstance(parsed, list)
+
+
+def _heredoc_markers(words: Sequence[str], line: int) -> tuple[_Heredoc, ...]:
+    """Find heredoc markers among the instruction's shell words.
+
+    ``<<<`` is a herestring and ``"<<EOF"`` is a quoted argument, so neither
+    opens a heredoc, matching how Docker reads them.
+    """
+    markers: list[_Heredoc] = []
+    index = 0
+    while index < len(words):
+        match = _HEREDOC_MARKER_RE.match(words[index])
+        if match is None:
+            index += 1
+            continue
+        word = match.group("word")
+        if word.startswith("<"):
+            index += 1
+            continue
+        if not word:
+            index += 1
+            if index >= len(words):
+                raise _line_error(line, "a heredoc marker is missing its delimiter word")
+            word = words[index]
+        delimiter = _unquote_shell_word(word, line, "a heredoc delimiter")
+        if not delimiter:
+            raise _line_error(line, "a heredoc delimiter cannot be empty")
+        markers.append(_Heredoc(delimiter=delimiter, tab_stripped=match.group("chomp") == "-"))
+        index += 1
+    return tuple(markers)
+
+
+def _unquote_shell_word(word: str, line: int, description: str) -> str:
+    """Remove shell quoting and escapes from one token without expanding it."""
+    if not word:
+        return ""
+    try:
+        words = shlex.split(word, comments=False, posix=True)
+    except ValueError as error:
+        raise _line_error(line, f"{description} has unmatched quoting") from error
+    if len(words) != 1:
+        raise _line_error(line, f"{description} is not one shell word")
+    return words[0]
+
+
+def _skip_heredoc_bodies(
+    lines: Sequence[str], index: int, heredocs: Sequence[_Heredoc], line: int
+) -> int:
+    """Consume every heredoc body and return the index after the last delimiter.
+
+    Bodies are read in the order the markers appear, and a missing closing line
+    fails closed: treating the rest of the file as instruction text could invent
+    pins that Docker would never pull.
+    """
+    for heredoc in heredocs:
+        while True:
+            if index >= len(lines):
+                raise _line_error(
+                    line,
+                    f"unterminated heredoc; expected a line containing only {heredoc.delimiter!r}",
+                )
+            candidate = lines[index]
+            index += 1
+            if heredoc.tab_stripped:
+                candidate = candidate.lstrip("\t")
+            if candidate == heredoc.delimiter:
+                break
+    return index
+
+
+def _collect_pins(instruction: _Instruction, pins: dict[str, _Pin]) -> None:
+    """Record every pinned image reference the instruction names."""
+    references: tuple[str, ...]
+    match instruction.keyword:
+        case "FROM":
+            reference = _from_reference(instruction)
+            references = () if reference is None else (reference,)
+        case "COPY":
+            reference = _copy_from_reference(instruction)
+            references = () if reference is None else (reference,)
+        case "RUN":
+            references = tuple(_run_mount_references(instruction))
+        case _:
+            references = ()
+    for reference in references:
+        _record_pin(pins, reference, instruction.line)
+
+
+def _from_reference(instruction: _Instruction) -> str | None:
+    """Return the pinned image a ``FROM`` line selects, if it selects one.
+
+    Flags precede the image, and ``--platform`` may carry its value as a separate
+    word, so a value-less flag skips that word too.
+    """
+    words = _shell_words(instruction.args)
+    index = 0
+    while index < len(words) and words[index].startswith("--"):
+        index += 1 if "=" in words[index] else 2
+    if index >= len(words):
+        return None
+    reference = _unquote_shell_word(words[index], instruction.line, "the FROM image")
+    return _pinned_reference(reference)
+
+
+def _copy_from_reference(instruction: _Instruction) -> str | None:
+    """Return the pinned image a ``COPY --from=`` selects, if it selects one.
+
+    Docker's other ``COPY`` flags (``--chown``, ``--chmod``, ``--link``, and so
+    on) are skipped. A repeated or empty ``--from`` fails closed: silently using
+    either value could pin the wrong image in the produced mapping.
+    """
+    words = _shell_words(instruction.args)
+    reference: str | None = None
+    index = 0
+    while index < len(words) and words[index].startswith("--"):
+        word = words[index]
+        if word == "--from" or word.startswith("--from="):
+            if reference is not None:
+                raise _line_error(instruction.line, "COPY has more than one --from flag")
+            if word == "--from":
+                index += 1
+                if index >= len(words) or words[index].startswith("--"):
+                    reference = ""
+                else:
+                    reference = words[index]
+            else:
+                reference = word[len("--from=") :]
+            reference = _unquote_shell_word(reference, instruction.line, "the COPY --from value")
+            if not reference:
+                raise _line_error(instruction.line, "COPY --from is missing its source reference")
+        index += 1
+    if reference is None:
+        return None
+    return _pinned_reference(reference)
+
+
+def _run_mount_references(instruction: _Instruction) -> Iterator[str]:
+    """Yield the pinned images the ``RUN`` instruction mounts from.
+
+    Only leading ``--mount`` flags are read, so a command that merely mentions a
+    mount later (``RUN echo --mount=...``) can never be misread as a directive.
+    """
+    words = _shell_words(instruction.args)
+    index = 0
+    while index < len(words) and words[index].startswith("--"):
+        word = words[index]
+        if word == "--mount" or word.startswith("--mount="):
+            if word == "--mount":
+                index += 1
+                specification = (
+                    "" if index >= len(words) or words[index].startswith("--") else words[index]
+                )
+            else:
+                specification = word[len("--mount=") :]
+            reference = _mount_reference(specification, instruction.line)
+            if reference is not None:
+                yield reference
+        index += 1
+
+
+def _mount_reference(specification: str, line: int) -> str | None:
+    """Return the pinned image one mount specification copies from, if any."""
+    if (
+        len(specification) >= 2
+        and specification[0] in "'\""
+        and specification[-1] == specification[0]
+    ):
+        specification = _unquote_shell_word(specification, line, "the RUN --mount value")
+    options = _mount_options(specification, line)
+    mount_type = _unquote_shell_word(options.get("type", "bind"), line, "the mount type")
+    if mount_type.lower() not in _MOUNT_TYPES_WITH_SOURCE:
+        return None
+    source = options.get("from")
+    if source is None:
+        return None
+    source = _unquote_shell_word(source, line, "the mount 'from' value")
+    if not source:
+        raise _line_error(line, "RUN --mount has an empty 'from' value")
+    return _pinned_reference(source)
+
+
+def _mount_options(specification: str, line: int) -> dict[str, str]:
+    """Parse one ``RUN --mount`` CSV record into unique lowercased options.
+
+    BuildKit accepts bare boolean options (``rw``, ``ro``) next to ``key=value``
+    pairs, so those are recorded with an empty value. The shared
+    ``parse_buildx_csv_fields`` helper is not used here because it requires ``=``
+    on every field, which would reject the bare ``rw`` this package's own
+    ``to_dockerfile()`` emits for a writable bind mount.
+    """
+    try:
+        records = list(csv.reader([specification], strict=True))
+    except csv.Error as error:
+        raise _line_error(line, "RUN --mount has a malformed option list") from error
+    if len(records) != 1 or not records[0]:
+        raise _line_error(line, "RUN --mount is missing its mount options")
+    options: dict[str, str] = {}
+    for field in records[0]:
+        key, separator, value = field.partition("=")
+        name = key.lower()
+        if not name:
+            raise _line_error(line, "RUN --mount has an option with an empty name")
+        if name in options:
+            raise _line_error(line, f"RUN --mount repeats the {name!r} option")
+        options[name] = value if separator else ""
+    return options
+
+
+def _pinned_reference(reference: str) -> str | None:
+    """Return ``reference`` when it is a pinned external image, else ``None``.
+
+    A reference without ``@`` is a floating tag that this loader cannot pin, and
+    one containing ``$`` is a build argument that only the builder can expand.
+    """
+    if "@" not in reference or "$" in reference:
+        return None
+    return reference
+
+
+def _record_pin(pins: dict[str, _Pin], reference: str, line: int) -> None:
+    """Validate one pinned reference and record it, rejecting a conflicting digest."""
+    name, _, digest = reference.partition("@")
+    if not name:
+        raise _line_error(line, f"pinned reference {reference!r} has no image name")
+    try:
+        validate_image_ref(reference, field="image reference")
+    except SpecValidationError as error:
+        raise _line_error(line, f"invalid pinned image reference {reference!r}: {error}") from error
+    existing = pins.get(name)
+    if existing is None:
+        pins[name] = _Pin(digest=digest, line=line)
+        return
+    if existing.digest != digest:
+        raise _line_error(
+            line,
+            f"conflicting digest pins for {name!r}: {existing.digest} on line "
+            f"{existing.line} and {digest} on line {line}",
+        )
+
+
+def _shell_words(text: str) -> list[str]:
+    """Split ``text`` into shell-like words, keeping quotes and escapes as written.
+
+    Quoted spans stay inside their word, so a quoted ``"<<EOF"`` is one word that
+    cannot be mistaken for a heredoc marker. This tokenizer only needs word
+    boundaries; interpreting the words is the caller's job.
+    """
+    words: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] in " \t":
+            index += 1
+            continue
+        start = index
+        while index < length and text[index] not in " \t":
+            character = text[index]
+            if character in "'\"":
+                index = _skip_quoted(text, index)
+            elif character == "\\":
+                index = min(index + 2, length)
+            else:
+                index += 1
+        words.append(text[start:index])
+    return words
+
+
+def _skip_quoted(text: str, index: int) -> int:
+    """Return the index just past the quoted span that starts at ``index``."""
+    quote = text[index]
+    index += 1
+    while index < len(text) and text[index] != quote:
+        index += 2 if quote == '"' and text[index] == "\\" else 1
+    return min(index + 1, len(text))

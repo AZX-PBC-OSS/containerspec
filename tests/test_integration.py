@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
@@ -44,6 +45,106 @@ pytestmark = pytest.mark.e2e
 
 _DOCKER_CHECK_TIMEOUT_SECONDS = 15
 _BUILDAH_CHECK_TIMEOUT_SECONDS = 15
+_E2E_DOCKERFILE_SYNTAX = "docker/dockerfile:1.7"
+_PIN_DIGEST_TIMEOUT_SECONDS = 30
+_PIN_DIGEST_ATTEMPTS = 3
+_SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_TRANSIENT_REGISTRY_ERROR_RE = re.compile(
+    r"(?:"
+    r"\b(?:429|502|503|504)\b"
+    r"|bad gateway"
+    r"|service unavailable"
+    r"|gateway timeout"
+    r"|too many requests"
+    r"|toomanyrequests"
+    r"|timed? ?out"
+    r"|connection reset"
+    r"|temporary failure"
+    r"|unexpected eof"
+    r")",
+    re.IGNORECASE,
+)
+_PINNED_E2E_IMAGES: dict[str, str] = {}
+
+
+def _pin_e2e_image(ref: str) -> str:
+    """Resolve and cache a digest-pinned image ref once per pytest process.
+
+    Pinning each E2E base image and BuildKit syntax frontend by manifest list
+    digest lets containerspec omit ``--pull`` and lets BuildKit serve repeated
+    builds from local content-addressed cache without per-build registry
+    ``HEAD`` requests. Transient registry/network errors are retried during
+    that single once-per-session lookup.
+    """
+    if "@" in ref:
+        return ref
+    cached = _PINNED_E2E_IMAGES.get(ref)
+    if cached is not None:
+        return cached
+
+    cmd = [
+        "docker",
+        "buildx",
+        "imagetools",
+        "inspect",
+        ref,
+        "--format",
+        "{{json .Manifest.Digest}}",
+    ]
+    last_error = ""
+    for attempt in range(1, _PIN_DIGEST_ATTEMPTS + 1):
+        try:
+            result = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                timeout=_PIN_DIGEST_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_error = f"timed out after {_PIN_DIGEST_TIMEOUT_SECONDS}s: {exc}"
+            if attempt < _PIN_DIGEST_ATTEMPTS:
+                time.sleep(attempt)
+                continue
+            pytest.fail(
+                f"Could not resolve manifest digest for {ref!r} after "
+                f"{_PIN_DIGEST_ATTEMPTS} attempts: {last_error}"
+            )
+        except OSError as exc:
+            pytest.fail(f"`docker buildx imagetools inspect` could not run for {ref!r}: {exc}")
+
+        if result.returncode == 0:
+            raw_stdout = result.stdout.decode(errors="replace").strip()
+            try:
+                digest = json.loads(raw_stdout)
+            except json.JSONDecodeError as exc:
+                pytest.fail(
+                    f"`docker buildx imagetools inspect {ref}` returned invalid JSON "
+                    f"{raw_stdout!r}: {exc}"
+                )
+            if not isinstance(digest, str) or not _SHA256_DIGEST_RE.fullmatch(digest):
+                pytest.fail(
+                    f"`docker buildx imagetools inspect {ref}` returned invalid digest {digest!r}"
+                )
+            pinned = f"{ref}@{digest}"
+            _PINNED_E2E_IMAGES[ref] = pinned
+            return pinned
+
+        detail = result.stderr.decode(errors="replace").strip()
+        last_error = f"exited {result.returncode}: {detail}"
+        if attempt < _PIN_DIGEST_ATTEMPTS and _TRANSIENT_REGISTRY_ERROR_RE.search(detail):
+            time.sleep(attempt)
+            continue
+        pytest.fail(
+            f"`docker buildx imagetools inspect {ref}` failed "
+            f"(attempt {attempt}/{_PIN_DIGEST_ATTEMPTS}): {last_error}"
+        )
+
+    pytest.fail(f"Could not resolve manifest digest for {ref!r}: {last_error}")
+
+
+def _pin_e2e_syntax() -> str:
+    """Resolve and cache the digest-pinned BuildKit Dockerfile syntax frontend."""
+    return _pin_e2e_image(_E2E_DOCKERFILE_SYNTAX)
 
 
 def _ensure_docker_available() -> None:
@@ -353,6 +454,14 @@ def _make_backend(backend_name: str) -> BuildBackend:
     raise ValueError(f"Unknown backend_name: {backend_name!r}")
 
 
+def _e2e_syntax_for_backend(backend_name: str) -> str | None:
+    if backend_name == "buildkit":
+        return _pin_e2e_syntax()
+    if backend_name == "docker":
+        return None
+    raise ValueError(f"Unknown backend_name: {backend_name!r}")
+
+
 async def _build_failing(spec: ImageSpec, tag: str) -> BuildError:
     """Build ``spec`` through BuildKit expecting ``BuildError``, removing its Dockerfile."""
     from containerspec import BuildError
@@ -360,7 +469,7 @@ async def _build_failing(spec: ImageSpec, tag: str) -> BuildError:
     saved_path: str | None = None
     try:
         with pytest.raises(BuildError) as exc_info:
-            await spec.build(tag, backend=_default_buildkit_backend())
+            await spec.build(tag, backend=_default_buildkit_backend(), syntax=_pin_e2e_syntax())
         saved_path = exc_info.value.dockerfile_path
         return exc_info.value
     finally:
@@ -499,12 +608,13 @@ class TestDockerTargetBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-pip")
-        built = await spec.build(name)
+        syntax = _pin_e2e_syntax()
+        built = await spec.build(name, syntax=syntax)
         assert built.tag.startswith(f"{name}:sha-")
 
         result = _docker_run(built.tag, "python", "-c", "import httpx; print('ok')")
@@ -514,6 +624,7 @@ class TestDockerTargetBuild:
         built_again = await spec.build(
             name,
             backend=_FailOnRebuildBackend(supports_buildkit=True),
+            syntax=syntax,
         )
         assert built_again.tag == built.tag
 
@@ -524,13 +635,13 @@ class TestDockerTargetBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .add_python("3.12")
             .uv_pip_install("httpx")
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-uv")
-        built = await spec.build(name)
+        built = await spec.build(name, syntax=_pin_e2e_syntax())
         assert built.tag.startswith(f"{name}:sha-")
 
         result = _docker_run(built.tag, "python", "-c", "import httpx; print('uv-ok')")
@@ -568,7 +679,7 @@ class TestDockerTargetBuild:
             version="2.0.0",
             module="containerspec_direct_wheel",
         )
-        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        spec = ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
         if installer == "uv_pip_install":
             spec = spec.add_python("3.12")
         install = getattr(spec.copy(str(wheel_dir), "/app/wheels/"), installer)
@@ -579,7 +690,10 @@ class TestDockerTargetBuild:
             no_deps=True,
         ).entrypoint([])
 
-        built = await spec.build(docker_tag_factory(f"containerspec-test-{installer}-wheel"))
+        built = await spec.build(
+            docker_tag_factory(f"containerspec-test-{installer}-wheel"),
+            syntax=_pin_e2e_syntax(),
+        )
 
         check = (
             "import importlib\n"
@@ -603,14 +717,14 @@ class TestDockerTargetBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
             .npm_install("typescript")
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-nvm")
-        built = await spec.build(name)
+        built = await spec.build(name, syntax=_pin_e2e_syntax())
         assert built.tag.startswith(f"{name}:sha-")
 
         result = _docker_run(built.tag, "node", "--version", timeout=120)
@@ -625,14 +739,14 @@ class TestDockerTargetBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates", "build-essential")
             .rust_install()
             .cargo_install("ripgrep")
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-rust")
-        built = await spec.build(name)
+        built = await spec.build(name, syntax=_pin_e2e_syntax())
         assert built.tag.startswith(f"{name}:sha-")
 
         result = _docker_run(built.tag, "rg", "--version", timeout=180)
@@ -644,13 +758,16 @@ class TestDockerTargetBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .expose(8000)
             .cmd(["python", "-c", "print('cmd-works')"])
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-cmd"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-cmd"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, timeout=30)
         assert result.returncode == 0, result.stderr.decode()
         assert b"cmd-works" in result.stdout
@@ -666,7 +783,7 @@ class TestOciTargetBuild:
         marker.write_bytes(marker_bytes)
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .copy(str(marker), "/etc/containerspec-oci-marker.txt")
             .entrypoint([])
@@ -675,6 +792,7 @@ class TestOciTargetBuild:
         result = await spec.build(
             OciTarget(path=str(oci_path)),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
         assert oci_path.exists()
         assert result.path == str(oci_path)
@@ -694,7 +812,7 @@ class TestFirecrackerRootfsBuild:
         marker.write_bytes(marker_bytes)
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .apk_install("openrc")
             .copy(str(marker), "/etc/containerspec-rootfs-marker.txt")
             .entrypoint([])
@@ -703,6 +821,7 @@ class TestFirecrackerRootfsBuild:
         result = await spec.build(
             FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
         assert rootfs_path.exists()
         assert result.path == str(rootfs_path)
@@ -714,15 +833,20 @@ class TestFirecrackerRootfsBuild:
         from containerspec import FirecrackerRootfsTarget, ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .apk_install("openrc")
             .entrypoint([])
         )
         rootfs_path = tmp_path / "rootfs.ext4"
         target = FirecrackerRootfsTarget(path=str(rootfs_path), size_mb=256, converter="mke2fs")
-        first = await spec.build(target, backend=_default_buildkit_backend())
+        syntax = _pin_e2e_syntax()
+        first = await spec.build(target, backend=_default_buildkit_backend(), syntax=syntax)
         first_inode = os.stat(rootfs_path).st_ino
-        second = await spec.build(target, backend=_FailOnRebuildBackend(supports_buildkit=True))
+        second = await spec.build(
+            target,
+            backend=_FailOnRebuildBackend(supports_buildkit=True),
+            syntax=syntax,
+        )
         assert first.hash == second.hash
         assert first.path == second.path
         assert os.stat(rootfs_path).st_ino == first_inode
@@ -736,21 +860,22 @@ class TestConcurrentBuilds:
         from containerspec import ImageSpec
 
         spec_a = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .entrypoint([])
         )
         spec_b = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("rich")
             .entrypoint([])
         )
 
         name_a = docker_tag_factory("containerspec-test-conc-a")
         name_b = docker_tag_factory("containerspec-test-conc-b")
+        syntax = _pin_e2e_syntax()
         async with asyncio.TaskGroup() as tg:
-            task_a: asyncio.Task[BuiltImage] = tg.create_task(spec_a.build(name_a))
-            task_b: asyncio.Task[BuiltImage] = tg.create_task(spec_b.build(name_b))
+            task_a: asyncio.Task[BuiltImage] = tg.create_task(spec_a.build(name_a, syntax=syntax))
+            task_b: asyncio.Task[BuiltImage] = tg.create_task(spec_b.build(name_b, syntax=syntax))
 
         built_a = task_a.result()
         built_b = task_b.result()
@@ -771,14 +896,17 @@ class TestRootlessBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .env({"HF_HOME": "/home/warden/.cache/huggingface"})
             .user(uid=1000, gid=1000, name="warden")
             .chown("/home/warden/.cache/huggingface")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-rootless"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-rootless"),
+            syntax=_pin_e2e_syntax(),
+        )
         tag = built.tag
 
         result = _docker_run(tag, "whoami", timeout=30)
@@ -810,12 +938,15 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .add_python("3.12")
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-uv-rootless"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-uv-rootless"),
+            syntax=_pin_e2e_syntax(),
+        )
         tag = built.tag
 
         result = _docker_run(tag, "whoami", timeout=30)
@@ -833,13 +964,16 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-nvm-rootless-before"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-nvm-rootless-before"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, "/usr/local/bin/node", "--version", timeout=120)
         assert result.returncode == 0, result.stderr.decode()
         assert b"v22" in result.stdout
@@ -855,14 +989,17 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .user(uid=1000, gid=1000, name="app")
             .nvm_install("22")
             .npm_install("typescript")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-nvm-rootless-after"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-nvm-rootless-after"),
+            syntax=_pin_e2e_syntax(),
+        )
         tag = built.tag
 
         result = _docker_run(tag, "node", "--version", timeout=120)
@@ -879,14 +1016,17 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates", "build-essential")
             .rust_install()
             .cargo_install("ripgrep")
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-rust-rootless"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-rust-rootless"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, "/opt/cargo/bin/rg", "--version", timeout=180)
         assert result.returncode == 0, result.stderr.decode()
         assert b"ripgrep" in result.stdout
@@ -904,14 +1044,17 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
             .pnpm_install("cowsay", pnpm_version=pnpm_version)
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-pnpm-rootless"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-rootless"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, "/opt/pnpm/bin/cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
@@ -933,14 +1076,17 @@ class TestRootlessToolInstalls:
 
         pinned_pnpm = "9.12.3"
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .user(uid=1000, gid=1000, name="app")
             .nvm_install("22")
             .pnpm_install("cowsay", pnpm_version=pinned_pnpm)
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-pnpm-after-user"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-after-user"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, "/home/app/.local/share/pnpm/bin/cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
@@ -960,13 +1106,16 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates")
             .nvm_install("22")
             .yarn_install("cowsay", yarn_version=yarn_version)
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-yarn"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-yarn"),
+            syntax=_pin_e2e_syntax(),
+        )
         result = _docker_run(built.tag, "cowsay", "hi", timeout=60)
         assert result.returncode == 0, result.stderr.decode()
         assert b"hi" in result.stdout
@@ -986,11 +1135,14 @@ class TestAlpineBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .apk_install("jq", "curl")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-alpine"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-alpine"),
+            syntax=_pin_e2e_syntax(),
+        )
         tag = built.tag
 
         result = _docker_run(tag, "jq", "--version", timeout=30)
@@ -1010,22 +1162,26 @@ class TestCacheConsistency:
         from containerspec import ImageSpec
 
         spec_a = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .entrypoint([])
         )
         spec_b = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .pip_install("httpx")
             .entrypoint([])
         )
-        assert spec_a.tag("test", client=None) == spec_b.tag("test", client=None)
+        syntax = _pin_e2e_syntax()
+        assert spec_a.tag("test", client=None, syntax=syntax) == spec_b.tag(
+            "test", client=None, syntax=syntax
+        )
 
         name = docker_tag_factory("containerspec-test-cache")
-        built_a = await spec_a.build(name)
+        built_a = await spec_a.build(name, syntax=syntax)
         built_b = await spec_b.build(
             name,
             backend=_FailOnRebuildBackend(supports_buildkit=True),
+            syntax=syntax,
         )
         assert built_a.tag == built_b.tag
 
@@ -1049,37 +1205,47 @@ class TestCacheConsistency:
             for entry in (tree / "main.py", tree / "sub" / "mod.py", tree / "sub", tree):
                 os.utime(entry, fixed_ts)
 
+        pinned_alpine = _pin_e2e_image("alpine:3.20")
         base_1 = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(pinned_alpine)
             .copy(str(worker_1), "/app")
             .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
         )
         base_2 = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(pinned_alpine)
             .copy(str(worker_2), "/app")
             .run_commands("od -An -tx1 -N16 /dev/urandom > /etc/layer-id")
         )
 
         name_1 = docker_tag_factory("containerspec-test-reloc-a")
         name_2 = docker_tag_factory("containerspec-test-reloc-b")
-        assert base_1.tag(name_1, client=None) == base_2.tag(name_1, client=None)
+        syntax = _pin_e2e_syntax()
+        assert base_1.tag(name_1, client=None, syntax=syntax) == base_2.tag(
+            name_1, client=None, syntax=syntax
+        )
 
         spec_1 = base_1.env({"BUILD_VARIANT": "1"}).entrypoint([])
         spec_2 = base_2.env({"BUILD_VARIANT": "2"}).entrypoint([])
-        assert spec_1.tag(name_1, client=None) != spec_2.tag(name_1, client=None)
+        assert spec_1.tag(name_1, client=None, syntax=syntax) != spec_2.tag(
+            name_1, client=None, syntax=syntax
+        )
 
-        built_1 = await spec_1.build(name_1, backend=_default_buildkit_backend())
+        built_1 = await spec_1.build(name_1, backend=_default_buildkit_backend(), syntax=syntax)
         cached_1 = await (
             base_2.env({"BUILD_VARIANT": "1"})
             .entrypoint([])
-            .build(name_1, backend=_FailOnRebuildBackend(supports_buildkit=True))
+            .build(
+                name_1,
+                backend=_FailOnRebuildBackend(supports_buildkit=True),
+                syntax=syntax,
+            )
         )
         assert cached_1.tag == built_1.tag
 
         # Trailing ENV forces a tag miss so BuildKit must execute from worker_2.
         # Because staged COPY paths are host-path-independent, BuildKit hits cache
         # on COPY + RUN and preserves the exact random /etc/layer-id from built_1.
-        built_2 = await spec_2.build(name_2, backend=_default_buildkit_backend())
+        built_2 = await spec_2.build(name_2, backend=_default_buildkit_backend(), syntax=syntax)
         check_1 = _docker_run(built_1.tag, "cat", "/etc/layer-id", timeout=30)
         check_2 = _docker_run(
             built_2.tag,
@@ -1109,17 +1275,19 @@ class TestBuildInvocationOptions:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .arg("GREETING", "world")
             .run_commands('echo "hello $GREETING" > /etc/greeting')
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-build-args")
-        default_built = await spec.build(name, backend=_default_buildkit_backend())
+        syntax = _pin_e2e_syntax()
+        default_built = await spec.build(name, backend=_default_buildkit_backend(), syntax=syntax)
         with_args = await spec.build(
             name,
             backend=_default_buildkit_backend(),
             build_args={"GREETING": "containerspec"},
+            syntax=syntax,
         )
 
         assert with_args.tag != default_built.tag
@@ -1136,15 +1304,17 @@ class TestBuildInvocationOptions:
     ) -> None:
         from containerspec import DockerTarget, ImageSpec
 
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).entrypoint([])
+        spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
         name = docker_tag_factory("containerspec-test-runtime-labels")
+        syntax = _pin_e2e_syntax()
 
         first = await spec.build(
             DockerTarget(name, labels={"com.example.ci": "123"}),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         assert first.cached is False
-        assert first.tag == spec.tag(name, client=None)
+        assert first.tag == spec.tag(name, client=None, syntax=syntax)
         (config,) = _docker_inspect(first.tag)
         labels = config["Config"]["Labels"]  # type: ignore[index]
         assert labels["com.example.ci"] == "123"
@@ -1152,6 +1322,7 @@ class TestBuildInvocationOptions:
         second = await spec.build(
             DockerTarget(name, labels={"com.example.ci": "456"}),
             backend=_FailOnRebuildBackend(),
+            syntax=syntax,
         )
         assert second.cached is True
         assert second.tag == first.tag
@@ -1167,12 +1338,13 @@ class TestBuildInvocationOptions:
         cache_dir = tmp_path / "buildkit-cache"
         cache_dir.mkdir()
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .run_commands(
                 "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
             )
             .entrypoint([])
         )
+        syntax = _pin_e2e_syntax()
 
         configured_builder = os.environ.get("BUILDX_BUILDER") or None
         with (
@@ -1186,6 +1358,7 @@ class TestBuildInvocationOptions:
                     builder=export_builder,
                     cache_to=(f"type=local,dest={cache_dir},mode=max",),
                 ),
+                syntax=syntax,
             )
         assert any(cache_dir.iterdir()), "BuildKit wrote no external local cache entries"
         cold_result = _docker_run(cold.tag, "cat", "/etc/cache-marker")
@@ -1202,6 +1375,7 @@ class TestBuildInvocationOptions:
                     builder=import_builder,
                     cache_from=(f"type=local,src={cache_dir}",),
                 ),
+                syntax=syntax,
             )
         warm_result = _docker_run(warm.tag, "cat", "/etc/cache-marker")
         assert warm_result.returncode == 0, warm_result.stderr.decode()
@@ -1214,17 +1388,19 @@ class TestBuildInvocationOptions:
         from containerspec import ImageSpec
 
         native_platform = _native_docker_platform()
-        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).entrypoint([])
+        spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
         name = docker_tag_factory("containerspec-test-native-platform")
+        syntax = _pin_e2e_syntax()
 
         built = await spec.build(
             name,
             backend=_default_buildkit_backend(),
             platform=native_platform,
+            syntax=syntax,
         )
 
-        assert built.tag == spec.tag(name, client=None, platform=native_platform)
-        assert built.tag != spec.tag(name, client=None)
+        assert built.tag == spec.tag(name, client=None, platform=native_platform, syntax=syntax)
+        assert built.tag != spec.tag(name, client=None, syntax=syntax)
         (config,) = _docker_inspect(built.tag)
         assert config["Architecture"] == native_platform.split("/")[1]
 
@@ -1234,8 +1410,9 @@ class TestBuildInvocationOptions:
     ) -> None:
         from containerspec import ImageSpec
 
+        pinned_alpine = _pin_e2e_image("alpine:3.20")
         builder_stage = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(pinned_alpine)
             .run_commands(
                 "printf 'intermediate-stage\\n' > /etc/builder-marker",
                 "mkdir -p /srv && printf 'intermediate-artifact\\n' > /srv/artifact",
@@ -1244,7 +1421,7 @@ class TestBuildInvocationOptions:
             .with_stage("builder")
         )
         runtime = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(pinned_alpine)
             .copy_from_stage(builder_stage, "/srv/artifact", "/srv/artifact")
             .env({"HF_HOME": "/var/lib/runtime-hf"})
             .run_commands("printf 'runtime-stage\\n' > /etc/runtime-marker")
@@ -1252,18 +1429,20 @@ class TestBuildInvocationOptions:
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-target-stage")
+        syntax = _pin_e2e_syntax()
 
-        untargeted = await runtime.build(name, backend=_default_buildkit_backend())
+        untargeted = await runtime.build(name, backend=_default_buildkit_backend(), syntax=syntax)
         targeted = await runtime.build(
             name,
             backend=_default_buildkit_backend(),
             target_stage="BUILDER",
+            syntax=syntax,
         )
 
         assert targeted.cached is False
         # Case-insensitive input is canonicalized to the declared spelling.
-        assert targeted.tag == runtime.tag(name, client=None, target_stage="BUILDER")
-        assert targeted.tag == runtime.tag(name, client=None, target_stage="builder")
+        assert targeted.tag == runtime.tag(name, client=None, target_stage="BUILDER", syntax=syntax)
+        assert targeted.tag == runtime.tag(name, client=None, target_stage="builder", syntax=syntax)
         assert targeted.tag != untargeted.tag
         # Enrichment comes from the targeted stage, not the final runtime stage.
         assert (targeted.uid, targeted.hf_home) == (1100, "/home/builder/.cache/huggingface")
@@ -1295,15 +1474,16 @@ class TestBuildInvocationOptions:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .run_commands(
                 "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/cache-marker"
             )
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-no-cache")
+        syntax = _pin_e2e_syntax()
 
-        warm = await spec.build(name, backend=_default_buildkit_backend())
+        warm = await spec.build(name, backend=_default_buildkit_backend(), syntax=syntax)
         assert warm.cached is False
         warm_check = _docker_run(warm.tag, "cat", "/etc/cache-marker")
         assert warm_check.returncode == 0, warm_check.stderr.decode()
@@ -1314,6 +1494,7 @@ class TestBuildInvocationOptions:
             name,
             backend=_default_buildkit_backend(),
             no_cache=True,
+            syntax=syntax,
         )
         assert forced.cached is False
         assert forced.tag == warm.tag
@@ -1327,15 +1508,16 @@ class TestBuildInvocationOptions:
     ) -> None:
         from containerspec import ImageSpec
 
+        pinned_alpine = _pin_e2e_image("alpine:3.20")
         upstream = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(pinned_alpine)
             .run_commands(
                 "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/upstream-marker"
             )
             .with_stage("upstream")
         )
         runtime = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="runtime")
+            ImageSpec.from_registry(pinned_alpine, stage_name="runtime")
             .copy_from_stage(upstream, "/etc/upstream-marker", "/etc/upstream-marker")
             .run_commands(
                 "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/runtime-marker"
@@ -1343,13 +1525,14 @@ class TestBuildInvocationOptions:
             .entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-no-cache-filter")
+        syntax = _pin_e2e_syntax()
 
         def _marker(tag: str, path: str) -> bytes:
             result = _docker_run(tag, "cat", path)
             assert result.returncode == 0, result.stderr.decode()
             return result.stdout.strip()
 
-        warm = await runtime.build(name, backend=_default_buildkit_backend())
+        warm = await runtime.build(name, backend=_default_buildkit_backend(), syntax=syntax)
         assert warm.cached is False
         warm_upstream = _marker(warm.tag, "/etc/upstream-marker")
         warm_runtime = _marker(warm.tag, "/etc/runtime-marker")
@@ -1360,6 +1543,7 @@ class TestBuildInvocationOptions:
             name,
             backend=_default_buildkit_backend(),
             no_cache_filter=("RUNTIME",),
+            syntax=syntax,
         )
         assert forced.cached is False
         assert forced.tag == warm.tag
@@ -1380,20 +1564,20 @@ class TestMultiStageBuild:
         index_html.write_text("<h1>Hello from containerspec</h1>")
 
         builder = (
-            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
             .workdir("/app")
             .copy(str(index_html), "/app/dist/index.html")
         )
         stage = builder.with_stage("builder")
 
         runtime = (
-            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("nginx:alpine"))
             .copy_from_stage(stage, "/app/dist", "/usr/share/nginx/html")
             .expose(80)
             .entrypoint(["nginx", "-g", "daemon off;"])
         )
         name = docker_tag_factory("containerspec-test-multistage")
-        built = await runtime.build(name)
+        built = await runtime.build(name, syntax=_pin_e2e_syntax())
         assert built.tag.startswith(f"{name}:sha-")
 
         result = _docker_run_with_entrypoint(
@@ -1443,7 +1627,7 @@ class TestPortableAndExpressiveBuilds:
         source = tmp_path / filename
         source.write_bytes(content)
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .copy(str(source), "/app/")
             .entrypoint([])
         )
@@ -1453,6 +1637,7 @@ class TestPortableAndExpressiveBuilds:
                 built = await spec.build(
                     docker_tag_factory("containerspec-test-literal-glob"),
                     backend=_make_backend(backend_name),
+                    syntax=_e2e_syntax_for_backend(backend_name),
                 )
             except BuildError as exc:
                 saved_path = exc.dockerfile_path
@@ -1476,7 +1661,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import DockerBackend, ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .env({"LITERAL": "price$50"})
             .env({"PATH": "/custom/bin:$PATH"}, expand=True)
             .healthcheck(["sh", "-c", "exit 0"], interval="30s", timeout="5s", retries=2)
@@ -1520,9 +1705,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import DockerBackend, ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .add_python("3.12")
-            .entrypoint([])
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).add_python("3.12").entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-alpine-python"),
@@ -1546,7 +1729,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .user(uid=1000, gid=1000, name="app")
             .add_python("3.12")
             .uv_pip_install("packaging")
@@ -1555,6 +1738,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory(f"containerspec-test-nonroot-python-{backend_name}"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
         tag = built.tag
 
@@ -1608,7 +1792,7 @@ class TestPortableAndExpressiveBuilds:
         extra2.write_text("extra2\n")
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), distro="alpine")
             .user(uid=1000, gid=1000, name="app")
             .copy(
                 str(src_dir),
@@ -1622,6 +1806,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory(f"containerspec-test-staged-copy-{backend_name}"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
         check_script = (
             'echo "keep_exists=$(test -f /app/keep.txt && echo yes || echo no)"\n'
@@ -1667,7 +1852,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .arg("LITERAL", "abc$def")
             .arg("BASE", "/opt")
             .arg("SUB", "$BASE/app", expand=True)
@@ -1677,6 +1862,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory(f"containerspec-test-arg-expand-{backend_name}"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
         env_result = _docker_run(built.tag, "env", timeout=30)
         assert env_result.returncode == 0, env_result.stderr.decode()
@@ -1694,7 +1880,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .arg("BASE", "ok")
             .arg("ARG_ODD", "don't")
             .arg("ARG_BAL", "a'b'c")
@@ -1722,6 +1908,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory(f"containerspec-test-apostrophes-{backend_name}"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
         env_result = _docker_run(built.tag, "env", timeout=30)
         assert env_result.returncode == 0, env_result.stderr.decode()
@@ -1745,7 +1932,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .label(
                 {
                     "org.opencontainers.image.version": "1.2.3",
@@ -1759,6 +1946,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory(f"containerspec-test-label-{backend_name}"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
         inspect_data = _docker_inspect(built.tag, timeout=30)
         config = inspect_data[0]["Config"]
@@ -1783,8 +1971,10 @@ class TestPortableAndExpressiveBuilds:
     ) -> None:
         from containerspec import BuildError, ImageSpec
 
+        pinned_base = _pin_e2e_image(base)
+        syntax = _pin_e2e_syntax()
         idempotent_spec = (
-            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            ImageSpec.from_registry(pinned_base, distro=distro)
             .user(uid=1050, gid=1050, name="app")
             .switch_user("root")
             .user(uid=1050, gid=1050, name="app")
@@ -1793,13 +1983,14 @@ class TestPortableAndExpressiveBuilds:
         built = await idempotent_spec.build(
             docker_tag_factory(f"containerspec-test-user-idem-{distro}"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         id_result = _docker_run(built.tag, "sh", "-c", "id -u && id -g && test -d /home/app")
         assert id_result.returncode == 0, id_result.stderr.decode()
         assert id_result.stdout.decode().splitlines() == ["1050", "1050"]
 
         conflict_spec = (
-            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            ImageSpec.from_registry(pinned_base, distro=distro)
             .user(uid=1050, gid=1050, name="first")
             .switch_user("root")
             .user(uid=1050, gid=1050, name="second")
@@ -1811,6 +2002,7 @@ class TestPortableAndExpressiveBuilds:
                 await conflict_spec.build(
                     docker_tag_factory(f"containerspec-test-user-conflict-{distro}"),
                     backend=_default_buildkit_backend(),
+                    syntax=syntax,
                 )
             saved_path = exc_info.value.dockerfile_path
             cause = exc_info.value.__cause__
@@ -1832,7 +2024,7 @@ class TestPortableAndExpressiveBuilds:
         env_secret = f"docker-e2e-env-secret-{uuid.uuid4().hex[:10]}"
         arg_secret = f"docker-e2e-arg-secret-{uuid.uuid4().hex[:10]}"
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .env({"ENV_SECRET": env_secret})
             .arg("ARG_SECRET", arg_secret)
             .run_commands('echo "leak=$ENV_SECRET:$ARG_SECRET" >&2; exit 19')
@@ -1847,6 +2039,7 @@ class TestPortableAndExpressiveBuilds:
                 await spec.build(
                     docker_tag_factory(f"containerspec-test-redact-{backend_name}"),
                     backend=_make_backend(backend_name),
+                    syntax=_e2e_syntax_for_backend(backend_name),
                 )
 
             err = exc_info.value
@@ -1888,7 +2081,8 @@ class TestPortableAndExpressiveBuilds:
     ) -> None:
         from containerspec import BuildError, ImageSpec
 
-        base_spec = ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+        base_spec = ImageSpec.from_registry(_pin_e2e_image(base), distro=distro)
+        syntax = _pin_e2e_syntax()
         created = base_spec.user(
             uid=10001,
             gid=10001,
@@ -1908,6 +2102,7 @@ class TestPortableAndExpressiveBuilds:
         built = await idempotent_spec.build(
             docker_tag_factory(f"containerspec-test-hardened-user-{distro}"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         check = _docker_run(
             built.tag,
@@ -1941,6 +2136,7 @@ class TestPortableAndExpressiveBuilds:
                 await conflict_spec.build(
                     docker_tag_factory(f"containerspec-test-hardened-conflict-{distro}"),
                     backend=_default_buildkit_backend(),
+                    syntax=syntax,
                 )
             saved_path = exc_info.value.dockerfile_path
             cause = exc_info.value.__cause__
@@ -1962,7 +2158,8 @@ class TestPortableAndExpressiveBuilds:
     ) -> None:
         from containerspec import ImageSpec
 
-        base_spec = ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+        base_spec = ImageSpec.from_registry(_pin_e2e_image(base), distro=distro)
+        syntax = _pin_e2e_syntax()
 
         nested_spec = (
             base_spec.user(uid=10001, gid=10001, name="app", create_home=True, home="/srv/app/data")
@@ -1973,6 +2170,7 @@ class TestPortableAndExpressiveBuilds:
         nested_built = await nested_spec.build(
             docker_tag_factory(f"containerspec-test-nested-home-{distro}"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         nested_check = _docker_run(
             nested_built.tag,
@@ -1996,6 +2194,7 @@ class TestPortableAndExpressiveBuilds:
         preexisting_built = await preexisting_spec.build(
             docker_tag_factory(f"containerspec-test-preexisting-home-{distro}"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         preexisting_check = _docker_run(
             preexisting_built.tag,
@@ -2014,7 +2213,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .add_python("3.12")
             .env({"HOME": "/srv/app"})
             .uv_pip_install("packaging")
@@ -2026,6 +2225,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory("containerspec-test-env-home-root"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
         assert built.hf_home == "/srv/app/.cache/huggingface"
         check = _docker_run(
@@ -2044,7 +2244,8 @@ class TestPortableAndExpressiveBuilds:
     ) -> None:
         from containerspec import ImageSpec
 
-        python_base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        python_base = ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+        syntax = _pin_e2e_syntax()
         with_python = python_base.add_python("3.12")
         no_home_spec = (
             with_python.user(  # noqa: S604  # User.shell is a login-shell path, not a subprocess shell
@@ -2062,6 +2263,7 @@ class TestPortableAndExpressiveBuilds:
         no_home_built = await no_home_spec.build(
             docker_tag_factory("containerspec-test-hardened-no-home-uv"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         assert no_home_built.hf_home is None
         no_home_check = _docker_run(
@@ -2092,6 +2294,7 @@ class TestPortableAndExpressiveBuilds:
         provisioned_built = await provisioned_spec.build(
             docker_tag_factory("containerspec-test-hardened-provisioned-uv"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         assert provisioned_built.hf_home == "/var/lib/app/.cache/huggingface"
         provisioned_check = _docker_run(
@@ -2125,6 +2328,7 @@ class TestPortableAndExpressiveBuilds:
         env_home_built = await env_home_spec.build(
             docker_tag_factory("containerspec-test-hardened-env-home-uv"),
             backend=_default_buildkit_backend(),
+            syntax=syntax,
         )
         assert env_home_built.hf_home == "/var/lib/app/.cache/huggingface"
         env_home_check = _docker_run(
@@ -2159,7 +2363,7 @@ class TestPortableAndExpressiveBuilds:
         (project / "secrets" / "leak").symlink_to("/etc/passwd")
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .copy(
                 str(project),
                 "/app",
@@ -2170,6 +2374,7 @@ class TestPortableAndExpressiveBuilds:
         built = await spec.build(
             docker_tag_factory("containerspec-test-dockerignore-negation"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
         check = _docker_run(
             built.tag,
@@ -2197,9 +2402,7 @@ class TestPortableAndExpressiveBuilds:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-            .apk_install("jq")
-            .entrypoint([])
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).apk_install("jq").entrypoint([])
         )
         df = spec.to_dockerfile(syntax=None)
         assert "# syntax=" not in df
@@ -2249,7 +2452,7 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(base, pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image(base))
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
@@ -2286,7 +2489,7 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(base, pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image(base))
             .user(
                 uid=1000,
                 gid=1000,
@@ -2299,6 +2502,7 @@ class TestReusableAndSystemUserAccounts:
         built = await spec.build(
             docker_tag_factory("containerspec-test-user-reuse"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 1000
@@ -2350,13 +2554,14 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), distro="alpine")
             .user(uid=10001, gid=100, name="app", on_conflict="reuse")
             .entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-user-reuse-gid"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 10001
@@ -2416,13 +2621,14 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            ImageSpec.from_registry(_pin_e2e_image(base), distro=distro)
             .user(uid=999, gid=998, name="app", system=True, create_home=create_home, home=home)
             .entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-system-user"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 999
@@ -2464,13 +2670,14 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .user(uid=999, gid=998, name="app", system=True, on_conflict="reuse")
             .entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-system-reuse-new"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 999
@@ -2505,13 +2712,14 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
             .user(uid=1000, gid=1000, name="app", system=True, on_conflict="reuse")
             .entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-system-reuse-existing"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 1000
@@ -2544,7 +2752,7 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
             .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
             .env({"HOME": "/home/app"})
             .switch_user("1000:1000")
@@ -2553,6 +2761,7 @@ class TestReusableAndSystemUserAccounts:
         built = await spec.build(
             docker_tag_factory("containerspec-test-user-reuse-deferred"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         assert built.uid == 1000
@@ -2634,7 +2843,7 @@ class TestReusableAndSystemUserAccounts:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(base, pin_digest=False, distro=distro)
+            ImageSpec.from_registry(_pin_e2e_image(base), distro=distro)
             .user(uid=uid, gid=gid, name=name, shell=shell, on_conflict="reuse")
             .entrypoint([])
         )
@@ -2661,13 +2870,14 @@ class TestBuildkitCopyChmodAndMounts:
         source = tmp_path / "run.sh"
         source.write_text("#!/bin/sh\necho chmod-ok\n")
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .copy(str(source), "/usr/local/bin/run.sh", chmod="755")
             .entrypoint([])
         )
         built = await spec.build(
             docker_tag_factory("containerspec-test-copy-chmod"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         mode = _docker_run(built.tag, "stat", "-c", "%a", "/usr/local/bin/run.sh", timeout=30)
@@ -2685,7 +2895,7 @@ class TestBuildkitCopyChmodAndMounts:
         from containerspec import CacheMount, ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .user(uid=1000, gid=1000, name="app")
             .run_commands(
                 "echo cached > /var/cache/app/marker",
@@ -2697,6 +2907,7 @@ class TestBuildkitCopyChmodAndMounts:
         built = await spec.build(
             docker_tag_factory("containerspec-test-cache-mount"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         # The RUN succeeded as uid 1000, so the mount was owned by that user; a
@@ -2714,7 +2925,7 @@ class TestBuildkitCopyChmodAndMounts:
         secret_file = tmp_path / "build_token.txt"
         secret_file.write_text("containerspec-e2e-secret")
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .run_commands(
                 'test "$(cat /run/secrets/build_token)" = "containerspec-e2e-secret"',
                 mounts=[SecretMount("build_token", required=True)],
@@ -2722,7 +2933,7 @@ class TestBuildkitCopyChmodAndMounts:
             .entrypoint([])
         )
         dockerfile_path = tmp_path / "Dockerfile"
-        dockerfile_path.write_text(spec.to_dockerfile())
+        dockerfile_path.write_text(spec.to_dockerfile(syntax=_pin_e2e_syntax()))
         tag = docker_tag_factory("containerspec-test-secret-mount")
         cmd = ["docker", "buildx", "build"]
         builder = os.environ.get("BUILDX_BUILDER")

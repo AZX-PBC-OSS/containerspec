@@ -540,10 +540,11 @@ def validate_python_names(value: object, *, field: str) -> tuple[str, ...]:
 
     ``uv sync`` treats groups, extras, and workspace package selections as sets,
     so duplicate and reordered inputs must reach one deterministic argv and one
-    content hash. Caller spellings stay exact rather than PEP 503-normalized
-    because uv matches workspace members by their declared project name. A bare
-    ``str`` is a one-name list; ``bytes`` and other non-sequences are
-    container-shape errors, matching the other list-shaped options.
+    content hash. Caller spellings stay exact rather than PEP 503-normalized,
+    matching the group and extra canonicalisation contract. Workspace package
+    spellings therefore remain hash-significant even when uv resolves them to
+    the same member. A bare ``str`` is a one-name list; ``bytes`` and other
+    non-sequences are container-shape errors, matching the other list-shaped options.
     """
     if value is None:
         return ()

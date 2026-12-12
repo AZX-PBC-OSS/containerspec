@@ -1965,10 +1965,13 @@ has exited and no build or abandoned worker is running.
   Because `render_sha256` hashes the canonical rendered output, those layers
   recalculate their `:sha-...` tags and rebuild once, so npm's `_cacache` stops
   entering the image layer and later JS bootstraps reuse the same cache.
-  `buildkit=False` output and hashes are unchanged, as are layers that omit the
-  mount (an unknown non-root owner, an expanded `ENV HOME`, or
-  `create_home=False` without an opt-in). Default `uv_sync()` hashes remain
-  unchanged.
+  `buildkit=False` output and hashes are unchanged. So is mountless BuildKit
+  output where rendering was already supported, such as `yarn_install()` with
+  an unresolved home or pnpm with a known home but an unknown numeric owner.
+  Non-root `pnpm_setup()` and `pnpm_install()` still fail closed when an
+  expanded `ENV HOME` or `create_home=False` without an opt-in leaves the home
+  unresolvable; they do not render mountless output in those cases. Default
+  `uv_sync()` hashes remain unchanged.
 
 ## Upgrading from 0.6.x to 0.7.0
 

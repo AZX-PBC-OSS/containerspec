@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.6.0...v0.7.0) (2026-12-12)
+
+
+### Features
+
+* **backends,build:** support target_stage, no_cache, and no_cache_filter in build() and backends ([#90](https://github.com/AZX-PBC-OSS/containerspec/issues/90)) ([70d7079](https://github.com/AZX-PBC-OSS/containerspec/commit/70d7079ec14966f869002b245f2842a8d90409bf))
+* **backends,targets:** add RegistryTarget push and BuildKit attestation controls ([#94](https://github.com/AZX-PBC-OSS/containerspec/issues/94)) ([88293c0](https://github.com/AZX-PBC-OSS/containerspec/commit/88293c01a19941ec9439e0d296f36d16d2c0f6c7))
+* **digests,build:** add Dockerfile digest-pin loader and repo-relative staging for BuildKit cache sharing ([#97](https://github.com/AZX-PBC-OSS/containerspec/issues/97)) ([d8c45f0](https://github.com/AZX-PBC-OSS/containerspec/commit/d8c45f000b62849fc8a51affd517423809297522))
+* **layers,renderers:** add BindMount, reject raw --mount flags, and annotate mounted RUN layers ([#95](https://github.com/AZX-PBC-OSS/containerspec/issues/95)) ([1e4c683](https://github.com/AZX-PBC-OSS/containerspec/commit/1e4c683ae747e6c76c791e17c548f7cab780fe8e))
+* **packages:** add lockfile-driven uv_sync, pnpm_setup, and pnpm_install_lockfile layers ([#96](https://github.com/AZX-PBC-OSS/containerspec/issues/96)) ([2c34975](https://github.com/AZX-PBC-OSS/containerspec/commit/2c3497525f46d106ee434e36cc5431616f0e82c2))
+* **spec,layers,renderers:** add Stopsignal, Shell, RunScript, and to_dockerfile formatting options ([#93](https://github.com/AZX-PBC-OSS/containerspec/issues/93)) ([b70e3a4](https://github.com/AZX-PBC-OSS/containerspec/commit/b70e3a4a157c27798cd7b343c49fe7a2a8e9e15c))
+* **spec,renderers,distros:** support user(on_conflict='reuse') and system=True accounts ([#91](https://github.com/AZX-PBC-OSS/containerspec/issues/91)) ([2a998fa](https://github.com/AZX-PBC-OSS/containerspec/commit/2a998faecf12889070cef7acfd775d497fb7eadf))
+
+
+### Bug Fixes
+
+* **renderers,staging,spec:** switch apt_update to upgrade, anchor literal-! dockerignore rules, and validate StageSpec boundaries ([#88](https://github.com/AZX-PBC-OSS/containerspec/issues/88)) ([8cc3dbf](https://github.com/AZX-PBC-OSS/containerspec/commit/8cc3dbf522de8dab1ed91e2b7aa5c14d09f5197b))
+
 ## [0.6.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.5.1...v0.6.0) (2026-12-11)
 
 

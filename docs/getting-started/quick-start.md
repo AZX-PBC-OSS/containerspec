@@ -1170,10 +1170,10 @@ The bind mounts keep both manifests out of the final image while `uv sync` still
 reads them, and their host bytes are hashed into the spec, so editing either
 file rebuilds the layer.
 
-A two-stage install caches the third-party dependencies and then installs the
-local project once its source is copied in. Pass `no_cache=True` on the second
-sync so uv cannot reinstall a stale cached wheel for a local package whose
-manifest did not change:
+A two-stage non-editable install caches the third-party dependencies and then
+installs the local project once its source is copied in. Pass `no_cache=True` on
+the second non-editable sync (`no_editable=True`) so uv cannot reinstall a stale
+cached wheel for a local package whose manifest did not change:
 
 ```python
 spec = (
@@ -1199,9 +1199,10 @@ backend (as it does `uv_build`), each local-package build may need to download
 the backend again. Layer-level `no_cache` changes the content hash and tag
 without bypassing Docker's layer cache. It is unrelated to
 `build(no_cache=True)`, which rebuilds every Docker layer and never changes the
-tag. A caller `CacheMount` on the derived uv cache directory (`$HOME/.cache/uv`)
-conflicts with `no_cache=True` and raises `ValueError`, because `--no-cache`
-would leave the mount unused; other mounts stay attached in caller order.
+tag. A caller `CacheMount` on the active user's uv cache directory
+(`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises `ValueError`,
+because `--no-cache` would leave the mount unused; other mounts stay attached in
+caller order.
 
 Use `active=True` to sync into an environment that `VIRTUAL_ENV` already names,
 such as `add_python()`'s `/opt/venv`, instead of creating a project `.venv`:

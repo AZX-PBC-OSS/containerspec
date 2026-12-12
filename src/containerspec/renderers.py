@@ -285,11 +285,23 @@ _PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
 def _home_cache_target(rel_path: str, ctx: RenderContext) -> str | None:
     """Return a tool cache directory inside the active user's known home.
 
-    ``None`` when the home is not statically known, which is the same condition
-    that makes a BuildKit cache mount there unsafe: the tool would then write its
-    cache into the image layer.
+    ``None`` when the home is not statically known or ``create_home=False``
+    suppresses implicit home-cache derivation, which is the same condition
+    that makes deriving a BuildKit cache mount there unsafe.
     """
     home = ctx.known_home
+    return None if home is None else f"{home.rstrip('/')}/{rel_path}"
+
+
+def _effective_home_cache_target(rel_path: str, ctx: RenderContext) -> str | None:
+    """Return a tool cache directory inside the active user's effective home.
+
+    Includes accounts created with ``create_home=False`` whose ``/etc/passwd``
+    home (or explicit literal ``ENV HOME``) is statically known, so an explicit
+    caller ``CacheMount`` on that directory is recognized without newly
+    deriving implicit cache mounts for those accounts.
+    """
+    home = ctx.effective_home
     return None if home is None else f"{home.rstrip('/')}/{rel_path}"
 
 
@@ -313,14 +325,16 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
 
 
 class _HomeCacheMount(NamedTuple):
-    """The cache mount a run layer derives for one of its own cache directories."""
+    """The cache mount a run layer resolves for one of its own cache directories."""
 
-    # Normalized target path, or ``None`` when the active home is not known.
+    # Normalized target path, or ``None`` when the active user's home is unknown.
     target: str | None
-    # The derived ``--mount=type=cache`` flag, empty when a caller mount replaces it.
+    # The derived ``--mount=type=cache`` flag, empty when omitted or replaced.
     flag: str
     # Whether a cache mount is actually rendered at the target.
     mounted: bool
+    # Whether the caller explicitly declared a ``CacheMount`` on ``target``.
+    caller_override: bool = False
 
     @property
     def mounted_target(self) -> str | None:
@@ -333,33 +347,37 @@ def _is_cache_mount_on(mount: RunMount, target: str) -> bool:
     return isinstance(mount, CacheMount) and mount.target == target
 
 
-def _has_cache_mount_on(mounts: Sequence[RunMount], target: str) -> bool:
-    """Whether any caller mount is a cache mount on the normalized ``target``."""
-    return any(_is_cache_mount_on(mount, target) for mount in mounts)
-
-
 def _resolve_home_cache_mount(
     rel_path: str,
     ctx: RenderContext,
     resolved_mounts: Sequence[tuple[RunMount, str]],
+    *,
+    derive: bool = True,
 ) -> _HomeCacheMount:
-    """Derive a tool's cache mount, letting a caller mount on it take precedence.
+    """Resolve a tool's home cache mount from caller mounts and ``ctx``.
 
-    A caller ``CacheMount`` on the same normalized target replaces the derived
-    mount, so its ``id``, sharing mode, and ownership win without rendering the
-    same target twice. ``mounted`` reports whether a cache mount is actually
-    rendered, which is what decides between a cached and an uncached command.
+    A caller ``CacheMount`` on the active user's statically known effective
+    home cache directory replaces any derived mount (and is honoured even when
+    ``create_home=False`` suppresses implicit derivation), so its ``id``,
+    sharing mode, and ownership win without rendering the same target twice.
+    ``mounted`` reports whether a cache mount is actually rendered, which is
+    what decides between a cached and an uncached command; ``caller_override``
+    reports whether the caller declared a ``CacheMount`` on that target at all,
+    including when portable rendering omits cache mount flags.
     """
-    target = _home_cache_target(rel_path, ctx)
-    if target is None:
+    effective_target = _effective_home_cache_target(rel_path, ctx)
+    if effective_target is None:
         return _HomeCacheMount(None, "", False)
-    normalized = normalize_abs_path(target)
+    normalized = normalize_abs_path(effective_target)
     caller_flags = [
         flag for mount, flag in resolved_mounts if _is_cache_mount_on(mount, normalized)
     ]
     if caller_flags:
-        return _HomeCacheMount(normalized, "", any(caller_flags))
-    flag = _cache_mount(target, ctx)
+        return _HomeCacheMount(normalized, "", any(caller_flags), caller_override=True)
+    derived_target = _home_cache_target(rel_path, ctx) if derive else None
+    if derived_target is None:
+        return _HomeCacheMount(normalized, "", False)
+    flag = _cache_mount(derived_target, ctx)
     return _HomeCacheMount(normalized, flag, bool(flag))
 
 
@@ -583,6 +601,32 @@ class RenderContext:
         if self.current_user is not None:
             return not self.current_user.create_home
         return False
+
+    @property
+    def effective_home(self) -> str | None:
+        """Return the active user's runtime ``$HOME`` when statically known.
+
+        Unlike :attr:`known_home`, this does not return ``None`` merely because
+        an account was created with ``create_home=False``: account creation
+        still writes ``effective_home`` to ``/etc/passwd`` (or an explicit
+        literal ``ENV HOME`` sets it), so explicit caller cache mounts on that
+        directory still match what tools use at runtime. Still returns ``None``
+        for unknown users without ``home=``, reused accounts whose
+        ``/etc/passwd`` home is unknown without ``ENV HOME``, or an active
+        ``ENV HOME`` that cannot be resolved safely.
+        """
+        if self.env_home_set:
+            return self._safe_env_home
+        if self.is_root:
+            return "/root"
+        if self.switched_home is not None:
+            return self.switched_home
+        if self.switched_user is not None:
+            identity = self._switched_identity()
+            return identity.passwd_home if identity is not None else None
+        if self.current_user is not None:
+            return self.current_user.effective_home
+        return None
 
     @property
     def known_home(self) -> str | None:
@@ -1388,11 +1432,11 @@ def _render_uv_sync(
     derived mount is prepended while caller mounts keep their own indices, which
     is what lets a staged bind mount keep resolving its staged source path.
 
-    ``no_cache=True`` bypasses the derived mount, so the shared ``cache_args``
-    branch emits exactly one ``--no-cache``. A caller ``CacheMount`` on the uv
-    cache directory would then be dead configuration, so it fails closed against
-    ``layer.mounts`` (not the rendered flags) and does so in portable rendering
-    too.
+    ``no_cache=True`` skips implicit cache derivation so the shared
+    ``cache_args`` branch emits exactly one ``--no-cache``. A caller
+    ``CacheMount`` on the active user's uv cache directory would then be dead
+    configuration, so it fails closed via the same mount-resolution check in
+    both BuildKit and portable rendering.
     """
     resolved_mounts = _resolved_run_mounts(
         layer.mounts,
@@ -1402,23 +1446,19 @@ def _render_uv_sync(
         canonical_source=canonical_source,
         staged_bind_sources=staged_bind_sources,
     )
-    if layer.no_cache:
-        # ``--no-cache`` disables uv's persistent cache, so a caller mount on that
-        # directory would be dead configuration. Check ``layer.mounts`` directly
-        # so portable rendering fails closed too, where no flag is rendered.
-        uv_cache_target = _uv_cache_target(ctx)
-        if uv_cache_target is not None:
-            normalized_target = normalize_abs_path(uv_cache_target)
-            if _has_cache_mount_on(layer.mounts, normalized_target):
-                raise SpecValidationError(
-                    f"uv_sync(no_cache=True) conflicts with the CacheMount on "
-                    f"{normalized_target!r}: --no-cache disables uv's persistent "
-                    "cache, so the mount would never be used. Remove that mount "
-                    "or drop no_cache=True."
-                )
-        cache = _HomeCacheMount(None, "", False)
-    else:
-        cache = _resolve_home_cache_mount(_UV_CACHE_REL_PATH, ctx, resolved_mounts)
+    cache = _resolve_home_cache_mount(
+        _UV_CACHE_REL_PATH,
+        ctx,
+        resolved_mounts,
+        derive=not layer.no_cache,
+    )
+    if layer.no_cache and cache.caller_override:
+        raise SpecValidationError(
+            f"uv_sync(no_cache=True) conflicts with the CacheMount on "
+            f"{cache.target!r}: --no-cache disables uv's persistent "
+            "cache, so the mount would never be used. Remove that mount "
+            "or drop no_cache=True."
+        )
 
     cache_dir = cache.mounted_target
     cache_args = (

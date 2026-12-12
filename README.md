@@ -135,7 +135,7 @@ Methods that take packages raise `ValueError` if called with no arguments.
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Accepts PEP 508 requirements (specifiers, extras, markers), local wheel/directory specs, and direct URL/VCS references, sorted within the layer. `index_url`, `extra_index_url`, and URL `find_links` entries must be absolute `http`/`https`/`file` URLs without embedded userinfo, query strings, or fragments; `extra_index_url` and `find_links` keep the caller's order and duplicates. Renders `--index-url`, `--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then `--prerelease=allow` when `pre=True`. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
 | `pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Standard `pip install` with the same requirement and option contract as `uv_pip_install()`, rendering `--pre` instead of `--prerelease=allow`. Uses a pip cache mount when BuildKit is enabled and the active home is known; passes `--no-cache-dir` whenever no mount is emitted. |
-| `uv_sync(*, locked=None, frozen=False, no_dev=False, no_install_project=False, no_install_workspace=False, no_editable=False, no_cache=False, compile_bytecode=False, active=False, group=None, only_group=None, no_group=None, extra=None, all_extras=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `uv sync`, run from the `WORKDIR` that holds `pyproject.toml` and `uv.lock`. Renders one exec-form `RUN ["uv", "sync", ...]`, so an active `SHELL` cannot change it. `locked` defaults to `--locked` (requiring an up-to-date lockfile) unless `frozen=True` selects `--frozen` instead; `locked=False` passes `--no-locked --no-frozen` so uv can update the lockfile even when `UV_LOCKED` or `UV_FROZEN` is set on the image. Rejects the three uv flag conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra` with `all_extras`) at construction. `group`/`only_group`/`no_group`/`extra` accept a name or a sequence, are validated against the PEP 508/735 name grammar, and are sorted and deduplicated so reordering never changes the argv or hash. Never bootstraps `uv` and never adds `--active` implicitly. Uses a uv cache mount with `--link-mode=copy` and an explicit `--cache-dir` pointing at that mount when BuildKit is enabled and the active home is known (so `UV_CACHE_DIR` or `XDG_CACHE_HOME` cannot redirect uv into an image layer); a caller `CacheMount` on that same directory replaces the derived mount, and `--no-cache` is passed whenever no uv cache mount is emitted. `no_cache=True` bypasses the cache even when one is available, so a local package whose source changed is rebuilt instead of reinstalled from a stale cached wheel; it does not force a reinstall of dependencies already in the target `.venv`, it is unrelated to `build(no_cache=True)`, and a `CacheMount` on the derived uv cache directory is rejected while it is set. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `uv_sync(*, locked=None, frozen=False, no_dev=False, no_install_project=False, no_install_workspace=False, no_editable=False, no_cache=False, compile_bytecode=False, active=False, group=None, only_group=None, no_group=None, extra=None, all_extras=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `uv sync`, run from the `WORKDIR` that holds `pyproject.toml` and `uv.lock`. Renders one exec-form `RUN ["uv", "sync", ...]`, so an active `SHELL` cannot change it. `locked` defaults to `--locked` (requiring an up-to-date lockfile) unless `frozen=True` selects `--frozen` instead; `locked=False` passes `--no-locked --no-frozen` so uv can update the lockfile even when `UV_LOCKED` or `UV_FROZEN` is set on the image. Rejects the three uv flag conflicts (`locked=True` with `frozen`, `group` with `only_group`, `extra` with `all_extras`) at construction. `group`/`only_group`/`no_group`/`extra` accept a name or a sequence, are validated against the PEP 508/735 name grammar, and are sorted and deduplicated so reordering never changes the argv or hash. Never bootstraps `uv` and never adds `--active` implicitly. Uses a uv cache mount with `--link-mode=copy` and an explicit `--cache-dir` pointing at that mount when BuildKit is enabled and the active home is known (so `UV_CACHE_DIR` or `XDG_CACHE_HOME` cannot redirect uv into an image layer); a caller `CacheMount` on that same directory replaces the derived mount, and `--no-cache` is passed whenever no uv cache mount is emitted. `no_cache=True` bypasses the cache even when one is available, so a non-editable local package whose source changed is rebuilt instead of reinstalled from a stale cached wheel; it does not force a reinstall of dependencies already in the target `.venv`, it is unrelated to `build(no_cache=True)`, and a `CacheMount` on the active user's uv cache directory is rejected while it is set. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 
 Python requirements and indexes. `uv_pip_install()` and `pip_install()` pass
 each requirement to `pip`/`uv` as a single exec-form argument, so PEP 508
@@ -541,8 +541,8 @@ assert built.tag == spec.tag(
   push) from that stage. The stage joins the root identity, so a targeted build
   gets its own tag. See [Stage targeting and cache
   bypass](#stage-targeting-and-cache-bypass).
-- **`no_cache=True`** and **`no_cache_filter=(...)`** force a fresh export
-  instead of serving ContainerSpec's cached artifact. Neither changes
+- Build-level **`no_cache=True`** and **`no_cache_filter=(...)`** force a fresh
+  export instead of serving ContainerSpec's cached artifact. Neither changes
   `content_hash()`/`tag()`. See [Stage targeting and cache
   bypass](#stage-targeting-and-cache-bypass).
 
@@ -1407,10 +1407,10 @@ The bind mounts above keep the manifests out of the final image while
 `uv sync` still reads them. Host bind sources are hashed into the spec, so
 editing either file rebuilds the layer.
 
-A two-stage install caches the third-party dependencies, then installs the local
-project after its source is copied in. Pass `no_cache=True` on the second sync
-so uv cannot reinstall a stale cached wheel for a local package whose manifest
-did not change:
+A two-stage non-editable install caches the third-party dependencies, then
+installs the local project after its source is copied in. Pass `no_cache=True`
+on the second non-editable sync (`no_editable=True`) so uv cannot reinstall a
+stale cached wheel for a local package whose manifest did not change:
 
 ```python
 spec = (
@@ -1439,9 +1439,9 @@ download the backend again. Layer-level `no_cache` changes the content hash and
 tag without bypassing Docker's layer cache. It is unrelated to
 `build(no_cache=True)`, which rebuilds every Docker layer and never changes the
 tag. Because `--no-cache` leaves a uv cache mount unused, combining
-`no_cache=True` with a caller `CacheMount` on the derived uv cache directory
-(`$HOME/.cache/uv`) raises `ValueError`; other mounts stay attached in caller
-order.
+`no_cache=True` with a caller `CacheMount` on the active user's uv cache
+directory (`$HOME/.cache/uv`) raises `ValueError`; other mounts stay attached in
+caller order.
 
 ### `uv_sync()` into an existing virtual environment
 

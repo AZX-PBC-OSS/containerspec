@@ -123,9 +123,10 @@ reuse the same configuration without rebuilding from scratch.
   from `package.json` + `pnpm-lock.yaml`. The two install layers keep the
   package-manager cache in a BuildKit cache mount by default (naming
   `--cache-dir` / `--store-dir` explicitly so environment overrides cannot
-  redirect it into an image layer); `uv_sync(no_cache=True)` opts out on a sync
-  that installs a local project after its source changed, bypassing uv's
-  persistent cache with `--no-cache` so a stale cached wheel cannot be reused.
+  redirect it into an image layer); `uv_sync(no_cache=True)` opts out on a
+  non-editable sync that installs a local project after its source changed,
+  bypassing uv's persistent cache with `--no-cache` so a stale cached wheel
+  cannot be reused.
   They name their lockfile mode explicitly (including negative flags
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;

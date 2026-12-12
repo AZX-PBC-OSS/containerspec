@@ -604,6 +604,7 @@ class ImageSpec:
         no_install_project: bool = False,
         no_install_workspace: bool = False,
         no_editable: bool = False,
+        no_cache: bool = False,
         compile_bytecode: bool = False,
         active: bool = False,
         group: str | Sequence[str] | None = None,
@@ -638,6 +639,11 @@ class ImageSpec:
         without a home) it passes ``--no-cache`` instead. A caller
         ``CacheMount`` on that same directory replaces the derived mount, so its
         ``id``, ``sharing``, and ownership win without duplicating the target.
+        ``no_cache=True`` skips the cache even when it is available, so the
+        install that follows a copied source tree cannot reuse a cached wheel for
+        a local package whose manifest did not change. It is not a general
+        ``--reinstall``: the target ``.venv`` keeps its installed dependencies
+        and only the project's build steps run again without the cache.
 
         Args:
             locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
@@ -654,6 +660,17 @@ class ImageSpec:
                 (``--no-install-workspace``).
             no_editable: Install workspace packages without editable installs
                 (``--no-editable``).
+            no_cache: Bypass uv's persistent cache (``--no-cache``) and omit the
+                derived ``$HOME/.cache/uv`` cache mount, so a local package
+                whose source changed is rebuilt instead of reinstalled from a
+                stale cached wheel. Unlike :meth:`build`'s ``no_cache``, it
+                affects only this sync and does not bypass Docker's layer cache;
+                as a layer option, it changes the content hash and tag. It is not
+                a ``--reinstall``: dependencies already present in the target
+                ``.venv`` stay installed. Build-backend setup is uncached too, so
+                a backend not bundled with uv may need to be downloaded for each
+                build. Conflicts with a ``CacheMount`` on the derived uv cache
+                directory.
             compile_bytecode: Compile Python files to bytecode
                 (``--compile-bytecode``).
             active: Sync into the active virtual environment (``--active``)
@@ -675,7 +692,9 @@ class ImageSpec:
         Raises:
             ValueError: If a flag is not a bool, a group or extra name is not a
                 valid PEP 508/735 name, a uv conflict is requested, or a mount
-                field or source combination is invalid.
+                field or source combination is invalid. Rendering also rejects
+                ``no_cache=True`` together with a ``CacheMount`` on the derived
+                uv cache directory.
             TypeError: If a group, extra, or ``mounts`` value has the wrong
                 container shape, or a mount is not a :class:`CacheMount`,
                 :class:`SecretMount`, or :class:`BindMount`.
@@ -692,6 +711,7 @@ class ImageSpec:
                 no_install_project=no_install_project,
                 no_install_workspace=no_install_workspace,
                 no_editable=no_editable,
+                no_cache=no_cache,
                 compile_bytecode=compile_bytecode,
                 active=active,
                 group=validate_python_names(group, field="uv_sync group"),

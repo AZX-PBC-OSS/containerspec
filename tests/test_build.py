@@ -193,6 +193,23 @@ class TestBuildStagedContextHandoff:
 
         assert backend.calls == []
 
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    @pytest.mark.asyncio
+    async def test_uv_sync_no_cache_conflict_fails_before_cache_or_backend(
+        self, buildkit: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).uv_sync(
+            no_cache=True, mounts=[CacheMount("/root/.cache/uv")]
+        )
+        client = FakeDockerClient()
+        backend = FakeBackend(supports_buildkit=buildkit)
+
+        with pytest.raises(SpecValidationError, match=r"uv_sync\(no_cache=True\).*CacheMount"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.get_calls == []
+        assert backend.calls == []
+
     @pytest.mark.asyncio
     async def test_buildkit_build_stages_a_bind_source_and_renders_it(self, tmp_path: Path) -> None:
         lock = tmp_path / "uv.lock"

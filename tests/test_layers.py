@@ -923,6 +923,12 @@ class TestUvSyncLayer:
         with pytest.raises(TypeError):
             UvSync(True)  # type: ignore[misc]  # keyword-only contract
 
+    def test_no_cache_defaults_to_reusing_the_uv_cache(self) -> None:
+        assert UvSync().no_cache is False
+
+    def test_no_cache_is_recorded_on_the_layer(self) -> None:
+        assert UvSync(no_cache=True).no_cache is True
+
     def test_group_and_extra_canonicalize_order_and_duplicates(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
             group=("test", "dev", "test"),
@@ -967,6 +973,7 @@ class TestUvSyncLayer:
             "no_install_project",
             "no_install_workspace",
             "no_editable",
+            "no_cache",
             "compile_bytecode",
             "active",
             "all_extras",
@@ -1036,6 +1043,16 @@ class TestUvSyncLayer:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(locked=False)
 
         assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync", "locked": False}
+
+    def test_payload_records_an_uncached_sync(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(no_cache=True)
+
+        assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync", "no_cache": True}
+
+    def test_direct_construction_matches_the_fluent_uncached_sync(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(no_cache=True)
+
+        assert spec.layers == (UvSync(no_cache=True),)
 
     def test_payload_omits_defaults(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()

@@ -4277,6 +4277,59 @@ class TestBuildkitCopyChmodAndMounts:
         assert leaked.returncode == 0, leaked.stderr.decode()
 
 
+_UV_LOCAL_PROJECT_PYPROJECT = """\
+[project]
+name = "demo"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["six==1.17.0"]
+
+[build-system]
+# uv 0.13.13 embeds this backend, so the second sync builds the local package
+# without downloading a build backend from the index.
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+"""
+
+_UV_LOCAL_PROJECT_LOCK = """\
+version = 1
+revision = 5
+requires-python = ">=3.12"
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "six" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "six", specifier = "==1.17.0" }]
+
+[[package]]
+name = "six"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
+]
+"""
+
+
+def _write_uv_local_project(root: Path, *, value: str) -> Path:
+    """Write a buildable ``demo`` package whose module exports ``value``."""
+    _write_project_files(
+        root,
+        {"pyproject.toml": _UV_LOCAL_PROJECT_PYPROJECT, "uv.lock": _UV_LOCAL_PROJECT_LOCK},
+    )
+    module = root / "src" / "demo" / "__init__.py"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text(f'VALUE = "{value}"\n', encoding="utf-8")
+    return root
+
+
 _UV_SYNC_PROJECT_FILES: dict[str, str] = {
     "pyproject.toml": """\
 [project]
@@ -4591,6 +4644,101 @@ class TestLockfileDependencyLayers:
             "test -s /app/uv.lock && test ! -e /tmp/custom-uv-cache && test ! -e /root/.cache/uv",
         )
         assert cache_check.returncode == 0, cache_check.stderr.decode(errors="replace")
+
+    @pytest.mark.asyncio
+    async def test_uv_sync_no_cache_rebuilds_a_local_package_after_the_source_changes(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """An uncached second sync installs fresh local source and leaves no uv cache."""
+        from containerspec import ImageSpec
+
+        project = _write_uv_local_project(tmp_path / "project", value="v1")
+        # One builder for both builds so the second build sees the first's
+        # BuildKit layer and cache-mount content.
+        backend = _default_buildkit_backend()
+        repository = docker_tag_factory("containerspec-test-uv-sync-no-cache")
+
+        def two_stage_spec(*, no_cache: bool) -> ImageSpec:
+            return (
+                ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+                .copy_from_image(
+                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"),
+                    "/uv",
+                    "/usr/local/bin/uv",
+                )
+                .env({"UV_PYTHON_DOWNLOADS": "never"})
+                .copy(("pyproject.toml", "uv.lock"), "/app/", context_dir=str(project))
+                .workdir("/app")
+                .uv_sync(no_dev=True, no_install_project=True, no_editable=True)
+                .copy("src", "/app/src", context_dir=str(project))
+                .uv_sync(no_dev=True, no_editable=True, no_cache=no_cache)
+                .entrypoint([])
+            )
+
+        def imported_package(tag: str) -> tuple[str, str, str]:
+            result = _docker_run(
+                tag,
+                "sh",
+                "-c",
+                "cd /tmp && /app/.venv/bin/python -c "
+                '"import demo, six; print(demo.VALUE, six.__version__, demo.__file__)"',
+                timeout=60,
+            )
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
+            value, version, location = result.stdout.decode().strip().split()
+            return value, version, location
+
+        def manifest_mtime(tag: str) -> str:
+            stat = _docker_run(tag, "stat", "-c", "%Y", "/app/pyproject.toml")
+            assert stat.returncode == 0, stat.stderr.decode(errors="replace")
+            return stat.stdout.decode().strip()
+
+        def sync_commands(tag: str) -> list[str]:
+            """The image's recorded ``uv sync`` commands, newest layer first."""
+            history = subprocess.run(  # noqa: S603  # fixed argv list, never a shell string
+                ["docker", "history", "--no-trunc", "--format", "{{.CreatedBy}}", tag],  # noqa: S607
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert history.returncode == 0, history.stderr.decode(errors="replace")
+            return [
+                line
+                for line in history.stdout.decode(errors="replace").splitlines()
+                if "uv sync" in line
+            ]
+
+        # Prime /root/.cache/uv with a wheel built from the v1 source.
+        primer = await two_stage_spec(no_cache=False).build(
+            repository, backend=backend, syntax=_pin_e2e_syntax()
+        )
+        primer_value, primer_version, primer_location = imported_package(primer.tag)
+        assert (primer_value, primer_version) == ("v1", "1.17.0")
+        assert primer_location.startswith("/app/.venv/")
+        primer_syncs = sync_commands(primer.tag)
+        assert primer_syncs, "the primer image records no uv sync command"
+        assert "--cache-dir" in primer_syncs[0]
+
+        # Change only the package source: the manifests keep their bytes and
+        # mtime, matching the stale-wheel precondition, while the rebuild differs
+        # in the copied source and the final sync.
+        (project / "src" / "demo" / "__init__.py").write_text('VALUE = "v2"\n', encoding="utf-8")
+        rebuilt = await two_stage_spec(no_cache=True).build(
+            repository, backend=backend, syntax=_pin_e2e_syntax()
+        )
+        assert manifest_mtime(rebuilt.tag) == manifest_mtime(primer.tag)
+
+        value, version, location = imported_package(rebuilt.tag)
+        assert (value, version) == ("v2", "1.17.0")
+        assert location.startswith("/app/.venv/")
+        # The final sync is recorded as uncached, while the image retains the
+        # dependency sync's cached-command shape.
+        rebuilt_syncs = sync_commands(rebuilt.tag)
+        assert rebuilt_syncs, "the rebuilt image records no uv sync command"
+        assert "--no-cache" in rebuilt_syncs[0]
+        assert any("--cache-dir" in line for line in rebuilt_syncs[1:])
+        uncached = _docker_run(rebuilt.tag, "sh", "-c", "test ! -e /root/.cache/uv")
+        assert uncached.returncode == 0, uncached.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
     async def test_pnpm_setup_and_pnpm_install_lockfile_install_prod_dependencies_as_root(

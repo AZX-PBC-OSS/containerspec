@@ -328,6 +328,16 @@ class _HomeCacheMount(NamedTuple):
         return self.target if self.mounted else None
 
 
+def _is_cache_mount_on(mount: RunMount, target: str) -> bool:
+    """Whether ``mount`` is a caller cache mount on the normalized ``target``."""
+    return isinstance(mount, CacheMount) and mount.target == target
+
+
+def _has_cache_mount_on(mounts: Sequence[RunMount], target: str) -> bool:
+    """Whether any caller mount is a cache mount on the normalized ``target``."""
+    return any(_is_cache_mount_on(mount, target) for mount in mounts)
+
+
 def _resolve_home_cache_mount(
     rel_path: str,
     ctx: RenderContext,
@@ -345,9 +355,7 @@ def _resolve_home_cache_mount(
         return _HomeCacheMount(None, "", False)
     normalized = normalize_abs_path(target)
     caller_flags = [
-        flag
-        for mount, flag in resolved_mounts
-        if isinstance(mount, CacheMount) and mount.target == normalized
+        flag for mount, flag in resolved_mounts if _is_cache_mount_on(mount, normalized)
     ]
     if caller_flags:
         return _HomeCacheMount(normalized, "", any(caller_flags))
@@ -1379,6 +1387,12 @@ def _render_uv_sync(
     explicit id, sharing mode, or ownership wins without a duplicate target. The
     derived mount is prepended while caller mounts keep their own indices, which
     is what lets a staged bind mount keep resolving its staged source path.
+
+    ``no_cache=True`` bypasses the derived mount, so the shared ``cache_args``
+    branch emits exactly one ``--no-cache``. A caller ``CacheMount`` on the uv
+    cache directory would then be dead configuration, so it fails closed against
+    ``layer.mounts`` (not the rendered flags) and does so in portable rendering
+    too.
     """
     resolved_mounts = _resolved_run_mounts(
         layer.mounts,
@@ -1388,7 +1402,23 @@ def _render_uv_sync(
         canonical_source=canonical_source,
         staged_bind_sources=staged_bind_sources,
     )
-    cache = _resolve_home_cache_mount(_UV_CACHE_REL_PATH, ctx, resolved_mounts)
+    if layer.no_cache:
+        # ``--no-cache`` disables uv's persistent cache, so a caller mount on that
+        # directory would be dead configuration. Check ``layer.mounts`` directly
+        # so portable rendering fails closed too, where no flag is rendered.
+        uv_cache_target = _uv_cache_target(ctx)
+        if uv_cache_target is not None:
+            normalized_target = normalize_abs_path(uv_cache_target)
+            if _has_cache_mount_on(layer.mounts, normalized_target):
+                raise SpecValidationError(
+                    f"uv_sync(no_cache=True) conflicts with the CacheMount on "
+                    f"{normalized_target!r}: --no-cache disables uv's persistent "
+                    "cache, so the mount would never be used. Remove that mount "
+                    "or drop no_cache=True."
+                )
+        cache = _HomeCacheMount(None, "", False)
+    else:
+        cache = _resolve_home_cache_mount(_UV_CACHE_REL_PATH, ctx, resolved_mounts)
 
     cache_dir = cache.mounted_target
     cache_args = (
@@ -1452,6 +1482,8 @@ def _uv_sync_comment(layer: UvSync) -> str:
         params.append("no_install_workspace=True")
     if layer.no_editable:
         params.append("no_editable=True")
+    if layer.no_cache:
+        params.append("no_cache=True")
     if layer.compile_bytecode:
         params.append("compile_bytecode=True")
     if layer.active:

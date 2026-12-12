@@ -72,6 +72,7 @@ from containerspec.backends import (
     DockerClientOwner,
     auto_detect_backend,
     bind_docker_client_owner,
+    bind_staged_context_ignorefile_neutralization,
     close_docker_client,
     enabled_attestation_options,
     ensure_attestations_supported_for_output,
@@ -1237,6 +1238,7 @@ async def execute_build(
                         with (
                             bind_staging_handoff(staging),
                             bind_docker_client_owner(client_owner),
+                            bind_staged_context_ignorefile_neutralization(),
                         ):
                             result: object = await resolved_target.export(
                                 dockerfile=dockerfile,

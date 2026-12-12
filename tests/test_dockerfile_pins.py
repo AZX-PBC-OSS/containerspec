@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from containerspec import SpecValidationError, load_dockerfile_pins, parse_dockerfile_pins
-from containerspec._dockerfile_pins import _MAX_DOCKERFILE_BYTES
+from containerspec._dockerfile_pins import _MAX_DOCKERFILE_BYTES, _MAX_SHELL_WORD_CHARS
 from tests.conftest import _sha256_digest
 
 _BASE = _sha256_digest("a1")
@@ -217,6 +217,16 @@ class TestParseDockerfilePins:
                 f"type=cache,target=/a,target=/b,from=tool:1@{_TOOL}",
                 {"tool:1": _TOOL},
                 id="duplicate-target-last-wins",
+            ),
+            pytest.param(
+                f"type=cache,type=none,from=tool:1@{_TOOL}",
+                {},
+                id="repeated-type-last-none-wins",
+            ),
+            pytest.param(
+                f"type=none,type=cache,from=tool:1@{_TOOL}",
+                {"tool:1": _TOOL},
+                id="repeated-type-last-cache-wins",
             ),
             pytest.param(
                 f"type=bind,from=tool:1@{_TOOL},from=tool:1@{_TOOL},target=/x",
@@ -448,6 +458,27 @@ class TestParseDockerfilePins:
     def test_rejects_a_malformed_pinned_reference(self, reference: str) -> None:
         with pytest.raises(SpecValidationError, match=r"image reference|image name"):
             parse_dockerfile_pins(f"FROM {reference}\n")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                'FROM "' + "\\a" * (_MAX_SHELL_WORD_CHARS // 2 + 1) + "\n",
+                id="overlong-from-token",
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,from=" + "a" * (_MAX_SHELL_WORD_CHARS + 1) + " true\n",
+                id="overlong-run-mount-unquoted",
+            ),
+            pytest.param(
+                'RUN --mount="' + "\\a" * (_MAX_SHELL_WORD_CHARS // 2 + 1) + '" true\n',
+                id="overlong-run-mount-quoted",
+            ),
+        ],
+    )
+    def test_rejects_overlong_shell_tokens_before_unquoting(self, text: str) -> None:
+        with pytest.raises(SpecValidationError, match="character limit"):
+            parse_dockerfile_pins(text)
 
     @pytest.mark.parametrize(
         "text",

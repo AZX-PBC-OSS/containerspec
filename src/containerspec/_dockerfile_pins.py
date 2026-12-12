@@ -27,6 +27,9 @@ from typing import Final
 from containerspec.validation import SpecValidationError, validate_image_ref
 
 _MAX_DOCKERFILE_BYTES: Final[int] = 16 * 1024 * 1024
+# Bound single tokens passed to shlex/CSV parsing so malformed inputs cannot
+# trigger quadratic scanning inside stdlib shlex.
+_MAX_SHELL_WORD_CHARS: Final[int] = 65_536
 
 # BuildKit reads ``syntax=``, ``escape=``, and ``check=`` from the leading comment
 # block only; any other first line closes that block. ``escape`` is the only
@@ -316,14 +319,19 @@ def _is_json_exec_form(args: str) -> bool:
     not. Leading ``--flag`` tokens are skipped first because flags precede the
     command in either form.
     """
-    stripped = args.lstrip()
-    while stripped.startswith("--"):
-        parts = stripped.split(None, 1)
-        stripped = parts[1].lstrip() if len(parts) > 1 else ""
-    if not stripped:
+    index = 0
+    length = len(args)
+    while True:
+        while index < length and args[index].isspace():
+            index += 1
+        if not args.startswith("--", index):
+            break
+        while index < length and not args[index].isspace():
+            index += 1
+    if index >= length or args[index] != "[":
         return False
     try:
-        parsed: object = json.loads(stripped)
+        parsed: object = json.loads(args[index:])
     except ValueError:
         return False
     return isinstance(parsed, list)
@@ -363,6 +371,11 @@ def _unquote_shell_word(word: str, line: int, description: str) -> str:
     """Remove shell quoting and escapes from one token without expanding it."""
     if not word:
         return ""
+    if len(word) > _MAX_SHELL_WORD_CHARS:
+        raise _line_error(
+            line,
+            f"{description} exceeds the {_MAX_SHELL_WORD_CHARS} character limit",
+        )
     try:
         words = shlex.split(word, comments=False, posix=True)
     except ValueError as error:
@@ -529,6 +542,11 @@ def _strip_single_shell_quotes(specification: str, line: int) -> str:
 
 def _mount_reference(specification: str, line: int) -> str | None:
     """Return the pinned image one mount specification copies from, if any."""
+    if len(specification) > _MAX_SHELL_WORD_CHARS:
+        raise _line_error(
+            line,
+            f"the RUN --mount value exceeds the {_MAX_SHELL_WORD_CHARS} character limit",
+        )
     specification = _strip_single_shell_quotes(specification, line)
     if (
         len(specification) >= 2

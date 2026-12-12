@@ -721,6 +721,23 @@ class TestBindMountImageDigests:
         )
 
     @pytest.mark.asyncio
+    async def test_uv_sync_bind_image_is_resolved_and_pinned(self) -> None:
+        spec = ImageSpec.from_registry(f"base@{_sha256_digest('aa')}", pin_digest=True).uv_sync(
+            mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")]
+        )
+
+        async def resolver(ref: str) -> str:
+            assert ref == "ghcr.io/acme/assets:1"
+            return _sha256_digest("bc")
+
+        resolved = await spec.resolve_digests(resolver=resolver)
+
+        assert resolved == {"ghcr.io/acme/assets:1": _sha256_digest("bc")}
+        assert f"from=ghcr.io/acme/assets:1@{_sha256_digest('bc')}" in spec.to_dockerfile(
+            resolved_digests=resolved
+        )
+
+    @pytest.mark.asyncio
     async def test_bind_mount_fails_closed_for_portable_digest_resolution(self) -> None:
         client = FakeDockerClient(registry_error=_CustomRegistryError("should not run"))
 

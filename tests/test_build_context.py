@@ -435,6 +435,45 @@ class TestBindMountStaging:
         with pytest.raises(SpecValidationError, match=r"bind mount source .* is a symlink"):
             spec._prepare_build_context()
 
+    def test_uv_sync_stages_host_binds_beside_the_derived_cache_mount(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "uv.lock").write_text("lock = 1\n")
+        (project / "pyproject.toml").write_text("project = 1\n")
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=project
+        ).uv_sync(
+            mounts=[
+                BindMount("/app/uv.lock", source="uv.lock"),
+                CacheMount("/app/.cache"),
+                BindMount("/app/pyproject.toml", source="pyproject.toml"),
+            ]
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            sources = re.findall(r"--mount=type=bind,source=([^,]+)", dockerfile)
+            assert len(sources) == 2
+            assert [(Path(context_dir) / source).read_text() for source in sources] == [
+                "lock = 1\n",
+                "project = 1\n",
+            ]
+            assert (
+                "--mount=type=cache,target=/root/.cache/uv,sharing=locked "
+                f"--mount=type=bind,source={sources[0]},target=/app/uv.lock "
+                "--mount=type=cache,target=/app/.cache,sharing=locked "
+                f"--mount=type=bind,source={sources[1]},target=/app/pyproject.toml "
+                '["uv", "sync", "--link-mode=copy", "--locked"]'
+            ) in dockerfile
+            assert (
+                f'# uv_sync() mounts=[BindMount(target="/app/uv.lock", source="{sources[0]}"), '
+                'CacheMount(target="/app/.cache", sharing="locked"), '
+                f'BindMount(target="/app/pyproject.toml", source="{sources[1]}")]'
+            ) in dockerfile
+            assert str(project) not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_bind_sources_keep_their_positions_beside_other_mounts(self, tmp_path: Path) -> None:
         first = tmp_path / "first.lock"
         second = tmp_path / "second.lock"

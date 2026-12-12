@@ -27,6 +27,7 @@ from containerspec.layers import (
     CopyFromStage,
     Healthcheck,
     RunCommands,
+    RunMount,
     User,
 )
 from tests.conftest import _sha256_digest
@@ -4013,3 +4014,219 @@ class TestLayerCommentSuppression:
         assert "# entrypoint" not in df
         assert "HEALTHCHECK NONE\n" in df
         assert df.endswith("RUN echo hi\n")
+
+
+class TestUvSyncRendering:
+    """``uv_sync()`` renders one exec-form sync with the cache mode it can use."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+
+    def test_renders_one_exec_form_sync_mounted_on_the_root_uv_cache(self) -> None:
+        df = self._spec().uv_sync().to_dockerfile()
+
+        assert "# uv_sync()" in df
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked "
+            '["uv", "sync", "--link-mode=copy", "--locked"]'
+        ) in df
+        assert df.count('"uv", "sync"') == 1
+
+    def test_renders_every_selected_option_in_a_deterministic_order(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(
+                frozen=True,
+                no_dev=True,
+                no_install_project=True,
+                no_install_workspace=True,
+                no_editable=True,
+                compile_bytecode=True,
+                active=True,
+                group=("test", "dev"),
+                no_group=("docs",),
+                extra=("cli",),
+            )
+            .to_dockerfile()
+        )
+
+        assert _single_run(df) == [
+            "uv",
+            "sync",
+            "--link-mode=copy",
+            "--frozen",
+            "--no-dev",
+            "--no-install-project",
+            "--no-install-workspace",
+            "--no-editable",
+            "--compile-bytecode",
+            "--active",
+            "--group",
+            "dev",
+            "--group",
+            "test",
+            "--no-group",
+            "docs",
+            "--extra",
+            "cli",
+        ]
+
+    def test_only_group_and_all_extras_select_the_groups_and_extras(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(locked=False, only_group=("docs",), all_extras=True)
+            .to_dockerfile()
+        )
+
+        assert _single_run(df) == [
+            "uv",
+            "sync",
+            "--link-mode=copy",
+            "--only-group",
+            "docs",
+            "--all-extras",
+        ]
+        assert '# uv_sync(locked=False, only_group=["docs"], all_extras=True)' in df
+
+    def test_never_sets_the_link_mode_as_an_environment_variable(self) -> None:
+        df = self._spec().uv_sync().to_dockerfile()
+
+        assert "ENV UV_LINK_MODE" not in df
+
+    def test_mounts_the_active_user_cache_and_syncs_as_that_user(self) -> None:
+        df = self._spec().user(uid=1000, gid=1001, name="app").uv_sync().to_dockerfile()
+
+        assert (
+            "RUN --mount=type=cache,target=/home/app/.cache/uv,sharing=locked,uid=1000,gid=1001 "
+            '["uv", "sync", "--link-mode=copy", "--locked"]'
+        ) in df
+
+    def test_custom_env_home_moves_the_cache_mount(self) -> None:
+        df = self._spec().env({"HOME": "/var/lib/app"}).uv_sync().to_dockerfile()
+
+        assert "--mount=type=cache,target=/var/lib/app/.cache/uv" in df
+
+    def test_a_callers_cache_mount_on_the_uv_cache_replaces_the_derived_mount(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(mounts=[CacheMount("/root/.cache/uv", sharing="shared", id="team/uv")])
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/uv,sharing=shared,id=team/uv "
+            '["uv", "sync", "--link-mode=copy", "--locked"]'
+        ) in df
+        assert df.count("target=/root/.cache/uv") == 1
+
+    def test_cache_override_deduplicates_a_normalized_home_target(self) -> None:
+        df = (
+            self._spec()
+            .env({"HOME": "/var/lib/app/./"})
+            .uv_sync(mounts=[CacheMount("/var/lib/app/.cache/uv", sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert "target=/var/lib/app/.cache/uv,sharing=shared" in df
+
+    def test_caller_mounts_follow_the_derived_cache_mount(self) -> None:
+        df = (
+            self._spec()
+            .uv_sync(
+                mounts=[
+                    CacheMount("/var/cache/build"),
+                    SecretMount("build_token"),
+                ]
+            )
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked "
+            "--mount=type=cache,target=/var/cache/build,sharing=locked "
+            "--mount=type=secret,id=build_token "
+            '["uv", "sync", "--link-mode=copy", "--locked"]'
+        ) in df
+        assert (
+            '# uv_sync() mounts=[CacheMount(target="/var/cache/build", sharing="locked"), '
+            'SecretMount(id="build_token")]'
+        ) in df
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            pytest.param("portable", id="portable"),
+            pytest.param("unknown-user", id="unknown-user"),
+            pytest.param("no-home-account", id="no-home-account"),
+        ],
+    )
+    def test_syncs_without_a_cache_when_no_cache_mount_can_be_created(self, context: str) -> None:
+        spec = self._spec()
+        if context == "portable":
+            df = spec.uv_sync().to_dockerfile(buildkit=False)
+        elif context == "unknown-user":
+            df = spec.switch_user("nobody").uv_sync().to_dockerfile()
+        else:
+            df = (
+                spec.user(uid=1000, gid=1000, name="app", create_home=False)
+                .uv_sync()
+                .to_dockerfile()
+            )
+
+        assert '["uv", "sync", "--no-cache", "--locked"]' in df
+        assert "--link-mode=copy" not in df
+        assert "type=cache" not in df
+
+    def test_unrelated_cache_does_not_enable_uv_cache_for_an_unknown_user(self) -> None:
+        df = (
+            self._spec()
+            .switch_user("nobody")
+            .uv_sync(mounts=[CacheMount("/var/cache/build", uid=65534)])
+            .to_dockerfile()
+        )
+
+        assert "--mount=type=cache,target=/var/cache/build,sharing=locked,uid=65534" in df
+        assert '["uv", "sync", "--no-cache", "--locked"]' in df
+        assert "--link-mode=copy" not in df
+
+    def test_an_active_shell_does_not_change_the_command(self) -> None:
+        df = (
+            self._spec()
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .uv_sync(frozen=True)
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked "
+            '["uv", "sync", "--link-mode=copy", "--frozen"]'
+        ) in df
+
+    def test_comments_false_drops_only_the_annotation(self) -> None:
+        df = self._spec().uv_sync().to_dockerfile(comments=False)
+
+        assert "# uv_sync" not in df
+        assert 'RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked ["uv", "sync"' in df
+
+    @pytest.mark.parametrize(
+        ("mount", "match"),
+        [
+            pytest.param(
+                BindMount("/app/uv.lock", source="uv.lock", content_hash="sha256:abc"),
+                r"uv_sync\(mounts=\[BindMount.*requires BuildKit",
+                id="bind",
+            ),
+            pytest.param(
+                SecretMount("build_token"),
+                r"uv_sync\(mounts=\[SecretMount.*requires BuildKit",
+                id="secret",
+            ),
+        ],
+    )
+    def test_portable_rendering_rejects_mounts_it_cannot_express(
+        self, mount: RunMount, match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            self._spec().uv_sync(mounts=[mount]).to_dockerfile(buildkit=False)

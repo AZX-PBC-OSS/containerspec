@@ -18,6 +18,7 @@ _PUBLIC_EXPORTS = frozenset(
         "ApkInstall",
         "Arg",
         "UvPipInstall",
+        "UvSync",
         "PipInstall",
         "Env",
         "RunCommands",
@@ -195,6 +196,22 @@ class TestPublicApi:
                     resolved_digests={"base": "sha256:no"}
                 ),
                 id="digest",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(group="dev", only_group="docs"),
+                id="uv-sync-group-conflict",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(group="dev group"),
+                id="uv-sync-group-name",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .uv_sync(mounts=[SecretMount("token")])
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="uv-sync-portable-secret",
             ),
             pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
             pytest.param(

@@ -1105,6 +1105,22 @@ class TestBindMountStageGraph:
         assert [collected.name for collected in spec._collect_stages()] == ["assets"]
         assert "FROM node:22 AS assets" in spec.to_dockerfile()
 
+    def test_uv_sync_registers_the_stage_it_reads_from(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            mounts=[BindMount("/assets", from_stage=stage)]
+        )
+
+        assert [collected.name for collected in spec._collect_stages()] == ["assets"]
+        assert "FROM node:22 AS assets" in spec.to_dockerfile()
+
+    def test_uv_sync_image_reference_shadowing_a_stage_is_rejected(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        base = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(stage, "/a", "/a")
+
+        with pytest.raises(SpecValidationError, match=r"BindMount\(from_image='Assets'\) shadows"):
+            base.uv_sync(mounts=[BindMount("/assets", from_image="Assets")])
+
     @pytest.mark.parametrize("source_kind", ["stage", "image"])
     def test_spec_context_root_is_not_inherited_by_builder_backed_binds(
         self, tmp_path: Path, source_kind: str

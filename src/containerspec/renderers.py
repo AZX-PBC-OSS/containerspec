@@ -66,6 +66,7 @@ from containerspec.layers import (
     SystemUpdate,
     User,
     UvPipInstall,
+    UvSync,
     UvxInstall,
     Volume,
     Workdir,
@@ -273,6 +274,17 @@ def _cache_mount(
             return ""
         owner = inherited
     return ",".join([f"--mount=type=cache,target={target}", f"sharing={sharing}", *owner])
+
+
+def _uv_cache_target(ctx: RenderContext) -> str | None:
+    """Return uv's cache directory inside the active user's known home, if any.
+
+    ``None`` when the home is not statically known, which is the same condition
+    that makes a BuildKit cache mount there unsafe: uv would then write its cache
+    into the image layer.
+    """
+    home = ctx.known_home
+    return None if home is None else f"{home.rstrip('/')}/.cache/uv"
 
 
 def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "locked") -> str:
@@ -900,6 +912,15 @@ def _render_layer_instructions(
             return _render_aur_install(layer)
         case UvPipInstall():
             return _render_uv_pip_install(layer, ctx)
+        case UvSync():
+            return _render_uv_sync(
+                layer,
+                ctx,
+                pin_digest=spec.pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_copy_sources,
+                staged_bind_sources=staged_bind_sources,
+            )
         case PipInstall():
             return _render_pip_install(layer, ctx)
         case Env():
@@ -1256,7 +1277,8 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
     # only correct when there is nowhere to cache (BuildKit disabled, or the
     # active user has no statically known home — a create_home=False account owns
     # no writable home, and an unknown numeric UID cannot own a mount).
-    cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_target = _uv_cache_target(ctx)
+    cache_mount = "" if cache_target is None else _cache_mount(cache_target, ctx)
     cache_args = [] if cache_mount else ["--no-cache"]
     # UV_LINK_MODE persists via ENV for subsequent layers (standard pattern).
     return [
@@ -1274,6 +1296,117 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
             ],
         ),
     ]
+
+
+def _render_uv_sync(
+    layer: UvSync,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
+    """Render ``uv sync`` as one exec-form RUN with its cache and mount flags.
+
+    The uv cache mount is derived from the active user's known home. A caller
+    ``CacheMount`` on that same directory replaces the derived mount, so an
+    explicit id, sharing mode, or ownership wins without a duplicate target. The
+    derived mount is prepended while caller mounts keep their own indices, which
+    is what lets a staged bind mount keep resolving its staged source path.
+    """
+    resolved_mounts = _resolved_run_mounts(
+        layer.mounts,
+        ctx,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    auto_target = _uv_cache_target(ctx)
+    normalized_auto_target = None if auto_target is None else normalize_abs_path(auto_target)
+    caller_cache_override = normalized_auto_target is not None and any(
+        isinstance(mount, CacheMount) and mount.target == normalized_auto_target
+        for mount in layer.mounts
+    )
+    auto_mount = (
+        "" if auto_target is None or caller_cache_override else _cache_mount(auto_target, ctx)
+    )
+    uv_cache_mounted = bool(auto_mount) or any(
+        isinstance(mount, CacheMount) and mount.target == normalized_auto_target and flag
+        for mount, flag in resolved_mounts
+    )
+
+    cache_args = ["--link-mode=copy"] if uv_cache_mounted else ["--no-cache"]
+    args = ["uv", "sync", *cache_args]
+    if layer.frozen:
+        args.append("--frozen")
+    elif layer.locked:
+        args.append("--locked")
+    if layer.no_dev:
+        args.append("--no-dev")
+    if layer.no_install_project:
+        args.append("--no-install-project")
+    if layer.no_install_workspace:
+        args.append("--no-install-workspace")
+    if layer.no_editable:
+        args.append("--no-editable")
+    if layer.compile_bytecode:
+        args.append("--compile-bytecode")
+    if layer.active:
+        args.append("--active")
+    for name in layer.group:
+        args.extend(("--group", name))
+    for name in layer.only_group:
+        args.extend(("--only-group", name))
+    for name in layer.no_group:
+        args.extend(("--no-group", name))
+    for name in layer.extra:
+        args.extend(("--extra", name))
+    if layer.all_extras:
+        args.append("--all-extras")
+
+    mounts_comment = _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    flags = [flag for _, flag in resolved_mounts if flag]
+    if auto_mount:
+        flags.insert(0, auto_mount)
+    return [f"{_uv_sync_comment(layer)}{mounts_comment}", _exec_run(flags, args)]
+
+
+def _uv_sync_comment(layer: UvSync) -> str:
+    """Format the ``uv_sync`` annotation with only the options that change it."""
+    params: list[str] = []
+    if layer.frozen:
+        params.append("frozen=True")
+    elif not layer.locked:
+        params.append("locked=False")
+    if layer.no_dev:
+        params.append("no_dev=True")
+    if layer.no_install_project:
+        params.append("no_install_project=True")
+    if layer.no_install_workspace:
+        params.append("no_install_workspace=True")
+    if layer.no_editable:
+        params.append("no_editable=True")
+    if layer.compile_bytecode:
+        params.append("compile_bytecode=True")
+    if layer.active:
+        params.append("active=True")
+    if layer.group:
+        params.append(f"group={json.dumps(list(layer.group))}")
+    if layer.only_group:
+        params.append(f"only_group={json.dumps(list(layer.only_group))}")
+    if layer.no_group:
+        params.append(f"no_group={json.dumps(list(layer.no_group))}")
+    if layer.extra:
+        params.append(f"extra={json.dumps(list(layer.extra))}")
+    if layer.all_extras:
+        params.append("all_extras=True")
+    return f"# uv_sync({', '.join(params)})"
 
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
@@ -1353,6 +1486,40 @@ def _render_label(layer: Label) -> list[str]:
     return lines
 
 
+def _resolved_run_mounts(
+    mounts: Sequence[RunMount],
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[tuple[RunMount, str]]:
+    """Pair every mount with its rendered flag, keeping omitted mounts as ``""``.
+
+    A mount can be omitted from the output (a cache mount for an unknown non-root
+    user, any BuildKit mount in portable output), so a caller that needs to know
+    which mounts are actually active reads this instead of re-deriving the
+    ownership and BuildKit rules.
+    """
+    return [
+        (
+            mount,
+            _run_mount_flag(
+                mount,
+                ctx,
+                pin_digest=pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_source,
+                staged_source=(
+                    staged_bind_sources.get(index) if staged_bind_sources is not None else None
+                ),
+            ),
+        )
+        for index, mount in enumerate(mounts)
+    ]
+
+
 def _run_mount_flags(
     mounts: Sequence[RunMount],
     ctx: RenderContext,
@@ -1363,21 +1530,18 @@ def _run_mount_flags(
     staged_bind_sources: Mapping[int, str] | None = None,
 ) -> list[str]:
     """Resolve active ``--mount=...`` flags for a ``RUN`` layer."""
-    flags: list[str] = []
-    for index, mount in enumerate(mounts):
-        flag = _run_mount_flag(
-            mount,
+    return [
+        flag
+        for _, flag in _resolved_run_mounts(
+            mounts,
             ctx,
             pin_digest=pin_digest,
             resolved_digests=resolved_digests,
             canonical_source=canonical_source,
-            staged_source=(
-                staged_bind_sources.get(index) if staged_bind_sources is not None else None
-            ),
+            staged_bind_sources=staged_bind_sources,
         )
-        if flag:
-            flags.append(flag)
-    return flags
+        if flag
+    ]
 
 
 def _run_mount_prefix(
@@ -2182,7 +2346,8 @@ def _render_uvx_install(layer: UvxInstall, ctx: RenderContext) -> list[str]:
             f"ENV UV_TOOL_BIN_DIR={ctx.home}/.local/bin",
             f"ENV PATH={ctx.home}/.local/bin:$PATH",
         ]
-    cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_target = _uv_cache_target(ctx)
+    cache_mount = "" if cache_target is None else _cache_mount(cache_target, ctx)
     cache_args = [] if cache_mount else ["--no-cache"]
     for pkg in layer.packages:
         lines.append(_exec_run([cache_mount], ["uv", "tool", "install", *cache_args, pkg]))

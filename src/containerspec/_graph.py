@@ -20,8 +20,7 @@ from containerspec.layers import (
     AnyLayer,
     BindMount,
     CopyFromImage,
-    RunCommands,
-    RunScript,
+    layer_mounts,
     layer_payload,
     uv_image_ref,
 )
@@ -67,26 +66,22 @@ def unpinned_image_refs(layer: AnyLayer, *, buildkit: bool) -> tuple[str, ...]:
     two never disagree about which layers need a registry lookup. uv images only
     exist when BuildKit rendering copies them from the registry.
     """
-    refs: list[str] = []
     if isinstance(layer, CopyFromImage):
-        if "@" not in layer.image:
-            refs.append(layer.image)
-    elif (
+        return () if "@" in layer.image else (layer.image,)
+    if (
         isinstance(layer, AddPython)
         and buildkit
         and layer.uv_version is not None
         and layer.uv_digest is None
     ):
-        refs.append(uv_image_ref(layer.uv_version))
-    elif isinstance(layer, RunCommands | RunScript):
-        refs.extend(
-            mount.from_image
-            for mount in layer.mounts
-            if isinstance(mount, BindMount)
-            and mount.from_image is not None
-            and "@" not in mount.from_image
-        )
-    return tuple(refs)
+        return (uv_image_ref(layer.uv_version),)
+    return tuple(
+        mount.from_image
+        for mount in layer_mounts(layer)
+        if isinstance(mount, BindMount)
+        and mount.from_image is not None
+        and "@" not in mount.from_image
+    )
 
 
 def _reject_stage_shadowing_images(spec: ImageSpec, stage_names: set[str]) -> None:
@@ -97,17 +92,16 @@ def _reject_stage_shadowing_images(spec: ImageSpec, stage_names: set[str]) -> No
                 f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
                 "use copy_from_stage() to copy from a stage"
             )
-        if isinstance(layer, RunCommands | RunScript):
-            for mount in layer.mounts:
-                if (
-                    isinstance(mount, BindMount)
-                    and mount.from_image is not None
-                    and mount.from_image.lower() in stage_names
-                ):
-                    raise SpecValidationError(
-                        f"BindMount(from_image={mount.from_image!r}) shadows a build stage "
-                        "of the same name; use from_stage= to mount from a stage"
-                    )
+        for mount in layer_mounts(layer):
+            if (
+                isinstance(mount, BindMount)
+                and mount.from_image is not None
+                and mount.from_image.lower() in stage_names
+            ):
+                raise SpecValidationError(
+                    f"BindMount(from_image={mount.from_image!r}) shadows a build stage "
+                    "of the same name; use from_stage= to mount from a stage"
+                )
 
 
 def _validate_final_stage_name(spec: ImageSpec, stage_names: set[str]) -> None:
@@ -175,10 +169,9 @@ def _collect_stages_unvalidated(
     # A bind mount can read from a stage that is not otherwise part of the
     # declared stage list, so its stage reference joins the collected graph.
     for layer in spec.layers:
-        if isinstance(layer, RunCommands | RunScript):
-            for mount in layer.mounts:
-                if isinstance(mount, BindMount) and mount.from_stage is not None:
-                    _visit(mount.from_stage)
+        for mount in layer_mounts(layer):
+            if isinstance(mount, BindMount) and mount.from_stage is not None:
+                _visit(mount.from_stage)
 
     return tuple(ordered)
 

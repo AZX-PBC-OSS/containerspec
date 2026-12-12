@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import BindMount, CacheMount, ImageSpec, SecretMount, SpecValidationError
-from containerspec.layers import Chown, RunCommands
+from containerspec.layers import Chown, RunCommands, UvSync
 from tests.conftest import _sha256_digest
 
 
@@ -940,6 +940,65 @@ class TestBindMountHash:
         )
 
         assert first.content_hash(client=None) != second.content_hash(client=None)
+
+
+class TestUvSyncHash:
+    def test_the_frozen_layer_and_the_fluent_method_share_one_identity(self) -> None:
+        fluent = ImageSpec.from_registry("base", pin_digest=False).uv_sync(frozen=True)
+        direct = ImageSpec(base="base", pin_digest=False, layers=(UvSync(frozen=True),))
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "configure",
+        [
+            pytest.param(lambda spec, names: spec.uv_sync(group=names), id="group"),
+            pytest.param(lambda spec, names: spec.uv_sync(only_group=names), id="only-group"),
+            pytest.param(lambda spec, names: spec.uv_sync(no_group=names), id="no-group"),
+            pytest.param(lambda spec, names: spec.uv_sync(extra=names), id="extra"),
+        ],
+    )
+    def test_selection_order_and_duplicates_share_one_identity(
+        self,
+        configure: Callable[[ImageSpec, tuple[str, ...]], ImageSpec],
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        reordered = configure(base, ("test", "dev", "test"))
+        canonical = configure(base, ("dev", "test"))
+
+        assert reordered.content_hash(client=None) == canonical.content_hash(client=None)
+
+    def test_the_lockfile_states_are_distinct_images(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        hashes = {
+            base.uv_sync().content_hash(client=None),
+            base.uv_sync(locked=False).content_hash(client=None),
+            base.uv_sync(frozen=True).content_hash(client=None),
+        }
+
+        assert len(hashes) == 3
+
+    def test_mounts_and_selections_change_the_identity(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        plain = base.uv_sync()
+
+        assert plain.content_hash(client=None) != base.uv_sync(no_dev=True).content_hash(
+            client=None
+        )
+        assert plain.content_hash(client=None) != base.uv_sync(
+            mounts=[CacheMount("/var/cache/build")]
+        ).content_hash(client=None)
+
+    def test_portable_hash_degrades_the_cache_mount_instead_of_failing(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
+
+        portable = spec.content_hash(client=None, buildkit=False)
+
+        assert len(portable) == 64
+        assert portable != spec.content_hash(client=None)
+        assert "--no-cache" in spec.to_dockerfile(buildkit=False)
 
 
 class TestRunScriptHash:

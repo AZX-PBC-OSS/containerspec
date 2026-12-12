@@ -1,9 +1,10 @@
 """Frozen layer dataclasses, typed BuildKit mounts, and canonical payload serialization.
 
 The closed ``AnyLayer`` union collects every layer kind. ``CacheMount``,
-``SecretMount``, and ``BindMount`` are not layers; they attach to a
-``RunCommands`` or ``RunScript`` layer and are kept here so payload
-serialization and rendering share one definition.
+``SecretMount``, and ``BindMount`` are not layers; they attach to a run layer
+that runs a command, and ``layer_mounts`` is the single seam that reports which
+mounts a layer carries. They are kept here so payload serialization and
+rendering share one definition.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from containerspec.validation import (
     validate_path,
     validate_python_find_links,
     validate_python_index_url,
+    validate_python_names,
     validate_python_requirement,
     validate_run_script_shell,
     validate_script,
@@ -326,7 +328,7 @@ def _validate_mount_ownership(uid: object, gid: object, *, kind: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class CacheMount:
-    """A BuildKit ``--mount=type=cache`` for a ``run_commands()`` or ``run_script()`` layer.
+    """A BuildKit ``--mount=type=cache`` attached to a ``RUN`` layer.
 
     ``target`` is the absolute container directory the persistent cache mounts
     at. ``sharing`` sets BuildKit's cache sharing mode, and ``id`` selects the
@@ -367,7 +369,7 @@ class CacheMount:
 
 @dataclass(frozen=True, slots=True)
 class SecretMount:
-    """A BuildKit ``--mount=type=secret`` for a ``run_commands()`` or ``run_script()`` layer.
+    """A BuildKit ``--mount=type=secret`` attached to a ``RUN`` layer.
 
     ``id`` names the secret the caller passes to the builder with ``docker
     buildx build --secret id=<id>,src=<file>`` (or ``buildah build --secret
@@ -421,8 +423,9 @@ class BindMount:
 
     A bind mount makes files available to a single command without baking them
     into an image layer. Host sources are hashed when attached through
-    :meth:`ImageSpec.run_commands` or :meth:`ImageSpec.run_script`, and
-    :meth:`ImageSpec.build` stages them into an isolated build context.
+    :meth:`ImageSpec.run_commands`, :meth:`ImageSpec.run_script`, or
+    :meth:`ImageSpec.uv_sync`, and :meth:`ImageSpec.build` stages them into an
+    isolated build context.
 
     Args:
         target: Container path where the files appear. Absolute paths and paths
@@ -440,8 +443,8 @@ class BindMount:
             resolved digest is available.
         rw: Whether the mounted files are writable during the ``RUN``.
         content_hash: Optional pre-computed host content digest. Supplying it
-            skips construction-time hashing but not build-time staging. A direct
-            host ``RunCommands`` or ``RunScript`` layer must record a hash before
+            skips construction-time hashing but not build-time staging. A host
+            bind on a directly constructed run layer must record a hash before
             rendering, canonical hashing, or staging.
         ignore: Glob patterns that filter entries inside a host directory source.
             Positive patterns are sorted and deduplicated; a sequence containing
@@ -604,9 +607,9 @@ class BindMount:
         if self.content_hash is None:
             raise SpecValidationError(
                 f"BindMount({self.target!r}) with a host source has no recorded content "
-                "hash. Attach it with ImageSpec.run_commands(mounts=[...]) or "
-                "ImageSpec.run_script(mounts=[...]) so its source is hashed, or pass "
-                "content_hash= explicitly."
+                "hash. Attach it with ImageSpec.run_commands(mounts=[...]), "
+                "ImageSpec.run_script(mounts=[...]), or ImageSpec.uv_sync(mounts=[...]) so "
+                "its source is hashed, or pass content_hash= explicitly."
             )
         return self.content_hash
 
@@ -728,6 +731,131 @@ class RunScript(Layer):
         object.__setattr__(self, "script", validate_script(self.script))
         object.__setattr__(self, "shell", validate_run_script_shell(self.shell))
         _validate_run_mounts(self.mounts, field="run_script mounts")
+
+
+@dataclass(frozen=True)
+class UvSync(Layer):
+    """Install the project's locked dependencies with ``uv sync``.
+
+    ``uv sync`` reads ``pyproject.toml`` and ``uv.lock`` from the active
+    ``WORKDIR``, so copy them into the image first and run this layer from that
+    directory. The command renders as one exec-form ``RUN``, so an active
+    ``SHELL`` layer cannot change how its argv is interpreted.
+
+    ``uv`` itself is never bootstrapped here. Take it from the base image,
+    ``add_python()``, ``copy_from_image("ghcr.io/astral-sh/uv:...", "/uv", "/bin/uv")``,
+    or ``BindMount(..., from_image="ghcr.io/astral-sh/uv:...")``. Official
+    ``python:*-slim`` images ship no ``uv`` binary and let uv download its own
+    interpreter, so pair this layer with ``.env({"UV_PYTHON_DOWNLOADS": "never"})``
+    when the build must resolve nothing but the lockfile.
+
+    With BuildKit and a statically known home directory, the layer mounts
+    ``$HOME/.cache/uv`` as a cache and syncs with ``--link-mode=copy`` so the
+    cache never enters an image layer. Without a place to cache (portable
+    rendering, an unknown non-root user, or ``create_home=False``), it passes
+    ``--no-cache`` instead.
+
+    Args:
+        locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
+            (the default) keeps that check whenever ``frozen`` is off, matching
+            the fail-closed CI default; ``False`` lets uv update the lockfile
+            during the build.
+        frozen: Install the lockfile exactly as written (``--frozen``) without
+            checking whether it is up to date. This implies ``locked=False`` and
+            conflicts with ``locked=True``.
+        no_dev: Skip the project's development dependency group (``--no-dev``).
+        no_install_project: Install dependencies without the project itself
+            (``--no-install-project``).
+        no_install_workspace: Skip workspace members (``--no-install-workspace``).
+        no_editable: Install workspace packages without editable installs
+            (``--no-editable``).
+        compile_bytecode: Compile Python files to bytecode while syncing
+            (``--compile-bytecode``).
+        active: Sync into the active virtual environment (``--active``) instead
+            of ``.venv``, for example ``add_python()``'s ``/opt/venv``. Never
+            implied: without it uv manages the project's own ``.venv``.
+        group: Dependency groups to install in addition to the default groups
+            (``--group``). Order and duplicates never change the argv or hash.
+        only_group: Install only these dependency groups (``--only-group``).
+            Conflicts with ``group``.
+        no_group: Dependency groups to leave out (``--no-group``).
+        extra: Extras of the project to install (``--extra``).
+        all_extras: Install every extra the project declares (``--all-extras``).
+            Conflicts with ``extra``.
+        mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
+            :class:`BindMount` values, rendered in caller order. Host bind
+            sources are hashed when attached and staged into the build context
+            by :meth:`ImageSpec.build`.
+
+    Raises:
+        SpecValidationError: If a flag is not a bool, a group or extra name is
+            invalid, a uv conflict is requested, or a mount field is invalid.
+            Portable (``buildkit=False``) rendering also raises for a bind or
+            secret mount because it cannot express one.
+        TypeError: If a group, extra, or ``mounts`` value has the wrong
+            container shape, or a mount is not one of the supported types.
+    """
+
+    _: KW_ONLY
+    locked: bool | None = None
+    frozen: bool = False
+    no_dev: bool = False
+    no_install_project: bool = False
+    no_install_workspace: bool = False
+    no_editable: bool = False
+    compile_bytecode: bool = False
+    active: bool = False
+    # Stored as sorted, deduplicated tuples: uv treats groups and extras as sets,
+    # so equivalent spellings must render one argv and share one content hash.
+    group: tuple[str, ...] = ()
+    only_group: tuple[str, ...] = ()
+    no_group: tuple[str, ...] = ()
+    extra: tuple[str, ...] = ()
+    all_extras: bool = False
+    mounts: tuple[RunMount, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.locked is not None:
+            validate_bool(self.locked, field="uv_sync locked")
+        validate_bool(self.frozen, field="uv_sync frozen")
+        validate_bool(self.no_dev, field="uv_sync no_dev")
+        validate_bool(self.no_install_project, field="uv_sync no_install_project")
+        validate_bool(self.no_install_workspace, field="uv_sync no_install_workspace")
+        validate_bool(self.no_editable, field="uv_sync no_editable")
+        validate_bool(self.compile_bytecode, field="uv_sync compile_bytecode")
+        validate_bool(self.active, field="uv_sync active")
+        validate_bool(self.all_extras, field="uv_sync all_extras")
+        if self.locked is True and self.frozen:
+            raise SpecValidationError(
+                "uv_sync(locked=True, frozen=True) is a uv conflict: --locked requires an "
+                "up-to-date uv.lock while --frozen uses the lockfile as written without "
+                "checking it. Pass only one of locked= or frozen=."
+            )
+        # Canonicalize once here so the layer's state never carries the tri-state
+        # input, and frozen=True derives the same locked value a caller would.
+        object.__setattr__(
+            self, "locked", (not self.frozen) if self.locked is None else self.locked
+        )
+        object.__setattr__(self, "group", validate_python_names(self.group, field="uv_sync group"))
+        object.__setattr__(
+            self, "only_group", validate_python_names(self.only_group, field="uv_sync only_group")
+        )
+        object.__setattr__(
+            self, "no_group", validate_python_names(self.no_group, field="uv_sync no_group")
+        )
+        object.__setattr__(self, "extra", validate_python_names(self.extra, field="uv_sync extra"))
+        if self.group and self.only_group:
+            raise SpecValidationError(
+                "uv_sync(group=..., only_group=...) is a uv conflict: --only-group installs "
+                "only the named groups, so it cannot be combined with additional --group "
+                "values. Pass one of group= or only_group=."
+            )
+        if self.extra and self.all_extras:
+            raise SpecValidationError(
+                "uv_sync(extra=..., all_extras=True) is a uv conflict: --all-extras already "
+                "selects every extra. Pass one of extra= or all_extras=."
+            )
+        _validate_run_mounts(self.mounts, field="uv_sync mounts")
 
 
 @dataclass(frozen=True)
@@ -1167,6 +1295,7 @@ type AnyLayer = (
     | Label
     | RunCommands
     | RunScript
+    | UvSync
     | Workdir
     | Chown
     | User
@@ -1192,6 +1321,23 @@ type AnyLayer = (
     | CopyFromStage
     | CopyFromImage
 )
+
+
+def layer_mounts(layer: AnyLayer) -> tuple[RunMount, ...]:
+    """Return the BuildKit mounts a layer attaches to its ``RUN``, if any.
+
+    One seam answers "which mounts does this layer carry?" for stage-graph
+    discovery and shadowing checks, unpinned image digest collection, build-time
+    secret rejection, and host bind staging, so a new mount-bearing layer extends
+    this function instead of each traversal site. Portable-render enforcement
+    keeps its own case per run layer because its error message names the fluent
+    method that was called.
+    """
+    match layer:
+        case RunCommands() | RunScript() | UvSync():
+            return layer.mounts
+        case _:
+            return ()
 
 
 def _require_buildkit_for_secret_mounts(method: str, mounts: tuple[RunMount, ...]) -> None:
@@ -1235,6 +1381,8 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
             require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
         case RunCommands():
             _require_buildkit_for_run_mounts("run_commands", layer.mounts)
+        case UvSync():
+            _require_buildkit_for_run_mounts("uv_sync", layer.mounts)
         case RunScript():
             _require_buildkit_for_run_mounts("run_script", layer.mounts)
             if layer.shell is None and layer.script.startswith("#!"):
@@ -1448,6 +1596,44 @@ def layer_payload(
                     for mount in layer.mounts
                 ]
             return script_payload
+        case UvSync():
+            uv_sync_payload: dict[str, Any] = {"type": "uv_sync"}
+            # ``frozen`` already implies ``locked`` is off, so only the states that
+            # change the rendered argv are recorded.
+            if layer.frozen:
+                uv_sync_payload["frozen"] = True
+            elif not layer.locked:
+                uv_sync_payload["locked"] = False
+            if layer.no_dev:
+                uv_sync_payload["no_dev"] = True
+            if layer.no_install_project:
+                uv_sync_payload["no_install_project"] = True
+            if layer.no_install_workspace:
+                uv_sync_payload["no_install_workspace"] = True
+            if layer.no_editable:
+                uv_sync_payload["no_editable"] = True
+            if layer.compile_bytecode:
+                uv_sync_payload["compile_bytecode"] = True
+            if layer.active:
+                uv_sync_payload["active"] = True
+            if layer.group:
+                uv_sync_payload["group"] = list(layer.group)
+            if layer.only_group:
+                uv_sync_payload["only_group"] = list(layer.only_group)
+            if layer.no_group:
+                uv_sync_payload["no_group"] = list(layer.no_group)
+            if layer.extra:
+                uv_sync_payload["extra"] = list(layer.extra)
+            if layer.all_extras:
+                uv_sync_payload["all_extras"] = True
+            if layer.mounts:
+                uv_sync_payload["mounts"] = [
+                    _run_mount_payload(
+                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
+                    )
+                    for mount in layer.mounts
+                ]
+            return uv_sync_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
         case Chown():

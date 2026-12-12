@@ -492,6 +492,10 @@ class TestRenderContextToolPaths:
             line for line in df.split("\n") if "pnpm" in line and "--mount=type=cache" in line
         )
         assert '"pnpm", "add"' in pnpm_add_line
+        assert (
+            '"--store-dir", "/root/.local/share/pnpm/store", '
+            '"--config.enable-global-virtual-store=false"' in pnpm_add_line
+        )
         assert "ENV PNPM_HOME=/opt/pnpm" in df
 
     def test_pnpm_install_non_root_uses_user_home(self) -> None:
@@ -511,8 +515,15 @@ class TestRenderContextToolPaths:
         )
         assert mkdir_line in df
         assert mount_str in df
+        assert (
+            '"--store-dir", "/home/warden/.local/share/pnpm/store", '
+            '"--config.enable-global-virtual-store=false"' in df
+        )
         assert df.index(mkdir_line) < df.index(mount_str)
-        assert mkdir_line not in spec.to_dockerfile(buildkit=False)
+        portable = spec.to_dockerfile(buildkit=False)
+        assert mkdir_line not in portable
+        assert "--store-dir" not in portable
+        assert "--config.enable-global-virtual-store" not in portable
 
     def test_pinned_pnpm_install_non_root_uses_user_home_bin_dir(self) -> None:
         spec = (
@@ -997,6 +1008,7 @@ class TestCreateHomeDisabledUser:
             pytest.param(lambda base: base.add_python("3.12"), id="add-python"),
             pytest.param(lambda base: base.nvm_install("22"), id="nvm"),
             pytest.param(lambda base: base.pnpm_install("react"), id="pnpm"),
+            pytest.param(lambda base: base.pnpm_setup(), id="pnpm-setup"),
             pytest.param(lambda base: base.rust_install(), id="rust"),
             pytest.param(lambda base: base.brew_install("jq"), id="brew"),
             pytest.param(lambda base: base.uvx_install("ruff"), id="uvx"),

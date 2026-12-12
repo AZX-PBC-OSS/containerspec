@@ -55,6 +55,8 @@ from containerspec.layers import (
     PacmanInstall,
     PipInstall,
     PnpmInstall,
+    PnpmInstallLockfile,
+    PnpmSetup,
     RunCommands,
     RunMount,
     RunScript,
@@ -66,6 +68,7 @@ from containerspec.layers import (
     SystemUpdate,
     User,
     UvPipInstall,
+    UvSync,
     UvxInstall,
     Volume,
     Workdir,
@@ -275,6 +278,26 @@ def _cache_mount(
     return ",".join([f"--mount=type=cache,target={target}", f"sharing={sharing}", *owner])
 
 
+_UV_CACHE_REL_PATH = ".cache/uv"
+_PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
+
+
+def _home_cache_target(rel_path: str, ctx: RenderContext) -> str | None:
+    """Return a tool cache directory inside the active user's known home.
+
+    ``None`` when the home is not statically known, which is the same condition
+    that makes a BuildKit cache mount there unsafe: the tool would then write its
+    cache into the image layer.
+    """
+    home = ctx.known_home
+    return None if home is None else f"{home.rstrip('/')}/{rel_path}"
+
+
+def _uv_cache_target(ctx: RenderContext) -> str | None:
+    """Return uv's cache directory inside the active user's known home, if any."""
+    return _home_cache_target(_UV_CACHE_REL_PATH, ctx)
+
+
 def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "locked") -> str:
     """Render a BuildKit cache mount inside the active user's statically known home.
 
@@ -283,10 +306,53 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
     """
     if not ctx.buildkit:
         return ""
-    home = ctx.known_home
-    if home is None:
+    target = _home_cache_target(rel_path, ctx)
+    if target is None:
         return ""
-    return _cache_mount(f"{home.rstrip('/')}/{rel_path}", ctx, sharing=sharing)
+    return _cache_mount(target, ctx, sharing=sharing)
+
+
+class _HomeCacheMount(NamedTuple):
+    """The cache mount a run layer derives for one of its own cache directories."""
+
+    # Normalized target path, or ``None`` when the active home is not known.
+    target: str | None
+    # The derived ``--mount=type=cache`` flag, empty when a caller mount replaces it.
+    flag: str
+    # Whether a cache mount is actually rendered at the target.
+    mounted: bool
+
+    @property
+    def mounted_target(self) -> str | None:
+        """The target when a cache mount is actually rendered there."""
+        return self.target if self.mounted else None
+
+
+def _resolve_home_cache_mount(
+    rel_path: str,
+    ctx: RenderContext,
+    resolved_mounts: Sequence[tuple[RunMount, str]],
+) -> _HomeCacheMount:
+    """Derive a tool's cache mount, letting a caller mount on it take precedence.
+
+    A caller ``CacheMount`` on the same normalized target replaces the derived
+    mount, so its ``id``, sharing mode, and ownership win without rendering the
+    same target twice. ``mounted`` reports whether a cache mount is actually
+    rendered, which is what decides between a cached and an uncached command.
+    """
+    target = _home_cache_target(rel_path, ctx)
+    if target is None:
+        return _HomeCacheMount(None, "", False)
+    normalized = normalize_abs_path(target)
+    caller_flags = [
+        flag
+        for mount, flag in resolved_mounts
+        if isinstance(mount, CacheMount) and mount.target == normalized
+    ]
+    if caller_flags:
+        return _HomeCacheMount(normalized, "", any(caller_flags))
+    flag = _cache_mount(target, ctx)
+    return _HomeCacheMount(normalized, flag, bool(flag))
 
 
 def _mount_owner_params(uid: int | None, gid: int | None, ctx: RenderContext) -> list[str] | None:
@@ -900,6 +966,24 @@ def _render_layer_instructions(
             return _render_aur_install(layer)
         case UvPipInstall():
             return _render_uv_pip_install(layer, ctx)
+        case UvSync():
+            return _render_uv_sync(
+                layer,
+                ctx,
+                pin_digest=spec.pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_copy_sources,
+                staged_bind_sources=staged_bind_sources,
+            )
+        case PnpmInstallLockfile():
+            return _render_pnpm_install_lockfile(
+                layer,
+                ctx,
+                pin_digest=spec.pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_copy_sources,
+                staged_bind_sources=staged_bind_sources,
+            )
         case PipInstall():
             return _render_pip_install(layer, ctx)
         case Env():
@@ -964,6 +1048,8 @@ def _render_layer_instructions(
             return _render_npm_install(layer, ctx)
         case PnpmInstall():
             return _render_pnpm_install(layer, ctx)
+        case PnpmSetup():
+            return _render_pnpm_setup(layer, ctx)
         case BrewInstall():
             return _render_brew_install(layer, ctx)
         case RustInstall():
@@ -1256,7 +1342,8 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
     # only correct when there is nowhere to cache (BuildKit disabled, or the
     # active user has no statically known home — a create_home=False account owns
     # no writable home, and an unknown numeric UID cannot own a mount).
-    cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_target = _uv_cache_target(ctx)
+    cache_mount = "" if cache_target is None else _cache_mount(cache_target, ctx)
     cache_args = [] if cache_mount else ["--no-cache"]
     # UV_LINK_MODE persists via ENV for subsequent layers (standard pattern).
     return [
@@ -1274,6 +1361,112 @@ def _render_uv_pip_install(layer: UvPipInstall, ctx: RenderContext) -> list[str]
             ],
         ),
     ]
+
+
+def _render_uv_sync(
+    layer: UvSync,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
+    """Render ``uv sync`` as one exec-form RUN with its cache and mount flags.
+
+    The uv cache mount is derived from the active user's known home. A caller
+    ``CacheMount`` on that same directory replaces the derived mount, so an
+    explicit id, sharing mode, or ownership wins without a duplicate target. The
+    derived mount is prepended while caller mounts keep their own indices, which
+    is what lets a staged bind mount keep resolving its staged source path.
+    """
+    resolved_mounts = _resolved_run_mounts(
+        layer.mounts,
+        ctx,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    cache = _resolve_home_cache_mount(_UV_CACHE_REL_PATH, ctx, resolved_mounts)
+
+    cache_dir = cache.mounted_target
+    cache_args = (
+        ["--link-mode=copy", "--cache-dir", cache_dir] if cache_dir is not None else ["--no-cache"]
+    )
+    args = ["uv", "sync", *cache_args]
+    if layer.frozen:
+        args.append("--frozen")
+    elif layer.locked:
+        args.append("--locked")
+    else:
+        # Always name editable lockfile mode explicitly so image-level
+        # UV_LOCKED / UV_FROZEN environment variables cannot override locked=False.
+        args.extend(("--no-locked", "--no-frozen"))
+    if layer.no_dev:
+        args.append("--no-dev")
+    if layer.no_install_project:
+        args.append("--no-install-project")
+    if layer.no_install_workspace:
+        args.append("--no-install-workspace")
+    if layer.no_editable:
+        args.append("--no-editable")
+    if layer.compile_bytecode:
+        args.append("--compile-bytecode")
+    if layer.active:
+        args.append("--active")
+    for name in layer.group:
+        args.extend(("--group", name))
+    for name in layer.only_group:
+        args.extend(("--only-group", name))
+    for name in layer.no_group:
+        args.extend(("--no-group", name))
+    for name in layer.extra:
+        args.extend(("--extra", name))
+    if layer.all_extras:
+        args.append("--all-extras")
+
+    mounts_comment = _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    flags = [flag for _, flag in resolved_mounts if flag]
+    if cache.flag:
+        flags.insert(0, cache.flag)
+    return [f"{_uv_sync_comment(layer)}{mounts_comment}", _exec_run(flags, args)]
+
+
+def _uv_sync_comment(layer: UvSync) -> str:
+    """Format the ``uv_sync`` annotation with only the options that change it."""
+    params: list[str] = []
+    if layer.frozen:
+        params.append("frozen=True")
+    elif not layer.locked:
+        params.append("locked=False")
+    if layer.no_dev:
+        params.append("no_dev=True")
+    if layer.no_install_project:
+        params.append("no_install_project=True")
+    if layer.no_install_workspace:
+        params.append("no_install_workspace=True")
+    if layer.no_editable:
+        params.append("no_editable=True")
+    if layer.compile_bytecode:
+        params.append("compile_bytecode=True")
+    if layer.active:
+        params.append("active=True")
+    if layer.group:
+        params.append(f"group={json.dumps(list(layer.group))}")
+    if layer.only_group:
+        params.append(f"only_group={json.dumps(list(layer.only_group))}")
+    if layer.no_group:
+        params.append(f"no_group={json.dumps(list(layer.no_group))}")
+    if layer.extra:
+        params.append(f"extra={json.dumps(list(layer.extra))}")
+    if layer.all_extras:
+        params.append("all_extras=True")
+    return f"# uv_sync({', '.join(params)})"
 
 
 def _render_pip_install(layer: PipInstall, ctx: RenderContext) -> list[str]:
@@ -1353,6 +1546,40 @@ def _render_label(layer: Label) -> list[str]:
     return lines
 
 
+def _resolved_run_mounts(
+    mounts: Sequence[RunMount],
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[tuple[RunMount, str]]:
+    """Pair every mount with its rendered flag, keeping omitted mounts as ``""``.
+
+    A mount can be omitted from the output (a cache mount for an unknown non-root
+    user, any BuildKit mount in portable output), so a caller that needs to know
+    which mounts are actually active reads this instead of re-deriving the
+    ownership and BuildKit rules.
+    """
+    return [
+        (
+            mount,
+            _run_mount_flag(
+                mount,
+                ctx,
+                pin_digest=pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_source,
+                staged_source=(
+                    staged_bind_sources.get(index) if staged_bind_sources is not None else None
+                ),
+            ),
+        )
+        for index, mount in enumerate(mounts)
+    ]
+
+
 def _run_mount_flags(
     mounts: Sequence[RunMount],
     ctx: RenderContext,
@@ -1363,21 +1590,18 @@ def _run_mount_flags(
     staged_bind_sources: Mapping[int, str] | None = None,
 ) -> list[str]:
     """Resolve active ``--mount=...`` flags for a ``RUN`` layer."""
-    flags: list[str] = []
-    for index, mount in enumerate(mounts):
-        flag = _run_mount_flag(
-            mount,
+    return [
+        flag
+        for _, flag in _resolved_run_mounts(
+            mounts,
             ctx,
             pin_digest=pin_digest,
             resolved_digests=resolved_digests,
             canonical_source=canonical_source,
-            staged_source=(
-                staged_bind_sources.get(index) if staged_bind_sources is not None else None
-            ),
+            staged_bind_sources=staged_bind_sources,
         )
-        if flag:
-            flags.append(flag)
-    return flags
+        if flag
+    ]
 
 
 def _run_mount_prefix(
@@ -2080,7 +2304,18 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     # non-root installs under its own writable home directory.
     pnpm_home = "/opt/pnpm" if ctx.is_root else f"{ctx.home}/.local/share/pnpm"
     pnpm_bin = f"{pnpm_home}/bin"
-    cache_mount = _home_cache_mount(".local/share/pnpm/store", ctx)
+    store_target = _home_cache_target(_PNPM_STORE_REL_PATH, ctx)
+    cache_mount = _home_cache_mount(_PNPM_STORE_REL_PATH, ctx)
+    # Name the store directory explicitly when BuildKit mounts it, because
+    # PNPM_HOME=/opt/pnpm would otherwise move the store out of the mount and
+    # into the image layer. Disable the global virtual store alongside it so
+    # pnpm >= 11 keeps global package files inside PNPM_HOME rather than
+    # symlinking them into the BuildKit cache mount (which unmounts after RUN).
+    store_args = (
+        ["--store-dir", store_target, "--config.enable-global-virtual-store=false"]
+        if cache_mount and store_target is not None
+        else []
+    )
     # BuildKit creates missing parent directories of a cache mount as root,
     # leaving non-root PNPM_HOME unwritable by the active user unless the
     # directory tree already exists before the mounted RUN executes.
@@ -2090,9 +2325,7 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     # Split: install pnpm itself, then add packages with the pnpm store cache.
     return [
         f"# pnpm_install({pkgs_repr})",
-        _exec_run([], ["npm", "install", "-g", _global_package_spec("pnpm", layer.pnpm_version)]),
-        f"ENV PNPM_HOME={pnpm_home}",
-        f"ENV PATH={pnpm_bin}:$PATH",
+        *_pnpm_bootstrap_lines(pnpm_home, layer.pnpm_version),
         *prepare_dirs,
         _exec_run(
             [cache_mount],
@@ -2101,10 +2334,147 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
                 "add",
                 "-g",
                 *_pnpm_global_bin_dir_args(pnpm_bin, layer.pnpm_version),
+                *store_args,
                 *layer.packages,
             ],
         ),
     ]
+
+
+def _pnpm_bootstrap_lines(
+    pnpm_home: str,
+    version: str | None,
+    *,
+    install_prefix: str | None = None,
+    extra_path_dirs: Sequence[str] = (),
+) -> list[str]:
+    """Render the npm bootstrap and environment that make pnpm usable.
+
+    ``install_prefix`` names where npm places pnpm and its launcher, which is what
+    lets a non-root user install outside the image's root-owned global prefix.
+    ``extra_path_dirs`` follow pnpm's own ``bin`` directory on ``PATH``, for
+    ``PNPM_HOME`` itself (where pnpm releases before 11 place global binaries)
+    and the ``{home}/.local/bin`` an explicit ``--prefix`` install writes the
+    launcher to.
+    """
+    args = ["npm", "install", "-g"]
+    if install_prefix is not None:
+        args.extend(("--prefix", install_prefix))
+    args.append(_global_package_spec("pnpm", version))
+    path_entries = [f"{pnpm_home}/bin", *extra_path_dirs, "$PATH"]
+    return [
+        _exec_run([], args),
+        f"ENV PNPM_HOME={pnpm_home}",
+        f"ENV PATH={':'.join(path_entries)}",
+    ]
+
+
+def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
+    version_arg = "" if layer.pnpm_version is None else json.dumps(layer.pnpm_version)
+    comment = f"# pnpm_setup({version_arg})"
+    if ctx.is_root:
+        return [
+            comment,
+            *_pnpm_bootstrap_lines(
+                "/opt/pnpm",
+                layer.pnpm_version,
+                extra_path_dirs=("/opt/pnpm",),
+            ),
+        ]
+    # A non-root user cannot write the image's root-owned npm global prefix, so
+    # install under its own home. ``ctx.home`` fails closed when that home cannot
+    # be resolved at render time.
+    home = ctx.home.rstrip("/")
+    pnpm_home = f"{home}/.local/share/pnpm"
+    return [
+        comment,
+        *_pnpm_bootstrap_lines(
+            pnpm_home,
+            layer.pnpm_version,
+            install_prefix=f"{home}/.local",
+            extra_path_dirs=(pnpm_home, f"{home}/.local/bin"),
+        ),
+    ]
+
+
+def _render_pnpm_install_lockfile(
+    layer: PnpmInstallLockfile,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
+    """Render ``pnpm install`` as one exec-form RUN with its store cache mount.
+
+    The store directory is derived from the active user's known home, and a caller
+    ``CacheMount`` on that same directory replaces the derived mount so an explicit
+    id, sharing mode, or ownership wins without a duplicate target. When the store
+    is mounted, the command names it with ``--store-dir``: a preceding
+    ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would otherwise move the store back
+    into the image layer.
+    """
+    resolved_mounts = _resolved_run_mounts(
+        layer.mounts,
+        ctx,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    store = _resolve_home_cache_mount(_PNPM_STORE_REL_PATH, ctx, resolved_mounts)
+
+    args = ["pnpm", "install"]
+    # Always name the lockfile mode: CI=true makes pnpm default to frozen, so the
+    # explicit negative flag is the only way to keep the install editable.
+    args.append("--frozen-lockfile" if layer.frozen_lockfile else "--no-frozen-lockfile")
+    if layer.prod:
+        args.append("--prod")
+    if layer.offline:
+        args.append("--offline")
+    if layer.ignore_scripts:
+        args.append("--ignore-scripts")
+    store_dir = store.mounted_target
+    if store_dir is not None:
+        args.extend(("--store-dir", store_dir))
+
+    # BuildKit creates missing parent directories of a cache mount as root, so a
+    # non-root pnpm home must exist before the mounted RUN executes. The guard
+    # derives the directory from the mount target so the two can never disagree.
+    prepare_dirs = (
+        [_exec_run([], ["mkdir", "-p", posixpath.dirname(store_dir)])]
+        if store_dir is not None and not ctx.is_root
+        else []
+    )
+
+    mounts_comment = _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    flags = [flag for _, flag in resolved_mounts if flag]
+    if store.flag:
+        flags.insert(0, store.flag)
+    return [
+        f"{_pnpm_install_lockfile_comment(layer)}{mounts_comment}",
+        *prepare_dirs,
+        _exec_run(flags, args),
+    ]
+
+
+def _pnpm_install_lockfile_comment(layer: PnpmInstallLockfile) -> str:
+    """Format the ``pnpm_install_lockfile`` annotation with its non-default options."""
+    params: list[str] = []
+    if not layer.frozen_lockfile:
+        params.append("frozen_lockfile=False")
+    if layer.prod:
+        params.append("prod=True")
+    if layer.offline:
+        params.append("offline=True")
+    if layer.ignore_scripts:
+        params.append("ignore_scripts=True")
+    return f"# pnpm_install_lockfile({', '.join(params)})"
 
 
 def _render_brew_install(layer: BrewInstall, ctx: RenderContext) -> list[str]:
@@ -2182,7 +2552,8 @@ def _render_uvx_install(layer: UvxInstall, ctx: RenderContext) -> list[str]:
             f"ENV UV_TOOL_BIN_DIR={ctx.home}/.local/bin",
             f"ENV PATH={ctx.home}/.local/bin:$PATH",
         ]
-    cache_mount = _home_cache_mount(".cache/uv", ctx)
+    cache_target = _uv_cache_target(ctx)
+    cache_mount = "" if cache_target is None else _cache_mount(cache_target, ctx)
     cache_args = [] if cache_mount else ["--no-cache"]
     for pkg in layer.packages:
         lines.append(_exec_run([cache_mount], ["uv", "tool", "install", *cache_args, pkg]))

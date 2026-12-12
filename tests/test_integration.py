@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -51,17 +51,19 @@ pytestmark = pytest.mark.e2e
 _DOCKER_CHECK_TIMEOUT_SECONDS = 15
 _BUILDAH_CHECK_TIMEOUT_SECONDS = 15
 _E2E_DOCKERFILE_SYNTAX = "docker/dockerfile:1.7"
+_DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS = 15
 _PIN_DIGEST_TIMEOUT_SECONDS = 30
 _PIN_DIGEST_ATTEMPTS = 3
 _SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_RATE_LIMITED_REGISTRY_ERROR_RE = re.compile(
+    r"\b429\b|too many requests|toomanyrequests", re.IGNORECASE
+)
 _TRANSIENT_REGISTRY_ERROR_RE = re.compile(
     r"(?:"
-    r"\b(?:429|502|503|504)\b"
+    r"\b(?:502|503|504)\b"
     r"|bad gateway"
     r"|service unavailable"
     r"|gateway timeout"
-    r"|too many requests"
-    r"|toomanyrequests"
     r"|timed? ?out"
     r"|connection reset"
     r"|temporary failure"
@@ -72,21 +74,62 @@ _TRANSIENT_REGISTRY_ERROR_RE = re.compile(
 _PINNED_E2E_IMAGES: dict[str, str] = {}
 
 
-def _pin_e2e_image(ref: str) -> str:
-    """Resolve and cache a digest-pinned image ref once per pytest process.
+def _repository_name(ref: str) -> str:
+    """Name the repository a reference points at, dropping any tag or digest."""
+    path, _, last = ref.partition("@")[0].rpartition("/")
+    name = f"{path}/{last.rsplit(':', 1)[0]}" if path else last.rsplit(":", 1)[0]
+    # The daemon records Docker Hub images under their familiar ``python`` name.
+    return name.removeprefix("docker.io/").removeprefix("library/")
 
-    Pinning each E2E base image and BuildKit syntax frontend by manifest list
-    digest lets containerspec omit ``--pull`` and lets BuildKit serve repeated
-    builds from local content-addressed cache without per-build registry
-    ``HEAD`` requests. Transient registry/network errors are retried during
-    that single once-per-session lookup.
+
+def _local_manifest_digest(ref: str) -> str | None:
+    """Return the manifest digest the local daemon already records for ``ref``.
+
+    A pulled tag records the digest it resolved in ``RepoDigests``, so the
+    common warm-image case needs no registry round trip and anonymous registry
+    rate limits cannot fail the suite. Locally built images record no repository
+    digest, and unknown references have no image at all; both return ``None`` so
+    the caller can ask the registry instead.
     """
-    if "@" in ref:
-        return ref
-    cached = _PINNED_E2E_IMAGES.get(ref)
-    if cached is not None:
-        return cached
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["docker", "image", "inspect", ref, "--format", "{{json .RepoDigests}}"],  # noqa: S607
+            capture_output=True,
+            timeout=_DOCKER_IMAGE_INSPECT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
 
+    raw = result.stdout.decode(errors="replace").strip()
+    if not raw:
+        return None
+    try:
+        repo_digests = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(repo_digests, list):
+        return None
+
+    wanted = _repository_name(ref)
+    for entry in repo_digests:
+        if not isinstance(entry, str):
+            continue
+        repository, _, digest = entry.partition("@")
+        if _repository_name(repository) == wanted and _SHA256_DIGEST_RE.fullmatch(digest):
+            return digest
+    return None
+
+
+def _registry_manifest_digest(ref: str) -> str:
+    """Resolve an unpinned reference's manifest digest through the registry.
+
+    Retries genuine transient registry/network failures. Anonymous registry
+    rate limits are not transient within a test run, so they fail immediately
+    with the remediation instead of sleeping through retries that cannot help.
+    """
     cmd = [
         "docker",
         "buildx",
@@ -130,12 +173,16 @@ def _pin_e2e_image(ref: str) -> str:
                 pytest.fail(
                     f"`docker buildx imagetools inspect {ref}` returned invalid digest {digest!r}"
                 )
-            pinned = f"{ref}@{digest}"
-            _PINNED_E2E_IMAGES[ref] = pinned
-            return pinned
+            return digest
 
         detail = result.stderr.decode(errors="replace").strip()
         last_error = f"exited {result.returncode}: {detail}"
+        if _RATE_LIMITED_REGISTRY_ERROR_RE.search(detail):
+            pytest.fail(
+                f"`docker buildx imagetools inspect {ref}` was rate limited by the registry: "
+                f"{detail}\nPull {ref!r} while authenticated (`docker login`) or raise the "
+                "registry's rate limit, then rerun."
+            )
         if attempt < _PIN_DIGEST_ATTEMPTS and _TRANSIENT_REGISTRY_ERROR_RE.search(detail):
             time.sleep(attempt)
             continue
@@ -145,6 +192,27 @@ def _pin_e2e_image(ref: str) -> str:
         )
 
     pytest.fail(f"Could not resolve manifest digest for {ref!r}: {last_error}")
+
+
+def _pin_e2e_image(ref: str) -> str:
+    """Resolve and cache a digest-pinned image ref once per pytest process.
+
+    Pinning each E2E base image and BuildKit syntax frontend by manifest-list
+    digest lets containerspec omit ``--pull`` and lets BuildKit serve repeated
+    builds from local content-addressed cache without per-build registry
+    ``HEAD`` requests. Digests the daemon already holds are used directly, so a
+    warm image store needs no registry access at all.
+    """
+    if "@" in ref:
+        return ref
+    cached = _PINNED_E2E_IMAGES.get(ref)
+    if cached is not None:
+        return cached
+
+    digest = _local_manifest_digest(ref) or _registry_manifest_digest(ref)
+    pinned = f"{ref}@{digest}"
+    _PINNED_E2E_IMAGES[ref] = pinned
+    return pinned
 
 
 def _pin_e2e_syntax() -> str:
@@ -300,9 +368,12 @@ def _buildah_mount_entries() -> set[str]:
     }
 
 
-def _docker_run(tag: str, *cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[bytes]:
+def _docker_run(
+    tag: str, *cmd: str, timeout: int = 60, user: str | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    user_args = ["--user", user] if user is not None else []
     return subprocess.run(  # noqa: S603
-        ["docker", "run", "--rm", tag, *cmd],  # noqa: S607
+        ["docker", "run", "--rm", *user_args, tag, *cmd],  # noqa: S607
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -1412,6 +1483,16 @@ class TestRootlessToolInstalls:
             assert reported == pnpm_version
         else:
             assert reported
+        # Neither PNPM_HOME nor /root's store path may remain baked into the
+        # image; run as uid 0 so /root's 0700 mode cannot mask a leaked store.
+        leftover = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store",
+            user="0",
+        )
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
     async def test_pinned_pnpm_install_builds_and_runs_after_user(
@@ -3860,6 +3941,437 @@ class TestBuildkitCopyChmodAndMounts:
 
         leaked = _docker_run(tag, "sh", "-c", "test ! -e /run/secrets/build_token")
         assert leaked.returncode == 0, leaked.stderr.decode()
+
+
+_UV_SYNC_PROJECT_FILES: dict[str, str] = {
+    "pyproject.toml": """\
+[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["six==1.17.0"]
+
+[dependency-groups]
+dev = ["iniconfig==2.1.0"]
+""",
+    "uv.lock": """\
+version = 1
+revision = 5
+requires-python = ">=3.12"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "six" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "iniconfig" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "six", specifier = "==1.17.0" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "iniconfig", specifier = "==2.1.0" }]
+
+[[package]]
+name = "iniconfig"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f2/97/ebf4da567aa6827c909642694d71c9fcf53e5b504f2d96afea02718862f3/iniconfig-2.1.0.tar.gz", hash = "sha256:3abbd2e30b36733fee78f9c7f7308f2d0050e88f0087fd25c2645f63c773e1c7", size = 4793, upload-time = "2025-03-19T20:09:59.721Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2c/e1/e6716421ea10d38022b952c159d5161ca1193197fb744506875fbb87ea7b/iniconfig-2.1.0-py3-none-any.whl", hash = "sha256:9deba5723312380e77435581c6bf4935c94cbfab9b1ed33ef8d238ea168eb760", size = 6050, upload-time = "2025-03-19T20:10:01.071Z" },
+]
+
+[[package]]
+name = "six"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
+]
+""",
+}
+
+_PNPM_PROJECT_FILES: dict[str, str] = {
+    "package.json": """\
+{
+  "name": "app",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "is-number": "7.0.0"
+  },
+  "devDependencies": {
+    "is-odd": "3.0.1"
+  }
+}
+""",
+    "pnpm-lock.yaml": """\
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      is-number:
+        specifier: 7.0.0
+        version: 7.0.0
+    devDependencies:
+      is-odd:
+        specifier: 3.0.1
+        version: 3.0.1
+
+packages:
+
+  is-number@6.0.0:
+    resolution: {integrity: sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==}
+    engines: {node: '>=0.10.0'}
+
+  is-number@7.0.0:
+    resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
+    engines: {node: '>=0.12.0'}
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==}
+    engines: {node: '>=4'}
+
+snapshots:
+
+  is-number@6.0.0: {}
+
+  is-number@7.0.0: {}
+
+  is-odd@3.0.1:
+    dependencies:
+      is-number: 6.0.0
+""",
+}
+
+
+def _write_project_files(root: Path, files: Mapping[str, str]) -> Path:
+    """Write a project's lockfile inputs into ``root`` and return it."""
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        (root / name).write_text(content, encoding="utf-8")
+    return root
+
+
+def _assert_pnpm_lockfile_install(built_tag: str, *, home: str) -> None:
+    """Assert a real pnpm lockfile install is usable and keeps its store out of the image."""
+    installed = _docker_run(
+        built_tag,
+        "sh",
+        "-c",
+        "cd /app && node -e \"console.log(require('is-number')(42))\"",
+        timeout=60,
+    )
+    assert installed.returncode == 0, installed.stderr.decode(errors="replace")
+    assert installed.stdout.decode().strip() == "true"
+
+    # --prod ran without the devDependencies from the same lockfile.
+    dev_dependency = _docker_run(built_tag, "sh", "-c", "cd /app && node -e \"require('is-odd')\"")
+    assert dev_dependency.returncode != 0
+    assert "Cannot find module 'is-odd'" in dev_dependency.stderr.decode(errors="replace")
+
+    version = _docker_run(built_tag, "pnpm", "--version", timeout=60)
+    assert version.returncode == 0, version.stderr.decode(errors="replace")
+    assert version.stdout.decode().strip() == "9.12.3"
+
+    # The store lives only in the BuildKit cache mount, never under PNPM_HOME or
+    # the active home, and the bind-mounted project files never enter the image.
+    leftover = _docker_run(
+        built_tag,
+        "sh",
+        "-c",
+        f"test ! -e {home}/.local/share/pnpm/store && test ! -e /opt/pnpm/store && "
+        "test ! -e /app/package.json && test ! -e /app/pnpm-lock.yaml",
+    )
+    assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
+
+
+class TestLockfileDependencyLayers:
+    """Real BuildKit builds for the lockfile-driven ``uv`` and ``pnpm`` run layers."""
+
+    @pytest.mark.asyncio
+    async def test_uv_sync_installs_locked_dependencies_from_bind_mounted_lockfiles(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        project = _write_project_files(tmp_path / "project", _UV_SYNC_PROJECT_FILES)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+            .copy_from_image(
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"), "/uv", "/usr/local/bin/uv"
+            )
+            .env({"UV_PYTHON_DOWNLOADS": "never"})
+            .workdir("/app")
+            .uv_sync(
+                no_dev=True,
+                no_install_project=True,
+                compile_bytecode=True,
+                mounts=[
+                    BindMount("/app/pyproject.toml", source=str(project / "pyproject.toml")),
+                    BindMount("/app/uv.lock", source=str(project / "uv.lock")),
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-uv-sync"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        installed = _docker_run(
+            built.tag,
+            "/app/.venv/bin/python",
+            "-c",
+            "import six; print(six.__version__)",
+            timeout=60,
+        )
+        assert installed.returncode == 0, installed.stderr.decode(errors="replace")
+        assert installed.stdout.decode().strip() == "1.17.0"
+
+        # --no-dev left the project's dev dependency group out of the environment.
+        dev_group = _docker_run(built.tag, "/app/.venv/bin/python", "-c", "import iniconfig")
+        assert dev_group.returncode != 0
+        assert "ModuleNotFoundError" in dev_group.stderr.decode(errors="replace")
+
+        # --compile-bytecode wrote bytecode beside the installed module.
+        compiled = _docker_run(built.tag, "find", "/app/.venv", "-name", "six*.pyc")
+        assert compiled.returncode == 0, compiled.stderr.decode(errors="replace")
+        assert compiled.stdout.strip()
+
+        # The bind-mounted project files and the uv cache stay out of the image layer.
+        leftover = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "test ! -e /app/pyproject.toml && test ! -e /app/uv.lock && test ! -e /root/.cache/uv",
+        )
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
+
+    @pytest.mark.asyncio
+    async def test_uv_sync_active_installs_into_the_existing_virtual_environment(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        # The venv setup mirrors what add_python() emits for its /opt/venv.
+        project = _write_project_files(tmp_path / "project", _UV_SYNC_PROJECT_FILES)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+            .copy_from_image(
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"), "/uv", "/usr/local/bin/uv"
+            )
+            .env({"UV_PYTHON_DOWNLOADS": "never", "VIRTUAL_ENV": "/opt/venv"})
+            .run_commands("/usr/local/bin/python -m venv /opt/venv")
+            .copy(("pyproject.toml", "uv.lock"), "/app/", context_dir=str(project))
+            .workdir("/app")
+            .uv_sync(active=True, no_dev=True)
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-uv-sync-active"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        installed = _docker_run(
+            built.tag,
+            "/opt/venv/bin/python",
+            "-c",
+            "import six; print(six.__version__)",
+            timeout=60,
+        )
+        assert installed.returncode == 0, installed.stderr.decode(errors="replace")
+        assert installed.stdout.decode().strip() == "1.17.0"
+
+        # The sync targeted the active environment instead of creating a project .venv.
+        project_venv = _docker_run(built.tag, "test", "-e", "/app/.venv")
+        assert project_venv.returncode == 1, project_venv.stderr.decode(errors="replace")
+
+    @pytest.mark.asyncio
+    async def test_uv_sync_locked_false_overrides_env_lock_flags_and_cache_dir(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        # Omit uv.lock so UV_LOCKED=1 or UV_FROZEN=1 would fail unless
+        # locked=False emits explicit --no-locked --no-frozen flags.
+        project = _write_project_files(
+            tmp_path / "project",
+            {"pyproject.toml": _UV_SYNC_PROJECT_FILES["pyproject.toml"]},
+        )
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+            .copy_from_image(
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"), "/uv", "/usr/local/bin/uv"
+            )
+            .env(
+                {
+                    "UV_PYTHON_DOWNLOADS": "never",
+                    "UV_LOCKED": "1",
+                    "UV_FROZEN": "1",
+                    "UV_CACHE_DIR": "/tmp/custom-uv-cache",
+                }
+            )
+            .copy("pyproject.toml", "/app/", context_dir=str(project))
+            .workdir("/app")
+            .uv_sync(locked=False, no_dev=True, no_install_project=True)
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-uv-sync-editable"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        installed = _docker_run(
+            built.tag,
+            "/app/.venv/bin/python",
+            "-c",
+            "import six; print(six.__version__)",
+            timeout=60,
+        )
+        assert installed.returncode == 0, installed.stderr.decode(errors="replace")
+        assert installed.stdout.decode().strip() == "1.17.0"
+
+        # Editable sync wrote uv.lock, and explicit --cache-dir kept both the
+        # overridden UV_CACHE_DIR and /root/.cache/uv out of the image layer.
+        cache_check = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "test -s /app/uv.lock && test ! -e /tmp/custom-uv-cache && test ! -e /root/.cache/uv",
+        )
+        assert cache_check.returncode == 0, cache_check.stderr.decode(errors="replace")
+
+    @pytest.mark.asyncio
+    async def test_pnpm_setup_and_pnpm_install_lockfile_install_prod_dependencies_as_root(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        project = _write_project_files(tmp_path / "project", _PNPM_PROJECT_FILES)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+            .workdir("/app")
+            .pnpm_setup(pnpm_version="9.12.3")
+            .pnpm_install_lockfile(
+                prod=True,
+                mounts=[
+                    BindMount("/app/package.json", source=str(project / "package.json")),
+                    BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml")),
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-lockfile-root"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        _assert_pnpm_lockfile_install(built.tag, home="/root")
+
+    @pytest.mark.asyncio
+    async def test_pnpm_setup_and_pnpm_install_lockfile_install_prod_dependencies_as_non_root(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        project = _write_project_files(tmp_path / "project", _PNPM_PROJECT_FILES)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+            .workdir("/app")
+            .run_commands("install -d -o 1000 -g 1000 /app")
+            .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+            .pnpm_setup(pnpm_version="9.12.3")
+            .pnpm_install_lockfile(
+                prod=True,
+                mounts=[
+                    BindMount("/app/package.json", source=str(project / "package.json")),
+                    BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml")),
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-lockfile-non-root"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        # A non-root pnpm_setup() lands under the reused account's prefix, and the
+        # install that follows writes an app-owned node_modules tree as uid 1000.
+        launcher = _docker_run(built.tag, "test", "-x", "/home/node/.local/bin/pnpm")
+        assert launcher.returncode == 0, launcher.stderr.decode(errors="replace")
+        _assert_pnpm_lockfile_install(built.tag, home="/home/node")
+        node_modules_owner = _docker_run(built.tag, "stat", "-c", "%u", "/app/node_modules")
+        assert node_modules_owner.returncode == 0, node_modules_owner.stderr.decode(
+            errors="replace"
+        )
+        assert node_modules_owner.stdout.decode().strip() == "1000"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_non_root", [False, True], ids=["root", "non-root"])
+    async def test_pnpm_setup_places_global_cli_binaries_on_path(
+        self,
+        as_non_root: bool,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        cli_dir = tmp_path / "demo-cli"
+        bin_dir = cli_dir / "bin"
+        bin_dir.mkdir(parents=True)
+        (cli_dir / "package.json").write_text(
+            '{"name": "demo-cli", "version": "1.0.0", "bin": {"demo-cli": "bin/demo-cli.js"}}\n',
+            encoding="utf-8",
+        )
+        cli_script = bin_dir / "demo-cli.js"
+        cli_script.write_text(
+            '#!/usr/bin/env node\nconsole.log("demo-cli-ok");\n', encoding="utf-8"
+        )
+        cli_script.chmod(0o755)
+
+        spec = ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+        if as_non_root:
+            spec = spec.user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+        spec = (
+            spec.pnpm_setup(pnpm_version="9.12.3")
+            .copy(
+                str(cli_dir),
+                "/tmp/demo-cli",
+                chown="1000:1000" if as_non_root else None,
+            )
+            .run_commands("pnpm add -g /tmp/demo-cli")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-setup-global-path"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        # pnpm 9.x installs global binaries directly into PNPM_HOME rather than
+        # PNPM_HOME/bin, so resolving `demo-cli` via PATH proves PNPM_HOME is exposed.
+        ran = _docker_run(built.tag, "demo-cli", timeout=60)
+        assert ran.returncode == 0, ran.stderr.decode(errors="replace")
+        assert ran.stdout.decode().strip() == "demo-cli-ok"
 
 
 class TestRegistryPushIntegrationLifecycle:

@@ -18,6 +18,7 @@ _PUBLIC_EXPORTS = frozenset(
         "ApkInstall",
         "Arg",
         "UvPipInstall",
+        "UvSync",
         "PipInstall",
         "Env",
         "RunCommands",
@@ -65,6 +66,8 @@ _PUBLIC_EXPORTS = frozenset(
         "NvmInstall",
         "PacmanInstall",
         "PnpmInstall",
+        "PnpmInstallLockfile",
+        "PnpmSetup",
         "RustInstall",
         "SecretMount",
         "Shell",
@@ -187,6 +190,27 @@ class TestPublicApi:
                 id="npm-version",
             ),
             pytest.param(
+                lambda: ImageSpec.from_registry("node:22-slim").pnpm_setup("9.x"),
+                id="pnpm-setup-version",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("node:22-slim")
+                    .user(uid=1000, gid=1000, name="app", create_home=False)
+                    .pnpm_setup()
+                    .to_dockerfile()
+                ),
+                id="pnpm-setup-unresolvable-home",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("node:22-slim")
+                    .pnpm_install_lockfile(mounts=[SecretMount("token")])
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="pnpm-lockfile-portable-secret",
+            ),
+            pytest.param(
                 lambda: ImageSpec.from_registry("base").yarn_install("pkg", yarn_version="2.4.3"),
                 id="yarn-classic",
             ),
@@ -195,6 +219,22 @@ class TestPublicApi:
                     resolved_digests={"base": "sha256:no"}
                 ),
                 id="digest",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(group="dev", only_group="docs"),
+                id="uv-sync-group-conflict",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(group="dev group"),
+                id="uv-sync-group-name",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("base")
+                    .uv_sync(mounts=[SecretMount("token")])
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="uv-sync-portable-secret",
             ),
             pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
             pytest.param(

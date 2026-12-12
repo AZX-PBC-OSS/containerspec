@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import pytest
 
@@ -29,22 +28,17 @@ from containerspec.layers import (
     RunCommands,
     User,
 )
-from tests.conftest import _sha256_digest
+from tests.conftest import (
+    _sha256_digest,
+)
+from tests.conftest import (
+    exec_run_argv as _exec_run_argv,
+)
+from tests.conftest import (
+    single_run as _single_run,
+)
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
-
-
-def _exec_run_argv(line: str) -> list[str]:
-    """Parse the exec-form JSON argv from a rendered ``RUN`` line."""
-    assert line.startswith("RUN "), line
-    return cast(list[str], json.loads(line[line.index("[") :]))
-
-
-def _single_run(dockerfile: str) -> list[str]:
-    """Return the argv of a Dockerfile's only ``RUN`` instruction."""
-    run_lines = [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
-    assert len(run_lines) == 1, f"expected exactly one RUN, got {run_lines}"
-    return _exec_run_argv(run_lines[0])
 
 
 # Per-manager cache targets plus the commands a single atomic RUN must carry.
@@ -830,10 +824,17 @@ class TestDockerfile:
 
     def test_pnpm_install_splits_pnpm_bootstrap_and_add(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install("react")
-        df = spec.to_dockerfile()
-        assert '["npm", "install", "-g", "pnpm"]' in df
-        assert '["pnpm", "add", "-g", "react"]' in df
-        assert "--config.global-bin-dir" not in df
+        df_bk = spec.to_dockerfile(buildkit=True)
+        df_plain = spec.to_dockerfile(buildkit=False)
+        assert '["npm", "install", "-g", "pnpm"]' in df_bk
+        assert (
+            '["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
+            '"--config.enable-global-virtual-store=false", "react"]' in df_bk
+        )
+        assert "--config.global-bin-dir" not in df_bk
+        assert 'RUN ["pnpm", "add", "-g", "react"]' in df_plain
+        assert "--store-dir" not in df_plain
+        assert "--config.enable-global-virtual-store" not in df_plain
 
     def test_pnpm_install_pins_the_bootstrap_version_in_both_modes(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install(
@@ -846,7 +847,17 @@ class TestDockerfile:
         assert '["npm", "install", "-g", "pnpm"]' not in df_bk
         assert "--config.global-bin-dir=/opt/pnpm/bin" in df_bk
         assert "--config.global-bin-dir=/opt/pnpm/bin" in df_plain
-        assert '"pnpm", "add", "-g", "--config.global-bin-dir=/opt/pnpm/bin", "react"' in df_bk
+        assert (
+            '"pnpm", "add", "-g", "--config.global-bin-dir=/opt/pnpm/bin", '
+            '"--store-dir", "/root/.local/share/pnpm/store", '
+            '"--config.enable-global-virtual-store=false", "react"' in df_bk
+        )
+        assert (
+            'RUN ["pnpm", "add", "-g", "--config.global-bin-dir=/opt/pnpm/bin", "react"]'
+            in df_plain
+        )
+        assert "--store-dir" not in df_plain
+        assert "--config.enable-global-virtual-store" not in df_plain
 
     def test_brew_install_setup_shell_then_exec_packages(self) -> None:
         """brew keeps its setup script in shell form; packages use exec form."""
@@ -939,11 +950,15 @@ class TestDockerfile:
         setup = (
             "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:$PATH\n" if manager == "pnpm" else ""
         )
-        add = (
-            f'["pnpm", "add", "-g", "{package}"]'
-            if manager == "pnpm"
-            else f'["yarn", "global", "add", "{package}"]'
-        )
+        if manager == "pnpm":
+            add = (
+                f'["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
+                f'"--config.enable-global-virtual-store=false", "{package}"]'
+                if buildkit
+                else f'["pnpm", "add", "-g", "{package}"]'
+            )
+        else:
+            add = f'["yarn", "global", "add", "{package}"]'
         assert spec.to_dockerfile(buildkit=buildkit) == (
             f'{header}FROM base\n\n# {manager}_install("{package}")\n'
             f'RUN ["npm", "install", "-g", "{manager}"]\n'

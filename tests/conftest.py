@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import json
 import logging
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
@@ -559,3 +560,16 @@ def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
         getattr(rec, "reason", "")
         for rec in log_records(caplog, "containerspec.cache.integrity_failed")
     ]
+
+
+def exec_run_argv(line: str) -> list[str]:
+    """Parse the exec-form JSON argv from a rendered ``RUN`` line."""
+    assert line.startswith("RUN "), line
+    return cast(list[str], json.loads(line[line.index("[") :]))
+
+
+def single_run(dockerfile: str) -> list[str]:
+    """Return the argv of a Dockerfile's only ``RUN`` instruction."""
+    run_lines = [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
+    assert len(run_lines) == 1, f"expected exactly one RUN, got {run_lines}"
+    return exec_run_argv(run_lines[0])

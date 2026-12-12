@@ -39,6 +39,8 @@ from containerspec.validation import (
     validate_platform,
     validate_python_find_links,
     validate_python_index_url,
+    validate_python_name,
+    validate_python_names,
     validate_python_requirement,
     validate_repo_name,
     validate_run_script_shell,
@@ -833,6 +835,66 @@ class TestPythonFindLinksValidation:
     def test_rejects_an_unsafe_find_links_value(self, value: Any, match: str) -> None:
         with pytest.raises(ValueError, match=match):
             validate_python_find_links(value, field="find_links")
+
+
+class TestPythonNameValidation:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param("dev", id="lowercase"),
+            pytest.param("Docs", id="mixed-case"),
+            pytest.param("test-utils", id="dash"),
+            pytest.param("my_group", id="underscore"),
+            pytest.param("pkg.extras", id="dot"),
+            pytest.param("9lives", id="leading-digit"),
+        ],
+    )
+    def test_accepts_a_pep_508_name(self, name: str) -> None:
+        assert validate_python_name(name) == name
+
+    @pytest.mark.parametrize(
+        ("name", "match"),
+        [
+            pytest.param(None, "must be a str", id="none"),
+            pytest.param(7, "must be a str", id="int"),
+            pytest.param("", "cannot be empty", id="empty"),
+            pytest.param("-dev", "Invalid python name", id="leading-dash"),
+            pytest.param("dev-", "Invalid python name", id="trailing-dash"),
+            pytest.param("dev group", "Invalid python name", id="space"),
+            pytest.param("dev;rm", "Invalid python name", id="semicolon"),
+            pytest.param("dev[extra]", "Invalid python name", id="bracket"),
+            pytest.param("dev\n", "Invalid python name", id="newline"),
+            pytest.param("dév", "Invalid python name", id="non-ascii"),
+        ],
+    )
+    def test_rejects_a_value_outside_the_name_grammar(self, name: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            validate_python_name(name)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_normalizes_a_str_to_a_one_name_tuple(self) -> None:
+        assert validate_python_names("dev", field="group") == ("dev",)
+
+    def test_none_is_an_empty_selection(self) -> None:
+        assert validate_python_names(None, field="group") == ()
+
+    def test_sorts_and_deduplicates_the_selection(self) -> None:
+        assert validate_python_names(["test", "dev", "test"], field="group") == ("dev", "test")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(b"dev", id="bytes"),
+            pytest.param(bytearray(b"dev"), id="bytearray"),
+            pytest.param(7, id="int"),
+        ],
+    )
+    def test_rejects_a_wrong_container_shape(self, value: object) -> None:
+        with pytest.raises(TypeError, match="must be a str or a sequence of str"):
+            validate_python_names(value, field="group")
+
+    def test_rejects_a_non_str_element_naming_the_field(self) -> None:
+        with pytest.raises(ValueError, match="uv_sync extra must be a str, got int"):
+            validate_python_names(["test", 7], field="uv_sync extra")
 
 
 @pytest.mark.parametrize(

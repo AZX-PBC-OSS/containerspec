@@ -2827,6 +2827,52 @@ class TestBuildSecretMountRejection:
             await runtime.build("warden/app", client=None, backend=None)
 
     @pytest.mark.asyncio
+    async def test_uv_sync_secret_mount_is_rejected_before_any_io_or_staging(self) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .copy("/nonexistent/app.py", "/app/app.py", content_hash="sha256:abc")
+            .uv_sync(mounts=[SecretMount("build_token", required=True)])
+        )
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(ValueError, match=r"SecretMount\('build_token'\).*--secret"),
+        ):
+            await spec.build("warden/app", client=None, backend=BuildahBackend())
+
+    @pytest.mark.asyncio
+    async def test_pnpm_install_lockfile_secret_mount_is_rejected_before_any_io_or_staging(
+        self,
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .copy("/nonexistent/package.json", "/app/package.json", content_hash="sha256:abc")
+            .pnpm_install_lockfile(mounts=[SecretMount("npm_token", required=True)])
+        )
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(ValueError, match=r"SecretMount\('npm_token'\).*--secret"),
+        ):
+            await spec.build("warden/app", client=None, backend=BuildahBackend())
+
+    @pytest.mark.asyncio
     async def test_run_script_secret_mount_stays_renderable_and_hashable(self) -> None:
         spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).run_script(
             "make\n", mounts=[SecretMount("build_token", required=True)]

@@ -42,6 +42,8 @@ from containerspec.layers import (
     PacmanInstall,
     PipInstall,
     PnpmInstall,
+    PnpmInstallLockfile,
+    PnpmSetup,
     RunCommands,
     RunMount,
     RunScript,
@@ -53,6 +55,7 @@ from containerspec.layers import (
     User,
     UserConflictPolicy,
     UvPipInstall,
+    UvSync,
     UvxInstall,
     Volume,
     Workdir,
@@ -70,6 +73,7 @@ from containerspec.validation import (
     validate_int,
     validate_invocation_identity,
     validate_package,
+    validate_python_names,
     validate_python_requirement,
     validate_repo_name,
     validate_run_script_shell,
@@ -591,6 +595,114 @@ class ImageSpec:
             pre=pre,
         )
 
+    def uv_sync(
+        self,
+        *,
+        locked: bool | None = None,
+        frozen: bool = False,
+        no_dev: bool = False,
+        no_install_project: bool = False,
+        no_install_workspace: bool = False,
+        no_editable: bool = False,
+        compile_bytecode: bool = False,
+        active: bool = False,
+        group: str | Sequence[str] | None = None,
+        only_group: str | Sequence[str] | None = None,
+        no_group: str | Sequence[str] | None = None,
+        extra: str | Sequence[str] | None = None,
+        all_extras: bool = False,
+        mounts: Sequence[RunMount] = (),
+    ) -> ImageSpec:
+        """Install the project's locked dependencies with ``uv sync``.
+
+        Copy ``pyproject.toml`` and ``uv.lock`` into the image, ``workdir()``
+        into that directory, then call this method. The layer renders one
+        exec-form ``RUN ["uv", "sync", ...]``, so it is unaffected by an active
+        ``SHELL``.
+
+        ``uv`` is never bootstrapped here: take it from the base image,
+        :meth:`add_python`, ``copy_from_image("ghcr.io/astral-sh/uv:...",
+        "/uv", "/bin/uv")``, or ``BindMount(..., from_image=...)``. Official
+        ``python:*-slim`` images ship no ``uv`` and let uv download its own
+        interpreter, so add ``.env({"UV_PYTHON_DOWNLOADS": "never"})`` when the
+        build must not reach the network for a Python toolchain. Pass
+        ``active=True`` to sync into an existing virtual environment such as
+        :meth:`add_python`'s ``/opt/venv`` rather than the project's ``.venv``.
+
+        With BuildKit and a statically known home directory the layer mounts
+        ``$HOME/.cache/uv`` as a build cache and syncs with
+        ``--link-mode=copy`` and an explicit ``--cache-dir`` pointing at that
+        mount, keeping the package cache out of the image layer even when
+        ``UV_CACHE_DIR`` or ``XDG_CACHE_HOME`` is set. Without a usable cache
+        (portable rendering, an unknown non-root user, or ``create_home=False``
+        without a home) it passes ``--no-cache`` instead. A caller
+        ``CacheMount`` on that same directory replaces the derived mount, so its
+        ``id``, ``sharing``, and ownership win without duplicating the target.
+
+        Args:
+            locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
+                (default) keeps that check unless ``frozen`` is set; ``False``
+                passes ``--no-locked`` and ``--no-frozen`` so uv can update the
+                lockfile even when the image sets ``UV_LOCKED`` or ``UV_FROZEN``.
+            frozen: Use the lockfile exactly as written (``--frozen``) without
+                checking it, which implies ``locked=False`` and conflicts with
+                ``locked=True``.
+            no_dev: Skip the development dependency group (``--no-dev``).
+            no_install_project: Install dependencies without the project itself
+                (``--no-install-project``).
+            no_install_workspace: Skip workspace members
+                (``--no-install-workspace``).
+            no_editable: Install workspace packages without editable installs
+                (``--no-editable``).
+            compile_bytecode: Compile Python files to bytecode
+                (``--compile-bytecode``).
+            active: Sync into the active virtual environment (``--active``)
+                instead of a project ``.venv``.
+            group: Dependency groups to add to the default groups (``--group``).
+            only_group: Install only these dependency groups (``--only-group``);
+                conflicts with ``group``.
+            no_group: Dependency groups to leave out (``--no-group``).
+            extra: Extras of the project to install (``--extra``).
+            all_extras: Install every declared extra (``--all-extras``);
+                conflicts with ``extra``.
+            mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
+                order. They behave as they do in :meth:`run_commands`: cache and
+                secret mounts inherit the active non-root user's ownership
+                unless ``uid``/``gid`` is set, a bind mount's host source is
+                hashed when attached and staged by :meth:`build`, and a bind or
+                secret mount requires BuildKit.
+
+        Raises:
+            ValueError: If a flag is not a bool, a group or extra name is not a
+                valid PEP 508/735 name, a uv conflict is requested, or a mount
+                field or source combination is invalid.
+            TypeError: If a group, extra, or ``mounts`` value has the wrong
+                container shape, or a mount is not a :class:`CacheMount`,
+                :class:`SecretMount`, or :class:`BindMount`.
+            FileNotFoundError: If a host bind source does not exist when its
+                content is hashed.
+        """
+        return self._prepare_run_mounts(
+            mounts,
+            method="uv_sync",
+            build_layer=lambda prepared: UvSync(
+                locked=locked,
+                frozen=frozen,
+                no_dev=no_dev,
+                no_install_project=no_install_project,
+                no_install_workspace=no_install_workspace,
+                no_editable=no_editable,
+                compile_bytecode=compile_bytecode,
+                active=active,
+                group=validate_python_names(group, field="uv_sync group"),
+                only_group=validate_python_names(only_group, field="uv_sync only_group"),
+                no_group=validate_python_names(no_group, field="uv_sync no_group"),
+                extra=validate_python_names(extra, field="uv_sync extra"),
+                all_extras=all_extras,
+                mounts=prepared,
+            ),
+        )
+
     def pip_install(
         self,
         *packages: str,
@@ -874,11 +986,12 @@ class ImageSpec:
                 the requested effective home without creating it unless an
                 ``ENV HOME`` is already active. In either
                 case, render-time optional cache mounts are omitted,
-                ``uv_pip_install()`` renders ``--no-cache``, ``BuiltImage.hf_home``
-                stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
-                value), and installers that
+                ``uv_pip_install()`` and ``uv_sync()`` render ``--no-cache``,
+                ``pnpm_install_lockfile()`` omits ``--store-dir``,
+                ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a
+                statically known literal value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
-                ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
+                ``pnpm_install()``, ``pnpm_setup()``, ``uvx_install()``, ``rust_install()``,
                 ``brew_install()``) fail fast. To opt back in after provisioning a
                 writable directory outside ``.user()``, either record the matching
                 ``home=`` on ``.user(..., create_home=False, home="/var/lib/app")``
@@ -1333,6 +1446,95 @@ class ImageSpec:
             packages,
         )
 
+    def pnpm_setup(self, pnpm_version: str | None = None) -> ImageSpec:
+        """Install the pnpm CLI on its own, without installing a global package.
+
+        Use this when a later layer needs ``pnpm`` itself, for example
+        :meth:`pnpm_install_lockfile`, on an image that already provides Node and
+        npm. Calling :meth:`pnpm_install` instead requires at least one package
+        and installs it too.
+
+        The rendered install follows the active user. As root, pnpm lands in the
+        image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and both
+        ``/opt/pnpm/bin`` and ``/opt/pnpm`` on ``PATH``. As a non-root user, it
+        installs under ``{home}/.local`` with an explicit ``--prefix``, so it
+        works on an official ``node:*-slim`` image after :meth:`user` without
+        :meth:`nvm_install`, and points ``PNPM_HOME`` and ``PATH`` at that
+        user's own directories (both ``PNPM_HOME/bin`` and ``PNPM_HOME``, plus
+        ``{home}/.local/bin``).
+
+        Args:
+            pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as
+                ``"9.12.0"``. ``None`` installs the latest release.
+
+        Raises:
+            ValueError: If ``pnpm_version`` is not an exact SemVer 2.0.0 release.
+        """
+        return self._with(PnpmSetup(pnpm_version=pnpm_version))
+
+    def pnpm_install_lockfile(
+        self,
+        *,
+        frozen_lockfile: bool = True,
+        prod: bool = False,
+        offline: bool = False,
+        ignore_scripts: bool = False,
+        mounts: Sequence[RunMount] = (),
+    ) -> ImageSpec:
+        """Install a project's locked dependencies with ``pnpm install``.
+
+        Copy ``package.json`` and ``pnpm-lock.yaml`` into the image,
+        ``workdir()`` into that directory, then call this method. The layer
+        renders one exec-form ``RUN ["pnpm", "install", ...]``, so it is
+        unaffected by an active ``SHELL``. Run :meth:`pnpm_setup` first when the
+        image does not already provide ``pnpm``.
+
+        With BuildKit and a statically known home directory, the layer mounts
+        ``$HOME/.local/share/pnpm/store`` as a cache and passes an explicit
+        ``--store-dir``, so a preceding ``PNPM_HOME=/opt/pnpm`` cannot move the
+        store into the image layer. Without a usable cache mount (portable
+        rendering, an unknown non-root user, or ``create_home=False`` without a
+        home) pnpm keeps its own default store location. A caller
+        ``CacheMount`` on that same directory replaces the derived mount, so its
+        ``id``, ``sharing``, and ownership win without duplicating the target.
+
+        Args:
+            frozen_lockfile: Install the lockfile exactly as written
+                (``--frozen-lockfile``). When ``False`` the layer passes an
+                explicit ``--no-frozen-lockfile``, so an image that sets
+                ``CI=true`` cannot silently force a frozen install.
+            prod: Skip devDependencies (``--prod``).
+            offline: Install only from the store and the local cache
+                (``--offline``).
+            ignore_scripts: Do not run package lifecycle scripts
+                (``--ignore-scripts``).
+            mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
+                order. They behave as they do in :meth:`run_commands`: cache and
+                secret mounts inherit the active non-root user's ownership
+                unless ``uid``/``gid`` is set, a bind mount's host source is
+                hashed when attached and staged by :meth:`build`, and a bind or
+                secret mount requires BuildKit.
+
+        Raises:
+            ValueError: If a flag is not a bool or a mount field or source
+                combination is invalid.
+            TypeError: If ``mounts`` is not a sequence, or a mount is not a
+                :class:`CacheMount`, :class:`SecretMount`, or :class:`BindMount`.
+            FileNotFoundError: If a host bind source does not exist when its
+                content is hashed.
+        """
+        return self._prepare_run_mounts(
+            mounts,
+            method="pnpm_install_lockfile",
+            build_layer=lambda prepared: PnpmInstallLockfile(
+                frozen_lockfile=frozen_lockfile,
+                prod=prod,
+                offline=offline,
+                ignore_scripts=ignore_scripts,
+                mounts=prepared,
+            ),
+        )
+
     def brew_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(BrewInstall, packages)
 
@@ -1388,11 +1590,12 @@ class ImageSpec:
                 callables are offloaded via ``asyncio.to_thread``. Mutually exclusive
                 with ``client``.
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
-                rendering (``False``). Layers portable rendering cannot express — an
+                rendering (``False``). A layer portable rendering cannot express (an
                 explicit ``add_python(uv_version=...)``, a ``SecretMount`` or
-                ``BindMount`` on ``run_commands()`` or ``run_script()``, a
-                ``run_script()`` body with a leading ``#!`` shebang, or
-                ``COPY --chmod`` — require ``buildkit=True`` and raise
+                ``BindMount`` on ``run_commands()``, ``run_script()``,
+                ``uv_sync()``, or ``pnpm_install_lockfile()``, a ``run_script()``
+                body with a leading ``#!``
+                shebang, or ``COPY --chmod``) requires ``buildkit=True`` and raises
                 ``ValueError`` before any I/O.
 
         Returns:
@@ -1540,11 +1743,12 @@ class ImageSpec:
         hashes. The full stage graph still renders, so nested stage hashes stay
         target-independent. Invalid or unknown stage names raise ``ValueError``.
 
-        A layer portable rendering cannot express — an explicit
+        A layer portable rendering cannot express (an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
-        ``run_commands()`` or ``run_script()``, a ``run_script()`` body with a
-        leading ``#!`` shebang, or ``COPY --chmod`` — requires ``buildkit=True``
-        and raises ``ValueError`` otherwise.
+        ``run_commands()``, ``run_script()``, ``uv_sync()``, or
+        ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
+        ``#!`` shebang, or ``COPY --chmod``) requires
+        ``buildkit=True`` and raises ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
@@ -1664,11 +1868,12 @@ class ImageSpec:
         must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
-        A layer portable rendering cannot express — an explicit
+        A layer portable rendering cannot express, such as an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
-        ``run_commands()`` or ``run_script()``, a ``run_script()`` body with a
-        leading ``#!`` shebang, or ``COPY --chmod`` — requires ``buildkit=True``
-        and raises ``ValueError`` otherwise. Portable ``add_python()`` rendering can
+        ``run_commands()``, ``run_script()``, ``uv_sync()``, or
+        ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
+        ``#!`` shebang, or ``COPY --chmod``, requires
+        ``buildkit=True`` and raises ``ValueError`` otherwise. Portable ``add_python()`` rendering can
         only verify the built-in uv tarball against its baked-in checksums.
 
         ``stopsignal()`` renders ``STOPSIGNAL``, ``shell()`` renders ``SHELL``
@@ -1960,9 +2165,10 @@ class ImageSpec:
         does not forward build secrets; render with :meth:`to_dockerfile` and
         build externally with ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
-        ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()`` or
-        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang and
-        no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
+        ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
+        ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
+        ``run_script()`` body with a leading
+        ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
         backend and raises ``ValueError`` before staging or backend execution
         otherwise. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a

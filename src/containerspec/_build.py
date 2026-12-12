@@ -80,9 +80,8 @@ from containerspec.layers import (
     Copy,
     Env,
     Label,
-    RunCommands,
-    RunScript,
     SecretMount,
+    layer_mounts,
 )
 from containerspec.renderers import format_directive_value
 from containerspec.rootfs import MissingToolError
@@ -494,8 +493,7 @@ def prepare_build_context(
         (spec_idx, layer_idx, mount_idx, mount)
         for spec_idx, candidate in enumerate(all_specs)
         for layer_idx, layer in enumerate(candidate.layers)
-        if isinstance(layer, RunCommands | RunScript)
-        for mount_idx, mount in enumerate(layer.mounts)
+        for mount_idx, mount in enumerate(layer_mounts(layer))
         if isinstance(mount, BindMount) and mount.from_stage is None and mount.from_image is None
     ]
     staged_layer_count = len(
@@ -669,15 +667,14 @@ def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
     """Reject specs containing ``SecretMount`` before ``build()`` opens clients or stages."""
     for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
         for layer in candidate.layers:
-            if isinstance(layer, RunCommands | RunScript):
-                for mount in layer.mounts:
-                    if isinstance(mount, SecretMount):
-                        raise SpecValidationError(
-                            f"SecretMount({mount.id!r}) is not supported by ImageSpec.build(): "
-                            "build() does not forward build secrets. Render with to_dockerfile() "
-                            "and build externally with `docker buildx build --secret ...` or "
-                            "`buildah build --secret ...`."
-                        )
+            for mount in layer_mounts(layer):
+                if isinstance(mount, SecretMount):
+                    raise SpecValidationError(
+                        f"SecretMount({mount.id!r}) is not supported by ImageSpec.build(): "
+                        "build() does not forward build secrets. Render with to_dockerfile() "
+                        "and build externally with `docker buildx build --secret ...` or "
+                        "`buildah build --secret ...`."
+                    )
 
 
 async def execute_build(

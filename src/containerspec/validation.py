@@ -233,6 +233,12 @@ _REJECTED_ATTESTATION_ATTRIBUTES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+# PEP 508 / PEP 735 dependency names: a project name, dependency group, or extra
+# is looked up in ``pyproject.toml`` and ``uv.lock``, so the ASCII name grammar
+# keeps a value from reaching that lookup as whitespace, shell syntax, or an
+# empty selector.
+_PYTHON_NAME_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", re.ASCII)
+
 # Python installs pass each requirement, index URL, and find-links entry as a
 # single exec-form argv element, so shell metacharacters are inert. These checks
 # guard what argv cannot: flag injection from a leading ``-``, control characters
@@ -458,6 +464,35 @@ def validate_python_find_links(value: object, *, field: str) -> str:
     if _URI_SCHEME_PREFIX_RE.match(find_links):
         return _validate_python_index_url_text(find_links, field=field)
     return find_links
+
+
+def validate_python_name(value: object, *, field: str = "python name") -> str:
+    """Validate a PEP 508/735 dependency name (project, group, or extra).
+
+    The name is matched against the ASCII grammar shared by distribution names,
+    dependency groups, and extras, so a value that cannot name a lockfile entry
+    fails at construction instead of surfacing as an opaque uv error mid-build.
+    """
+    return _validate(value, field=field, pattern=_PYTHON_NAME_PATTERN)
+
+
+def validate_python_names(value: object, *, field: str) -> tuple[str, ...]:
+    """Validate a dependency group or extra option into a canonical tuple.
+
+    ``uv sync`` treats groups and extras as sets, so duplicate and reordered
+    inputs must reach one deterministic argv and one content hash. A bare ``str``
+    is a one-name list; ``bytes`` and other non-sequences are container-shape
+    errors, matching the other list-shaped options.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        names: tuple[object, ...] = (value,)
+    elif isinstance(value, bytes | bytearray) or not isinstance(value, Sequence):
+        raise TypeError(f"{field} must be a str or a sequence of str, got {type(value).__name__}")
+    else:
+        names = tuple(cast(Sequence[object], value))
+    return tuple(sorted({validate_python_name(name, field=field) for name in names}))
 
 
 def validate_str(value: object, *, field: str) -> str:

@@ -38,6 +38,8 @@ from containerspec.layers import (
     PacmanInstall,
     PipInstall,
     PnpmInstall,
+    PnpmInstallLockfile,
+    PnpmSetup,
     RunCommands,
     RunScript,
     SecretMount,
@@ -47,6 +49,7 @@ from containerspec.layers import (
     SystemUpdate,
     User,
     UvPipInstall,
+    UvSync,
     UvxInstall,
     Volume,
     Workdir,
@@ -898,6 +901,239 @@ class TestRunScriptLayer:
     def test_rejects_mount_containers_the_run_layer_does_not_accept(self, mounts: object) -> None:
         with pytest.raises(TypeError, match=r"run_script mounts"):
             RunScript("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestUvSyncLayer:
+    def test_locked_defaults_to_the_lockfile_check(self) -> None:
+        assert UvSync().locked is True
+
+    def test_frozen_implies_the_lockfile_is_not_checked(self) -> None:
+        layer = UvSync(frozen=True)
+
+        assert layer.frozen is True
+        assert layer.locked is False
+
+    def test_frozen_accepts_an_explicit_unlocked_state(self) -> None:
+        assert UvSync(frozen=True, locked=False) == UvSync(frozen=True)
+
+    def test_locked_false_keeps_the_lockfile_editable(self) -> None:
+        assert UvSync(locked=False).locked is False
+
+    def test_options_are_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            UvSync(True)  # type: ignore[misc]  # keyword-only contract
+
+    def test_group_and_extra_canonicalize_order_and_duplicates(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            group=("test", "dev", "test"),
+            only_group=[],
+            no_group="docs",
+            extra=["Uv", "cli", "Uv"],
+        )
+
+        assert spec.layers == (
+            UvSync(group=("dev", "test"), no_group=("docs",), extra=("Uv", "cli")),
+        )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param(
+                {"locked": True, "frozen": True},
+                r"locked=True, frozen=True.*uv conflict",
+                id="locked-and-frozen",
+            ),
+            pytest.param(
+                {"group": "dev", "only_group": "docs"},
+                r"group=.*only_group=.*uv conflict",
+                id="group-and-only-group",
+            ),
+            pytest.param(
+                {"extra": "test", "all_extras": True},
+                r"extra=.*all_extras=True.*uv conflict",
+                id="extra-and-all-extras",
+            ),
+        ],
+    )
+    def test_rejects_the_uv_flag_conflicts(self, kwargs: dict[str, Any], match: str) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            UvSync(**kwargs)
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "frozen",
+            "no_dev",
+            "no_install_project",
+            "no_install_workspace",
+            "no_editable",
+            "compile_bytecode",
+            "active",
+            "all_extras",
+        ],
+    )
+    def test_rejects_a_non_bool_flag(self, field: str) -> None:
+        invalid: dict[str, Any] = {field: 1}
+
+        with pytest.raises(SpecValidationError, match=f"uv_sync {field} must be a bool"):
+            UvSync(**invalid)
+
+    def test_rejects_a_non_bool_locked_flag(self) -> None:
+        with pytest.raises(SpecValidationError, match="uv_sync locked must be a bool"):
+            UvSync(locked="yes")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [
+            pytest.param("group", "dev group", id="group-space"),
+            pytest.param("only_group", "dev;rm", id="only-group-semicolon"),
+            pytest.param("no_group", "-dev", id="no-group-leading-dash"),
+            pytest.param("extra", "cli[all]", id="extra-bracket"),
+        ],
+    )
+    def test_rejects_an_invalid_group_or_extra_name(self, option: str, value: str) -> None:
+        invalid: dict[str, Any] = {option: value}
+
+        with pytest.raises(SpecValidationError, match=f"Invalid uv_sync {option}"):
+            UvSync(**invalid)
+
+    @pytest.mark.parametrize("option", ["group", "only_group", "no_group", "extra"])
+    def test_rejects_a_bare_bytes_selection(self, option: str) -> None:
+        invalid: dict[str, Any] = {option: b"dev"}
+
+        with pytest.raises(TypeError, match=f"uv_sync {option} must be a str or a sequence"):
+            UvSync(**invalid)
+
+    def test_rejects_mounts_the_run_layer_does_not_accept(self) -> None:
+        with pytest.raises(TypeError, match="uv_sync mounts"):
+            UvSync(mounts=("not-a-mount",))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_direct_construction_matches_the_fluent_method(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            frozen=True, no_dev=True, group=("test", "dev"), extra="cli"
+        )
+        direct = UvSync(frozen=True, no_dev=True, group=("test", "dev"), extra=("cli",))
+
+        assert spec.layers == (direct,)
+
+    def test_payload_records_only_the_options_that_change_the_command(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            frozen=True,
+            no_install_workspace=True,
+            group=("test", "dev"),
+            extra=("cli",),
+        )
+
+        assert _layer_payload(spec, "uv_sync") == {
+            "type": "uv_sync",
+            "frozen": True,
+            "no_install_workspace": True,
+            "group": ["dev", "test"],
+            "extra": ["cli"],
+        }
+
+    def test_payload_records_an_editable_lockfile(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(locked=False)
+
+        assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync", "locked": False}
+
+    def test_payload_omits_defaults(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
+
+        assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync"}
+
+
+class TestPnpmSetupLayer:
+    def test_defaults_to_the_latest_release(self) -> None:
+        assert PnpmSetup().pnpm_version is None
+
+    def test_direct_construction_matches_the_fluent_method(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup("9.12.3")
+
+        assert spec.layers == (PnpmSetup("9.12.3"),)
+
+    def test_rejects_a_floating_release_pin(self) -> None:
+        with pytest.raises(SpecValidationError, match="pnpm_setup pnpm_version"):
+            PnpmSetup("latest")
+
+    def test_takes_no_mounts(self) -> None:
+        with pytest.raises(TypeError):
+            PnpmSetup(mounts=())  # type: ignore[call-arg]  # the layer carries no mounts
+
+    def test_payload_omits_the_default_release(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup()
+
+        assert _layer_payload(spec, "pnpm_setup") == {"type": "pnpm_setup"}
+
+    def test_payload_records_the_pinned_release(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup("9.12.3")
+
+        assert _layer_payload(spec, "pnpm_setup") == {
+            "type": "pnpm_setup",
+            "pnpm_version": "9.12.3",
+        }
+
+
+class TestPnpmInstallLockfileLayer:
+    def test_defaults_to_a_frozen_lockfile_without_extra_options(self) -> None:
+        layer = PnpmInstallLockfile()
+
+        assert layer.frozen_lockfile is True
+        assert layer.prod is False
+        assert layer.offline is False
+        assert layer.ignore_scripts is False
+        assert layer.mounts == ()
+
+    def test_options_are_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            PnpmInstallLockfile(False)  # type: ignore[misc]  # keyword-only contract
+
+    def test_direct_construction_matches_the_fluent_method(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            frozen_lockfile=False, prod=True
+        )
+
+        assert spec.layers == (PnpmInstallLockfile(frozen_lockfile=False, prod=True),)
+
+    @pytest.mark.parametrize("field", ["frozen_lockfile", "prod", "offline", "ignore_scripts"])
+    def test_rejects_a_non_bool_flag(self, field: str) -> None:
+        invalid: dict[str, Any] = {field: 1}
+
+        with pytest.raises(
+            SpecValidationError, match=f"pnpm_install_lockfile {field} must be a bool"
+        ):
+            PnpmInstallLockfile(**invalid)
+
+    def test_rejects_mounts_the_run_layer_does_not_accept(self) -> None:
+        with pytest.raises(TypeError, match="pnpm_install_lockfile mounts"):
+            PnpmInstallLockfile(mounts=("not-a-mount",))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_payload_omits_defaults(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
+
+        assert _layer_payload(spec, "pnpm_install_lockfile") == {"type": "pnpm_install_lockfile"}
+
+    def test_payload_records_every_selected_option(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            frozen_lockfile=False, prod=True, offline=True, ignore_scripts=True
+        )
+
+        assert _layer_payload(spec, "pnpm_install_lockfile") == {
+            "type": "pnpm_install_lockfile",
+            "frozen_lockfile": False,
+            "prod": True,
+            "offline": True,
+            "ignore_scripts": True,
+        }
+
+    def test_payload_records_mounts_in_caller_order(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            mounts=[CacheMount("/var/cache/build")]
+        )
+
+        assert _layer_payload(spec, "pnpm_install_lockfile")["mounts"] == [
+            {"type": "cache", "target": "/var/cache/build", "sharing": "locked"}
+        ]
 
 
 class TestLayerPayloadUnknown:

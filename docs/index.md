@@ -96,6 +96,17 @@ reuse the same configuration without rebuilding from scratch.
 - **All package managers** — apt, apk, dnf, pacman, AUR (`yay`), zypper, brew,
   pip, uv pip, plus language toolchains: nvm/npm/pnpm/yarn (Node),
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
+  Lockfile-driven dependency layers install what the project already pins:
+  `uv_sync()` from `pyproject.toml` + `uv.lock` (including `active=True` into
+  `add_python()`'s `/opt/venv`), and `pnpm_setup()` + `pnpm_install_lockfile()`
+  from `package.json` + `pnpm-lock.yaml`. The two install layers keep the
+  package-manager cache in a BuildKit cache mount (naming `--cache-dir` /
+  `--store-dir` explicitly so environment overrides cannot redirect it into an
+  image layer), name their lockfile mode explicitly (including negative flags
+  when editable), and accept the same typed `mounts=` as `run_commands()` so
+  host lockfiles can be bind-mounted instead of copied into the image;
+  `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
+  user.
 - **Context-aware rendering** — cache mounts follow the active `USER`, including
   a custom `user(home=...)` service directory; `chown` gets a `USER root`
   sandwich under non-root users.

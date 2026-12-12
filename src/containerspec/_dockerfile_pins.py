@@ -142,7 +142,7 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
         Feed the pins into a build without any registry lookup::
 
             pins = load_dockerfile_pins("Dockerfile")
-            await spec.build("app:latest", resolved_digests=pins)
+            await spec.build("app", resolved_digests=pins)
     """
     try:
         resolved = os.fspath(path)

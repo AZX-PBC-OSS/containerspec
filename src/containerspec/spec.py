@@ -638,12 +638,14 @@ class ImageSpec:
         BuildKit runs the body as a quoted heredoc, so newlines, indentation,
         comments, blank lines, quoting, and ``$VAR`` references reach the shell
         exactly as written instead of being chained with ``&&`` and re-quoted.
-        With BuildKit, a body whose first line is a ``#!`` shebang runs under
-        that interpreter. Portable (``buildkit=False``) output has no heredoc
-        syntax, so it hands the same body to the active shell (the one selected
-        by :meth:`shell`, or ``/bin/sh -c``) and rejects a shebang script when
-        ``shell=None``, because the classic builder treats the shebang as a
-        comment and never starts the interpreter it names.
+        Multi-line shell scripts follow ordinary shell exit-status rules rather
+        than ``&&`` chaining; add ``set -eu`` at the top for fail-fast
+        execution. With BuildKit, a body whose first line is a ``#!`` shebang
+        runs under that interpreter. Portable (``buildkit=False``) output has
+        no heredoc syntax, so it hands the same body to the active shell (the
+        one selected by :meth:`shell`, or ``/bin/sh -c``) and rejects a shebang
+        script when ``shell=None``, because the classic builder treats the
+        shebang as a comment and never starts the interpreter it names.
 
         Args:
             script: The script body. Indentation and blank lines are preserved;
@@ -667,9 +669,9 @@ class ImageSpec:
             TypeError: If ``shell`` is a bare ``bytes``/``bytearray`` or not a
                 sequence, if ``mounts`` is not a sequence, or if a mount is not a
                 :class:`CacheMount` or :class:`SecretMount`.
-            ValueError: If ``script`` is blank or carries a character that would
-                corrupt the heredoc, or if ``shell`` is empty or names an invalid
-                executable.
+            ValueError: If ``script`` is not a ``str``, is blank, or carries a
+                character that would corrupt the heredoc (``SpecValidationError``),
+                or if ``shell`` is empty or names an invalid executable.
         """
         return self._with(
             RunScript(
@@ -892,14 +894,17 @@ class ImageSpec:
         and ``ENTRYPOINT``, including commands and scripts emitted by
         :meth:`run_commands` and :meth:`run_script`. The built-in layers that
         emit POSIX shell syntax (:meth:`add_python`,
-        :meth:`chown`, and :meth:`user`) are insulated: they keep running under
-        ``/bin/sh`` so a non-POSIX shell cannot break them.
+        :meth:`chown`, and :meth:`user`) are insulated from any :class:`Shell`
+        layer declared in this spec or an ancestor stage: they keep running
+        under ``/bin/sh`` so a non-POSIX shell cannot break them (a base
+        image's own ``Config.Shell`` is not inspected).
 
         Args:
             commands: The shell argv, for example
                 ``["/bin/bash", "-euo", "pipefail", "-c"]`` or
-                ``["cmd.exe", "/S", "/C"]``. It renders as a JSON exec-form
-                array, so element content needs no quoting.
+                ``["cmd.exe", "/S", "/C"]``. The final argument must consume
+                the command string (such as ``"-c"`` or ``"/C"``). It renders
+                as a JSON exec-form array, so element content needs no quoting.
 
         Raises:
             TypeError: If ``commands`` is ``None``, a bare
@@ -1560,7 +1565,7 @@ class ImageSpec:
         first ``FROM``. Blank lines become a bare ``#``, lines already starting
         with ``#`` are kept, and any other line is prefixed with ``# ``.
         Parser-directive lines (``syntax=``, ``escape=``, ``check=``) are
-        rejected — pass ``syntax=`` for the real directive. ``comments=False``
+        rejected (pass ``syntax=`` for the real directive). ``comments=False``
         drops the generated per-layer ``# ...`` annotations, including layers
         whose only output is that annotation, while keeping ``# syntax=``, the
         header, and ``#``/``#!`` lines inside a ``run_script()`` body. Both

@@ -2877,12 +2877,15 @@ class TestStopsignalAndShell:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .stopsignal("SIGQUIT")
             .shell(["/bin/false"])
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-stopsignal-shell"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-stopsignal-shell"),
+            syntax=_pin_e2e_syntax(),
+        )
 
         config = _docker_inspect(built.tag, timeout=30)[0]["Config"]
         assert isinstance(config, dict)
@@ -2896,14 +2899,17 @@ class TestStopsignalAndShell:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), distro="alpine")
             .stopsignal(9)
             .shell(["/bin/false"])
             .user(uid=1000, gid=1000, name="app")
             .chown("/data")
             .entrypoint([])
         )
-        built = await spec.build(docker_tag_factory("containerspec-test-shell-insulation"))
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-shell-insulation"),
+            syntax=_pin_e2e_syntax(),
+        )
 
         config = _docker_inspect(built.tag, timeout=30)[0]["Config"]
         assert isinstance(config, dict)
@@ -2921,13 +2927,16 @@ class TestStopsignalAndShell:
         from containerspec import ImageSpec
 
         parent = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False, distro="alpine")
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), distro="alpine")
             .shell(["/bin/false"])
             .user(uid=1000, gid=1000, name="app")
             .with_stage("base")
         )
         child = ImageSpec.from_stage(parent).chown("/data").entrypoint([])
-        built = await child.build(docker_tag_factory("containerspec-test-inherited-shell"))
+        built = await child.build(
+            docker_tag_factory("containerspec-test-inherited-shell"),
+            syntax=_pin_e2e_syntax(),
+        )
 
         result = _docker_run(built.tag, "sh", "-c", 'id -u && stat -c "%u:%g" /data', timeout=30)
         assert result.returncode == 0, result.stderr.decode()
@@ -2950,7 +2959,7 @@ class TestRunScriptBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .run_script(
                 "first=one\n"
                 "second=two\n"
@@ -2963,6 +2972,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script.txt", timeout=30)
@@ -2977,7 +2987,7 @@ class TestRunScriptBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .run_script(
                 "cat <<EOF > /etc/run-script-nested.txt\n"
                 "inner\n"
@@ -2989,6 +2999,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-nested"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-nested.txt", timeout=30)
@@ -3004,7 +3015,7 @@ class TestRunScriptBuild:
 
         spec = (
             ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
-                "python:3.12-slim", pin_digest=False
+                _pin_e2e_image("python:3.12-slim")
             )
             .run_script(
                 "import sys\n"
@@ -3018,6 +3029,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-python"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-python.txt", timeout=30)
@@ -3033,7 +3045,7 @@ class TestRunScriptBuild:
 
         spec = (
             ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
-                "alpine:3.20", pin_digest=False
+                _pin_e2e_image("alpine:3.20")
             )
             .run_script(
                 'printf "%s\\n" "$-" > /etc/run-script-flags.txt\n',
@@ -3044,6 +3056,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-flags"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-flags.txt", timeout=30)
@@ -3062,7 +3075,7 @@ class TestRunScriptBuild:
         # A SHELL directive must end with the flag that consumes the command
         # (``-c``), which is what both backends append the script to.
         spec = (
-            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
             .shell(["/bin/sh", "-eu", "-c"])
             .run_script('printf "%s\\n" "$-" > /etc/run-script-active-shell.txt\n')
             .entrypoint([])
@@ -3070,6 +3083,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-active-shell"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-active-shell.txt", timeout=30)
@@ -3087,7 +3101,7 @@ class TestRunScriptBuild:
 
         spec = (
             ImageSpec.from_registry(  # noqa: S604  # interpreter argv, not a subprocess shell
-                "python:3.12-slim", pin_digest=False
+                _pin_e2e_image("python:3.12-slim")
             )
             .shell(["/bin/bash", "-ec"])
             .run_script(
@@ -3100,6 +3114,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-override"),
             backend=_make_backend(backend_name),
+            syntax=_e2e_syntax_for_backend(backend_name),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-override.txt", timeout=30)
@@ -3113,12 +3128,13 @@ class TestRunScriptBuild:
         from containerspec import CacheMount, ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .user(uid=1000, gid=1000, name="app")
             .run_script(
+                "set -eu\n"
                 "mkdir -p /var/cache/app\n"
                 "printf 'cached\\n' > /var/cache/app/marker\n"
-                "test -s /var/cache/app/marker\n",
+                "cat /var/cache/app/marker > /home/app/script-ran\n",
                 mounts=[CacheMount("/var/cache/app")],
             )
             .entrypoint([])
@@ -3126,11 +3142,16 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-mount"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
-        # The RUN succeeded as uid 1000, so the mount was owned by that user; a
-        # root-owned mount would have failed the build with EACCES. The cache is
-        # also absent from the final image, proving it stayed a mount.
+        # The script copies the cache-mount marker into /home/app/script-ran as
+        # positive proof the body executed as uid 1000 and could write the
+        # mounted cache; /var/cache/app/marker itself stays absent from the image.
+        ran = _docker_run(built.tag, "cat", "/home/app/script-ran", timeout=30)
+        assert ran.returncode == 0, ran.stderr.decode()
+        assert ran.stdout.decode() == "cached\n"
+
         leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /var/cache/app/marker")
         assert leftover.returncode == 0, leftover.stderr.decode()
 
@@ -3141,7 +3162,7 @@ class TestRunScriptBuild:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .run_script(
                 "#!/usr/bin/env python3\n"
                 "from pathlib import Path\n"
@@ -3152,6 +3173,7 @@ class TestRunScriptBuild:
         built = await spec.build(
             docker_tag_factory("containerspec-test-run-script-shebang"),
             backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
         )
 
         result = _docker_run(built.tag, "cat", "/etc/run-script-shebang.txt", timeout=30)
@@ -3174,8 +3196,10 @@ class TestPresentationFormattingBuild:
     ) -> None:
         from containerspec import ImageSpec
 
+        base = _pin_e2e_image("python:3.12-slim")
+        syntax = _pin_e2e_syntax()
         spec = (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            ImageSpec.from_registry(base)
             .run_script(
                 "#!/usr/bin/env python3\n"
                 "from pathlib import Path\n"
@@ -3194,15 +3218,16 @@ class TestPresentationFormattingBuild:
             .entrypoint([])
         )
         dockerfile = spec.to_dockerfile(
-            header=["DO NOT EDIT — generated by containerspec", "Source: app/spec.py"],
+            syntax=syntax,
+            header=["DO NOT EDIT - generated by containerspec", "Source: app/spec.py"],
             comments=False,
         )
         assert dockerfile.startswith(
-            "# syntax=docker/dockerfile:1.7\n"
-            "# DO NOT EDIT — generated by containerspec\n"
+            f"# syntax={syntax}\n"
+            "# DO NOT EDIT - generated by containerspec\n"
             "# Source: app/spec.py\n"
             "\n"
-            "FROM python:3.12-slim\n"
+            f"FROM {base}\n"
         )
         assert "# run_script(" not in dockerfile
         assert "# stopsignal" not in dockerfile
@@ -3430,6 +3455,43 @@ class TestBuildahIntegration:
                 )[:16]
             )
             assert _read_file_from_oci_tar(oci_path, "/etc/greeting") == b"hello containerspec\n"
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
+        finally:
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_oci_tarball_executes_run_script_shell_and_stopsignal(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import BuildahBackend, ImageSpec, OciTarget
+
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .stopsignal("SIGQUIT")
+            .shell(["/bin/sh", "-eu", "-c"])
+            .run_script(
+                "first=buildah\n"
+                "# comment inside heredoc\n"
+                "second=heredoc\n"
+                'printf "%s:%s\\n" "$first" "$second" > /etc/buildah-script.txt\n'
+            )
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        target = OciTarget(path=str(oci_path))
+        backend = BuildahBackend()
+        temp_images_before = _list_buildah_temp_images()
+        try:
+            result = await spec.build(target, backend=backend)
+            assert oci_path.exists()
+            assert result.path == str(oci_path)
+            assert _read_file_from_oci_tar(oci_path, "/etc/buildah-script.txt") == (
+                b"buildah:heredoc\n"
+            )
             leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
             assert not leaked_temp_images, (
                 f"Buildah leaked temporary build images: {leaked_temp_images}"

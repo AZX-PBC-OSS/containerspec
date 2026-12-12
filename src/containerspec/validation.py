@@ -136,12 +136,11 @@ _UV_VERSION_PATTERN = re.compile(
 )
 _UV_DIGEST_PATTERN = re.compile(r"(?:sha256:)?([0-9A-Fa-f]{64})", re.ASCII)
 _LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
-# A BuildKit parser directive. Docker reads these from the leading comment block,
-# so a caller-provided header line spelling one would silently change how the
-# whole Dockerfile is parsed instead of staying presentation-only. One optional
-# ``#`` is accepted so both ``syntax=...`` and ``# syntax=...`` are rejected.
+# A BuildKit parser directive. Docker reads these from the leading comment block
+# and trims Unicode whitespace around the directive token, so match with Unicode
+# ``\s`` (no ``re.ASCII``) on both the raw input and the emitted comment line.
 _PARSER_DIRECTIVE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[ \t]*#?[ \t]*(?:syntax|escape|check)[ \t]*=", re.IGNORECASE | re.ASCII
+    r"^\s*#?\s*(?:syntax|escape|check)\s*=", re.IGNORECASE
 )
 # Linux signal names for STOPSIGNAL, mirroring moby/sys/signal's non-MIPS
 # ``SignalMap``: 34 standard names plus the 31 real-time spellings. ``UNUSED``
@@ -1366,18 +1365,19 @@ def validate_dockerfile_header(header: object) -> tuple[str, ...]:
             raise SpecValidationError(
                 f"Invalid header line {index}: lone surrogates are not allowed"
             )
-        if _PARSER_DIRECTIVE_RE.match(raw):
+        stripped = raw.strip()
+        if not stripped or stripped == "#":
+            line = "#"
+        elif raw.startswith("#"):
+            line = raw
+        else:
+            line = f"# {raw}"
+        if _PARSER_DIRECTIVE_RE.match(raw) or _PARSER_DIRECTIVE_RE.match(line):
             raise SpecValidationError(
                 f"Invalid header line {index}: a header line cannot declare a BuildKit parser "
                 "directive (syntax=, escape=, check=); pass syntax= to to_dockerfile() instead"
             )
-        stripped = raw.strip()
-        if not stripped or stripped == "#":
-            normalized.append("#")
-        elif raw.startswith("#"):
-            normalized.append(raw)
-        else:
-            normalized.append(f"# {raw}")
+        normalized.append(line)
     return tuple(normalized)
 
 

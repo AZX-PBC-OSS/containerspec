@@ -1253,11 +1253,20 @@ def _render_label(layer: Label) -> list[str]:
     return lines
 
 
+def _run_mount_flags(mounts: Sequence[RunMount], ctx: RenderContext) -> list[str]:
+    """Resolve active ``--mount=...`` flags for a ``RUN`` layer."""
+    return [flag for mount in mounts if (flag := _run_mount_flag(mount, ctx))]
+
+
+def _run_mount_prefix(mounts: Sequence[RunMount], ctx: RenderContext) -> str:
+    """Format active ``--mount=...`` flags as a leading prefix for shell-form ``RUN``."""
+    return "".join(f"{flag} " for flag in _run_mount_flags(mounts, ctx))
+
+
 def _render_run_commands(layer: RunCommands, ctx: RenderContext) -> list[str]:
     cmds_repr = ", ".join(json.dumps(cmd) for cmd in layer.commands)
     chained = " && ".join(layer.commands)
-    mount_flags = (_run_mount_flag(mount, ctx) for mount in layer.mounts)
-    prefix = "".join(f"{flag} " for flag in mount_flags if flag)
+    prefix = _run_mount_prefix(layer.mounts, ctx)
     return [f"# run_commands({cmds_repr})", f"RUN {prefix}{chained}"]
 
 
@@ -1295,7 +1304,7 @@ def _render_run_script(layer: RunScript, ctx: RenderContext) -> list[str]:
     becomes the final argument of the active ``SHELL`` argv (``/bin/sh -c`` by
     default), and with an explicit ``shell=`` the body reaches that process on
     stdin. The classic builder has no heredoc syntax, so portable rendering hands
-    the same text to the active shell through exec form — either the script
+    the same text to the active shell through exec form: either the script
     itself as the ``-c`` argument, or the heredoc expression plus interpreter,
     which keeps both backends on the interpreter the caller named.
     """
@@ -1306,14 +1315,13 @@ def _render_run_script(layer: RunScript, ctx: RenderContext) -> list[str]:
         comment = f"# run_script(shell={json.dumps(list(layer.shell))})"
         interpreter = f" {shlex.join(layer.shell)}"
     if ctx.buildkit:
-        mount_prefix = "".join(
-            f"{flag} " for flag in (_run_mount_flag(mount, ctx) for mount in layer.mounts) if flag
-        )
+        mount_prefix = _run_mount_prefix(layer.mounts, ctx)
         return [comment, f"RUN {mount_prefix}{_heredoc(layer.script, interpreter)}"]
+    mount_flags = _run_mount_flags(layer.mounts, ctx)
     active_shell = [*(ctx.shell or ("/bin/sh", "-c"))]
     if layer.shell is None:
-        return [comment, _exec_run([], [*active_shell, layer.script])]
-    return [comment, _exec_run([], [*active_shell, _heredoc(layer.script, interpreter)])]
+        return [comment, _exec_run(mount_flags, [*active_shell, layer.script])]
+    return [comment, _exec_run(mount_flags, [*active_shell, _heredoc(layer.script, interpreter)])]
 
 
 def _render_workdir(layer: Workdir) -> list[str]:

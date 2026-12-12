@@ -3075,6 +3075,59 @@ class TestPosixLayerInsulationFromCustomShell:
         assert "useradd -u 1000 -g 1000" in df
         assert 'RUN ["/bin/sh"' not in df
 
+    def test_system_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "groupadd -r -g 999 app" in argv[2]
+        assert "useradd -r" in argv[2]
+        assert "\nUSER 999:999\n" in df
+
+    def test_system_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=999, gid=999, name="app", system=True)
+            .to_dockerfile()
+        )
+
+        assert "RUN if ! (while IFS=: read -r n" in df
+        assert "groupadd -r -g 999 app" in df
+        assert 'RUN ["/bin/sh"' not in df
+
+    def test_reuse_user_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .shell(["python3", "-c"])
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        argv = _single_run(df)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "/etc/group" in argv[2]
+        assert "/etc/passwd" in argv[2]
+        assert "\nUSER 1000:1000\n" in df
+        assert "\nENV HOME=/home/app\n" in df
+
+    def test_reuse_user_layer_keeps_shell_form_without_a_custom_shell(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        run_lines = [line for line in df.splitlines() if line.startswith("RUN ")]
+        assert len(run_lines) == 1
+        assert not run_lines[0].startswith("RUN [")
+        assert "/etc/passwd" in run_lines[0]
+        assert 'RUN ["/bin/sh"' not in df
+
     def test_chown_layer_runs_under_posix_sh_when_a_custom_shell_is_active(self) -> None:
         df = (
             ImageSpec.from_registry("base", pin_digest=False)

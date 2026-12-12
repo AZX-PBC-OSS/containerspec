@@ -108,6 +108,10 @@ Install/package layers sort their package requirements within the layer so
 reordering arguments does not change the hash, while `index_url` sources passed
 as `extra_index_url`/`find_links` and `run_commands` preserve caller order.
 Methods that take packages raise `ValueError` if called with no arguments.
+Package URLs may not embed credentials (a passwordless SSH username such as
+`git+ssh://git@host/repo` names the remote account and is allowed); pass build
+secrets with `run_commands(..., mounts=[SecretMount(...)])` instead. Rejected
+package operands are never echoed in the error message.
 
 #### Construction
 
@@ -188,7 +192,7 @@ For a project that already pins its dependencies in `pyproject.toml` and
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
 | `gem_install(*packages)` | `ImageSpec` | RubyGems (`gem install`). Packages sorted. Requires Ruby on PATH. |
-| `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
+| `go_install(*packages)` | `ImageSpec` | Go packages (`go install`, supports version pins such as `pkg@v1.2.3` and git URLs without embedded credentials). Packages sorted. Requires Go on PATH. Go build cache is cache-mounted. |
 | `uvx_install(*packages)` | `ImageSpec` | Installs CLI tools persistently via `uv tool install <pkg>` (one call per package) into rootless-safe tool directories (`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`). Packages sorted. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
 
 Node package-manager pins. `pnpm_install()` and `yarn_install()` bootstrap the

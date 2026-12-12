@@ -20,6 +20,7 @@ from docker.errors import APIError
 
 from containerspec import (
     AtomicCacheTarget,
+    BindMount,
     BuildahBackend,
     BuildError,
     BuildKitBackend,
@@ -35,6 +36,7 @@ from containerspec import (
     OciArtifact,
     OciTarget,
     SecretMount,
+    SpecValidationError,
 )
 from tests.conftest import (
     EXT4_IMAGE_BYTES,
@@ -189,6 +191,23 @@ class TestBuildStagedContextHandoff:
             await spec.build("warden/test", client=client, backend=backend)
 
         assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_buildkit_build_stages_a_bind_source_and_renders_it(self, tmp_path: Path) -> None:
+        lock = tmp_path / "uv.lock"
+        lock.write_text("lock = 1\n")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(lock))]
+        )
+        client = FakeDockerClient()
+        backend = FakeBackend(supports_buildkit=True)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        dockerfile = backend.calls[0]["dockerfile"]
+        assert "--mount=type=bind,source=ctx_" in dockerfile
+        assert str(lock) not in dockerfile
 
 
 class TestBuildCopyCacheKey:
@@ -2129,6 +2148,20 @@ class TestBuildDaemonlessPinDigestDefault:
         assert rootfs_path.read_bytes() == EXT4_IMAGE_BYTES
         assert len(backend.calls) == 1
 
+    @pytest.mark.asyncio
+    async def test_build_pulls_when_the_bind_image_is_unpinned(self, tmp_path: Path) -> None:
+        stage = ImageSpec.from_registry(
+            f"base@{_sha256_digest('aa')}", pin_digest=False
+        ).with_stage("base")
+        spec = ImageSpec.from_stage(stage, pin_digest=True).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")]
+        )
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        await spec.build(OciTarget(path=str(tmp_path / "app.tar")), backend=backend)
+
+        assert backend.calls[0]["pull"] is True
+
 
 class TestBuildDockerBackendNonBuildKit:
     @pytest.mark.asyncio
@@ -2193,6 +2226,22 @@ class TestBuildDockerBackendNonBuildKit:
         backend = DockerBackend(client=client)
 
         with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend)
+
+        assert client.images.build_calls == []
+
+    @pytest.mark.asyncio
+    async def test_docker_backend_rejects_a_bind_mount_before_staging(self) -> None:
+        spec = ImageSpec.from_registry("ubuntu:24.04", pin_digest=False).run_commands(
+            "cat /app/uv.lock",
+            mounts=[
+                BindMount("/app/uv.lock", source="/nonexistent/uv.lock", content_hash="sha256:abc")
+            ],
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        with pytest.raises(SpecValidationError, match=r"BindMount.*requires BuildKit"):
             await spec.build("warden/test", client=client, backend=backend)
 
         assert client.images.build_calls == []

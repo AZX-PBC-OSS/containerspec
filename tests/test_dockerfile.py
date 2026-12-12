@@ -4,15 +4,31 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple, cast
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount, SpecValidationError
+from containerspec import (
+    BindMount,
+    CacheMount,
+    ImageSpec,
+    SecretMount,
+    SpecValidationError,
+    StageSpec,
+)
 from containerspec.distros import DistroName, build_group_exists_check, build_user_exists_check
-from containerspec.layers import AptInstall, Chown, Copy, CopyFromStage, Healthcheck, User
+from containerspec.layers import (
+    AptInstall,
+    Chown,
+    Copy,
+    CopyFromStage,
+    Healthcheck,
+    RunCommands,
+    User,
+)
 from tests.conftest import _sha256_digest
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
@@ -2483,6 +2499,118 @@ class TestPythonInstallOptions:
             'FROM base\n\n# uv_pip_install("vllm")\nENV UV_LINK_MODE=copy\n'
             'RUN ["uv", "pip", "install", "--no-cache", "vllm"]\n'
         )
+
+
+class TestBindMountRendering:
+    def _stage(self) -> StageSpec:
+        return ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+
+    def test_host_bind_renders_the_callers_source_and_bare_rw(self, tmp_path: Path) -> None:
+        lock = tmp_path / "uv.lock"
+        lock.write_text("lock\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(lock), rw=True)]
+        )
+
+        df = spec.to_dockerfile()
+
+        assert f"RUN --mount=type=bind,source={lock},target=/app/uv.lock,rw cat /app/uv.lock" in df
+        assert "rw=true" not in df
+
+    def test_stage_bind_renders_from_and_an_absolute_source(self) -> None:
+        stage = self._stage()
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "cp /assets/dist /app", mounts=[BindMount("/assets", from_stage=stage, source="dist")]
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "FROM node:22 AS assets" in df
+        assert (
+            "RUN --mount=type=bind,from=assets,source=/dist,target=/assets cp /assets/dist /app"
+            in df
+        )
+
+    def test_stage_bind_omits_source_when_it_names_the_root(self) -> None:
+        stage = self._stage()
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=stage, source="/")]
+        )
+
+        assert "RUN --mount=type=bind,from=assets,target=/assets ls /assets" in spec.to_dockerfile()
+
+    def test_image_bind_renders_the_pinned_reference(self) -> None:
+        digest = _sha256_digest("bc")
+        spec = ImageSpec.from_registry("base").run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")]
+        )
+
+        df = spec.to_dockerfile(
+            resolved_digests={"base": _sha256_digest("de"), "ghcr.io/acme/assets:1": digest}
+        )
+
+        assert f"from=ghcr.io/acme/assets:1@{digest}" in df
+
+    @pytest.mark.parametrize(
+        "user_call",
+        [
+            pytest.param(lambda spec: spec.user(uid=1000, gid=1000, name="app"), id="numeric"),
+            pytest.param(
+                lambda spec: spec.switch_user("app", home="/home/app"), id="unknown-numeric"
+            ),
+        ],
+    )
+    def test_bind_mount_never_inherits_ownership_or_mode(
+        self, user_call: Callable[[ImageSpec], ImageSpec]
+    ) -> None:
+        stage = self._stage()
+        spec = user_call(ImageSpec.from_registry("base", pin_digest=False)).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=stage)]
+        )
+
+        flag = next(line for line in spec.to_dockerfile().splitlines() if "--mount" in line)
+
+        assert flag == "RUN --mount=type=bind,from=assets,target=/assets ls /assets"
+        assert "uid=" not in flag
+        assert "gid=" not in flag
+        assert "mode=" not in flag
+
+    def test_run_script_renders_a_bind_mount_before_the_heredoc(self) -> None:
+        stage = self._stage()
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "ls /assets\n", mounts=[BindMount("/assets", from_stage=stage)]
+        )
+
+        assert (
+            "RUN --mount=type=bind,from=assets,target=/assets <<'EOF'\nls /assets\nEOF\n"
+            in spec.to_dockerfile()
+        )
+
+    @pytest.mark.parametrize("method", ["run_commands", "run_script"])
+    def test_portable_rendering_fails_closed_instead_of_dropping_the_mount(
+        self, method: str
+    ) -> None:
+        stage = self._stage()
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        mount = BindMount("/assets", from_stage=stage)
+        spec = (
+            base.run_commands("ls /assets", mounts=[mount])
+            if method == "run_commands"
+            else base.run_script("ls /assets\n", mounts=[mount])
+        )
+
+        with pytest.raises(SpecValidationError, match=r"BindMount.*requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
+
+    def test_unhashed_direct_host_bind_fails_closed_at_render(self) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(RunCommands(("ls",), (BindMount("/assets", source="pkg"),)),),
+        )
+
+        with pytest.raises(SpecValidationError, match="no recorded content hash"):
+            spec.to_dockerfile()
 
 
 class TestNonBuildKitRendering:

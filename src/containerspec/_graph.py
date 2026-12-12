@@ -15,7 +15,16 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from containerspec.layers import AddPython, AnyLayer, CopyFromImage, layer_payload, uv_image_ref
+from containerspec.layers import (
+    AddPython,
+    AnyLayer,
+    BindMount,
+    CopyFromImage,
+    RunCommands,
+    RunScript,
+    layer_payload,
+    uv_image_ref,
+)
 from containerspec.renderers import build_render_context, render_layer
 from containerspec.validation import (
     SpecValidationError,
@@ -51,33 +60,54 @@ def is_stage_base(spec: ImageSpec) -> bool:
     return spec._base_is_stage  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
 
 
-def unpinned_image_ref(layer: AnyLayer, *, buildkit: bool) -> str | None:
-    """Return the tag-only image reference this layer wants pinned, if any.
+def unpinned_image_refs(layer: AnyLayer, *, buildkit: bool) -> tuple[str, ...]:
+    """Return the tag-only image references this layer wants pinned.
 
     Drives both digest resolution and the ``pin_digest_skipped`` warning so the
     two never disagree about which layers need a registry lookup. uv images only
     exist when BuildKit rendering copies them from the registry.
     """
+    refs: list[str] = []
     if isinstance(layer, CopyFromImage):
-        return None if "@" in layer.image else layer.image
-    if (
+        if "@" not in layer.image:
+            refs.append(layer.image)
+    elif (
         isinstance(layer, AddPython)
         and buildkit
         and layer.uv_version is not None
         and layer.uv_digest is None
     ):
-        return uv_image_ref(layer.uv_version)
-    return None
+        refs.append(uv_image_ref(layer.uv_version))
+    elif isinstance(layer, RunCommands | RunScript):
+        refs.extend(
+            mount.from_image
+            for mount in layer.mounts
+            if isinstance(mount, BindMount)
+            and mount.from_image is not None
+            and "@" not in mount.from_image
+        )
+    return tuple(refs)
 
 
-def _reject_stage_shadowing_copy_from_images(spec: ImageSpec, stage_names: set[str]) -> None:
-    """Reject ``copy_from_image()`` refs that are ambiguous with a defined build stage."""
+def _reject_stage_shadowing_images(spec: ImageSpec, stage_names: set[str]) -> None:
+    """Reject external image refs that are ambiguous with a defined build stage."""
     for layer in spec.layers:
         if isinstance(layer, CopyFromImage) and layer.image.lower() in stage_names:
             raise SpecValidationError(
                 f"copy_from_image({layer.image!r}) shadows a build stage of the same name; "
                 "use copy_from_stage() to copy from a stage"
             )
+        if isinstance(layer, RunCommands | RunScript):
+            for mount in layer.mounts:
+                if (
+                    isinstance(mount, BindMount)
+                    and mount.from_image is not None
+                    and mount.from_image.lower() in stage_names
+                ):
+                    raise SpecValidationError(
+                        f"BindMount(from_image={mount.from_image!r}) shadows a build stage "
+                        "of the same name; use from_stage= to mount from a stage"
+                    )
 
 
 def _validate_final_stage_name(spec: ImageSpec, stage_names: set[str]) -> None:
@@ -142,6 +172,14 @@ def _collect_stages_unvalidated(
     for stage in spec.stages:
         _visit(stage)
 
+    # A bind mount can read from a stage that is not otherwise part of the
+    # declared stage list, so its stage reference joins the collected graph.
+    for layer in spec.layers:
+        if isinstance(layer, RunCommands | RunScript):
+            for mount in layer.mounts:
+                if isinstance(mount, BindMount) and mount.from_stage is not None:
+                    _visit(mount.from_stage)
+
     return tuple(ordered)
 
 
@@ -160,7 +198,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
                 f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
                 "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
             )
-        _reject_stage_shadowing_copy_from_images(stage_spec, defined_names)
+        _reject_stage_shadowing_images(stage_spec, defined_names)
         prior_names.add(stage.name.lower())
 
     if not is_stage_base(spec) and spec.base.lower() in prior_names:
@@ -168,7 +206,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
             f"FROM {spec.base!r} shadows an earlier build stage of the same name; "
             "use ImageSpec.from_stage() to build on a stage"
         )
-    _reject_stage_shadowing_copy_from_images(spec, defined_names)
+    _reject_stage_shadowing_images(spec, defined_names)
 
 
 def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
@@ -215,6 +253,7 @@ def _render_stage_body(
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     canonical_copy_sources: bool = False,
     staged_copy_sources: Mapping[int, Sequence[str]] | None = None,
+    staged_bind_sources: Mapping[int, Mapping[int, str]] | None = None,
     header_lines: Sequence[str] = (),
     comments: bool = True,
 ) -> list[str]:
@@ -251,6 +290,9 @@ def _render_stage_body(
             staged_copy_sources=(
                 staged_copy_sources.get(i) if staged_copy_sources is not None else None
             ),
+            staged_bind_sources=(
+                staged_bind_sources.get(i) if staged_bind_sources is not None else None
+            ),
             comments=comments,
         )
         if rendered:
@@ -267,6 +309,7 @@ def render_dockerfile(
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
     staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
+    staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
     header: str | Sequence[str] | None = None,
     comments: bool = True,
 ) -> str:
@@ -285,6 +328,7 @@ def render_dockerfile(
 
     if not collected_stages:
         final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
+        final_bind_staged = staged_bind_sources[0] if staged_bind_sources is not None else None
         lines = _render_stage_body(
             spec,
             from_ref=from_ref,
@@ -294,6 +338,7 @@ def render_dockerfile(
             resolved_digests=digests,
             syntax=syntax,
             staged_copy_sources=final_staged,
+            staged_bind_sources=final_bind_staged,
             header_lines=header_lines,
             comments=include_comments,
         )
@@ -303,6 +348,9 @@ def render_dockerfile(
     for stage_idx, stage in enumerate(collected_stages):
         stage_from = pinned_from_ref(stage.spec, digests)
         stage_staged = staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
+        stage_bind_staged = (
+            staged_bind_sources[stage_idx] if staged_bind_sources is not None else None
+        )
         lines.extend(
             _render_stage_body(
                 stage.spec,
@@ -316,6 +364,7 @@ def render_dockerfile(
                 resolved_digests=digests,
                 syntax=syntax,
                 staged_copy_sources=stage_staged,
+                staged_bind_sources=stage_bind_staged,
                 header_lines=header_lines,
                 comments=include_comments,
             )
@@ -324,6 +373,9 @@ def render_dockerfile(
 
     final_staged = (
         staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
+    )
+    final_bind_staged = (
+        staged_bind_sources[len(collected_stages)] if staged_bind_sources is not None else None
     )
     lines.extend(
         _render_stage_body(
@@ -335,6 +387,7 @@ def render_dockerfile(
             resolved_digests=digests,
             syntax=syntax,
             staged_copy_sources=final_staged,
+            staged_bind_sources=final_bind_staged,
             header_lines=header_lines,
             comments=include_comments,
         )
@@ -396,9 +449,9 @@ def _build_canonical_payload(
         and not client_present
         and not warned_pin[0]
         and any(
-            (ref := unpinned_image_ref(layer, buildkit=buildkit)) is not None
-            and ref not in resolved_digests
+            ref not in resolved_digests
             for layer in spec.layers
+            for ref in unpinned_image_refs(layer, buildkit=buildkit)
         )
     ):
         warned_pin[0] = True

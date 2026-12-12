@@ -14,6 +14,8 @@ from containerspec.validation import (
     require_single_manifest_attestations,
     validate_abs_fs_path,
     validate_artifact_path,
+    validate_bind_mount_source,
+    validate_bind_mount_target,
     validate_bool,
     validate_build_args,
     validate_build_cache_controls,
@@ -420,6 +422,72 @@ def test_mount_target_normalizes_container_paths(value: str, expected: str) -> N
 def test_mount_target_rejects_unsafe_paths(value: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_mount_target(value)
+
+
+class TestBindMountPathValidation:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param("/app", "/app", id="absolute"),
+            pytest.param("uv.lock", "uv.lock", id="relative-file"),
+            pytest.param(".", ".", id="working-directory"),
+            pytest.param("/app//data/./lock", "/app/data/lock", id="normalized-absolute"),
+            pytest.param("./config/app.toml", "config/app.toml", id="normalized-relative"),
+        ],
+    )
+    def test_target_accepts_absolute_and_relative_literals(self, value: str, expected: str) -> None:
+        assert validate_bind_mount_target(value) == expected
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            pytest.param(None, "must be a str", id="none"),
+            pytest.param("", "cannot be empty", id="empty"),
+            pytest.param("/", "Must name a path below '/'", id="root"),
+            pytest.param("//", "Must name a path below '/'", id="double-slash-root"),
+            pytest.param("../app", "Must not contain a '..' segment", id="leading-parent"),
+            pytest.param("app/../app", "Must not contain a '..' segment", id="inner-parent"),
+            pytest.param("app/*.py", "Invalid bind mount target", id="glob"),
+            pytest.param("app/a b", "Invalid bind mount target", id="space"),
+            pytest.param("app/a,b", "Invalid bind mount target", id="comma"),
+            pytest.param("app/a\\b", "Invalid bind mount target", id="backslash"),
+            pytest.param("app/$HOME", "Invalid bind mount target", id="variable"),
+            pytest.param("app/a\nb", "Invalid bind mount target", id="newline"),
+            pytest.param("app/\ud800", "Invalid bind mount target", id="lone-surrogate"),
+        ],
+    )
+    def test_target_rejects_paths_the_builder_cannot_carry(self, value: object, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            validate_bind_mount_target(value)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param("/opt/data", "/opt/data", id="absolute"),
+            pytest.param("pkg", "pkg", id="relative"),
+            pytest.param(".", ".", id="current"),
+            pytest.param("/", "/", id="root"),
+            pytest.param("./pkg//src", "pkg/src", id="normalized-relative"),
+        ],
+    )
+    def test_source_accepts_relative_and_absolute_spellings(
+        self, value: str, expected: str
+    ) -> None:
+        assert validate_bind_mount_source(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("../pkg", id="leading-parent"),
+            pytest.param("pkg/../pkg", id="inner-parent"),
+            pytest.param("pkg/*.py", id="glob"),
+            pytest.param("pkg/a b", id="space"),
+            pytest.param("pkg/a\nb", id="newline"),
+        ],
+    )
+    def test_source_rejects_parent_segments_and_metacharacters(self, value: str) -> None:
+        with pytest.raises(ValueError, match="Invalid bind mount source"):
+            validate_bind_mount_source(value)
 
 
 @pytest.mark.parametrize(

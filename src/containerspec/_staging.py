@@ -25,7 +25,7 @@ from containerspec._process import (
     track_abandoned_task,
     wait_absorbing_cancel,
 )
-from containerspec.validation import SpecValidationError
+from containerspec.validation import SpecValidationError, validate_str
 
 logger = logging.getLogger("containerspec")
 
@@ -350,6 +350,30 @@ def _compile_ignore_rules(patterns: tuple[str, ...]) -> tuple[_CompiledIgnoreRul
     return tuple(_compile_ignore_rule(raw) for raw in patterns)
 
 
+def normalize_ignore_patterns(
+    ignore: Sequence[str] | None, *, label: str, field: str
+) -> tuple[str, ...]:
+    """Validate and canonicalize ignore patterns shared by ``copy()`` and bind mounts.
+
+    A purely positive list is a commutative set, so it is sorted and deduplicated
+    to keep content hashes and staged names stable. A list containing a ``!``
+    negation is last-match-wins, so the caller's exact order and duplicates are
+    preserved. ``label`` names the caller in the container-shape error and
+    ``field`` prefixes the per-pattern validation error.
+    """
+    if ignore is None:
+        return ()
+    if isinstance(ignore, str | bytes):
+        raise SpecValidationError(f"{label} ignore must be a sequence of patterns, not a bare str")
+    cleaned: list[str] = []
+    for pattern in ignore:
+        compile_glob_pattern(validate_str(pattern, field=f"{field} ignore pattern"))
+        cleaned.append(pattern)
+    if any(pattern.startswith("!") for pattern in cleaned):
+        return tuple(cleaned)
+    return tuple(sorted(set(cleaned)))
+
+
 def compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     """Compile a segment-aware glob pattern into an anchored regular expression."""
     return _compile_ignore_rule(pattern).regex
@@ -604,34 +628,36 @@ def _rebase_dockerignore_rule(translated: str, subdir: Sequence[str]) -> tuple[s
     return tuple(dict.fromkeys(residuals))
 
 
-def symlinked_source_error(path: str) -> SpecValidationError:
-    """Build the error for a ``copy()`` source root that is itself a symlink."""
+def symlinked_source_error(path: str, *, label: str = "copy()") -> SpecValidationError:
+    """Build the error for a source root that is itself a symlink."""
     return SpecValidationError(
-        f"copy() source '{path}' is a symlink. A symlinked source root cannot be staged "
+        f"{label} source '{path}' is a symlink. A symlinked source root cannot be staged "
         "into the build context without pointing outside it; pass the resolved target "
         "path (or its parent directory) instead."
     )
 
 
-def ignore_requires_directory_error() -> SpecValidationError:
-    """Build the error for ``copy(..., ignore=...)`` given only non-directory sources."""
+def ignore_requires_directory_error(*, label: str = "copy()") -> SpecValidationError:
+    """Build the error for ``ignore=`` given only non-directory sources."""
     return SpecValidationError(
-        "copy() ignore patterns apply only to directory sources, not regular files"
+        f"{label} ignore patterns apply only to directory sources, not regular files"
     )
 
 
-def require_ignore_directory(stats: Sequence[os.stat_result]) -> None:
-    """Reject ``ignore=`` unless at least one ``copy()`` source is a directory.
+def require_ignore_directory(stats: Sequence[os.stat_result], *, label: str = "copy()") -> None:
+    """Reject ``ignore=`` unless at least one source is a directory.
 
     Shared by construction-time hashing and build-time staging so both entry
     points reject the same source set with the same error, whatever the file
     type (regular files, special files, or directories).
     """
     if not any(stat.S_ISDIR(st.st_mode) for st in stats):
-        raise ignore_requires_directory_error()
+        raise ignore_requires_directory_error(label=label)
 
 
-def ensure_ignore_has_directory(paths: Sequence[str], *, context_dir: str | None = None) -> None:
+def ensure_ignore_has_directory(
+    paths: Sequence[str], *, context_dir: str | None = None, label: str = "copy()"
+) -> None:
     """Reject ``ignore=`` at construction time when no source path is a directory.
 
     Missing and symlinked sources do not decide this check on the legacy path:
@@ -643,17 +669,17 @@ def ensure_ignore_has_directory(paths: Sequence[str], *, context_dir: str | None
     stats: list[os.stat_result] = []
     for path in paths:
         try:
-            st = os.lstat(resolve_copy_host_path(path, context_dir))
+            st = os.lstat(resolve_copy_host_path(path, context_dir, label=label))
         except OSError:
             return
         if stat.S_ISLNK(st.st_mode):
             return
         stats.append(st)
-    require_ignore_directory(stats)
+    require_ignore_directory(stats, label=label)
 
 
-def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
-    """Resolve a copy() source against an explicit context root, blocking symlink escapes.
+def resolve_copy_host_path(src: str, context_dir: str | None, *, label: str = "copy()") -> Path:
+    """Resolve a source against an explicit context root, blocking symlink escapes.
 
     ``context_dir=None`` keeps the legacy behaviour: the source is used verbatim,
     relative to the process working directory. With an explicit root, ``.``
@@ -669,7 +695,7 @@ def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
     """
     if context_dir is None:
         return Path(src)
-    ctx_real = _require_context_dir(context_dir)
+    ctx_real = _require_context_dir(context_dir, label=label)
     segments = [segment for segment in src.split("/") if segment not in ("", ".")]
     if not segments:
         return Path(ctx_real)
@@ -679,44 +705,46 @@ def resolve_copy_host_path(src: str, context_dir: str | None) -> Path:
     except (FileNotFoundError, NotADirectoryError):
         st = None
     if st is not None and stat.S_ISLNK(st.st_mode):
-        raise symlinked_source_error(src)
+        raise symlinked_source_error(src, label=label)
     # realpath also resolves existing intermediate symlinks when the leaf is
     # missing, so an escaping directory is rejected before the caller reports
     # the absent leaf.
     resolved = os.path.realpath(candidate)
     if not Path(resolved).is_relative_to(ctx_real):
         raise SpecValidationError(
-            f"copy() source {src!r} resolves to {resolved!r}, outside copy() "
+            f"{label} source {src!r} resolves to {resolved!r}, outside {label} "
             f"context_dir {context_dir!r}: a symlinked directory cannot stage host "
             "files from outside the build context."
         )
     return Path(candidate)
 
 
-def _require_context_dir(context_dir: str) -> str:
+def _require_context_dir(context_dir: str, *, label: str = "copy()") -> str:
     """Return ``context_dir``'s real path, requiring an existing directory."""
     try:
         st = os.stat(context_dir)
     except OSError as exc:
         raise SpecValidationError(
-            f"copy() context_dir {context_dir!r} is not accessible: {exc.strerror or exc}"
+            f"{label} context_dir {context_dir!r} is not accessible: {exc.strerror or exc}"
         ) from exc
     if not stat.S_ISDIR(st.st_mode):
-        raise SpecValidationError(f"copy() context_dir {context_dir!r} is not a directory")
+        raise SpecValidationError(f"{label} context_dir {context_dir!r} is not a directory")
     return os.path.realpath(context_dir)
 
 
-def intra_tree_symlink_error(link_path: Path, target: str, reason: str) -> SpecValidationError:
+def intra_tree_symlink_error(
+    link_path: Path, target: str, reason: str, *, label: str = "copy()"
+) -> SpecValidationError:
     """Build the error for a symlink that cannot be staged inside a copied tree."""
     return SpecValidationError(
-        f"copy() symlink {str(link_path)!r} -> {target!r} cannot be staged inside the "
+        f"{label} symlink {str(link_path)!r} -> {target!r} cannot be staged inside the "
         f"copied tree: {reason}. Symlinks inside a copied directory must use a relative "
         "target that stays inside that directory tree."
     )
 
 
 def validate_intra_tree_symlink(
-    root_real: str, rel_posix: str, link_path: Path, target: str
+    root_real: str, rel_posix: str, link_path: Path, target: str, *, label: str = "copy()"
 ) -> None:
     """Reject a symlink inside a copied directory that leaves that directory tree.
 
@@ -727,7 +755,9 @@ def validate_intra_tree_symlink(
     dangling links and cycles (``loop -> .``) stay valid.
     """
     if os.path.isabs(target):
-        raise intra_tree_symlink_error(link_path, target, "its target is an absolute path")
+        raise intra_tree_symlink_error(
+            link_path, target, "its target is an absolute path", label=label
+        )
 
     depth = len(PurePosixPath(rel_posix).parent.parts)
     for segment in PurePosixPath(target).parts:
@@ -735,7 +765,7 @@ def validate_intra_tree_symlink(
             depth -= 1
             if depth < 0:
                 raise intra_tree_symlink_error(
-                    link_path, target, "its target walks above the copied directory"
+                    link_path, target, "its target walks above the copied directory", label=label
                 )
         elif segment != ".":
             depth += 1
@@ -746,7 +776,10 @@ def validate_intra_tree_symlink(
     resolved = os.path.realpath(os.path.join(link_path.parent, target))
     if not Path(resolved).is_relative_to(root_real):
         raise intra_tree_symlink_error(
-            link_path, target, f"it resolves to {resolved!r}, outside the copied directory"
+            link_path,
+            target,
+            f"it resolves to {resolved!r}, outside the copied directory",
+            label=label,
         )
 
 
@@ -881,7 +914,9 @@ def iter_tree_entries(
     return entries
 
 
-def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]) -> None:
+def stage_directory_tree(
+    src_root: Path, dst_root: Path, ignore: tuple[str, ...], *, label: str = "copy()"
+) -> None:
     """Stage exactly the entries ``iter_tree_entries`` selects into ``dst_root``.
 
     The selection is computed once and then enforced by a pure membership
@@ -896,9 +931,11 @@ def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]
     root_real = os.path.realpath(src_root)
     for rel_posix, entry_path, entry_st in iter_tree_entries(src_root, ignore):
         if stat.S_ISLNK(entry_st.st_mode):
-            validate_intra_tree_symlink(root_real, rel_posix, entry_path, os.readlink(entry_path))
+            validate_intra_tree_symlink(
+                root_real, rel_posix, entry_path, os.readlink(entry_path), label=label
+            )
         elif not (stat.S_ISDIR(entry_st.st_mode) or stat.S_ISREG(entry_st.st_mode)):
-            raise ValueError(f"Unsupported file type for copy() staging: {entry_path}")
+            raise ValueError(f"Unsupported file type for {label} staging: {entry_path}")
         selected.add(rel_posix)
 
     src = os.fspath(src_root)
@@ -913,10 +950,14 @@ def stage_directory_tree(src_root: Path, dst_root: Path, ignore: tuple[str, ...]
     dst_real = os.path.realpath(dst_root)
     for rel_posix, staged_path, staged_st in iter_tree_entries(dst_root, ()):
         if stat.S_ISLNK(staged_st.st_mode):
-            validate_intra_tree_symlink(dst_real, rel_posix, staged_path, os.readlink(staged_path))
+            validate_intra_tree_symlink(
+                dst_real, rel_posix, staged_path, os.readlink(staged_path), label=label
+            )
 
 
-def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> bool:
+def hash_source_into(
+    path: str, h: Hasher, *, ignore: tuple[str, ...] = (), label: str = "copy()"
+) -> bool:
     """Hash a regular file or a directory tree into ``h``; return whether it is a directory.
 
     Symlinks inside a copied directory are hashed as links after containment is
@@ -930,16 +971,16 @@ def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> b
         st = os.lstat(p)
     except FileNotFoundError:
         raise FileNotFoundError(
-            f"copy() source '{path}' does not exist. "
+            f"{label} source '{path}' does not exist. "
             f"The file must exist at spec construction time for content hashing."
         ) from None
 
     if stat.S_ISLNK(st.st_mode):
-        raise symlinked_source_error(path)
+        raise symlinked_source_error(path, label=label)
 
     is_dir = stat.S_ISDIR(st.st_mode)
     if not is_dir and not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Unsupported file type for copy() hashing: {path}")
+        raise ValueError(f"Unsupported file type for {label} hashing: {path}")
 
     if is_dir:
         # Docker's ``COPY dir/ /dest/`` copies the directory's contents, so the
@@ -955,7 +996,9 @@ def hash_source_into(path: str, h: Hasher, *, ignore: tuple[str, ...] = ()) -> b
     root_real = os.path.realpath(p)
     for rel, entry_path, entry_st in iter_tree_entries(p, ignore):
         if stat.S_ISLNK(entry_st.st_mode):
-            validate_intra_tree_symlink(root_real, rel, entry_path, os.readlink(entry_path))
+            validate_intra_tree_symlink(
+                root_real, rel, entry_path, os.readlink(entry_path), label=label
+            )
         hash_entry(h, rel_path=rel, full_path=entry_path, st=entry_st)
     return True
 
@@ -968,18 +1011,22 @@ def hash_path(path: str, *, ignore: tuple[str, ...] = ()) -> str:
 
 
 def _hash_source(
-    src: str, *, ignore: tuple[str, ...], context_dir: str | None = None
+    src: str,
+    *,
+    ignore: tuple[str, ...],
+    context_dir: str | None = None,
+    label: str = "copy()",
 ) -> tuple[bytes, bool]:
-    """Digest one copy source in isolation and report whether it is a directory."""
+    """Digest one source in isolation and report whether it is a directory."""
     h = hashlib.sha256()
-    host_path = resolve_copy_host_path(src, context_dir)
-    is_dir = hash_source_into(str(host_path), h, ignore=ignore)
+    host_path = resolve_copy_host_path(src, context_dir, label=label)
+    is_dir = hash_source_into(str(host_path), h, ignore=ignore, label=label)
     return h.digest(), is_dir
 
 
 @dataclass(frozen=True)
 class CopySourceHash:
-    """A copy() source set's content digest plus each source's directory kind and digest."""
+    """A source set's content digest plus each source's directory kind and digest."""
 
     digest: str
     src_is_dir: tuple[bool, ...]
@@ -1014,15 +1061,17 @@ def hash_copy_sources(
     *,
     ignore: tuple[str, ...] = (),
     context_dir: str | None = None,
+    label: str = "copy()",
 ) -> CopySourceHash:
-    """Hash one or more copy() sources, capturing each source's directory kind and digest.
+    """Hash one or more sources, capturing each source's directory kind and digest.
 
     ``context_dir`` resolves every source against an explicit build-context root;
     the recorded identity stays the context-relative source, so identical trees
     under different roots share a content hash.
     """
     sources = [
-        (path, *_hash_source(path, ignore=ignore, context_dir=context_dir)) for path in paths
+        (path, *_hash_source(path, ignore=ignore, context_dir=context_dir, label=label))
+        for path in paths
     ]
     return CopySourceHash(
         digest=_combine_source_digests(sources),
@@ -1031,8 +1080,8 @@ def hash_copy_sources(
     )
 
 
-def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]]) -> str:
-    """Recompute a copy() source set's hash over every byte in its staged paths.
+def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]], *, label: str = "copy()") -> str:
+    """Recompute a source set's hash over every byte in its staged paths.
 
     ``pairs`` holds each source as the caller wrote it beside the path it was
     staged to, so the canonical identity matches construction-time hashing for
@@ -1043,7 +1092,7 @@ def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]]) -> str:
     if len(pairs) == 1:
         return hash_path(str(pairs[0][1]))
     sources = [
-        (original_src, *_hash_source(str(staged_path), ignore=()))
+        (original_src, *_hash_source(str(staged_path), ignore=(), label=label))
         for original_src, staged_path in pairs
     ]
     return _combine_source_digests(sources)

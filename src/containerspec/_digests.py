@@ -17,7 +17,7 @@ from containerspec._graph import (
     collect_stages,
     is_stage_base,
     pinned_from_ref,
-    unpinned_image_ref,
+    unpinned_image_refs,
 )
 from containerspec.layers import require_buildkit_for_layer
 from containerspec.validation import SpecValidationError, validate_image_ref, validate_oci_digest
@@ -63,8 +63,7 @@ def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]
         if not is_stage_base(candidate):
             _add(candidate.base, eligible=candidate.pin_digest)
         for layer in candidate.layers:
-            ref = unpinned_image_ref(layer, buildkit=buildkit)
-            if ref is not None:
+            for ref in unpinned_image_refs(layer, buildkit=buildkit):
                 _add(ref, eligible=candidate.pin_digest)
 
     for stage in stages:
@@ -203,7 +202,7 @@ def has_unpinned_external_refs(
         if not is_stage_base(candidate) and "@" not in pinned_from_ref(candidate, digests):
             return True
         for layer in candidate.layers:
-            ref = unpinned_image_ref(layer, buildkit=buildkit)
-            if ref is not None and not (candidate.pin_digest and ref in digests):
-                return True
+            for ref in unpinned_image_refs(layer, buildkit=buildkit):
+                if not (candidate.pin_digest and ref in digests):
+                    return True
     return False

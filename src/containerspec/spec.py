@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, cast, overload
 
 from containerspec import _build, _digests, _graph
 from containerspec._staging import (
-    compile_glob_pattern,
     ensure_ignore_has_directory,
     hash_copy_sources,
+    normalize_ignore_patterns,
 )
 from containerspec.distros import DistroName, validate_distro
 from containerspec.layers import (
@@ -21,6 +21,7 @@ from containerspec.layers import (
     AptInstall,
     Arg,
     AurInstall,
+    BindMount,
     BrewInstall,
     CargoInstall,
     Chown,
@@ -57,6 +58,7 @@ from containerspec.layers import (
     Workdir,
     YarnInstall,
     ZypperInstall,
+    _StageHandle,  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
 )
 from containerspec.renderers import build_render_context, resolve_chown_uid_gid
 from containerspec.validation import (
@@ -109,7 +111,7 @@ def _require_stage_spec(stage: object) -> StageSpec:
 
 
 @dataclass(frozen=True)
-class StageSpec:
+class StageSpec(_StageHandle):
     """A named build stage for multi-stage Dockerfiles.
 
     ``name`` must be a valid stage name and ``spec`` an :class:`ImageSpec`; both
@@ -193,9 +195,9 @@ class ImageSpec:
     # Explicit provenance for a stage-derived ``FROM``: only ``from_stage()``
     # sets it, so a registry base can never be mistaken for a stage by name.
     _base_is_stage: bool = field(default=False, repr=False)
-    # Fluent default host root for subsequent ``copy()`` calls, normalized to an
-    # absolute path. Each copy layer records the root it actually resolves
-    # against, so this stays a construction convenience and never participates in
+    # Fluent default host root for subsequent copies and host binds, normalized
+    # to an absolute path. Each copy layer or bind mount records the root it
+    # resolves against, so this stays a construction convenience and never participates in
     # equality: two stages staging identical files from the same roots must not
     # conflict only because an unused default differed.
     context_dir: str | None = field(default=None, repr=False, compare=False)
@@ -239,9 +241,10 @@ class ImageSpec:
                 spec changes the cache key (one-time cache miss) even when rendering is
                 identical.
             stage_name: Optional ``AS <name>`` alias for the final stage.
-            context_dir: Default host root that later ``copy()`` sources resolve against, so a
-                monorepo service directory can be copied without changing the process working
-                directory. Inherited by ``from_stage()`` and overridable per ``copy()`` call.
+            context_dir: Default host root for later ``copy()`` and host ``BindMount``
+                sources, so a monorepo service directory can be used without changing
+                the process working directory. Inherited by ``from_stage()`` and
+                overridable per ``copy()`` call or bind mount.
 
         Raises:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
@@ -307,6 +310,95 @@ class ImageSpec:
 
     def _with_stage(self, stage: StageSpec) -> ImageSpec:
         return replace(self, stages=(*self.stages, stage))
+
+    def _prepare_run_mounts(
+        self,
+        mounts: Sequence[RunMount],
+        *,
+        method: str,
+        build_layer: Callable[[tuple[RunMount, ...]], AnyLayer],
+    ) -> ImageSpec:
+        """Complete run-layer mounts, validate the stage graph, then hash host sources.
+
+        Runs before any host file is read: bind mounts are normalized, their
+        stages are registered, and the candidate layer joins stage-graph
+        validation. Only then are auto-hashed host bind sources read from disk,
+        so an invalid stage graph or image reference can never be masked by a
+        missing file.
+        """
+        prepared = tuple(self._inherit_bind_mount_context(mount) for mount in mounts)
+        if not any(isinstance(mount, BindMount) for mount in prepared):
+            # Cache and secret mounts never change the stage graph, so a run
+            # layer without bind mounts keeps the original single-construction
+            # path instead of revalidating the graph on every call.
+            return self._with(build_layer(prepared))
+        staged = self
+        for mount in prepared:
+            if isinstance(mount, BindMount) and mount.from_stage is not None:
+                staged = staged._with_stage(mount.from_stage)
+        # The candidate layer joins graph validation so an image reference that
+        # shadows a stage fails before any host file is read.
+        staged._with(build_layer(prepared))._collect_stages()
+        hashed = tuple(self._hash_bind_mount(mount, method=method) for mount in prepared)
+        # Duplicate stages are equivalent or already rejected by the graph check,
+        # so keep the first declaration to avoid growing the spec on every call.
+        unique: list[StageSpec] = []
+        seen: set[str] = set()
+        for stage in staged.stages:
+            key = stage.name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(stage)
+        return replace(staged, stages=tuple(unique), layers=(*self.layers, build_layer(hashed)))
+
+    def _inherit_bind_mount_context(self, mount: RunMount) -> RunMount:
+        """Resolve a host bind's context root without touching stage or image mounts."""
+        if not isinstance(mount, BindMount):
+            return mount
+        if mount.from_stage is not None or mount.from_image is not None:
+            return mount
+        context_dir = mount.context_dir if mount.context_dir is not None else self.context_dir
+        if context_dir == mount.context_dir:
+            return mount
+        return replace(mount, context_dir=context_dir)
+
+    def _hash_bind_mount(self, mount: RunMount, *, method: str) -> RunMount:
+        """Record the content hash of a host bind source, or return the mount unchanged."""
+        if not isinstance(mount, BindMount):
+            return mount
+        if mount.from_stage is not None or mount.from_image is not None:
+            return mount
+        if mount.content_hash is not None:
+            return mount
+        source = mount.source
+        if source is None:  # pragma: no cover - construction requires a host source
+            return mount
+        if mount.ignore:
+            ensure_ignore_has_directory(
+                (source,), context_dir=mount.context_dir, label="bind mount"
+            )
+        try:
+            source_hash = hash_copy_sources(
+                (source,),
+                ignore=cast(tuple[str, ...], mount.ignore),
+                context_dir=mount.context_dir,
+                label="bind mount",
+            )
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"{exc.args[0] if exc.args else ''} {method}() hashes host bind sources so "
+                "changes bust the image cache; pass content_hash= explicitly to "
+                f"BindMount({mount.target!r}, source={source!r}, "
+                "content_hash='sha256:...') to render without local files."
+            ) from None
+        return replace(
+            mount,
+            content_hash=source_hash.digest,
+            src_is_dir=source_hash.src_is_dir[0],
+            src_hash=source_hash.src_hashes[0],
+            auto_hashed=True,
+        )
 
     def _with_packages(
         self,
@@ -605,29 +697,46 @@ class ImageSpec:
         order); call ``.run_commands(...)`` again for a separate ``RUN`` layer.
 
         Args:
+            commands: One or more non-blank command strings, chained with ``&&`` in
+                caller order.
             mounts: BuildKit mounts to attach to the ``RUN``, rendered in the order
                 given before the commands. A :class:`CacheMount` persists a
                 directory across builds and is omitted from portable
                 (``buildkit=False``) output; a :class:`SecretMount` makes a
                 caller-supplied build secret available at ``/run/secrets/<id>``
                 and makes portable rendering raise ``ValueError``.
+                A :class:`BindMount` exposes host files, an earlier build stage,
+                or another image to this one command without baking them into a
+                layer; a host source is hashed when the mount is attached, and
+                its content is staged into the build context by :meth:`build`.
+                Bind mounts require BuildKit, so portable rendering raises
+                ``ValueError`` rather than silently dropping the mount.
                 :meth:`build` does not forward build secrets and raises
                 ``ValueError`` for any spec containing a :class:`SecretMount`;
                 render with :meth:`to_dockerfile` and pass the secret externally
                 with ``docker buildx build --secret id=<id>,src=<file>`` or
-                ``buildah build --secret id=<id>,src=<file>``. Both mount types
-                inherit the active non-root user's ownership when its numeric
-                identity is known, unless ``uid``/``gid`` is set explicitly.
-                Without explicit ownership, an unknown non-root user omits a
-                cache mount, while a secret mount raises ``ValueError`` at render
-                time unless a world-readable ``mode`` (such as ``"0444"``) is set.
+                ``buildah build --secret id=<id>,src=<file>``. Cache and secret
+                mounts inherit the active non-root user's ownership when its
+                numeric identity is known, unless ``uid``/``gid`` is set
+                explicitly. Without explicit ownership, an unknown non-root user
+                omits a cache mount, while a secret mount raises ``ValueError`` at
+                render time unless a world-readable ``mode`` (such as
+                ``"0444"``) is set.
 
         Raises:
-            ValueError: If called with no commands, or with an invalid mount field.
-            TypeError: If a mount is not a :class:`CacheMount` or :class:`SecretMount`,
-                or ``mounts`` is not a sequence.
+            ValueError: If called with no commands, a command is invalid, or a mount
+                field or source combination is invalid.
+            TypeError: If a mount is not a :class:`CacheMount`,
+                :class:`SecretMount`, or :class:`BindMount`, or ``mounts`` is not
+                a sequence.
+            FileNotFoundError: If a host bind source does not exist when its
+                content is hashed.
         """
-        return self._with(RunCommands(commands=commands, mounts=tuple(mounts)))
+        return self._prepare_run_mounts(
+            mounts,
+            method="run_commands",
+            build_layer=lambda prepared: RunCommands(commands=commands, mounts=prepared),
+        )
 
     def run_script(
         self,
@@ -662,26 +771,35 @@ class ImageSpec:
                 active shell from :meth:`shell`, including one inherited from a
                 parent stage; an explicit ``shell=`` selects the stdin interpreter instead.
             mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
-                order. They behave exactly as in :meth:`run_commands`: both
-                types inherit the active non-root user's ownership unless
-                ``uid``/``gid`` is set, a :class:`CacheMount` is omitted from
-                portable output, and a :class:`SecretMount` requires BuildKit
-                because :meth:`build` does not forward build secrets.
+                order. They behave much like the mounts accepted by
+                :meth:`run_commands`: cache and secret mounts inherit the active
+                non-root user's ownership unless ``uid``/``gid`` is set, a
+                :class:`CacheMount` is omitted from portable output, and a
+                :class:`SecretMount` requires BuildKit because :meth:`build` does
+                not forward build secrets. A :class:`BindMount` exposes host
+                files, an earlier build stage, or another image to this script;
+                host content is hashed when the mount is attached, and bind
+                mounts require BuildKit.
 
         Raises:
             TypeError: If ``shell`` is a bare ``bytes``/``bytearray`` or not a
                 sequence, if ``mounts`` is not a sequence, or if a mount is not a
-                :class:`CacheMount` or :class:`SecretMount`.
+                :class:`CacheMount`, :class:`SecretMount`, or :class:`BindMount`.
             ValueError: If ``script`` is not a ``str``, is blank, or carries a
                 character that would corrupt the heredoc (``SpecValidationError``),
-                or if ``shell`` is empty or names an invalid executable.
+                if ``shell`` is empty or names an invalid executable, or if a mount
+                field or source combination is invalid.
+            FileNotFoundError: If a host bind source does not exist when its
+                content is hashed.
         """
-        return self._with(
-            RunScript(
+        return self._prepare_run_mounts(
+            mounts,
+            method="run_script",
+            build_layer=lambda prepared: RunScript(
                 script=script,
                 shell=validate_run_script_shell(shell),
-                mounts=tuple(mounts),
-            )
+                mounts=prepared,
+            ),
         )
 
     def workdir(self, path: str) -> ImageSpec:
@@ -1048,23 +1166,7 @@ class ImageSpec:
         If a file doesn't exist AND no ``content_hash`` is provided, raises
         ``FileNotFoundError`` with a clear message.
         """
-        ignore_patterns: tuple[str, ...] = ()
-        if ignore is not None:
-            if isinstance(ignore, str):
-                raise SpecValidationError(
-                    "copy() ignore must be a sequence of patterns, not a bare str"
-                )
-            cleaned: list[str] = []
-            for pattern in ignore:
-                compile_glob_pattern(validate_str(pattern, field="copy ignore pattern"))
-                cleaned.append(pattern)
-            # A positive list is a commutative set, so canonicalising it keeps
-            # existing hashes and staged names stable. ``!`` makes last-match-wins
-            # order semantic, so those lists stay exactly as the caller wrote them.
-            if any(pattern.startswith("!") for pattern in cleaned):
-                ignore_patterns = tuple(cleaned)
-            else:
-                ignore_patterns = tuple(sorted(set(cleaned)))
+        ignore_patterns = normalize_ignore_patterns(ignore, label="copy()", field="copy")
 
         normalized_src = _normalize_copy_src(src)
         auto_hashed = content_hash is None
@@ -1257,9 +1359,10 @@ class ImageSpec:
         """Resolve manifest digests for all eligible unpinned image references.
 
         Collects every unique unpinned image reference across all transitive build
-        stages and this spec (base images, ``copy_from_image()`` references, and
-        custom ``add_python(uv_version=...)`` images when ``buildkit=True`` for specs
-        with ``pin_digest=True``) and resolves each unique reference once.
+        stages and this spec (base images, ``copy_from_image()`` references,
+        ``BindMount(from_image=...)`` references, and custom
+        ``add_python(uv_version=...)`` images when ``buildkit=True`` for specs with
+        ``pin_digest=True``) and resolves each unique reference once.
 
         Pass the returned mapping into :meth:`to_dockerfile`, :meth:`content_hash`,
         or :meth:`tag` via ``resolved_digests=`` to render digest-pinned Dockerfiles
@@ -1276,10 +1379,11 @@ class ImageSpec:
                 with ``client``.
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
                 rendering (``False``). Layers portable rendering cannot express — an
-                explicit ``add_python(uv_version=...)``, a ``SecretMount`` on
-                ``run_commands()`` or ``run_script()``, a ``run_script()`` body
-                with a leading ``#!`` shebang, or ``COPY --chmod`` — require
-                ``buildkit=True`` and raise ``ValueError`` before any I/O.
+                explicit ``add_python(uv_version=...)``, a ``SecretMount`` or
+                ``BindMount`` on ``run_commands()`` or ``run_script()``, a
+                ``run_script()`` body with a leading ``#!`` shebang, or
+                ``COPY --chmod`` — require ``buildkit=True`` and raise
+                ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -1396,7 +1500,7 @@ class ImageSpec:
         below shape the hash, so precompute it with the same inputs the build
         will use:
 
-        1. ``client`` / ``resolved_digests`` and base digest pinning: when
+        1. ``client`` / ``resolved_digests`` and image digest pinning: when
            ``pin_digest=True`` (the default), ``build()`` resolves registry
            manifest digests through ``client`` for Docker-client targets (such as
            ``DockerTarget``), whereas daemonless targets or calling
@@ -1427,10 +1531,10 @@ class ImageSpec:
         target-independent. Invalid or unknown stage names raise ``ValueError``.
 
         A layer portable rendering cannot express — an explicit
-        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()`` or
-        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang, or
-        ``COPY --chmod`` — requires ``buildkit=True`` and raises ``ValueError``
-        otherwise.
+        ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
+        ``run_commands()`` or ``run_script()``, a ``run_script()`` body with a
+        leading ``#!`` shebang, or ``COPY --chmod`` — requires ``buildkit=True``
+        and raises ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
         ``resolved_digests``), ``buildkit`` mode, ``build_args``, ``platform``,
@@ -1515,9 +1619,9 @@ class ImageSpec:
         """Generate a Dockerfile from the layer sequence. Pure — no Docker or network I/O.
 
         With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``
-        (overridable via ``syntax=``), BuildKit ``--mount=type=cache`` flags, and,
-        for ``add_python()`` without a custom ``uv_version``, digest-pinned
-        ``COPY --from=ghcr.io/astral-sh/uv:...``.
+        (overridable via ``syntax=``), flags for typed cache, secret, and bind
+        mounts, and, for ``add_python()`` without a custom ``uv_version``,
+        digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
 
         The ``syntax=`` argument controls the ``# syntax=`` header for callers that
         pin a custom or digest-pinned frontend image (for example
@@ -1543,19 +1647,19 @@ class ImageSpec:
         When ``resolved_digests`` is ``None`` (default), unpinned image references
         render tag-only. Pass a validated mapping (for example from
         :meth:`resolve_digests`) via ``resolved_digests=`` to emit digest-pinned
-        ``FROM`` and ``COPY --from`` references across all stages and layers where
-        ``pin_digest=True``. Every entry is validated as a valid image reference
-        and OCI digest (``sha256``, ``sha512``, and ``blake3`` require their exact
+        ``FROM``, ``COPY --from``, and bind-mount ``from=`` references across all
+        stages and layers where ``pin_digest=True``. Every entry is validated as a
+        valid image reference and OCI digest (``sha256``, ``sha512``, and ``blake3`` require their exact
         lowercase hex payload), and every eligible unpinned reference in the spec
         must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
         A layer portable rendering cannot express — an explicit
-        ``add_python(uv_version=...)``, a ``SecretMount`` on ``run_commands()`` or
-        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang, or
-        ``COPY --chmod`` — requires ``buildkit=True`` and raises ``ValueError``
-        otherwise. Portable ``add_python()`` rendering can only verify the built-in
-        uv tarball against its baked-in checksums.
+        ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
+        ``run_commands()`` or ``run_script()``, a ``run_script()`` body with a
+        leading ``#!`` shebang, or ``COPY --chmod`` — requires ``buildkit=True``
+        and raises ``ValueError`` otherwise. Portable ``add_python()`` rendering can
+        only verify the built-in uv tarball against its baked-in checksums.
 
         ``stopsignal()`` renders ``STOPSIGNAL``, ``shell()`` renders ``SHELL``
         (and keeps the built-in POSIX shell steps on ``/bin/sh``), and
@@ -1617,7 +1721,7 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
     ) -> tuple[str, str]:
-        """Stage local ``Copy`` sources into a temp context and render the build Dockerfile.
+        """Stage local copy and host bind sources and render the build Dockerfile.
 
         Returns ``(context_path, effective_dockerfile)``.
         """
@@ -1769,11 +1873,11 @@ class ImageSpec:
         The build's content hash and tag depend on several inputs that must match
         how you precompute a tag ahead of time:
 
-        1. ``client`` and base digest pinning: when ``pin_digest=True``, targets
-           with ``needs_client=True`` (such as ``DockerTarget``) resolve base and
-           ``copy_from_image()`` registry digests via ``client`` and fold them
-           into the hash, whereas daemonless targets (with ``client=None``) hash
-           the raw image tag strings.
+        1. ``client`` and image digest pinning: when ``pin_digest=True``, targets
+           with ``needs_client=True`` (such as ``DockerTarget``) resolve base,
+           ``copy_from_image()``, and ``BindMount(from_image=...)`` registry digests
+           via ``client`` and fold them into the hash, whereas daemonless targets
+           (with ``client=None``) hash the raw image tag strings.
         2. ``buildkit`` mode: derived from ``backend.supports_buildkit`` (``True``
            for BuildKit and Buildah, ``False`` for ``DockerBackend``), whereas
            ``tag()`` and ``content_hash()`` default to ``buildkit=True``.
@@ -1846,10 +1950,11 @@ class ImageSpec:
         does not forward build secrets; render with :meth:`to_dockerfile` and
         build externally with ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
-        ``add_python(uv_version=...)``, a ``run_script()`` body with a leading
-        ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a
-        BuildKit-capable backend and raises ``ValueError`` before staging or
-        backend execution otherwise. Invalid ``build_args``, ``platform``,
+        ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()`` or
+        ``run_script()``, a ``run_script()`` body with a leading ``#!`` shebang and
+        no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
+        backend and raises ``ValueError`` before staging or backend execution
+        otherwise. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
         Docker client is opened or a backend is detected.
 

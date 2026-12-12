@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from containerspec import ImageSpec
+from containerspec import ImageSpec, StageSpec
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -15,6 +15,7 @@ from containerspec.layers import (
     AptInstall,
     Arg,
     AurInstall,
+    BindMount,
     BrewInstall,
     CacheMount,
     CargoInstall,
@@ -1465,6 +1466,212 @@ class TestRunMountValidation:
 
     def test_secret_mount_canonicalizes_its_mode(self) -> None:
         assert SecretMount("build_token", mode="400").mode == "0400"
+
+
+class TestBindMountValidation:
+    def _stage(self) -> StageSpec:
+        return ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+
+    def test_host_bind_requires_an_explicit_source(self) -> None:
+        with pytest.raises(ValueError, match="requires an explicit source"):
+            BindMount("/app/uv.lock")
+
+    def test_host_bind_rejects_the_filesystem_root_source(self) -> None:
+        with pytest.raises(ValueError, match="Must name a path below '/'"):
+            BindMount("/app", source="/")
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("../lock", id="parent-segment"),
+            pytest.param("pkg/*.py", id="glob"),
+            pytest.param("pkg/a b", id="space"),
+            pytest.param("pkg/a,b", id="comma"),
+            pytest.param("pkg/a\\b", id="backslash"),
+            pytest.param("pkg/$HOME", id="variable"),
+            pytest.param("pkg/a\nb", id="newline"),
+        ],
+    )
+    def test_host_bind_rejects_unsafe_source_paths(self, source: str) -> None:
+        with pytest.raises(ValueError, match="Invalid bind mount source"):
+            BindMount("/app", source=source)
+
+    def test_host_bind_with_context_dir_requires_a_relative_source(self) -> None:
+        with pytest.raises(ValueError, match="must be relative to bind mount context_dir"):
+            BindMount("/app", source="/checkout/uv.lock", context_dir="/checkout")
+
+    def test_from_stage_and_from_image_are_mutually_exclusive(self) -> None:
+        with pytest.raises(ValueError, match="cannot set both from_stage and from_image"):
+            BindMount("/app", from_stage=self._stage(), from_image="ghcr.io/acme/assets:1")
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"content_hash": "sha256:abc"}, id="content-hash"),
+            pytest.param({"ignore": ("*.pyc",)}, id="ignore"),
+            pytest.param({"context_dir": "/tmp"}, id="context-dir"),
+            pytest.param({"src_is_dir": True}, id="directory-metadata"),
+            pytest.param({"src_hash": "abc"}, id="source-hash"),
+        ],
+    )
+    def test_stage_bind_rejects_host_options(self, kwargs: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="only valid for a host source"):
+            BindMount("/app", from_stage=self._stage(), **kwargs)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"content_hash": "sha256:abc"}, id="content-hash"),
+            pytest.param({"ignore": ("*.pyc",)}, id="ignore"),
+            pytest.param({"context_dir": "/tmp"}, id="context-dir"),
+        ],
+    )
+    def test_image_bind_rejects_host_options(self, kwargs: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="only valid for a host source"):
+            BindMount("/app", from_image="ghcr.io/acme/assets:1", **kwargs)
+
+    def test_rejects_a_non_stage_from_stage(self) -> None:
+        with pytest.raises(TypeError, match="from_stage must be a StageSpec"):
+            BindMount("/app", from_stage="assets")  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_a_non_bool_rw(self) -> None:
+        with pytest.raises(ValueError, match="bind mount rw must be a bool"):
+            BindMount("/app", source="pkg", rw=1)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_internal_metadata_without_a_recorded_hash(self) -> None:
+        with pytest.raises(ValueError, match="requires a recorded content_hash"):
+            BindMount("/app", source="pkg", auto_hashed=True)
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param(None, None, id="none"),
+            pytest.param(".", None, id="dot"),
+            pytest.param("/", None, id="root"),
+            pytest.param("pkg", "/pkg", id="relative"),
+            pytest.param("/opt/data", "/opt/data", id="absolute"),
+            pytest.param("./opt//data", "/opt/data", id="normalized"),
+        ],
+    )
+    def test_stage_source_canonicalizes_to_none_or_an_absolute_path(
+        self, source: str | None, expected: str | None
+    ) -> None:
+        assert BindMount("/app", from_stage=self._stage(), source=source).source == expected
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param(None, None, id="none"),
+            pytest.param(".", None, id="dot"),
+            pytest.param("/", None, id="root"),
+            pytest.param("pkg", "/pkg", id="relative"),
+        ],
+    )
+    def test_image_source_canonicalizes_like_a_stage_source(
+        self, source: str | None, expected: str | None
+    ) -> None:
+        mount = BindMount("/app", from_image="ghcr.io/acme/assets:1", source=source)
+
+        assert mount.source == expected
+
+    def test_host_ignore_patterns_share_the_copy_normalization(self) -> None:
+        positive = BindMount(
+            "/app", source="pkg", content_hash="sha256:abc", ignore=("b", "a", "a")
+        )
+        ordered = BindMount("/app", source="pkg", content_hash="sha256:abc", ignore=("*", "!app/"))
+
+        assert positive.ignore == ("a", "b")
+        assert ordered.ignore == ("*", "!app/")
+
+    @pytest.mark.parametrize("source_kind", ["stage", "image"])
+    def test_stage_and_image_binds_normalize_an_empty_ignore_sequence(
+        self, source_kind: str
+    ) -> None:
+        mount = BindMount(
+            "/app",
+            from_stage=self._stage() if source_kind == "stage" else None,
+            from_image="ghcr.io/acme/assets:1" if source_kind == "image" else None,
+            ignore=[],
+        )
+
+        assert mount.ignore == ()
+        assert isinstance(hash(mount), int)
+
+    @pytest.mark.parametrize("source_kind", ["stage", "image"])
+    def test_stage_and_image_binds_reject_a_bare_ignore_string(self, source_kind: str) -> None:
+        with pytest.raises(ValueError, match="ignore must be a sequence"):
+            BindMount(
+                "/app",
+                from_stage=self._stage() if source_kind == "stage" else None,
+                from_image="ghcr.io/acme/assets:1" if source_kind == "image" else None,
+                ignore="",
+            )
+
+    def test_internal_staging_metadata_stays_out_of_the_representation(self) -> None:
+        mount = BindMount(
+            "/app", source="pkg", content_hash="sha256:abc", context_dir="/tmp", src_hash="abc"
+        )
+
+        rendered = repr(mount)
+        assert "context_dir" not in rendered
+        assert "src_hash" not in rendered
+        assert "auto_hashed" not in rendered
+
+    def test_host_payload_records_canonical_source_and_content_hash(self) -> None:
+        mount = BindMount(
+            "/app/uv.lock",
+            source="/checkout/uv.lock",
+            content_hash="sha256:abc",
+            ignore=("*.pyc",),
+            rw=True,
+        )
+        spec = ImageSpec(
+            base="base", pin_digest=False, layers=(RunCommands(("cat /app/uv.lock",), (mount,)),)
+        )
+
+        assert _layer_payload(spec, "run_commands")["mounts"] == [
+            {
+                "type": "bind",
+                "target": "/app/uv.lock",
+                "source": "uv.lock",
+                "content_hash": "sha256:abc",
+                "ignore": ["*.pyc"],
+                "rw": True,
+            }
+        ]
+
+    def test_stage_payload_records_the_stage_name_not_the_stage_object(self) -> None:
+        stage = self._stage()
+        mount = BindMount("/app", from_stage=stage, source="dist", rw=True)
+        spec = ImageSpec(base="base", pin_digest=False, layers=(RunCommands(("ls",), (mount,)),))
+
+        assert _layer_payload(spec, "run_commands")["mounts"] == [
+            {
+                "type": "bind",
+                "target": "/app",
+                "from_stage": "assets",
+                "source": "/dist",
+                "rw": True,
+            }
+        ]
+
+    def test_image_payload_records_the_image_reference(self) -> None:
+        mount = BindMount("/app", from_image="ghcr.io/acme/assets:1")
+        spec = ImageSpec(base="base", pin_digest=False, layers=(RunCommands(("ls",), (mount,)),))
+
+        assert _layer_payload(spec, "run_commands")["mounts"] == [
+            {"type": "bind", "target": "/app", "from_image": "ghcr.io/acme/assets:1"}
+        ]
+
+    def test_run_script_accepts_a_bind_mount(self) -> None:
+        mount = BindMount("/app", from_image="ghcr.io/acme/assets:1")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "ls /app\n", mounts=[mount]
+        )
+
+        assert _layer_payload(spec, "run_script")["mounts"] == [
+            {"type": "bind", "target": "/app", "from_image": "ghcr.io/acme/assets:1"}
+        ]
 
 
 class TestSystemUpdateLayerValidation:

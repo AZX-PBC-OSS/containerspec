@@ -1,19 +1,26 @@
 """Frozen layer dataclasses, typed BuildKit mounts, and canonical payload serialization.
 
-The closed ``AnyLayer`` union collects every layer kind. ``CacheMount`` and
-``SecretMount`` are not layers — they attach to a ``RunCommands`` or
-``RunScript`` layer and are kept here so payload serialization and rendering
-share one definition.
+The closed ``AnyLayer`` union collects every layer kind. ``CacheMount``,
+``SecretMount``, and ``BindMount`` are not layers; they attach to a
+``RunCommands`` or ``RunScript`` layer and are kept here so payload
+serialization and rendering share one definition.
 """
 
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, ClassVar, Final, Literal, assert_never, cast, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
-from containerspec._staging import canonical_copy_src, compile_glob_pattern
+if TYPE_CHECKING:
+    from containerspec.spec import StageSpec
+
+from containerspec._staging import (
+    canonical_copy_src,
+    compile_glob_pattern,
+    normalize_ignore_patterns,
+)
 from containerspec.validation import (
     MAX_UID_GID,
     SpecValidationError,
@@ -21,6 +28,8 @@ from containerspec.validation import (
     is_root_user_part,
     require_buildkit_for_uv_version,
     validate_abs_fs_path,
+    validate_bind_mount_source,
+    validate_bind_mount_target,
     validate_bool,
     validate_cache_mount_id,
     validate_context_copy_src,
@@ -395,16 +404,217 @@ class SecretMount:
             )
 
 
-type RunMount = CacheMount | SecretMount
+class _StageHandle:
+    """Nominal base for a build-stage reference, subclassed by ``StageSpec``.
+
+    ``layers`` owns bind mount validation but must not import ``spec`` at
+    runtime, so a mount checks this base and the model supplies the concrete
+    stage type that carries the stage body.
+    """
+
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class BindMount:
+    """Expose files to one ``RUN`` with ``--mount=type=bind``.
+
+    A bind mount makes files available to a single command without baking them
+    into an image layer. Host sources are hashed when attached through
+    :meth:`ImageSpec.run_commands` or :meth:`ImageSpec.run_script`, and
+    :meth:`ImageSpec.build` stages them into an isolated build context.
+
+    Args:
+        target: Container path where the files appear. Absolute paths and paths
+            relative to the active ``WORKDIR`` are accepted, but ``/`` and paths
+            containing a ``..`` segment are rejected.
+        source: Required host path for a host bind. For ``from_stage`` or
+            ``from_image``, an optional path inside that source: ``None``, ``.``,
+            and ``/`` select its root, while every other path is canonicalized to
+            an absolute path. A host source may be relative to ``context_dir`` or
+            the process working directory; host ``/`` is rejected.
+        from_stage: Earlier build stage to mount. Attaching the mount registers
+            the stage and its transitive dependencies in the image graph.
+        from_image: External image to mount. The image participates in digest
+            resolution and is pinned when the owning spec enables pinning and a
+            resolved digest is available.
+        rw: Whether the mounted files are writable during the ``RUN``.
+        content_hash: Optional pre-computed host content digest. Supplying it
+            skips construction-time hashing but not build-time staging. A direct
+            host ``RunCommands`` or ``RunScript`` layer must record a hash before
+            rendering, canonical hashing, or staging.
+        ignore: Glob patterns that filter entries inside a host directory source.
+            Positive patterns are sorted and deduplicated; a sequence containing
+            any ``!`` negation keeps its exact order because the last match wins.
+        context_dir: Optional host root for a relative ``source``. The fluent run
+            methods inherit the owning spec's root when this is ``None``. This is
+            valid only for a host source.
+        auto_hashed: Internal marker that construction hashed the host source and
+            build staging must verify it again.
+        src_is_dir: Internal record of whether the host source is a directory.
+        src_hash: Internal per-source digest used for content-addressed staging.
+
+    Raises:
+        SpecValidationError: If source modes or host-only options are combined
+            incorrectly, a path or field is invalid, or a host source has no hash
+            when required. Portable (``buildkit=False``) rendering also raises
+            because silently dropping a bind would change what the command reads.
+        TypeError: If ``from_stage`` is not a :class:`StageSpec`, or
+            ``context_dir`` is not a text path.
+    """
+
+    target: str
+    _: KW_ONLY
+    source: str | None = None
+    from_stage: StageSpec | None = None
+    from_image: str | None = None
+    rw: bool = False
+    content_hash: str | None = None
+    ignore: Sequence[str] = ()
+    # Host root a relative ``source`` resolves against, normalized to an absolute
+    # path. Equality keeps stage conflict detection conservative, while the
+    # payload, rendered flag, staged name, and content hash never see it.
+    context_dir: str | None = field(default=None, repr=False, compare=True)
+    # Internal staging metadata, parallel to ``Copy``. ``auto_hashed`` marks a
+    # host source whose bytes were hashed at construction time, so build staging
+    # re-verifies the staged copy. ``src_is_dir`` and ``src_hash`` are recorded
+    # from the same hash pass and feed canonical identity and staged naming.
+    auto_hashed: bool = field(default=False, repr=False)
+    src_is_dir: bool = field(default=False, repr=False)
+    src_hash: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target", validate_bind_mount_target(self.target))
+        validate_bool(self.rw, field="bind mount rw")
+        from_stage = self.from_stage
+        if from_stage is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]  # runtime type boundary
+            from_stage, _StageHandle
+        ):
+            raise TypeError(
+                f"bind mount from_stage must be a StageSpec, got {type(from_stage).__name__}"
+            )
+        if from_stage is not None and self.from_image is not None:
+            raise SpecValidationError(
+                "bind mount cannot set both from_stage and from_image; pick one source"
+            )
+        if self.from_image is not None:
+            validate_image_ref(self.from_image, field="bind mount from_image")
+        context_dir = validate_context_dir(self.context_dir, field="bind mount context_dir")
+        object.__setattr__(self, "context_dir", context_dir)
+        validate_bool(self.auto_hashed, field="bind mount auto_hashed")
+        validate_bool(self.src_is_dir, field="bind mount src_is_dir")
+        if self.src_hash is not None:
+            validate_str(self.src_hash, field="bind mount src_hash")
+        if self.content_hash is not None:
+            validate_str(self.content_hash, field="bind mount content_hash")
+        if self.auto_hashed and self.content_hash is None:
+            raise SpecValidationError("bind mount auto_hashed requires a recorded content_hash")
+
+        if from_stage is not None or self.from_image is not None:
+            if from_stage is not None:
+                validate_stage_name(from_stage.name, field="bind mount from_stage name")
+            self._reject_host_only_options(context_dir)
+            object.__setattr__(
+                self,
+                "ignore",
+                normalize_ignore_patterns(self.ignore, label="bind mount", field="bind mount"),
+            )
+            source = self.source
+            object.__setattr__(
+                self,
+                "source",
+                None if source is None else self._canonical_stage_source(source),
+            )
+            return
+
+        source = self.source
+        if source is None:
+            raise SpecValidationError(
+                f"BindMount({self.target!r}) requires an explicit source for a host bind "
+                'mount. Pass source="<path>" (use source="." to mount the whole build '
+                "context), from_stage=..., or from_image=..."
+            )
+        normalized_source = validate_bind_mount_source(source)
+        if normalized_source == "/":
+            raise SpecValidationError(
+                f"Invalid bind mount source: {source!r}. Must name a path below '/'"
+            )
+        if context_dir is not None:
+            validate_context_copy_src(
+                normalized_source, field="bind mount source", context_label="bind mount"
+            )
+        object.__setattr__(self, "source", normalized_source)
+        object.__setattr__(
+            self,
+            "ignore",
+            normalize_ignore_patterns(self.ignore, label="bind mount", field="bind mount"),
+        )
+
+    @staticmethod
+    def _canonical_stage_source(source: str) -> str | None:
+        """Canonicalize a stage or image source to ``None`` or an absolute path."""
+        normalized = validate_bind_mount_source(source)
+        if normalized in ("/", "."):
+            return None
+        return f"/{normalized.lstrip('/')}"
+
+    def _reject_host_only_options(self, context_dir: str | None) -> None:
+        """Reject options that describe host content on a stage or image source."""
+        if self.content_hash is not None:
+            raise SpecValidationError(
+                "bind mount content_hash is only valid for a host source; a from_stage or "
+                "from_image mount reads content the builder already has"
+            )
+        if self.ignore:
+            raise SpecValidationError(
+                "bind mount ignore is only valid for a host source; a from_stage or "
+                "from_image mount reads content the builder already has"
+            )
+        if context_dir is not None:
+            raise SpecValidationError(
+                "bind mount context_dir is only valid for a host source; a from_stage or "
+                "from_image mount resolves inside the builder"
+            )
+        if self.auto_hashed or self.src_is_dir or self.src_hash is not None:
+            raise SpecValidationError("bind mount staging metadata is only valid for a host source")
+
+    @property
+    def canonical_source(self) -> str | None:
+        """Source with host parents removed, for hashing and canonical rendering.
+
+        A host directory source has no parent path in the image, so its canonical
+        identity is ``.``; a host file keeps its basename. Stage and image
+        sources are already relative to their own root and stay as recorded.
+        """
+        if self.from_stage is not None or self.from_image is not None:
+            return self.source
+        if self.source is None:
+            return None
+        return canonical_copy_src(self.source, is_dir=self.src_is_dir, is_glob=False)
+
+    def require_content_hash(self) -> str:
+        """Return the recorded host content hash, failing closed when absent."""
+        if self.from_stage is None and self.from_image is None and self.content_hash is None:
+            raise SpecValidationError(
+                f"BindMount({self.target!r}) with a host source has no recorded content "
+                "hash. Attach it with ImageSpec.run_commands(mounts=[...]) or "
+                "ImageSpec.run_script(mounts=[...]) so its source is hashed, or pass "
+                "content_hash= explicitly."
+            )
+        return self.content_hash or ""
+
+
+type RunMount = CacheMount | SecretMount | BindMount
 
 
 def _validate_run_mounts(mounts: object, *, field: str) -> None:
     """Require the mount tuple shape every ``RUN`` layer shares."""
     validate_tuple(mounts, field=field)
     for index, mount in enumerate(cast(tuple[object, ...], mounts)):
-        if not isinstance(mount, CacheMount | SecretMount):
+        if not isinstance(mount, CacheMount | SecretMount | BindMount):
             raise TypeError(
-                f"{field}[{index}] must be a CacheMount or SecretMount, got {type(mount).__name__}"
+                f"{field}[{index}] must be a CacheMount, SecretMount, or BindMount, "
+                f"got {type(mount).__name__}"
             )
 
 
@@ -412,9 +622,19 @@ def _validate_run_mounts(mounts: object, *, field: str) -> None:
 class RunCommands(Layer):
     """Chain commands into one ``RUN``, optionally with BuildKit mounts.
 
-    ``mounts`` keeps the caller's order verbatim: BuildKit parses the flags left
-    to right, and two mounts of the same type are distinct caches or secrets, so
-    reordering or deduplicating them would change the build.
+    Args:
+        commands: Non-empty tuple of command strings, chained with ``&&`` in
+            caller order.
+        mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
+            :class:`BindMount` values. Caller order is preserved because builders
+            parse mount flags from left to right and overlapping targets are
+            order-sensitive.
+
+    Raises:
+        SpecValidationError: If a command is not a non-blank string or a mount
+            contains an invalid field.
+        TypeError: If ``commands`` or ``mounts`` is not a tuple, or a mount is not
+            one of the supported mount types.
     """
 
     commands: tuple[str, ...]
@@ -438,12 +658,21 @@ class RunCommands(Layer):
 class RunScript(Layer):
     """Run a multiline script as one ``RUN`` layer, optionally with BuildKit mounts.
 
-    ``script`` is stored verbatim with a trailing newline ensured, because the
-    same text is rendered as a BuildKit heredoc body and as a portable shell
-    script argument; normalizing there keeps equal scripts hashing equally.
-    ``shell`` names the interpreter argv that reads the script from stdin, or
-    ``None`` to use the active ``SHELL``; ``mounts`` keeps the caller's order for
-    the same reason as :class:`RunCommands`.
+    Args:
+        script: Script body, stored verbatim except for an ensured trailing
+            newline. BuildKit renders it as a heredoc; portable rendering passes
+            it to the active shell.
+        shell: Optional interpreter argv that reads the script from stdin. ``None``
+            uses the active ``SHELL``.
+        mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
+            :class:`BindMount` values, rendered in caller order as in
+            :class:`RunCommands`.
+
+    Raises:
+        SpecValidationError: If the script is blank or unsafe to render, the shell
+            argv is invalid, or a mount contains an invalid field.
+        TypeError: If ``mounts`` is not a tuple, a mount is not one of the
+            supported mount types, or ``shell`` has an unsupported container shape.
     """
 
     script: str
@@ -932,12 +1161,24 @@ def _require_buildkit_for_secret_mounts(method: str, mounts: tuple[RunMount, ...
     )
 
 
+def _require_buildkit_for_run_mounts(method: str, mounts: tuple[RunMount, ...]) -> None:
+    """Reject a portable render that cannot express a bind or secret mount."""
+    if any(isinstance(mount, BindMount) for mount in mounts):
+        raise SpecValidationError(
+            f"{method}(mounts=[BindMount(...)]) requires BuildKit: portable "
+            "(buildkit=False) rendering omits BuildKit mounts, and silently dropping a "
+            "bind mount would change what the command reads. Build with a "
+            "BuildKit-capable backend (BuildKit or Buildah), or remove the bind mount."
+        )
+    _require_buildkit_for_secret_mounts(method, mounts)
+
+
 def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
     """Reject a layer that portable rendering cannot express.
 
     Portable (``buildkit=False``) rendering has no BuildKit frontend, so a
-    custom uv pin, a secret mount, an implicit-interpreter shebang script, or
-    ``COPY --chmod`` would silently change meaning or fail deep inside the
+    custom uv pin, a secret or bind mount, an implicit-interpreter shebang script,
+    or ``COPY --chmod`` would silently change meaning or fail deep inside the
     builder. Both Dockerfile rendering and
     unpinned-reference collection call this, so a digest lookup or staging step
     can never run for a spec that cannot be built.
@@ -948,9 +1189,9 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
         case AddPython():
             require_buildkit_for_uv_version(layer.uv_version, buildkit=False)
         case RunCommands():
-            _require_buildkit_for_secret_mounts("run_commands", layer.mounts)
+            _require_buildkit_for_run_mounts("run_commands", layer.mounts)
         case RunScript():
-            _require_buildkit_for_secret_mounts("run_script", layer.mounts)
+            _require_buildkit_for_run_mounts("run_script", layer.mounts)
             if layer.shell is None and layer.script.startswith("#!"):
                 raise SpecValidationError(
                     "run_script() with a leading '#!' shebang requires BuildKit: portable "
@@ -970,7 +1211,29 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
             return
 
 
-def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
+def _pinned_image_digest(
+    image: str,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+) -> str | None:
+    """Return the resolved digest that pins ``image``, when pinning applies."""
+    if (
+        pin_digest
+        and "@" not in image
+        and resolved_digests is not None
+        and image in resolved_digests
+    ):
+        return resolved_digests[image]
+    return None
+
+
+def _run_mount_payload(
+    mount: RunMount,
+    *,
+    resolved_digests: Mapping[str, str] | None,
+    pin_digest: bool,
+) -> dict[str, Any]:
     """Serialize a run layer's mount for the canonical hashing payload."""
     payload: dict[str, Any]
     match mount:
@@ -982,6 +1245,48 @@ def _run_mount_payload(mount: RunMount) -> dict[str, Any]:
             payload = {"type": "secret", "id": mount.id, "required": mount.required}
             if mount.target is not None:
                 payload["target"] = mount.target
+        case BindMount():
+            if mount.from_stage is not None:
+                payload = {
+                    "type": "bind",
+                    "target": mount.target,
+                    "from_stage": mount.from_stage.name,
+                }
+            elif mount.from_image is not None:
+                payload = {
+                    "type": "bind",
+                    "target": mount.target,
+                    "from_image": mount.from_image,
+                }
+            else:
+                content_hash = mount.require_content_hash()
+                payload = {
+                    "type": "bind",
+                    "target": mount.target,
+                    "source": mount.canonical_source,
+                    "content_hash": content_hash,
+                }
+                if mount.ignore:
+                    payload["ignore"] = list(mount.ignore)
+            if mount.source is not None and (
+                mount.from_stage is not None or mount.from_image is not None
+            ):
+                payload["source"] = mount.source
+            if (
+                mount.from_image is not None
+                and (
+                    image_digest := _pinned_image_digest(
+                        mount.from_image,
+                        pin_digest=pin_digest,
+                        resolved_digests=resolved_digests,
+                    )
+                )
+                is not None
+            ):
+                payload["image_digest"] = image_digest
+            if mount.rw:
+                payload["rw"] = True
+            return payload
         case _:
             assert_never(mount)
     if mount.uid is not None:
@@ -1079,14 +1384,24 @@ def layer_payload(
         case RunCommands():
             run_payload: dict[str, Any] = {"type": "run_commands", "commands": list(layer.commands)}
             if layer.mounts:
-                run_payload["mounts"] = [_run_mount_payload(mount) for mount in layer.mounts]
+                run_payload["mounts"] = [
+                    _run_mount_payload(
+                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
+                    )
+                    for mount in layer.mounts
+                ]
             return run_payload
         case RunScript():
             script_payload: dict[str, Any] = {"type": "run_script", "script": layer.script}
             if layer.shell is not None:
                 script_payload["shell"] = list(layer.shell)
             if layer.mounts:
-                script_payload["mounts"] = [_run_mount_payload(mount) for mount in layer.mounts]
+                script_payload["mounts"] = [
+                    _run_mount_payload(
+                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
+                    )
+                    for mount in layer.mounts
+                ]
             return script_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
@@ -1219,13 +1534,13 @@ def layer_payload(
                 "src": layer.src if isinstance(layer.src, str) else list(layer.src),
                 "dest": layer.dest,
             }
-            if (
-                pin_digest
-                and "@" not in layer.image
-                and resolved_digests is not None
-                and layer.image in resolved_digests
-            ):
-                image_copy_payload["image_digest"] = resolved_digests[layer.image]
+            image_digest = _pinned_image_digest(
+                layer.image,
+                pin_digest=pin_digest,
+                resolved_digests=resolved_digests,
+            )
+            if image_digest is not None:
+                image_copy_payload["image_digest"] = image_digest
             if layer.chown is not None:
                 image_copy_payload["chown"] = layer.chown
             if layer.chmod is not None:

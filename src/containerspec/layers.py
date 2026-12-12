@@ -1321,9 +1321,13 @@ class PnpmSetup(Layer):
     account cannot write the image's root-owned global prefix. A non-root account
     whose home cannot be resolved at render time fails closed.
 
-    The layer deliberately takes no BuildKit mounts: installing the pnpm CLI
-    downloads one small package, and the store cache that pays off belongs to
-    :class:`PnpmInstallLockfile`.
+    The layer takes no caller ``mounts`` parameter. When BuildKit is enabled and
+    the active user's home and numeric ownership are statically known, the
+    ``npm install -g`` bootstrap mounts ``$HOME/.npm`` as a cache, so npm's
+    ``_cacache`` stays out of the image layer and shares the same cache as
+    :class:`NpmInstall`, :class:`PnpmInstall`, and :class:`YarnInstall`
+    bootstraps. Portable rendering and a non-root owner whose numeric ``uid`` is
+    not statically known omit the mount.
 
     Args:
         pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as

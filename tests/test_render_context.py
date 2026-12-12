@@ -486,17 +486,57 @@ class TestRenderContextToolPaths:
     def test_pnpm_mount_on_run_line(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install("react")
         df = spec.to_dockerfile()
-        # pnpm_install splits into a bootstrap RUN and an "add" RUN; the cache
-        # mount lives on the "pnpm add" line (the pnpm store), not the bootstrap.
-        pnpm_add_line = next(
-            line for line in df.split("\n") if "pnpm" in line and "--mount=type=cache" in line
+        # pnpm_install splits into a bootstrap RUN and an "add" RUN. The npm
+        # bootstrap mounts the shared npm cache, and the "pnpm add" line mounts
+        # the pnpm store it names explicitly.
+        bootstrap_line = next(line for line in df.split("\n") if '"npm", "install", "-g"' in line)
+        assert bootstrap_line == (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "pnpm"]'
         )
-        assert '"pnpm", "add"' in pnpm_add_line
+        pnpm_add_line = next(line for line in df.split("\n") if '"pnpm", "add"' in line)
+        assert pnpm_add_line.startswith(
+            "RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked "
+        )
         assert (
             '"--store-dir", "/root/.local/share/pnpm/store", '
             '"--config.enable-global-virtual-store=false"' in pnpm_add_line
         )
         assert "ENV PNPM_HOME=/opt/pnpm" in df
+
+    @pytest.mark.parametrize("method", ["pnpm_setup", "pnpm_install", "yarn_install"])
+    def test_npm_bootstrap_cache_uses_the_known_non_root_owner(self, method: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1001, name="warden"
+        )
+        spec = (
+            getattr(base, method)() if method == "pnpm_setup" else getattr(base, method)("eslint")
+        )
+
+        df = spec.to_dockerfile()
+
+        bootstrap_line = next(line for line in df.splitlines() if '"npm", "install", "-g"' in line)
+        assert bootstrap_line.startswith(
+            "RUN --mount=type=cache,target=/home/warden/.npm,sharing=locked,uid=1000,gid=1001 "
+        )
+
+    @pytest.mark.parametrize("method", ["pnpm_setup", "pnpm_install", "yarn_install"])
+    def test_npm_bootstrap_cache_is_omitted_for_an_unknown_non_root_owner(
+        self, method: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).switch_user(
+            "nobody", home="/home/nobody"
+        )
+        spec = (
+            getattr(base, method)() if method == "pnpm_setup" else getattr(base, method)("eslint")
+        )
+
+        df = spec.to_dockerfile()
+
+        bootstrap_line = next(line for line in df.splitlines() if '"npm", "install", "-g"' in line)
+        assert bootstrap_line.startswith('RUN ["npm", "install", "-g"')
+        assert "--mount" not in bootstrap_line
+        assert "target=/home/nobody/.npm" not in df
 
     def test_pnpm_install_non_root_uses_user_home(self) -> None:
         spec = (
@@ -1731,9 +1771,14 @@ class TestEnvHomeRenderContext:
             .env(env_vars, expand=expand)
         )
         uv_df = base.uv_pip_install("httpx").to_dockerfile()
+        yarn_df = base.yarn_install("eslint").to_dockerfile()
 
         assert "--mount=type=cache" not in uv_df
         assert 'RUN ["uv", "pip", "install", "--no-cache", "httpx"]' in uv_df
+        # yarn_install() renders without a home path, so an unknown home only
+        # drops its optional cache mounts, including the npm bootstrap cache.
+        assert 'RUN ["npm", "install", "-g", "yarn"]' in yarn_df
+        assert "--mount" not in yarn_df
         assert base._resolve_hf_home() is None
         with pytest.raises(ValueError, match=error_match):
             base.add_python("3.12").to_dockerfile()

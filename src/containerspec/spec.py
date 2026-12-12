@@ -533,6 +533,9 @@ class ImageSpec:
         installs the latest release. Dist-tags, ranges, partial versions, and
         non-``1.x`` releases are rejected because floating specs drift away from the
         pin and ``yarn_install()`` renders ``yarn global add`` (removed in Yarn 2+).
+        With BuildKit and a statically known home and owner, the ``npm install -g``
+        bootstrap mounts ``$HOME/.npm`` as a cache, so npm's ``_cacache`` stays out
+        of the image layer and shares the cache with the other JS bootstraps.
         """
         return self._with_packages(
             lambda layer_packages: YarnInstall(layer_packages, yarn_version=yarn_version),
@@ -1485,7 +1488,10 @@ class ImageSpec:
         ``pnpm_version`` pins the pnpm release bootstrapped with ``npm`` to an exact
         SemVer 2.0.0 version such as ``"9.12.0"``; omitting it installs the latest
         release. Dist-tags, ranges, and partial versions are rejected because they
-        would float the build away from the pin.
+        would float the build away from the pin. With BuildKit and a statically
+        known home and owner, the ``npm install -g`` bootstrap mounts
+        ``$HOME/.npm`` as a cache, so npm's ``_cacache`` stays out of the image
+        layer and shares the cache with the other JS bootstraps.
         """
         return self._with_packages(
             lambda layer_packages: PnpmInstall(layer_packages, pnpm_version=pnpm_version),
@@ -1508,6 +1514,11 @@ class ImageSpec:
         :meth:`nvm_install`, and points ``PNPM_HOME`` and ``PATH`` at that
         user's own directories (both ``PNPM_HOME/bin`` and ``PNPM_HOME``, plus
         ``{home}/.local/bin``).
+
+        With BuildKit and a statically known home and owner, the ``npm install
+        -g`` bootstrap mounts ``$HOME/.npm`` as a cache, so npm's ``_cacache``
+        stays out of the image layer and shares the cache with the other JS
+        bootstraps.
 
         Args:
             pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as

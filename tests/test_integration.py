@@ -1504,12 +1504,14 @@ class TestRootlessToolInstalls:
         else:
             assert reported
         # Neither PNPM_HOME nor /root's store path may remain baked into the
-        # image; run as uid 0 so /root's 0700 mode cannot mask a leaked store.
+        # image, and npm's bootstrap cache must stay in its BuildKit cache mount;
+        # run as uid 0 so /root's 0700 mode cannot mask a leaked path.
         leftover = _docker_run(
             built.tag,
             "sh",
             "-c",
-            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store",
+            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store && "
+            "test ! -e /root/.npm/_cacache",
             user="0",
         )
         assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
@@ -1541,6 +1543,10 @@ class TestRootlessToolInstalls:
         version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
         assert version.returncode == 0, version.stderr.decode()
         assert version.stdout.decode().strip() == pinned_pnpm
+        # The npm bootstrap cache stays in its BuildKit cache mount rather than
+        # the active user's home layer.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /home/app/.npm/_cacache")
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("yarn_version", [None, "1.22.22"], ids=["unpinned", "pinned"])
@@ -1574,6 +1580,9 @@ class TestRootlessToolInstalls:
             assert reported == yarn_version
         else:
             assert reported
+        # npm's bootstrap cache stays in its BuildKit cache mount, not /root.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /root/.npm/_cacache", user="0")
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
 
 class TestAlpineBuild:
@@ -4539,12 +4548,14 @@ def _assert_pnpm_lockfile_install(built_tag: str, *, home: str) -> None:
     assert version.stdout.decode().strip() == "9.12.3"
 
     # The store lives only in the BuildKit cache mount, never under PNPM_HOME or
-    # the active home, and the bind-mounted project files never enter the image.
+    # the active home, npm's bootstrap cache stays in its own mount, and the
+    # bind-mounted project files never enter the image.
     leftover = _docker_run(
         built_tag,
         "sh",
         "-c",
         f"test ! -e {home}/.local/share/pnpm/store && test ! -e /opt/pnpm/store && "
+        f"test ! -e {home}/.npm/_cacache && "
         "test ! -e /app/package.json && test ! -e /app/pnpm-lock.yaml",
     )
     assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")

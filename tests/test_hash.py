@@ -1100,6 +1100,17 @@ class TestPnpmSetupHash:
             "9.12.3"
         ).content_hash(client=None)
 
+    def test_the_buildkit_render_adds_the_npm_mount_and_differs_from_portable(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup()
+
+        assert "--mount=type=cache,target=/root/.npm,sharing=locked" in spec.to_dockerfile(
+            buildkit=True
+        )
+        assert "--mount" not in spec.to_dockerfile(buildkit=False)
+        assert spec.content_hash(client=None, buildkit=True) != spec.content_hash(
+            client=None, buildkit=False
+        )
+
 
 class TestPnpmInstallLockfileHash:
     def test_the_direct_layer_and_the_fluent_method_share_one_identity(self) -> None:

@@ -826,7 +826,10 @@ class TestDockerfile:
         spec = ImageSpec.from_registry("base", pin_digest=False).pnpm_install("react")
         df_bk = spec.to_dockerfile(buildkit=True)
         df_plain = spec.to_dockerfile(buildkit=False)
-        assert '["npm", "install", "-g", "pnpm"]' in df_bk
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "pnpm"]'
+        ) in df_bk
         assert (
             '["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
             '"--config.enable-global-virtual-store=false", "react"]' in df_bk
@@ -842,7 +845,10 @@ class TestDockerfile:
         )
         df_bk = spec.to_dockerfile(buildkit=True)
         df_plain = spec.to_dockerfile(buildkit=False)
-        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df_bk
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "pnpm@9.12.3"]'
+        ) in df_bk
         assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df_plain
         assert '["npm", "install", "-g", "pnpm"]' not in df_bk
         assert "--config.global-bin-dir=/opt/pnpm/bin" in df_bk
@@ -906,7 +912,10 @@ class TestDockerfile:
         spec = ImageSpec.from_registry("base", pin_digest=False).yarn_install("prettier", "eslint")
         df_bk = spec.to_dockerfile(buildkit=True)
         df_plain = spec.to_dockerfile(buildkit=False)
-        assert 'RUN ["npm", "install", "-g", "yarn"]' in df_bk
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "yarn"]'
+        ) in df_bk
         assert (
             "RUN --mount=type=cache,target=/root/.cache/yarn,sharing=locked "
             '["yarn", "global", "add", "eslint", "prettier"]'
@@ -922,7 +931,10 @@ class TestDockerfile:
         )
         df_bk = spec.to_dockerfile(buildkit=True)
         df_plain = spec.to_dockerfile(buildkit=False)
-        assert 'RUN ["npm", "install", "-g", "yarn@1.22.22"]' in df_bk
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "yarn@1.22.22"]'
+        ) in df_bk
         assert 'RUN ["npm", "install", "-g", "yarn@1.22.22"]' in df_plain
         assert '["npm", "install", "-g", "yarn"]' not in df_bk
         assert 'RUN ["yarn", "global", "add", "eslint"]' in df_plain
@@ -950,6 +962,7 @@ class TestDockerfile:
         setup = (
             "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:$PATH\n" if manager == "pnpm" else ""
         )
+        bootstrap_mount = "--mount=type=cache,target=/root/.npm,sharing=locked " if buildkit else ""
         if manager == "pnpm":
             add = (
                 f'["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
@@ -961,7 +974,7 @@ class TestDockerfile:
             add = f'["yarn", "global", "add", "{package}"]'
         assert spec.to_dockerfile(buildkit=buildkit) == (
             f'{header}FROM base\n\n# {manager}_install("{package}")\n'
-            f'RUN ["npm", "install", "-g", "{manager}"]\n'
+            f'RUN {bootstrap_mount}["npm", "install", "-g", "{manager}"]\n'
             f"{setup}RUN {mount}{add}\n"
         )
 
@@ -2765,6 +2778,7 @@ class TestNonBuildKitRendering:
             .uv_pip_install("httpx")
             .pip_install("rich")
             .npm_install("typescript")
+            .pnpm_setup()
             .pnpm_install("react")
             .cargo_install("ripgrep")
             .uvx_install("ruff")

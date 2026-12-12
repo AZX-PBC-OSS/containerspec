@@ -279,6 +279,7 @@ def _cache_mount(
 
 
 _UV_CACHE_REL_PATH = ".cache/uv"
+_NPM_CACHE_REL_PATH = ".npm"
 _PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
 
 
@@ -2352,7 +2353,7 @@ def _render_npm_install(layer: NpmInstall, ctx: RenderContext) -> list[str]:
     return [
         f"# npm_install({pkgs_repr})",
         _exec_run(
-            [_home_cache_mount(".npm", ctx)],
+            [_home_cache_mount(_NPM_CACHE_REL_PATH, ctx)],
             ["npm", "install", "-g", *layer.packages],
         ),
     ]
@@ -2405,7 +2406,7 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     # Split: install pnpm itself, then add packages with the pnpm store cache.
     return [
         f"# pnpm_install({pkgs_repr})",
-        *_pnpm_bootstrap_lines(pnpm_home, layer.pnpm_version),
+        *_pnpm_bootstrap_lines(pnpm_home, layer.pnpm_version, ctx=ctx),
         *prepare_dirs,
         _exec_run(
             [cache_mount],
@@ -2425,6 +2426,7 @@ def _pnpm_bootstrap_lines(
     pnpm_home: str,
     version: str | None,
     *,
+    ctx: RenderContext,
     install_prefix: str | None = None,
     extra_path_dirs: Sequence[str] = (),
 ) -> list[str]:
@@ -2435,7 +2437,9 @@ def _pnpm_bootstrap_lines(
     ``extra_path_dirs`` follow pnpm's own ``bin`` directory on ``PATH``, for
     ``PNPM_HOME`` itself (where pnpm releases before 11 place global binaries)
     and the ``{home}/.local/bin`` an explicit ``--prefix`` install writes the
-    launcher to.
+    launcher to. BuildKit mounts the active user's npm cache on the bootstrap
+    ``RUN`` when that home and ownership are statically known, keeping npm's
+    ``_cacache`` out of the image layer.
     """
     args = ["npm", "install", "-g"]
     if install_prefix is not None:
@@ -2443,7 +2447,7 @@ def _pnpm_bootstrap_lines(
     args.append(_global_package_spec("pnpm", version))
     path_entries = [f"{pnpm_home}/bin", *extra_path_dirs, "$PATH"]
     return [
-        _exec_run([], args),
+        _exec_run([_home_cache_mount(_NPM_CACHE_REL_PATH, ctx)], args),
         f"ENV PNPM_HOME={pnpm_home}",
         f"ENV PATH={':'.join(path_entries)}",
     ]
@@ -2458,6 +2462,7 @@ def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
             *_pnpm_bootstrap_lines(
                 "/opt/pnpm",
                 layer.pnpm_version,
+                ctx=ctx,
                 extra_path_dirs=("/opt/pnpm",),
             ),
         ]
@@ -2471,6 +2476,7 @@ def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
         *_pnpm_bootstrap_lines(
             pnpm_home,
             layer.pnpm_version,
+            ctx=ctx,
             install_prefix=f"{home}/.local",
             extra_path_dirs=(pnpm_home, f"{home}/.local/bin"),
         ),
@@ -2655,7 +2661,10 @@ def _render_yarn_install(layer: YarnInstall, ctx: RenderContext) -> list[str]:
     # already on PATH — bootstrap it via npm first, same pattern as pnpm.
     return [
         f"# yarn_install({pkgs_repr})",
-        _exec_run([], ["npm", "install", "-g", _global_package_spec("yarn", layer.yarn_version)]),
+        _exec_run(
+            [_home_cache_mount(_NPM_CACHE_REL_PATH, ctx)],
+            ["npm", "install", "-g", _global_package_spec("yarn", layer.yarn_version)],
+        ),
         _exec_run(
             [_home_cache_mount(".cache/yarn", ctx)],
             ["yarn", "global", "add", *layer.packages],

@@ -1097,8 +1097,8 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
-# RUN ["npm", "install", "-g", "yarn@1.22.22"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "yarn@1.22.22"]
 ```
 
 Only an exact SemVer 2.0.0 release is accepted. Dist-tags (`latest`), ranges
@@ -1116,7 +1116,9 @@ hash unchanged.
 dependencies a project has already pinned in its lockfile. Every layer renders
 exec-form `RUN` instructions, so an active `SHELL` cannot change the command.
 The two install layers also keep the package manager's cache in a BuildKit cache
-mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI.
+mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI, and
+the `npm install -g` bootstrap it renders keeps npm's `_cacache` in the same
+`$HOME/.npm` cache mount.
 
 ### Python: `uv_sync()`
 
@@ -1251,7 +1253,7 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
@@ -1285,7 +1287,7 @@ spec = (
         ],
     )
 )
-# RUN ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
@@ -1294,10 +1296,11 @@ spec = (
 ```
 
 A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
-`--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`.
-The `mkdir -p` guard creates the directory that holds the cache mount before it
-is mounted, because BuildKit would otherwise create that parent as root and
-leave it unwritable for the active user.
+`--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`,
+and its `npm install -g` bootstrap mounts `{home}/.npm` so npm's `_cacache`
+stays out of the image layer. The `mkdir -p` guard creates the directory that
+holds the cache mount before it is mounted, because BuildKit would otherwise
+create that parent as root and leave it unwritable for the active user.
 
 ### Without a cache mount
 
@@ -1467,6 +1470,26 @@ Local development is standardized on [mise](https://mise.jdx.dev/) with Python
 implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
+
+## Upgrading from 0.7.x to 0.8.0
+
+If you are upgrading from `0.7.x`, the `npm install -g` bootstrap rendered by
+`pnpm_setup()`, `pnpm_install()`, and `yarn_install()` now mounts BuildKit's
+npm cache (see also
+[Upgrading from 0.7.x to 0.8.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-07x-to-080)
+in the README):
+
+- **BuildKit hash and tag recalculation:** when BuildKit is enabled and the
+  active user's home and numeric ownership are statically known, the bootstrap
+  `RUN` gains
+  `--mount=type=cache,target=<home>/.npm,sharing=locked[,uid=...,gid=...]`.
+  Because `render_sha256` hashes the canonical rendered output, those layers
+  recalculate their `:sha-...` tags and rebuild once, so npm's `_cacache` stays
+  out of the image layer and later JS bootstraps reuse the cache.
+  `buildkit=False` output and hashes are unchanged, as are layers that omit the
+  mount (an unknown non-root owner, an expanded `ENV HOME`, or
+  `create_home=False` without an opt-in). Default `uv_sync()` hashes remain
+  unchanged.
 
 ## Upgrading from 0.6.x to 0.7.0
 

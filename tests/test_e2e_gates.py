@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
+import tests.test_integration as test_integration
 from tests.test_integration import (
     _BUILDAH_CHECK_TIMEOUT_SECONDS,
     _DOCKER_CHECK_TIMEOUT_SECONDS,
+    _E2E_DOCKERFILE_SYNTAX,
+    _PIN_DIGEST_ATTEMPTS,
+    _PIN_DIGEST_TIMEOUT_SECONDS,
     _ensure_buildah_available,
     _ensure_docker_available,
+    _pin_e2e_image,
+    _pin_e2e_syntax,
 )
 
 
@@ -175,3 +183,166 @@ class TestBuildahAvailabilityGate:
         assert result.returncode != 0
         assert "--fail-on-skip" in result.stdout
         assert "skipped" in result.stdout
+
+
+class TestE2eDigestPinning:
+    """Unit tests for once-per-session E2E image and syntax digest pinning."""
+
+    _VALID_DIGEST = "sha256:" + "a" * 64
+
+    def test_resolves_once_and_caches_per_ref(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        calls: list[object] = []
+
+        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls.append((args[0], kwargs.get("timeout")))
+            return subprocess.CompletedProcess(
+                args=list(args[0]) if isinstance(args[0], list) else [],
+                returncode=0,
+                stdout=json.dumps(self._VALID_DIGEST).encode(),
+                stderr=b"",
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        first = _pin_e2e_image("alpine:3.20")
+        second = _pin_e2e_image("alpine:3.20")
+
+        assert first == f"alpine:3.20@{self._VALID_DIGEST}"
+        assert second == first
+        assert calls == [
+            (
+                [
+                    "docker",
+                    "buildx",
+                    "imagetools",
+                    "inspect",
+                    "alpine:3.20",
+                    "--format",
+                    "{{json .Manifest.Digest}}",
+                ],
+                _PIN_DIGEST_TIMEOUT_SECONDS,
+            )
+        ]
+
+    def test_returns_already_pinned_ref_without_calling_docker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        already_pinned = f"alpine:3.20@{self._VALID_DIGEST}"
+
+        def unexpected_run(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("Already-pinned refs must not invoke docker buildx imagetools")
+
+        monkeypatch.setattr(subprocess, "run", unexpected_run)
+        assert _pin_e2e_image(already_pinned) == already_pinned
+
+    @pytest.mark.parametrize(
+        "transient_failure",
+        [
+            pytest.param(
+                subprocess.CompletedProcess(
+                    args=[],
+                    returncode=1,
+                    stdout=b"",
+                    stderr=b"unexpected status from HEAD request: 502 Bad Gateway",
+                ),
+                id="http-502",
+            ),
+            pytest.param(
+                subprocess.TimeoutExpired(
+                    cmd=["docker", "buildx", "imagetools", "inspect"],
+                    timeout=_PIN_DIGEST_TIMEOUT_SECONDS,
+                ),
+                id="timeout",
+            ),
+        ],
+    )
+    def test_retries_transient_registry_errors_and_succeeds(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        transient_failure: subprocess.CompletedProcess[bytes] | subprocess.TimeoutExpired,
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        attempts = 0
+
+        def flaky_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal attempts
+            attempts += 1
+            if attempts < _PIN_DIGEST_ATTEMPTS:
+                if isinstance(transient_failure, Exception):
+                    raise transient_failure
+                return transient_failure
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=json.dumps(self._VALID_DIGEST).encode(),
+                stderr=b"",
+            )
+
+        monkeypatch.setattr(subprocess, "run", flaky_run)
+
+        assert _pin_e2e_image("node:22-slim") == f"node:22-slim@{self._VALID_DIGEST}"
+        assert attempts == _PIN_DIGEST_ATTEMPTS
+        assert sleeps == [1, 2]
+
+    def test_fails_immediately_on_non_transient_registry_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        attempts = 0
+
+        def failing_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal attempts
+            attempts += 1
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout=b"",
+                stderr=b"ERROR: docker.io/library/nonexistent:tag: not found",
+            )
+
+        monkeypatch.setattr(subprocess, "run", failing_run)
+        with pytest.raises(pytest.fail.Exception, match="not found"):
+            _pin_e2e_image("nonexistent:tag")
+        assert attempts == 1
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            pytest.param(b"not-json", id="invalid-json"),
+            pytest.param(b'"sha256:short"', id="short-digest"),
+            pytest.param(b"null", id="null-digest"),
+        ],
+    )
+    def test_fails_closed_on_malformed_inspect_output(
+        self, monkeypatch: pytest.MonkeyPatch, stdout: bytes
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=stdout, stderr=b""
+            ),
+        )
+        with pytest.raises(pytest.fail.Exception, match="invalid"):
+            _pin_e2e_image("alpine:3.20")
+
+    def test_pin_e2e_syntax_pins_default_dockerfile_frontend(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(test_integration, "_PINNED_E2E_IMAGES", {})
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=json.dumps(self._VALID_DIGEST).encode(),
+                stderr=b"",
+            ),
+        )
+        assert _pin_e2e_syntax() == f"{_E2E_DOCKERFILE_SYNTAX}@{self._VALID_DIGEST}"

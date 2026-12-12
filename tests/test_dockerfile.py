@@ -4191,6 +4191,27 @@ class TestUvSyncRendering:
         assert '["uv", "sync", "--no-cache", "--locked"]' in df
         assert "--link-mode=copy" not in df
 
+    @pytest.mark.parametrize(
+        ("uid", "cache_arg", "mount_count"),
+        [
+            pytest.param(None, "--no-cache", 0, id="owner-unavailable"),
+            pytest.param(65534, "--link-mode=copy", 1, id="explicit-owner"),
+        ],
+    )
+    def test_same_target_cache_override_requires_a_renderable_mount(
+        self, uid: int | None, cache_arg: str, mount_count: int
+    ) -> None:
+        target = "/home/nobody/.cache/uv"
+        df = (
+            self._spec()
+            .switch_user("nobody", home="/home/nobody")
+            .uv_sync(mounts=[CacheMount(target, uid=uid, gid=uid)])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == mount_count
+        assert f'["uv", "sync", "{cache_arg}", "--locked"]' in df
+
     def test_an_active_shell_does_not_change_the_command(self) -> None:
         df = (
             self._spec()
@@ -4433,6 +4454,28 @@ class TestPnpmInstallLockfileRendering:
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
         ) in df
         assert df.count("--mount=type=cache") == 1
+
+    @pytest.mark.parametrize(
+        ("uid", "expect_store"),
+        [
+            pytest.param(None, False, id="owner-unavailable"),
+            pytest.param(65534, True, id="explicit-owner"),
+        ],
+    )
+    def test_same_target_store_override_requires_a_renderable_mount(
+        self, uid: int | None, expect_store: bool
+    ) -> None:
+        store = "/home/nobody/.local/share/pnpm/store"
+        df = (
+            self._spec()
+            .switch_user("nobody", home="/home/nobody")
+            .pnpm_install_lockfile(mounts=[CacheMount(store, uid=uid, gid=uid)])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == int(expect_store)
+        assert ('"--store-dir"' in df) is expect_store
+        assert ('RUN ["mkdir"' in df) is expect_store
 
     def test_cache_override_deduplicates_a_normalized_home_target(self) -> None:
         store = "/var/lib/app/.local/share/pnpm/store"

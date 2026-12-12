@@ -13,11 +13,13 @@ from typing import Any
 import pytest
 
 from containerspec import (
+    BindMount,
     CopyFromImage,
     FirecrackerRootfsTarget,
     ImageSpec,
     OciTarget,
     SecretMount,
+    SpecValidationError,
 )
 from tests.conftest import (
     FakeBackend,
@@ -675,3 +677,66 @@ class TestResolvedDigestsRenderingAndHashing:
         assert artifact.hash == spec.content_hash(resolved_digests=resolved)[:16]
         assert f"FROM python:3.12-slim@{digest}\n" in backend.calls[0]["dockerfile"]
         assert log_records(caplog, "containerspec.hash.pin_digest_skipped") == []
+
+
+class TestBindMountImageDigests:
+    def _spec(self) -> ImageSpec:
+        base = ImageSpec.from_registry(f"base@{_sha256_digest('aa')}", pin_digest=False).with_stage(
+            "base"
+        )
+        return ImageSpec.from_stage(base, pin_digest=True).run_script(
+            "ls /assets\n", mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")]
+        )
+
+    @pytest.mark.asyncio
+    async def test_resolve_digests_resolves_and_pins_the_bind_image(self) -> None:
+        spec = self._spec()
+        calls: list[str] = []
+
+        async def resolver(ref: str) -> str:
+            calls.append(ref)
+            return _sha256_digest("bc")
+
+        resolved = await spec.resolve_digests(resolver=resolver)
+
+        assert resolved == {"ghcr.io/acme/assets:1": _sha256_digest("bc")}
+        assert calls == ["ghcr.io/acme/assets:1"]
+        assert f"from=ghcr.io/acme/assets:1@{_sha256_digest('bc')}" in spec.to_dockerfile(
+            resolved_digests=resolved
+        )
+
+    def test_unpinned_bind_image_requests_a_pull(self) -> None:
+        from containerspec._digests import has_unpinned_external_refs
+
+        spec = self._spec()
+
+        assert has_unpinned_external_refs(spec, resolved_digests=None, buildkit=True) is True
+        assert (
+            has_unpinned_external_refs(
+                spec,
+                resolved_digests={"ghcr.io/acme/assets:1": _sha256_digest("bc")},
+                buildkit=True,
+            )
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_bind_mount_fails_closed_for_portable_digest_resolution(self) -> None:
+        client = FakeDockerClient(registry_error=_CustomRegistryError("should not run"))
+
+        with pytest.raises(SpecValidationError, match="BindMount"):
+            await self._spec().resolve_digests(client=client, buildkit=False)
+
+        assert client.images.registry_calls == []
+
+    @pytest.mark.asyncio
+    async def test_daemonless_build_warns_once_for_an_unpinned_bind_image(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = self._spec()
+        backend = FakeBackend(on_export=write_oci_archive)
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            await spec.build(OciTarget(path=str(tmp_path / "app.tar")), backend=backend)
+
+        assert len(log_records(caplog, "containerspec.hash.pin_digest_skipped")) == 1

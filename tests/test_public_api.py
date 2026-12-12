@@ -37,6 +37,7 @@ _PUBLIC_EXPORTS = frozenset(
         "CopyFromImage",
         "CopyFromStage",
         "BuiltImage",
+        "BindMount",
         "CacheMount",
         "FirecrackerRootfs",
         "OciArtifact",

@@ -206,7 +206,7 @@ lookup, or staging, because they cannot invalidate a single stage's cache; use
 keyword-only arguments, and ContainerSpec omits them at their defaults so
 existing implementations keep working unchanged on default builds.
 
-## BuildKit cache and secret mounts
+## BuildKit mounts: cache, secret, and bind
 
 `run_commands()` takes typed mounts for tooling ContainerSpec has no helper for.
 `CacheMount` persists a directory across builds, and `SecretMount` exposes a
@@ -303,8 +303,74 @@ print(spec.to_dockerfile())
 # EOF
 ```
 
-`run_script()` accepts the same `mounts=` (`CacheMount`/`SecretMount`) contract
-as `run_commands()` and participates in the same `build()` secret rejection.
+`run_script()` accepts the same `mounts=` (`CacheMount`/`SecretMount`/`BindMount`)
+contract as `run_commands()` and participates in the same `build()` secret
+rejection. The raw `--mount` flag guard applies to `run_commands()` commands
+only, never to script bodies.
+
+`BindMount` exposes build inputs to one `RUN` without copying them into the
+image. A host bind names a host file or directory, is hashed at construction
+time, and is staged into the isolated build context by `build()`:
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).run_commands(
+    "cat /app/uv.lock",
+    mounts=[BindMount("/app/uv.lock", source="uv.lock")],
+)
+print(spec.to_dockerfile())
+# RUN --mount=type=bind,source=uv.lock,target=/app/uv.lock cat /app/uv.lock
+```
+
+`source=` accepts a file or directory relative to `context_dir=` or the process
+working directory. `ignore=` filters entries inside a directory source with the
+same glob rules as `copy()`, and `content_hash=` skips construction-time
+hashing when the bytes are only available later (a build still needs those
+bytes locally to stage them). Host binds are read-only unless `rw=True`; writes
+are then allowed during the `RUN` but never reach the final image or the
+original host source.
+
+`from_stage=` mounts a path from an earlier stage, `from_image=` mounts a
+registry image's filesystem, and both accept `source=` to select a path inside
+the source (omit it, or pass `"."`/`"/"`, to mount the root). A `from_stage`
+mount registers that stage and its transitive dependencies:
+
+```python
+builder = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+    .workdir("/src")
+    .copy(("./pyproject.toml", "./uv.lock", "./src/"), "/src/")
+    .run_commands("pip wheel --wheel-dir /wheels .")
+    .with_stage("builder")
+)
+runtime = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, stage_name="runtime")
+    .run_commands(
+        "pip install /wheels/*.whl",
+        mounts=[BindMount("/wheels", source="/wheels", from_stage=builder)],
+    )
+    .entrypoint([])
+)
+# RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels pip install /wheels/*.whl
+```
+
+Both BuildKit and Buildah builds accept bind mounts. `buildkit=False` rejects
+any bind mount with `ValueError` instead of dropping it, because a command that
+reads the wrong files is worse than a failed render.
+
+A raw `--mount` or `--mount=...` token in the leading Dockerfile `RUN` option
+region of a `run_commands()` command raises `ValueError`: use `mounts=[...]` so
+mount validation, ownership, digest pinning, and host staging still apply.
+Ordinary shell commands that pass `--mount=foo` as
+an argument or run `mount --bind /a /b` are unaffected.
+
+Layers with mounts name them in the generated annotation, so a committed
+Dockerfile can be audited without the spec:
+
+```text
+# run_commands("cat /app/uv.lock") mounts=[BindMount(target="/app/uv.lock", source="uv.lock")]
+```
 
 ## copy() with content hashing
 
@@ -548,13 +614,16 @@ OCI digest, and every eligible unpinned reference in the spec must be present
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
-BuildKit `--mount=type=cache` flags, and, for `add_python()` without a custom
+BuildKit `--mount=type=cache` and `--mount=type=bind` flags, and, for
+`add_python()` without a custom
 `uv_version`, a digest-pinned `COPY --from=ghcr.io/astral-sh/uv:<version>@sha256:...`.
 When targeting non-BuildKit builders (such as Modal, Beam,
 or legacy Docker), pass `buildkit=False` to omit `# syntax=docker/dockerfile:1.7`,
 omit `--mount=type=cache` flags, and switch `add_python()` from
 `COPY --from=ghcr.io/astral-sh/uv:...` to a SHA-256-verified tarball download
 (avoiding implicit BuildKit directives and implicit external-image `COPY --from`).
+A `BindMount` in the spec makes `buildkit=False` rendering raise `ValueError`,
+because dropping the mount would change what the command reads.
 Explicit `copy_from_image()` layers still emit `COPY --from=<image>` (supported
 by BuildKit and classic Docker / `DockerBackend`, but rejected by remote
 builders that disallow external-image `COPY --from`):
@@ -983,17 +1052,17 @@ except BuildError as e:
     # e.__cause__ retains the original backend or target exception
 ```
 
-The saved Dockerfile lets you inspect the exact generated instructions. When the
-Dockerfile contains no context-relative `COPY` instructions (for example a spec
-with no local `copy()` sources), you can reproduce the build directly:
+The saved Dockerfile lets you inspect the exact generated instructions. When no
+local `copy()` or host `BindMount` sources were staged, you can reproduce the build
+directly:
 
 ```bash
 docker buildx build -f /tmp/containerspec-failed-<hash>-<random>.Dockerfile .
 ```
 
-When it does contain staged `copy()` sources, the isolated temporary build context
-is cleaned up on exit, so the saved Dockerfile is for inspecting instructions
-rather than running directly without recreating the build context.
+When local sources were staged, the isolated temporary build context is cleaned up
+on exit, so the saved Dockerfile is for inspecting instructions rather than running
+directly without recreating the build context.
 
 `MissingToolError` propagates raw (unwrapped) when `mke2fs` or `buildah` is
 required but not on `PATH`. Pre-build client setup, cache probes, and registry
@@ -1066,6 +1135,23 @@ Local development is standardized on [mise](https://mise.jdx.dev/) with Python
 implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
+
+## Upgrading from 0.6.x to 0.7.0
+
+If you are upgrading from `0.6.x`, note these intentional mount-hygiene changes (see also
+[Upgrading from 0.6.x to 0.7.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-06x-to-070)
+in the README):
+
+- **Mounted `RUN` content-hash and tag recalculation:** `run_commands(..., mounts=...)`
+  and `run_script(..., mounts=...)` now annotate configured mounts (`mounts=[...]`)
+  in their generated layer comments. Because `render_sha256` hashes the canonical
+  rendered output, pre-existing `0.6.x` specs using `CacheMount` or `SecretMount`
+  recalculate their `:sha-...` tags and trigger a one-time rebuild; unmounted
+  `run_commands()` and `run_script()` layers keep identical hashes.
+- **Raw `--mount` flags rejected in `run_commands()`:** Leading `--mount` and
+  `--mount=...` tokens in `run_commands()` now raise `SpecValidationError`
+  (`ValueError`). Migrate raw mount flags to typed
+  `mounts=[CacheMount(...), SecretMount(...), BindMount(...)]`.
 
 ## Upgrading from 0.1.x to 0.2.0
 

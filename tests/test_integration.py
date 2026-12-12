@@ -3586,7 +3586,7 @@ class TestPresentationFormattingBuild:
 
 
 class TestBuildkitCopyChmodAndMounts:
-    """Real BuildKit builds for ``COPY --chmod``, cache mounts, and secret mounts.
+    """Real BuildKit builds for ``COPY --chmod``, cache mounts, bind mounts, and secret mounts.
 
     Secrets have no ``build(secrets=...)`` forwarding by design: a ``SecretMount``
     is rendered into the Dockerfile and the caller passes the secret to the
@@ -3646,6 +3646,176 @@ class TestBuildkitCopyChmodAndMounts:
         # root-owned mount would have failed the build with EACCES.
         leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /var/cache/app/marker")
         assert leftover.returncode == 0, leftover.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_bind_mount_reads_a_host_context_file_without_baking_it_into_the_image(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        lock = tmp_path / "uv.lock"
+        lock.write_text("lock-version = 1\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
+            .run_commands(
+                "if printf 'unexpected-write\\n' > /app/uv.lock 2>/dev/null; then "
+                "echo 'host bind was writable' >&2; exit 1; fi && "
+                "grep -q 'lock-version = 1' /app/uv.lock && "
+                "printf 'host-bind-ok\\n' > /etc/bind-mount-host.txt",
+                mounts=[BindMount("/app/uv.lock", source=str(lock))],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-bind-mount-host"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        marker = _docker_run(built.tag, "cat", "/etc/bind-mount-host.txt", timeout=30)
+        assert marker.returncode == 0, marker.stderr.decode()
+        assert marker.stdout.decode().strip() == "host-bind-ok"
+
+        baked = _docker_run(built.tag, "sh", "-c", "test ! -e /app/uv.lock", timeout=30)
+        assert baked.returncode == 0, baked.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_bind_mount_relative_target_uses_the_active_workdir(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        lock = tmp_path / "uv.lock"
+        lock.write_text("relative-target-ok\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
+            .workdir("/app")
+            .run_commands(
+                "grep -q 'relative-target-ok' uv.lock && "
+                "printf 'relative-bind-ok\\n' > /etc/bind-mount-relative.txt",
+                mounts=[BindMount("uv.lock", source=str(lock))],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-bind-mount-relative"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        marker = _docker_run(built.tag, "cat", "/etc/bind-mount-relative.txt", timeout=30)
+        assert marker.returncode == 0, marker.stderr.decode()
+        assert marker.stdout.decode().strip() == "relative-bind-ok"
+
+        baked = _docker_run(built.tag, "sh", "-c", "test ! -e /app/uv.lock", timeout=30)
+        assert baked.returncode == 0, baked.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_bind_mount_from_image_reads_a_file_without_baking_it_into_the_image(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        base = _pin_e2e_image("alpine:3.20")
+        spec = (
+            ImageSpec.from_registry(base)
+            .run_commands(
+                "grep -q 'Alpine Linux' /image-assets/etc/os-release && "
+                "printf 'image-bind-ok\\n' > /etc/bind-mount-image.txt",
+                mounts=[
+                    BindMount(
+                        "/image-assets/etc/os-release",
+                        source="/etc/os-release",
+                        from_image=base,
+                    )
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-bind-mount-image"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        marker = _docker_run(built.tag, "cat", "/etc/bind-mount-image.txt", timeout=30)
+        assert marker.returncode == 0, marker.stderr.decode()
+        assert marker.stdout.decode().strip() == "image-bind-ok"
+
+        baked = _docker_run(
+            built.tag, "sh", "-c", "test ! -e /image-assets/etc/os-release", timeout=30
+        )
+        assert baked.returncode == 0, baked.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_bind_mount_from_stage_reads_an_artifact_without_baking_it_into_the_image(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        base = _pin_e2e_image("alpine:3.20")
+        builder = (
+            ImageSpec.from_registry(base)
+            .run_commands("mkdir -p /srv && printf 'stage-artifact\\n' > /srv/artifact.txt")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry(base, stage_name="runtime")
+            .run_commands(
+                'test "$(cat /srv/artifact.txt)" = stage-artifact && '
+                "printf 'stage-bind-ok\\n' > /etc/bind-mount-stage.txt",
+                mounts=[
+                    BindMount("/srv/artifact.txt", source="/srv/artifact.txt", from_stage=builder)
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await runtime.build(
+            docker_tag_factory("containerspec-test-bind-mount-stage"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        marker = _docker_run(built.tag, "cat", "/etc/bind-mount-stage.txt", timeout=30)
+        assert marker.returncode == 0, marker.stderr.decode()
+        assert marker.stdout.decode().strip() == "stage-bind-ok"
+
+        baked = _docker_run(built.tag, "sh", "-c", "test ! -e /srv/artifact.txt", timeout=30)
+        assert baked.returncode == 0, baked.stderr.decode()
+
+    @pytest.mark.asyncio
+    async def test_rw_bind_mount_allows_writes_without_baking_the_source_into_the_image(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        (scratch / "seed.txt").write_text("seed\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
+            .run_commands(
+                "printf 'written-during-run\\n' > /scratch/written.txt && "
+                'test "$(cat /scratch/written.txt)" = written-during-run && '
+                "printf 'rw-bind-ok\\n' > /etc/bind-mount-rw.txt",
+                mounts=[BindMount("/scratch", source=str(scratch), rw=True)],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-bind-mount-rw"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        marker = _docker_run(built.tag, "cat", "/etc/bind-mount-rw.txt", timeout=30)
+        assert marker.returncode == 0, marker.stderr.decode()
+        assert marker.stdout.decode().strip() == "rw-bind-ok"
+
+        baked = _docker_run(built.tag, "sh", "-c", "test ! -e /scratch", timeout=30)
+        assert baked.returncode == 0, baked.stderr.decode()
+        assert not (scratch / "written.txt").exists()
+        assert (scratch / "seed.txt").read_text(encoding="utf-8") == "seed\n"
 
     def test_secret_mount_is_available_to_the_run_and_absent_from_the_image(
         self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
@@ -4153,6 +4323,47 @@ class TestBuildahIntegration:
             )
             assert cached.hash == result.hash
             assert cached.path == result.path
+        finally:
+            for img in sorted(_list_buildah_temp_images() - temp_images_before):
+                _buildah_rmi(img)
+
+    @pytest.mark.asyncio
+    async def test_buildah_bind_mount_with_rw_writes_without_baking_the_source_into_the_oci_tar(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import BindMount, BuildahBackend, ImageSpec, OciTarget
+
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        (scratch / "seed.txt").write_text("seed\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("docker.io/library/alpine:3.20", pin_digest=False)
+            .run_commands(
+                "printf 'written-during-run\\n' > /scratch/written.txt && "
+                'test "$(cat /scratch/written.txt)" = written-during-run && '
+                "printf 'buildah-rw-bind-ok\\n' > /etc/bind-mount-rw.txt",
+                mounts=[BindMount("/scratch", source=str(scratch), rw=True)],
+            )
+            .entrypoint([])
+        )
+        oci_path = tmp_path / "image.tar"
+        backend = BuildahBackend()
+        temp_images_before = _list_buildah_temp_images()
+        try:
+            await spec.build(OciTarget(path=str(oci_path)), backend=backend)
+
+            assert _read_file_from_oci_tar(oci_path, "/etc/bind-mount-rw.txt") == (
+                b"buildah-rw-bind-ok\n"
+            )
+            assert _read_file_from_oci_tar(oci_path, "/scratch/written.txt") is None
+            assert _read_file_from_oci_tar(oci_path, "/scratch/seed.txt") is None
+            assert not (scratch / "written.txt").exists()
+            assert (scratch / "seed.txt").read_text(encoding="utf-8") == "seed\n"
+
+            leaked_temp_images = sorted(_list_buildah_temp_images() - temp_images_before)
+            assert not leaked_temp_images, (
+                f"Buildah leaked temporary build images: {leaked_temp_images}"
+            )
         finally:
             for img in sorted(_list_buildah_temp_images() - temp_images_before):
                 _buildah_rmi(img)

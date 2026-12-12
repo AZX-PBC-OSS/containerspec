@@ -9,8 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount, SpecValidationError
-from containerspec.layers import Chown
+from containerspec import BindMount, CacheMount, ImageSpec, SecretMount, SpecValidationError
+from containerspec.layers import Chown, RunCommands
 from tests.conftest import _sha256_digest
 
 
@@ -768,6 +768,178 @@ class TestRunCommandsMountHash:
 
         assert len(portable) == 64
         assert "--mount" not in spec.to_dockerfile(buildkit=False)
+
+
+class TestBindMountHash:
+    def _relocated_file(self, tmp_path: Path) -> tuple[str, str]:
+        paths: list[str] = []
+        for run_name in ("run-1", "run-2"):
+            run = tmp_path / run_name
+            run.mkdir()
+            (run / "uv.lock").write_text("lock = 1\n")
+            paths.append(str(run / "uv.lock"))
+        return paths[0], paths[1]
+
+    def test_relocated_host_file_shares_one_identity(self, tmp_path: Path) -> None:
+        first, second = self._relocated_file(tmp_path)
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        spec_1 = base.run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=first)]
+        )
+        spec_2 = base.run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=second)]
+        )
+
+        assert spec_1._canonical_payload(client=None) == spec_2._canonical_payload(client=None)
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        assert f"source={first}" in spec_1.to_dockerfile()
+        assert f"source={second}" in spec_2.to_dockerfile()
+
+    @pytest.mark.parametrize("method", ["run_commands", "run_script"])
+    def test_relocated_host_bind_renders_one_comment_identity(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        first, second = self._relocated_file(tmp_path)
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        def attach(source: str) -> ImageSpec:
+            mount = BindMount("/app/uv.lock", source=source)
+            if method == "run_commands":
+                return base.run_commands("cat /app/uv.lock", mounts=[mount])
+            return base.run_script("cat /app/uv.lock\n", mounts=[mount])
+
+        spec_1 = attach(first)
+        spec_2 = attach(second)
+        render_1 = spec_1._canonical_payload(client=None)["render_sha256"]
+        render_2 = spec_2._canonical_payload(client=None)["render_sha256"]
+
+        assert render_1 == render_2
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        # The layer comment still shows the caller's path in a plain Dockerfile.
+        assert f'source="{first}"' in spec_1.to_dockerfile()
+        assert f'source="{second}"' in spec_2.to_dockerfile()
+
+    def test_relocated_host_directory_shares_one_identity_across_context_roots(
+        self, tmp_path: Path
+    ) -> None:
+        specs: list[ImageSpec] = []
+        for root_name in ("checkout-1", "checkout-2"):
+            root = tmp_path / root_name
+            (root / "web").mkdir(parents=True)
+            (root / "web" / "index.html").write_text("same\n")
+            specs.append(
+                ImageSpec.from_registry("base", pin_digest=False, context_dir=root).run_commands(
+                    "cat /srv/web/index.html", mounts=[BindMount("/srv/web", source="web")]
+                )
+            )
+
+        first, second = specs
+        assert first._canonical_payload(client=None) == second._canonical_payload(client=None)
+        assert first.content_hash(client=None) == second.content_hash(client=None)
+        assert "context_dir" not in first._canonical_json(client=None)
+
+    def test_content_change_busts_the_hash(self, tmp_path: Path) -> None:
+        lock = tmp_path / "uv.lock"
+        lock.write_text("lock = 1\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        first = base.run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(lock))]
+        )
+        lock.write_text("lock = 2\n")
+        second = base.run_commands(
+            "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(lock))]
+        )
+
+        assert first.content_hash(client=None) != second.content_hash(client=None)
+
+    def test_missing_host_source_at_attachment_names_the_explicit_hash_escape(
+        self, tmp_path: Path
+    ) -> None:
+        missing = tmp_path / "uv.lock"
+
+        with pytest.raises(FileNotFoundError, match="content_hash="):
+            ImageSpec.from_registry("base", pin_digest=False).run_commands(
+                "cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source=str(missing))]
+            )
+
+    def test_rw_and_ignore_change_identity_but_the_default_does_not(self, tmp_path: Path) -> None:
+        root = tmp_path / "pkg"
+        root.mkdir()
+        (root / "mod.py").write_text("x = 1\n")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        plain = base.run_commands("ls", mounts=[BindMount("/pkg", source=str(root))])
+        writable = base.run_commands("ls", mounts=[BindMount("/pkg", source=str(root), rw=True)])
+        filtered = base.run_commands(
+            "ls", mounts=[BindMount("/pkg", source=str(root), ignore=("*.pyc",))]
+        )
+
+        payloads = [
+            spec._canonical_payload(client=None)["layers"][0]
+            for spec in (plain, writable, filtered)
+        ]
+        assert "rw" not in payloads[0]["mounts"][0]
+        assert payloads[1]["mounts"][0]["rw"] is True
+        assert "ignore" not in payloads[0]["mounts"][0]
+        assert payloads[2]["mounts"][0]["ignore"] == ["*.pyc"]
+        assert len({spec.content_hash(client=None) for spec in (plain, writable, filtered)}) == 3
+
+    def test_stage_payload_uses_the_stage_name_and_image_digest(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        digest = _sha256_digest("bc")
+        spec = ImageSpec.from_registry("base").run_commands(
+            "ls",
+            mounts=[
+                BindMount("/assets", from_stage=stage),
+                BindMount("/image", from_image="ghcr.io/acme/assets:1"),
+            ],
+        )
+
+        payload = spec._canonical_payload(
+            client=None,
+            resolved_digests={"base": _sha256_digest("de"), "ghcr.io/acme/assets:1": digest},
+        )
+        mounts = payload["layers"][0]["mounts"]
+
+        assert mounts[0] == {"type": "bind", "target": "/assets", "from_stage": "assets"}
+        assert mounts[1]["image_digest"] == digest
+        assert "context_dir" not in str(payload)
+        assert "auto_hashed" not in str(payload)
+        assert "src_hash" not in str(payload)
+
+    def test_unhashed_direct_host_bind_fails_closed_at_hash(self) -> None:
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(RunCommands(("ls",), (BindMount("/app", source="pkg"),)),),
+        )
+
+        with pytest.raises(SpecValidationError, match="no recorded content hash"):
+            spec.content_hash(client=None)
+
+    def test_run_script_bind_mount_changes_the_hash(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        plain = base.run_script("ls\n")
+        mounted = base.run_script("ls\n", mounts=[BindMount("/assets", from_stage=stage)])
+
+        assert plain.content_hash(client=None) != mounted.content_hash(client=None)
+
+    def test_bind_only_stage_body_changes_the_root_hash(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        first_stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        second_stage = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .workdir("/changed")
+            .with_stage("assets")
+        )
+        first = base.run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=first_stage)]
+        )
+        second = base.run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=second_stage)]
+        )
+
+        assert first.content_hash(client=None) != second.content_hash(client=None)
 
 
 class TestRunScriptHash:

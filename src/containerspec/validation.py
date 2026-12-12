@@ -536,8 +536,10 @@ def validate_context_dir(value: object, *, field: str = "context_dir") -> str | 
     return os.path.abspath(raw)
 
 
-def validate_context_copy_src(value: str, *, field: str = "copy src") -> None:
-    """Reject a COPY source that would resolve outside an explicit ``context_dir``.
+def validate_context_copy_src(
+    value: str, *, field: str = "copy src", context_label: str = "copy()"
+) -> None:
+    """Reject a source that would resolve outside an explicit ``context_dir``.
 
     With a context root every source is a path inside it, so an absolute path or
     a lexical ``..`` segment would read host files the caller did not opt into.
@@ -545,12 +547,12 @@ def validate_context_copy_src(value: str, *, field: str = "copy src") -> None:
     """
     if value.startswith("/"):
         raise SpecValidationError(
-            f"Invalid {field}: {value!r} must be relative to copy() context_dir"
+            f"Invalid {field}: {value!r} must be relative to {context_label} context_dir"
         )
     if ".." in value.split("/"):
         raise SpecValidationError(
             f"Invalid {field}: {value!r} must not contain a '..' segment "
-            "when copy() context_dir is set"
+            f"when {context_label} context_dir is set"
         )
 
 
@@ -656,6 +658,47 @@ def validate_mount_target(value: object, *, field: str = "mount target") -> str:
         raise SpecValidationError(
             f"Invalid {field}: {validated!r}. Must name a directory below '/'"
         )
+    return normalized
+
+
+def validate_bind_mount_target(value: object, *, field: str = "bind mount target") -> str:
+    """Validate a bind mount target: an absolute or relative literal container path.
+
+    Unlike a cache or secret mount, a bind target may be relative because the
+    builder resolves it against the stage's active ``WORKDIR``. ``.`` and a plain
+    file name are therefore valid, while ``..`` segments and the filesystem root
+    are rejected: folding them would hide where the mount actually lands.
+    """
+    return _normalize_bind_path(value, field=field, allow_root=False)
+
+
+def validate_bind_mount_source(value: object, *, field: str = "bind mount source") -> str:
+    """Validate and normalize a bind mount source path.
+
+    The caller decides what the normalized path means. A host source names a path
+    on the build host, while a stage or image source names a path inside that
+    image, so both relative and absolute spellings are accepted here. ``..``
+    segments are rejected before normalization so a path can never fold into a
+    different location, and a missing leading slash is preserved for the caller
+    to canonicalize.
+    """
+    return _normalize_bind_path(value, field=field, allow_root=True)
+
+
+def _normalize_bind_path(value: object, *, field: str, allow_root: bool) -> str:
+    """Validate bind mount path characters, reject ``..``, then normalize."""
+    validated = validate_fs_path(value, field=field)
+    if ".." in validated.split("/"):
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must not contain a '..' segment"
+        )
+    normalized = (
+        normalize_abs_path(validated)
+        if validated.startswith("/")
+        else posixpath.normpath(validated)
+    )
+    if normalized == "/" and not allow_root:
+        raise SpecValidationError(f"Invalid {field}: {validated!r}. Must name a path below '/'")
     return normalized
 
 

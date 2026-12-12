@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import (
+    BindMount,
     Copy,
     CopyFromStage,
     ImageSpec,
@@ -22,6 +23,7 @@ from containerspec import (
     StageSpec,
 )
 from containerspec._graph import selectable_stages
+from containerspec.layers import RunCommands
 from tests.conftest import FakeBackend, _sha256_digest
 
 
@@ -1077,3 +1079,127 @@ class TestRegistryPushStageTargeting:
         assert result.digest == digest
         assert result.spec_hash == targeted_hash
         assert result.tag == f"registry.example.com/team/app:sha-{targeted_hash}"
+
+
+class TestBindMountStageGraph:
+    def test_run_commands_registers_the_stage_it_reads_from(self) -> None:
+        stage = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .workdir("/app")
+            .with_stage("assets")
+        )
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=stage)]
+        )
+
+        assert [collected.name for collected in spec._collect_stages()] == ["assets"]
+        df = spec.to_dockerfile()
+        assert df.index("FROM node:22 AS assets") < df.index("FROM base")
+
+    def test_run_script_registers_the_stage_it_reads_from(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "ls /assets\n", mounts=[BindMount("/assets", from_stage=stage)]
+        )
+
+        assert [collected.name for collected in spec._collect_stages()] == ["assets"]
+        assert "FROM node:22 AS assets" in spec.to_dockerfile()
+
+    @pytest.mark.parametrize("source_kind", ["stage", "image"])
+    def test_spec_context_root_is_not_inherited_by_builder_backed_binds(
+        self, tmp_path: Path, source_kind: str
+    ) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        mount = BindMount(
+            "/assets",
+            from_stage=stage if source_kind == "stage" else None,
+            from_image="ghcr.io/acme/assets:1" if source_kind == "image" else None,
+        )
+
+        spec = ImageSpec.from_registry("base", pin_digest=False, context_dir=tmp_path).run_commands(
+            "ls /assets", mounts=[mount]
+        )
+
+        dockerfile = spec.to_dockerfile()
+        expected_from = "assets" if source_kind == "stage" else "ghcr.io/acme/assets:1"
+        assert f"--mount=type=bind,from={expected_from},target=/assets" in dockerfile
+        assert str(tmp_path) not in dockerfile
+
+    def test_direct_spec_construction_collects_the_bind_stage(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        spec = ImageSpec(
+            base="base",
+            pin_digest=False,
+            layers=(RunCommands(("ls /assets",), (BindMount("/assets", from_stage=stage),)),),
+        )
+
+        assert "FROM node:22 AS assets" in spec.to_dockerfile()
+
+    def test_transitive_stage_dependencies_are_emitted_in_order(self) -> None:
+        parent = (
+            ImageSpec.from_registry("node:22", pin_digest=False)
+            .workdir("/app")
+            .with_stage("parent")
+        )
+        child = ImageSpec.from_stage(parent).run_commands("node --version").with_stage("assets")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "ls /assets", mounts=[BindMount("/assets", from_stage=child)]
+        )
+
+        df = spec.to_dockerfile()
+
+        assert df.index("AS parent") < df.index("AS assets") < df.index("FROM base")
+
+    def test_repeating_the_same_stage_keeps_one_registration(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "ls /assets",
+            mounts=[
+                BindMount("/a", from_stage=stage),
+                BindMount("/b", from_stage=stage),
+            ],
+        )
+
+        assert len(spec.stages) == 1
+        assert spec.to_dockerfile().count("FROM node:22 AS assets") == 1
+
+    @pytest.mark.parametrize("method", ["run_commands", "run_script"])
+    def test_image_reference_shadowing_a_stage_is_rejected_case_insensitively(
+        self, method: str
+    ) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        base = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(stage, "/a", "/a")
+        mount = BindMount("/assets", from_image="Assets")
+
+        with pytest.raises(SpecValidationError, match=r"BindMount\(from_image='Assets'\) shadows"):
+            if method == "run_commands":
+                base.run_commands("ls /assets", mounts=[mount])
+            else:
+                base.run_script("ls /assets\n", mounts=[mount])
+
+    def test_conflicting_duplicate_stage_name_is_rejected_before_any_file_is_read(self) -> None:
+        registered = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        conflicting = ImageSpec.from_registry("other:1", pin_digest=False).with_stage("assets")
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
+            (
+                ImageSpec.from_registry("base", pin_digest=False)
+                .copy_from_stage(registered, "/a", "/a")
+                .run_commands("ls", mounts=[BindMount("/b", from_stage=conflicting)])
+            )
+
+    def test_stage_graph_is_validated_before_host_sources_are_hashed(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+
+        with pytest.raises(SpecValidationError, match="shadows a build stage"):
+            (
+                ImageSpec.from_registry("base", pin_digest=False)
+                .copy_from_stage(stage, "/a", "/a")
+                .run_commands(
+                    "ls",
+                    mounts=[
+                        BindMount("/missing", source="this-source-does-not-exist"),
+                        BindMount("/assets", from_image="assets"),
+                    ],
+                )
+            )

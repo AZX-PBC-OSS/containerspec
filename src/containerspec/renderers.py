@@ -32,6 +32,7 @@ from containerspec.layers import (
     AptInstall,
     Arg,
     AurInstall,
+    BindMount,
     BrewInstall,
     CacheMount,
     CargoInstall,
@@ -305,15 +306,78 @@ def _mount_owner_params(uid: int | None, gid: int | None, ctx: RenderContext) ->
     return params
 
 
-def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
+def _pinned_image_ref(
+    image: str,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    field: str,
+) -> str:
+    """Return ``image`` pinned to its resolved digest when it is eligible."""
+    if (
+        pin_digest
+        and "@" not in image
+        and resolved_digests is not None
+        and image in resolved_digests
+    ):
+        return validate_image_ref(f"{image}@{resolved_digests[image]}", field=field)
+    return image
+
+
+def _bind_mount_from_ref(
+    mount: BindMount,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+) -> str | None:
+    """Return the ``from=`` value for a stage or image bind mount, if it has one."""
+    if mount.from_stage is not None:
+        return mount.from_stage.name
+    image = mount.from_image
+    if image is None:
+        return None
+    return _pinned_image_ref(
+        image,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        field="bind mount from_image",
+    )
+
+
+def _bind_mount_source(
+    mount: BindMount, *, canonical_source: bool, staged_source: str | None
+) -> str | None:
+    """Return the source spelling a bind mount renders, or ``None`` for a root.
+
+    A build renders the staged context path, the canonical payload renders the
+    host-independent spelling, and ``to_dockerfile()`` renders the path the
+    caller wrote. The flag and the layer comment both read this helper so the
+    directive and its annotation can never disagree.
+    """
+    if staged_source is not None:
+        return staged_source
+    return mount.canonical_source if canonical_source else mount.source
+
+
+def _run_mount_flag(
+    mount: RunMount,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool,
+    staged_source: str | None,
+) -> str:
     """Render one mount flag for a ``RUN`` layer, or ``""`` when it must be omitted.
 
-    An explicit ``uid``/``gid`` on the mount wins verbatim. Otherwise the mount
-    inherits the active non-root user's ownership, which is what makes a cache
-    writable or a secret readable by that user; with no statically known owner,
-    a cache mount is omitted (a root-owned volume it cannot write to is worse
-    than no cache), while a secret mount raises ``ValueError`` unless it sets
-    a world-readable ``mode`` (other-read bit set, such as ``"0444"``).
+    An explicit ``uid``/``gid`` on a cache or secret mount wins verbatim.
+    Otherwise the mount inherits the active non-root user's ownership, which is
+    what makes a cache writable or a secret readable by that user; with no
+    statically known owner, a cache mount is omitted (a root-owned volume it
+    cannot write to is worse than no cache), while a secret mount raises
+    ``ValueError`` unless it sets a world-readable ``mode`` (other-read bit set,
+    such as ``"0444"``). A bind mount never carries ``uid``, ``gid``, or
+    ``mode`` because the builder rejects those options on ``type=bind``.
     """
     match mount:
         case CacheMount():
@@ -347,6 +411,24 @@ def _run_mount_flag(mount: RunMount, ctx: RenderContext) -> str:
                 params.append("required=true")
             if mount.mode is not None:
                 params.append(f"mode={mount.mode}")
+        case BindMount():
+            params = ["type=bind"]
+            from_ref = _bind_mount_from_ref(
+                mount, pin_digest=pin_digest, resolved_digests=resolved_digests
+            )
+            if from_ref is not None:
+                params.append(f"from={from_ref}")
+            else:
+                mount.require_content_hash()
+            source = _bind_mount_source(
+                mount, canonical_source=canonical_source, staged_source=staged_source
+            )
+            if source is not None:
+                params.append(f"source={source}")
+            params.append(f"target={mount.target}")
+            if mount.rw:
+                params.append("rw")
+            return f"--mount={','.join(params)}"
         case _:
             assert_never(mount)
     return f"--mount={','.join([*params, *owner])}"
@@ -765,18 +847,20 @@ def render_layer(
     resolved_digests: Mapping[str, str] | None = None,
     canonical_copy_sources: bool = False,
     staged_copy_sources: Sequence[str] | None = None,
+    staged_bind_sources: Mapping[int, str] | None = None,
     comments: bool = True,
 ) -> list[str]:
     """Render a single layer to Dockerfile lines using the current build context.
 
-    ``canonical_copy_sources`` renders ``COPY`` sources by their canonical,
-    host-path-independent identity instead of the caller's path; only the
-    canonical payload hash uses it, so ``to_dockerfile()`` keeps emitting the
-    paths the caller wrote. ``staged_copy_sources`` substitutes the staged
-    context paths directly when rendering the build Dockerfile. ``comments``
-    drops only the layer's leading generated annotation, leaving directives and
-    any heredoc body (including its own ``#`` lines) untouched; a layer whose
-    output is the annotation alone therefore renders no lines at all.
+    ``canonical_copy_sources`` renders ``COPY`` and host bind sources by their
+    canonical, host-path-independent identity instead of the caller's path; only
+    the canonical payload hash uses it, so ``to_dockerfile()`` keeps emitting the
+    paths the caller wrote. ``staged_copy_sources`` and ``staged_bind_sources``
+    substitute the staged context paths directly when rendering the build
+    Dockerfile. ``comments`` drops only the layer's leading generated
+    annotation, leaving directives and any heredoc body (including its own ``#``
+    lines) untouched; a layer whose output is the annotation alone therefore
+    renders no lines at all.
     """
     require_buildkit_for_layer(layer, buildkit=ctx.buildkit)
     lines = _render_layer_instructions(
@@ -786,6 +870,7 @@ def render_layer(
         resolved_digests=resolved_digests,
         canonical_copy_sources=canonical_copy_sources,
         staged_copy_sources=staged_copy_sources,
+        staged_bind_sources=staged_bind_sources,
     )
     if not comments and lines and lines[0].startswith("#"):
         return lines[1:]
@@ -800,6 +885,7 @@ def _render_layer_instructions(
     resolved_digests: Mapping[str, str] | None,
     canonical_copy_sources: bool,
     staged_copy_sources: Sequence[str] | None,
+    staged_bind_sources: Mapping[int, str] | None,
 ) -> list[str]:
     match layer:
         case AddPython():
@@ -823,9 +909,23 @@ def _render_layer_instructions(
         case Label():
             return _render_label(layer)
         case RunCommands():
-            return _render_run_commands(layer, ctx)
+            return _render_run_commands(
+                layer,
+                ctx,
+                pin_digest=spec.pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_copy_sources,
+                staged_bind_sources=staged_bind_sources,
+            )
         case RunScript():
-            return _render_run_script(layer, ctx)
+            return _render_run_script(
+                layer,
+                ctx,
+                pin_digest=spec.pin_digest,
+                resolved_digests=resolved_digests,
+                canonical_source=canonical_copy_sources,
+                staged_bind_sources=staged_bind_sources,
+            )
         case Workdir():
             return _render_workdir(layer)
         case Chown():
@@ -1253,21 +1353,172 @@ def _render_label(layer: Label) -> list[str]:
     return lines
 
 
-def _run_mount_flags(mounts: Sequence[RunMount], ctx: RenderContext) -> list[str]:
+def _run_mount_flags(
+    mounts: Sequence[RunMount],
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
     """Resolve active ``--mount=...`` flags for a ``RUN`` layer."""
-    return [flag for mount in mounts if (flag := _run_mount_flag(mount, ctx))]
+    flags: list[str] = []
+    for index, mount in enumerate(mounts):
+        flag = _run_mount_flag(
+            mount,
+            ctx,
+            pin_digest=pin_digest,
+            resolved_digests=resolved_digests,
+            canonical_source=canonical_source,
+            staged_source=(
+                staged_bind_sources.get(index) if staged_bind_sources is not None else None
+            ),
+        )
+        if flag:
+            flags.append(flag)
+    return flags
 
 
-def _run_mount_prefix(mounts: Sequence[RunMount], ctx: RenderContext) -> str:
+def _run_mount_prefix(
+    mounts: Sequence[RunMount],
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> str:
     """Format active ``--mount=...`` flags as a leading prefix for shell-form ``RUN``."""
-    return "".join(f"{flag} " for flag in _run_mount_flags(mounts, ctx))
+    return "".join(
+        f"{flag} "
+        for flag in _run_mount_flags(
+            mounts,
+            ctx,
+            pin_digest=pin_digest,
+            resolved_digests=resolved_digests,
+            canonical_source=canonical_source,
+            staged_bind_sources=staged_bind_sources,
+        )
+    )
 
 
-def _render_run_commands(layer: RunCommands, ctx: RenderContext) -> list[str]:
+def _mount_comment(
+    mount: RunMount, *, canonical_source: bool, staged_source: str | None = None
+) -> str:
+    """Format one mount as a constructor-style annotation for a layer comment.
+
+    Only the fields that distinguish the mount are shown, in a stable, readable
+    order; defaults are omitted except the cache sharing mode, which the
+    rendered flag always states. The annotation stays compact, deterministic,
+    and readable next to the directive. A host bind renders the staged context
+    path when building, otherwise its canonical source when the caller asked
+    for host-independent output, otherwise the path the caller wrote, plus its
+    ``ignore`` patterns because they change what the command sees. Stage mounts
+    name their stage rather than repr the ``StageSpec``, and no host
+    ``context_dir`` or secret value can reach the comment.
+    """
+    match mount:
+        case CacheMount():
+            params = [
+                f"target={json.dumps(mount.target)}",
+                f"sharing={json.dumps(mount.sharing)}",
+            ]
+            if mount.id is not None:
+                params.append(f"id={json.dumps(mount.id)}")
+            if mount.uid is not None:
+                params.append(f"uid={mount.uid}")
+            if mount.gid is not None:
+                params.append(f"gid={mount.gid}")
+            if mount.mode is not None:
+                params.append(f"mode={json.dumps(mount.mode)}")
+            return f"CacheMount({', '.join(params)})"
+        case SecretMount():
+            params = [f"id={json.dumps(mount.id)}"]
+            if mount.target is not None:
+                params.append(f"target={json.dumps(mount.target)}")
+            if mount.required:
+                params.append("required=True")
+            if mount.mode is not None:
+                params.append(f"mode={json.dumps(mount.mode)}")
+            if mount.uid is not None:
+                params.append(f"uid={mount.uid}")
+            if mount.gid is not None:
+                params.append(f"gid={mount.gid}")
+            return f"SecretMount({', '.join(params)})"
+        case BindMount():
+            params = [f"target={json.dumps(mount.target)}"]
+            if mount.from_stage is not None:
+                params.append(f"from_stage={json.dumps(mount.from_stage.name)}")
+            elif mount.from_image is not None:
+                params.append(f"from_image={json.dumps(mount.from_image)}")
+            source = _bind_mount_source(
+                mount, canonical_source=canonical_source, staged_source=staged_source
+            )
+            if source is not None:
+                params.append(f"source={json.dumps(source)}")
+            if mount.ignore:
+                params.append(f"ignore={json.dumps(list(mount.ignore))}")
+            if mount.rw:
+                params.append("rw=True")
+            return f"BindMount({', '.join(params)})"
+        case _:
+            assert_never(mount)
+
+
+def _run_mounts_comment(
+    mounts: Sequence[RunMount],
+    *,
+    canonical_source: bool,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> str:
+    """Format the `` mounts=[...]`` suffix for a ``RUN`` layer comment.
+
+    An empty mount tuple adds no suffix, which leaves every existing comment and
+    canonical hash for an unmounted ``RUN`` byte-for-byte unchanged. A staged
+    bind source replaces the host path so a build Dockerfile never names the
+    caller's filesystem.
+    """
+    if not mounts:
+        return ""
+    summaries = ", ".join(
+        _mount_comment(
+            mount,
+            canonical_source=canonical_source,
+            staged_source=(
+                staged_bind_sources.get(index) if staged_bind_sources is not None else None
+            ),
+        )
+        for index, mount in enumerate(mounts)
+    )
+    return f" mounts=[{summaries}]"
+
+
+def _render_run_commands(
+    layer: RunCommands,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
     cmds_repr = ", ".join(json.dumps(cmd) for cmd in layer.commands)
     chained = " && ".join(layer.commands)
-    prefix = _run_mount_prefix(layer.mounts, ctx)
-    return [f"# run_commands({cmds_repr})", f"RUN {prefix}{chained}"]
+    prefix = _run_mount_prefix(
+        layer.mounts,
+        ctx,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    mounts_comment = _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    return [f"# run_commands({cmds_repr}){mounts_comment}", f"RUN {prefix}{chained}"]
 
 
 def _heredoc_delimiter(script: str) -> str:
@@ -1297,7 +1548,15 @@ def _heredoc(script: str, interpreter: str) -> str:
     return f"<<'{delimiter}'{interpreter}\n{script}{delimiter}"
 
 
-def _render_run_script(layer: RunScript, ctx: RenderContext) -> list[str]:
+def _render_run_script(
+    layer: RunScript,
+    ctx: RenderContext,
+    *,
+    pin_digest: bool,
+    resolved_digests: Mapping[str, str] | None,
+    canonical_source: bool = False,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> list[str]:
     """Render a multiline script as a BuildKit heredoc or its portable equivalent.
 
     BuildKit appends the heredoc body to the instruction: with no interpreter it
@@ -1314,10 +1573,29 @@ def _render_run_script(layer: RunScript, ctx: RenderContext) -> list[str]:
     else:
         comment = f"# run_script(shell={json.dumps(list(layer.shell))})"
         interpreter = f" {shlex.join(layer.shell)}"
+    comment += _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
     if ctx.buildkit:
-        mount_prefix = _run_mount_prefix(layer.mounts, ctx)
+        mount_prefix = _run_mount_prefix(
+            layer.mounts,
+            ctx,
+            pin_digest=pin_digest,
+            resolved_digests=resolved_digests,
+            canonical_source=canonical_source,
+            staged_bind_sources=staged_bind_sources,
+        )
         return [comment, f"RUN {mount_prefix}{_heredoc(layer.script, interpreter)}"]
-    mount_flags = _run_mount_flags(layer.mounts, ctx)
+    mount_flags = _run_mount_flags(
+        layer.mounts,
+        ctx,
+        pin_digest=pin_digest,
+        resolved_digests=resolved_digests,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
     active_shell = [*(ctx.shell or ("/bin/sh", "-c"))]
     if layer.shell is None:
         return [comment, _exec_run(mount_flags, [*active_shell, layer.script])]
@@ -1704,17 +1982,12 @@ def _render_copy_from_image(
     resolved_digests: Mapping[str, str] | None = None,
 ) -> list[str]:
     image = layer.image
-    from_ref = image
-    if (
-        spec.pin_digest
-        and "@" not in image
-        and resolved_digests is not None
-        and image in resolved_digests
-    ):
-        from_ref = validate_image_ref(
-            f"{image}@{resolved_digests[image]}",
-            field="copy_from_image image",
-        )
+    from_ref = _pinned_image_ref(
+        image,
+        pin_digest=spec.pin_digest,
+        resolved_digests=resolved_digests,
+        field="copy_from_image image",
+    )
     srcs_str, copy_flags, comment_args = _format_copy_parts(
         layer.src, layer.dest, layer.chown, layer.chmod
     )

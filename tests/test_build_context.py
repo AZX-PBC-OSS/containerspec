@@ -2542,6 +2542,63 @@ class TestRepoRelativeContextStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_lockfile_layer_host_binds_keep_their_repository_paths(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "backend").mkdir(parents=True)
+        (root / "frontend").mkdir(parents=True)
+        (root / "backend" / "pyproject.toml").write_text(
+            "[project]\nname = 'demo'\n", encoding="utf-8"
+        )
+        (root / "backend" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (root / "frontend" / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+        (root / "frontend" / "pnpm-lock.yaml").write_text(
+            "lockfileVersion: '9.0'\n", encoding="utf-8"
+        )
+        spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=root)
+            .workdir("/app")
+            .uv_sync(
+                no_install_project=True,
+                mounts=[
+                    BindMount("/app/pyproject.toml", source="backend/pyproject.toml"),
+                    BindMount("/app/uv.lock", source="backend/uv.lock"),
+                ],
+            )
+            .pnpm_install_lockfile(
+                mounts=[
+                    BindMount("/app/package.json", source="frontend/package.json"),
+                    BindMount("/app/pnpm-lock.yaml", source="frontend/pnpm-lock.yaml"),
+                ]
+            )
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert (
+                "--mount=type=bind,source=backend/pyproject.toml,target=/app/pyproject.toml"
+                in dockerfile
+            )
+            assert "--mount=type=bind,source=backend/uv.lock,target=/app/uv.lock" in dockerfile
+            assert (
+                "--mount=type=bind,source=frontend/package.json,target=/app/package.json"
+                in dockerfile
+            )
+            assert (
+                "--mount=type=bind,source=frontend/pnpm-lock.yaml,target=/app/pnpm-lock.yaml"
+                in dockerfile
+            )
+            staged = Path(context_dir)
+            assert (staged / "backend" / "uv.lock").read_text(encoding="utf-8") == "version = 1\n"
+            assert (staged / "frontend" / "pnpm-lock.yaml").read_text(
+                encoding="utf-8"
+            ) == "lockfileVersion: '9.0'\n"
+            assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+            assert not os.path.samefile(
+                staged / "backend" / "uv.lock", root / "backend" / "uv.lock"
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_source_without_a_context_dir_keeps_a_synthetic_path(self, tmp_path: Path) -> None:
         root = self._repo(tmp_path)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(

@@ -559,7 +559,7 @@ def _local_staged_sources(spec: ImageSpec) -> list[tuple[str, str | None, bool]]
     """Return ``(src, context_dir, is_dir)`` for every local source ``spec`` stages."""
     from containerspec import _graph
     from containerspec._staging import resolve_copy_host_path
-    from containerspec.layers import BindMount, Copy, RunCommands, RunScript
+    from containerspec.layers import BindMount, Copy, layer_mounts
 
     sources: list[tuple[str, str | None, bool]] = []
     for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
@@ -572,18 +572,18 @@ def _local_staged_sources(spec: ImageSpec) -> list[tuple[str, str | None, bool]]
                         else resolve_copy_host_path(src, layer.context_dir).is_dir()
                     )
                     sources.append((src, layer.context_dir, is_dir))
-            elif isinstance(layer, RunCommands | RunScript):
-                for mount in layer.mounts:
-                    if (
-                        isinstance(mount, BindMount)
-                        and mount.from_stage is None
-                        and mount.from_image is None
-                        and mount.source is not None
-                    ):
-                        is_dir = resolve_copy_host_path(
-                            mount.source, mount.context_dir, label="bind mount"
-                        ).is_dir()
-                        sources.append((mount.source, mount.context_dir, is_dir))
+                continue
+            for mount in layer_mounts(layer):
+                if (
+                    isinstance(mount, BindMount)
+                    and mount.from_stage is None
+                    and mount.from_image is None
+                    and mount.source is not None
+                ):
+                    is_dir = resolve_copy_host_path(
+                        mount.source, mount.context_dir, label="bind mount"
+                    ).is_dir()
+                    sources.append((mount.source, mount.context_dir, is_dir))
     return sources
 
 

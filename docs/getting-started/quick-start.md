@@ -719,10 +719,12 @@ Key portable rendering and user-switching behaviors:
   `switch_user()`. With `create_home=False`, creation still records `home` in
   `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry
   untouched; render-time optional cache
-  mounts are omitted and `uv_pip_install()` renders `--no-cache`,
+  mounts are omitted, `uv_pip_install()` and `uv_sync()` render `--no-cache`,
+  `pnpm_install_lockfile()` omits `--store-dir`,
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
-  literal value, and the installers that render the home path — `add_python()`, `nvm_install()`, `pnpm_install()`,
-  `uvx_install()`, `rust_install()`, `brew_install()` — raise `ValueError`.
+  literal value, and the installers that render the home path (`add_python()`,
+  `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
+  `rust_install()`, `brew_install()`) raise `ValueError`.
   `npm_install()`, `yarn_install()`, and `go_install()` omit their optional home
   cache mounts and still render, while still writing caches or global installs
   under the container's `$HOME`; `cargo_install()` mounts `/opt/cargo/registry`

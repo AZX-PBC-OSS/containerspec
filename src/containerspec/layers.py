@@ -423,9 +423,9 @@ class BindMount:
 
     A bind mount makes files available to a single command without baking them
     into an image layer. Host sources are hashed when attached through
-    :meth:`ImageSpec.run_commands`, :meth:`ImageSpec.run_script`, or
-    :meth:`ImageSpec.uv_sync`, and :meth:`ImageSpec.build` stages them into an
-    isolated build context.
+    :meth:`ImageSpec.run_commands`, :meth:`ImageSpec.run_script`,
+    :meth:`ImageSpec.uv_sync`, or :meth:`ImageSpec.pnpm_install_lockfile`, and
+    :meth:`ImageSpec.build` stages them into an isolated build context.
 
     Args:
         target: Container path where the files appear. Absolute paths and paths
@@ -608,8 +608,9 @@ class BindMount:
             raise SpecValidationError(
                 f"BindMount({self.target!r}) with a host source has no recorded content "
                 "hash. Attach it with ImageSpec.run_commands(mounts=[...]), "
-                "ImageSpec.run_script(mounts=[...]), or ImageSpec.uv_sync(mounts=[...]) so "
-                "its source is hashed, or pass content_hash= explicitly."
+                "ImageSpec.run_script(mounts=[...]), ImageSpec.uv_sync(mounts=[...]), "
+                "or ImageSpec.pnpm_install_lockfile(mounts=[...]) so its source is "
+                "hashed, or pass content_hash= explicitly."
             )
         return self.content_hash
 
@@ -856,6 +857,62 @@ class UvSync(Layer):
                 "selects every extra. Pass one of extra= or all_extras=."
             )
         _validate_run_mounts(self.mounts, field="uv_sync mounts")
+
+
+@dataclass(frozen=True)
+class PnpmInstallLockfile(Layer):
+    """Install a project's locked dependencies with ``pnpm install``.
+
+    ``pnpm install`` reads ``package.json`` and ``pnpm-lock.yaml`` from the active
+    ``WORKDIR``, so copy both into the image first and set the workdir to that
+    directory. The command renders as one exec-form ``RUN``, so an active
+    ``SHELL`` layer cannot change how its argv is interpreted. Run
+    :class:`PnpmSetup` first when the image does not already provide ``pnpm``.
+
+    With BuildKit and a statically known home directory, the layer mounts
+    ``$HOME/.local/share/pnpm/store`` as a cache and names it with an explicit
+    ``--store-dir``: a preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would
+    otherwise move the store back into an image layer. Without a usable cache
+    mount (portable rendering, an unknown non-root user, or ``create_home=False``
+    without a home) pnpm keeps its own default store location. A caller
+    ``CacheMount`` on that same directory replaces the derived mount, so its
+    ``id``, ``sharing``, and ownership win without a duplicate target.
+
+    Args:
+        frozen_lockfile: Install the lockfile exactly as written
+            (``--frozen-lockfile``). When ``False`` the layer passes an explicit
+            ``--no-frozen-lockfile``, so an image that sets ``CI=true`` cannot
+            silently turn the install back into a frozen one.
+        prod: Skip devDependencies (``--prod``).
+        offline: Install only from the store and the local cache (``--offline``).
+        ignore_scripts: Do not run package lifecycle scripts
+            (``--ignore-scripts``).
+        mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
+            :class:`BindMount` values, rendered in caller order. Host bind
+            sources are hashed when attached and staged into the build context
+            by :meth:`ImageSpec.build`.
+
+    Raises:
+        SpecValidationError: If a flag is not a bool or a mount field is invalid.
+            Portable (``buildkit=False``) rendering also raises for a bind or
+            secret mount because it cannot express one.
+        TypeError: If ``mounts`` is not a tuple, or a mount is not one of the
+            supported mount types.
+    """
+
+    _: KW_ONLY
+    frozen_lockfile: bool = True
+    prod: bool = False
+    offline: bool = False
+    ignore_scripts: bool = False
+    mounts: tuple[RunMount, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_bool(self.frozen_lockfile, field="pnpm_install_lockfile frozen_lockfile")
+        validate_bool(self.prod, field="pnpm_install_lockfile prod")
+        validate_bool(self.offline, field="pnpm_install_lockfile offline")
+        validate_bool(self.ignore_scripts, field="pnpm_install_lockfile ignore_scripts")
+        _validate_run_mounts(self.mounts, field="pnpm_install_lockfile mounts")
 
 
 @dataclass(frozen=True)
@@ -1188,6 +1245,45 @@ class PnpmInstall(_PackageInstall):
 
 
 @dataclass(frozen=True)
+class PnpmSetup(Layer):
+    """Install the pnpm CLI by itself, without installing a global package.
+
+    Use this on an image that already provides Node and npm, such as an official
+    ``node:*-slim`` image or one built with :class:`NvmInstall`, when a later
+    layer only needs ``pnpm`` itself, for example
+    :class:`PnpmInstallLockfile`. Unlike :class:`PnpmInstall`, it does not
+    require at least one package, so bootstrapping stays separate from
+    installing tools.
+
+    The rendered install depends on the active user. As root, pnpm lands in the
+    image's npm global prefix and ``PNPM_HOME`` points at ``/opt/pnpm``, which a
+    later non-root ``USER`` can still traverse. As a non-root user, pnpm installs
+    under ``{home}/.local`` through an explicit ``--prefix``, because a non-root
+    account cannot write the image's root-owned global prefix. A non-root account
+    whose home cannot be resolved at render time fails closed.
+
+    The layer deliberately takes no BuildKit mounts: installing the pnpm CLI
+    downloads one small package, and the store cache that pays off belongs to
+    :class:`PnpmInstallLockfile`.
+
+    Args:
+        pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as
+            ``"9.12.0"``. ``None`` installs the latest release.
+
+    Raises:
+        SpecValidationError: If ``pnpm_version`` is not an exact SemVer 2.0.0
+            release. Rendering also raises when a non-root user's home cannot be
+            resolved.
+    """
+
+    pnpm_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.pnpm_version is not None:
+            validate_npm_version(self.pnpm_version, field="pnpm_setup pnpm_version")
+
+
+@dataclass(frozen=True)
 class BrewInstall(_PackageInstall):
     _LABEL: ClassVar[str] = "brew_install"
 
@@ -1296,6 +1392,7 @@ type AnyLayer = (
     | RunCommands
     | RunScript
     | UvSync
+    | PnpmInstallLockfile
     | Workdir
     | Chown
     | User
@@ -1311,6 +1408,7 @@ type AnyLayer = (
     | NvmInstall
     | NpmInstall
     | PnpmInstall
+    | PnpmSetup
     | BrewInstall
     | RustInstall
     | CargoInstall
@@ -1334,7 +1432,7 @@ def layer_mounts(layer: AnyLayer) -> tuple[RunMount, ...]:
     method that was called.
     """
     match layer:
-        case RunCommands() | RunScript() | UvSync():
+        case RunCommands() | RunScript() | UvSync() | PnpmInstallLockfile():
             return layer.mounts
         case _:
             return ()
@@ -1383,6 +1481,8 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
             _require_buildkit_for_run_mounts("run_commands", layer.mounts)
         case UvSync():
             _require_buildkit_for_run_mounts("uv_sync", layer.mounts)
+        case PnpmInstallLockfile():
+            _require_buildkit_for_run_mounts("pnpm_install_lockfile", layer.mounts)
         case RunScript():
             _require_buildkit_for_run_mounts("run_script", layer.mounts)
             if layer.shell is None and layer.script.startswith("#!"):
@@ -1634,6 +1734,24 @@ def layer_payload(
                     for mount in layer.mounts
                 ]
             return uv_sync_payload
+        case PnpmInstallLockfile():
+            lockfile_payload: dict[str, Any] = {"type": "pnpm_install_lockfile"}
+            if not layer.frozen_lockfile:
+                lockfile_payload["frozen_lockfile"] = False
+            if layer.prod:
+                lockfile_payload["prod"] = True
+            if layer.offline:
+                lockfile_payload["offline"] = True
+            if layer.ignore_scripts:
+                lockfile_payload["ignore_scripts"] = True
+            if layer.mounts:
+                lockfile_payload["mounts"] = [
+                    _run_mount_payload(
+                        mount, resolved_digests=resolved_digests, pin_digest=pin_digest
+                    )
+                    for mount in layer.mounts
+                ]
+            return lockfile_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}
         case Chown():
@@ -1726,6 +1844,11 @@ def layer_payload(
             if layer.pnpm_version is not None:
                 pnpm_payload["pnpm_version"] = layer.pnpm_version
             return pnpm_payload
+        case PnpmSetup():
+            setup_payload: dict[str, Any] = {"type": "pnpm_setup"}
+            if layer.pnpm_version is not None:
+                setup_payload["pnpm_version"] = layer.pnpm_version
+            return setup_payload
         case BrewInstall():
             return {"type": "brew_install", "packages": list(layer.packages)}
         case RustInstall():

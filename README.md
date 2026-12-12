@@ -177,7 +177,9 @@ query tokens directly in requirements.
 |--------|---------|-------|
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
+| `pnpm_setup(pnpm_version=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and `/opt/pnpm/bin` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. A non-root account whose home cannot be resolved fails closed at render time. |
 | `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
+| `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; a caller `CacheMount` on that same directory replaces the derived mount, and pnpm's own store default applies whenever no store mount is emitted. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. |
 | `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
@@ -1000,10 +1002,11 @@ the original creation command unchanged.
 With `create_home=False`, creation still records `home` in `/etc/passwd`
 (driving runtime `$HOME`), whereas reuse leaves an existing entry untouched;
 render-time consumers treat the account as having no
-statically known home: optional cache mounts are omitted and `uv_pip_install()`
-renders `--no-cache`, `BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
+statically known home: optional cache mounts are omitted, `uv_pip_install()` and
+`uv_sync()` render `--no-cache`, `pnpm_install_lockfile()` omits `--store-dir`,
+`BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
 has a statically known literal value, and the installers that render the home path into the Dockerfile —
-`add_python()`, `nvm_install()`, `pnpm_install()`, `uvx_install()`,
+`add_python()`, `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
 `rust_install()`, `brew_install()` — raise `ValueError` rather than falling back
 to `/home/<name>`. `npm_install()`, `yarn_install()`, and `go_install()` omit
 their optional home cache mounts and still render, while still writing caches or
@@ -1204,8 +1207,9 @@ instead of running with an empty secret file.
 source=None, from_stage=None, from_image=None, rw=False, content_hash=None,
 ignore=(), context_dir=None)` attaches `--mount=type=bind`, so one `RUN` can
 read files that never become image layers. A host bind names a host file or
-directory; `run_commands()` and `run_script()` hash it at construction time and
-`build()` stages it into the isolated build context:
+directory; `run_commands()`, `run_script()`, `uv_sync()`, and
+`pnpm_install_lockfile()` hash it at construction time and `build()` stages it
+into the isolated build context:
 
 ```python
 from containerspec import BindMount, ImageSpec
@@ -1257,7 +1261,7 @@ runtime = (
 
 A `from_stage` mount registers that stage and its transitive dependencies, so
 the stage graph stays complete whether the mount is added fluently or through a
-direct `RunCommands`/`RunScript`. BuildKit and Buildah builds both accept bind
+directly constructed run layer. BuildKit and Buildah builds both accept bind
 mounts. `to_dockerfile(buildkit=False)` and `buildkit=False` hashing raise
 `ValueError` for any bind mount rather than emitting a command that would read
 the wrong files.

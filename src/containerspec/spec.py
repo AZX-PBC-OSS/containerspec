@@ -42,6 +42,8 @@ from containerspec.layers import (
     PacmanInstall,
     PipInstall,
     PnpmInstall,
+    PnpmInstallLockfile,
+    PnpmSetup,
     RunCommands,
     RunMount,
     RunScript,
@@ -983,10 +985,11 @@ class ImageSpec:
                 ``ENV HOME`` is already active. In either
                 case, render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` and ``uv_sync()`` render ``--no-cache``,
-                ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a statically known literal
-                value), and installers that
+                ``pnpm_install_lockfile()`` omits ``--store-dir``,
+                ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a
+                statically known literal value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
-                ``pnpm_install()``, ``uvx_install()``, ``rust_install()``,
+                ``pnpm_install()``, ``pnpm_setup()``, ``uvx_install()``, ``rust_install()``,
                 ``brew_install()``) fail fast. To opt back in after provisioning a
                 writable directory outside ``.user()``, either record the matching
                 ``home=`` on ``.user(..., create_home=False, home="/var/lib/app")``
@@ -1441,6 +1444,94 @@ class ImageSpec:
             packages,
         )
 
+    def pnpm_setup(self, pnpm_version: str | None = None) -> ImageSpec:
+        """Install the pnpm CLI on its own, without installing a global package.
+
+        Use this when a later layer needs ``pnpm`` itself, for example
+        :meth:`pnpm_install_lockfile`, on an image that already provides Node and
+        npm. Calling :meth:`pnpm_install` instead requires at least one package
+        and installs it too.
+
+        The rendered install follows the active user. As root, pnpm lands in the
+        image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and
+        ``/opt/pnpm/bin`` on ``PATH``. As a non-root user, it installs under
+        ``{home}/.local`` with an explicit ``--prefix``, so it works on an
+        official ``node:*-slim`` image after :meth:`user` without
+        :meth:`nvm_install`, and points ``PNPM_HOME`` and ``PATH`` at that
+        user's own directories.
+
+        Args:
+            pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as
+                ``"9.12.0"``. ``None`` installs the latest release.
+
+        Raises:
+            ValueError: If ``pnpm_version`` is not an exact SemVer 2.0.0 release.
+        """
+        return self._with(PnpmSetup(pnpm_version=pnpm_version))
+
+    def pnpm_install_lockfile(
+        self,
+        *,
+        frozen_lockfile: bool = True,
+        prod: bool = False,
+        offline: bool = False,
+        ignore_scripts: bool = False,
+        mounts: Sequence[RunMount] = (),
+    ) -> ImageSpec:
+        """Install a project's locked dependencies with ``pnpm install``.
+
+        Copy ``package.json`` and ``pnpm-lock.yaml`` into the image,
+        ``workdir()`` into that directory, then call this method. The layer
+        renders one exec-form ``RUN ["pnpm", "install", ...]``, so it is
+        unaffected by an active ``SHELL``. Run :meth:`pnpm_setup` first when the
+        image does not already provide ``pnpm``.
+
+        With BuildKit and a statically known home directory, the layer mounts
+        ``$HOME/.local/share/pnpm/store`` as a cache and passes an explicit
+        ``--store-dir``, so a preceding ``PNPM_HOME=/opt/pnpm`` cannot move the
+        store into the image layer. Without a usable cache mount (portable
+        rendering, an unknown non-root user, or ``create_home=False`` without a
+        home) pnpm keeps its own default store location. A caller
+        ``CacheMount`` on that same directory replaces the derived mount, so its
+        ``id``, ``sharing``, and ownership win without duplicating the target.
+
+        Args:
+            frozen_lockfile: Install the lockfile exactly as written
+                (``--frozen-lockfile``). When ``False`` the layer passes an
+                explicit ``--no-frozen-lockfile``, so an image that sets
+                ``CI=true`` cannot silently force a frozen install.
+            prod: Skip devDependencies (``--prod``).
+            offline: Install only from the store and the local cache
+                (``--offline``).
+            ignore_scripts: Do not run package lifecycle scripts
+                (``--ignore-scripts``).
+            mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
+                order. They behave as they do in :meth:`run_commands`: cache and
+                secret mounts inherit the active non-root user's ownership
+                unless ``uid``/``gid`` is set, a bind mount's host source is
+                hashed when attached and staged by :meth:`build`, and a bind or
+                secret mount requires BuildKit.
+
+        Raises:
+            ValueError: If a flag is not a bool or a mount field or source
+                combination is invalid.
+            TypeError: If ``mounts`` is not a sequence, or a mount is not a
+                :class:`CacheMount`, :class:`SecretMount`, or :class:`BindMount`.
+            FileNotFoundError: If a host bind source does not exist when its
+                content is hashed.
+        """
+        return self._prepare_run_mounts(
+            mounts,
+            method="pnpm_install_lockfile",
+            build_layer=lambda prepared: PnpmInstallLockfile(
+                frozen_lockfile=frozen_lockfile,
+                prod=prod,
+                offline=offline,
+                ignore_scripts=ignore_scripts,
+                mounts=prepared,
+            ),
+        )
+
     def brew_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(BrewInstall, packages)
 
@@ -1498,8 +1589,9 @@ class ImageSpec:
             buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
                 rendering (``False``). A layer portable rendering cannot express (an
                 explicit ``add_python(uv_version=...)``, a ``SecretMount`` or
-                ``BindMount`` on ``run_commands()``, ``run_script()``, or
-                ``uv_sync()``, a ``run_script()`` body with a leading ``#!``
+                ``BindMount`` on ``run_commands()``, ``run_script()``,
+                ``uv_sync()``, or ``pnpm_install_lockfile()``, a ``run_script()``
+                body with a leading ``#!``
                 shebang, or ``COPY --chmod``) requires ``buildkit=True`` and raises
                 ``ValueError`` before any I/O.
 
@@ -1650,8 +1742,9 @@ class ImageSpec:
 
         A layer portable rendering cannot express (an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
-        ``run_commands()``, ``run_script()``, or ``uv_sync()``, a ``run_script()``
-        body with a leading ``#!`` shebang, or ``COPY --chmod``) requires
+        ``run_commands()``, ``run_script()``, ``uv_sync()``, or
+        ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
+        ``#!`` shebang, or ``COPY --chmod``) requires
         ``buildkit=True`` and raises ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
@@ -1772,10 +1865,11 @@ class ImageSpec:
         must be present (extra valid entries are allowed); malformed or incomplete
         mappings raise ``ValueError``.
 
-        A layer portable rendering cannot express — an explicit
+        A layer portable rendering cannot express, such as an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
-        ``run_commands()``, ``run_script()``, or ``uv_sync()``, a ``run_script()``
-        body with a leading ``#!`` shebang, or ``COPY --chmod`` — requires
+        ``run_commands()``, ``run_script()``, ``uv_sync()``, or
+        ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
+        ``#!`` shebang, or ``COPY --chmod``, requires
         ``buildkit=True`` and raises ``ValueError`` otherwise. Portable ``add_python()`` rendering can
         only verify the built-in uv tarball against its baked-in checksums.
 
@@ -2069,7 +2163,8 @@ class ImageSpec:
         build externally with ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
         ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
-        ``run_script()``, or ``uv_sync()``, a ``run_script()`` body with a leading
+        ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
+        ``run_script()`` body with a leading
         ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
         backend and raises ``ValueError`` before staging or backend execution
         otherwise. Invalid ``build_args``, ``platform``,

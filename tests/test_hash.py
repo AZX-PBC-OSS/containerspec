@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import BindMount, CacheMount, ImageSpec, SecretMount, SpecValidationError
-from containerspec.layers import Chown, RunCommands, UvSync
+from containerspec.layers import Chown, PnpmInstallLockfile, PnpmSetup, RunCommands, UvSync
 from tests.conftest import _sha256_digest
 
 
@@ -999,6 +999,84 @@ class TestUvSyncHash:
         assert len(portable) == 64
         assert portable != spec.content_hash(client=None)
         assert "--no-cache" in spec.to_dockerfile(buildkit=False)
+
+
+class TestPnpmSetupHash:
+    def test_the_direct_layer_and_the_fluent_method_share_one_identity(self) -> None:
+        fluent = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup("9.12.3")
+        direct = ImageSpec(base="node:22-slim", pin_digest=False, layers=(PnpmSetup("9.12.3"),))
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
+    def test_the_release_pin_changes_the_identity(self) -> None:
+        base = ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+        assert base.pnpm_setup().content_hash(client=None) != base.pnpm_setup(
+            "9.12.3"
+        ).content_hash(client=None)
+
+
+class TestPnpmInstallLockfileHash:
+    def test_the_direct_layer_and_the_fluent_method_share_one_identity(self) -> None:
+        fluent = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            frozen_lockfile=False, prod=True
+        )
+        direct = ImageSpec(
+            base="node:22-slim",
+            pin_digest=False,
+            layers=(PnpmInstallLockfile(frozen_lockfile=False, prod=True),),
+        )
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        "configure",
+        [
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(frozen_lockfile=False),
+                id="editable-lockfile",
+            ),
+            pytest.param(lambda spec: spec.pnpm_install_lockfile(prod=True), id="prod"),
+            pytest.param(lambda spec: spec.pnpm_install_lockfile(offline=True), id="offline"),
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(ignore_scripts=True),
+                id="ignore-scripts",
+            ),
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(mounts=[CacheMount("/var/cache/build")]),
+                id="cache-mount",
+            ),
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(
+                    mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")]
+                ),
+                id="bind-mount",
+            ),
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(mounts=[SecretMount("npm_token")]),
+                id="secret-mount",
+            ),
+        ],
+    )
+    def test_every_option_changes_the_identity(
+        self, configure: Callable[[ImageSpec], ImageSpec]
+    ) -> None:
+        base = ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+        assert base.pnpm_install_lockfile().content_hash(client=None) != configure(
+            base
+        ).content_hash(client=None)
+
+    def test_portable_hash_degrades_the_store_mount_instead_of_failing(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
+
+        portable = spec.content_hash(client=None, buildkit=False)
+
+        assert len(portable) == 64
+        assert portable != spec.content_hash(client=None)
+        assert "--store-dir" not in spec.to_dockerfile(buildkit=False)
 
 
 class TestRunScriptHash:

@@ -4230,3 +4230,318 @@ class TestUvSyncRendering:
     ) -> None:
         with pytest.raises(SpecValidationError, match=match):
             self._spec().uv_sync(mounts=[mount]).to_dockerfile(buildkit=False)
+
+
+class TestPnpmSetupRendering:
+    """``pnpm_setup()`` bootstraps pnpm where the active user can write."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+    def test_installs_into_the_root_global_prefix(self) -> None:
+        df = self._spec().pnpm_setup().to_dockerfile()
+
+        assert "# pnpm_setup()" in df
+        assert 'RUN ["npm", "install", "-g", "pnpm"]' in df
+        assert "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:$PATH" in df
+
+    def test_pins_the_bootstrap_release(self) -> None:
+        df = self._spec().pnpm_setup("9.12.3").to_dockerfile()
+
+        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df
+        assert '# pnpm_setup("9.12.3")' in df
+
+    def test_non_root_installs_under_its_own_home(self) -> None:
+        df = self._spec().user(uid=1000, gid=1001, name="app").pnpm_setup().to_dockerfile()
+
+        assert 'RUN ["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]' in df
+        assert (
+            "ENV PNPM_HOME=/home/app/.local/share/pnpm\n"
+            "ENV PATH=/home/app/.local/share/pnpm/bin:/home/app/.local/bin:$PATH"
+        ) in df
+        assert "/opt/pnpm" not in df
+
+    def test_reused_account_installs_under_the_home_it_reports(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app", home="/srv/app", on_conflict="reuse")
+            .pnpm_setup()
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["npm", "install", "-g", "--prefix", "/srv/app/.local", "pnpm"]' in df
+        assert "ENV PNPM_HOME=/srv/app/.local/share/pnpm" in df
+
+    def test_custom_env_home_moves_the_install(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app")
+            .env({"HOME": "/var/lib/app"})
+            .pnpm_setup()
+            .to_dockerfile()
+        )
+
+        assert '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]' in df
+        assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
+
+    def test_create_home_false_accepts_a_provisioned_home_opt_in(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app", create_home=False, home="/var/lib/app")
+            .chown("/var/lib/app")
+            .switch_user("app", home="/var/lib/app")
+            .pnpm_setup()
+            .to_dockerfile()
+        )
+
+        assert '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]' in df
+        assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_renders_without_buildkit(self, buildkit: bool) -> None:
+        df = self._spec().pnpm_setup().to_dockerfile(buildkit=buildkit)
+
+        assert 'RUN ["npm", "install", "-g", "pnpm"]' in df
+        assert "--mount" not in df
+
+    def test_an_active_shell_does_not_change_the_command(self) -> None:
+        df = (
+            self._spec()
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .pnpm_setup("9.12.3")
+            .to_dockerfile()
+        )
+
+        assert _single_run(df) == ["npm", "install", "-g", "pnpm@9.12.3"]
+
+    @pytest.mark.parametrize(
+        ("context", "match"),
+        [
+            pytest.param("numeric", "numeric USER", id="unknown-numeric-user"),
+            pytest.param("expanded-home", "variable expansion", id="expanded-env-home"),
+            pytest.param("unsafe-home", "not a safe absolute", id="unsafe-env-home"),
+        ],
+    )
+    def test_fails_closed_when_a_non_root_home_cannot_be_resolved(
+        self, context: str, match: str
+    ) -> None:
+        spec = self._spec()
+        if context == "numeric":
+            spec = spec.switch_user("1000")
+        elif context == "expanded-home":
+            spec = spec.user(uid=1000, gid=1000, name="app").env({"HOME": "$APP_HOME"}, expand=True)
+        else:
+            spec = spec.user(uid=1000, gid=1000, name="app").env({"HOME": "relative/home"})
+
+        with pytest.raises(SpecValidationError, match=match):
+            spec.pnpm_setup().to_dockerfile()
+
+
+class TestPnpmInstallLockfileRendering:
+    """``pnpm_install_lockfile()`` installs the lockfile into the mounted store."""
+
+    _ROOT_STORE = "/root/.local/share/pnpm/store"
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+    def test_installs_the_frozen_lockfile_into_the_mounted_store(self) -> None:
+        df = self._spec().pnpm_install_lockfile().to_dockerfile()
+
+        assert "# pnpm_install_lockfile()" in df
+        assert (
+            f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}"]'
+        ) in df
+        assert df.count('"pnpm", "install"') == 1
+
+    def test_renders_every_selected_option_in_a_deterministic_order(self) -> None:
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(
+                frozen_lockfile=False, prod=True, offline=True, ignore_scripts=True
+            )
+            .to_dockerfile()
+        )
+
+        assert _single_run(df) == [
+            "pnpm",
+            "install",
+            "--no-frozen-lockfile",
+            "--prod",
+            "--offline",
+            "--ignore-scripts",
+            "--store-dir",
+            self._ROOT_STORE,
+        ]
+        assert (
+            "# pnpm_install_lockfile(frozen_lockfile=False, prod=True, offline=True, "
+            "ignore_scripts=True)"
+        ) in df
+
+    def test_non_root_creates_the_store_parent_before_mounting_it(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        guard = 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]'
+        mounted = (
+            "RUN --mount=type=cache,target=/home/app/.local/share/pnpm/store,"
+            "sharing=locked,uid=1000,gid=1001 "
+            '["pnpm", "install", "--frozen-lockfile", '
+            '"--store-dir", "/home/app/.local/share/pnpm/store"]'
+        )
+        assert f"{guard}\n{mounted}" in df
+
+    def test_root_never_creates_a_store_parent(self) -> None:
+        df = self._spec().pnpm_install_lockfile().to_dockerfile()
+
+        assert '"mkdir"' not in df
+
+    def test_a_callers_cache_mount_on_the_store_replaces_the_derived_mount(self) -> None:
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(
+                mounts=[CacheMount(self._ROOT_STORE, sharing="shared", id="pnpm-store")]
+            )
+            .to_dockerfile()
+        )
+
+        assert (
+            f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=shared,id=pnpm-store "
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}"]'
+        ) in df
+        assert df.count("--mount=type=cache") == 1
+
+    def test_non_root_caller_store_mount_keeps_the_parent_guard(self) -> None:
+        store = "/home/app/.local/share/pnpm/store"
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile(mounts=[CacheMount(store, sharing="shared", id="team/pnpm")])
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
+        assert (
+            f"RUN --mount=type=cache,target={store},sharing=shared,id=team/pnpm,uid=1000,gid=1001 "
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+        ) in df
+        assert df.count("--mount=type=cache") == 1
+
+    def test_cache_override_deduplicates_a_normalized_home_target(self) -> None:
+        store = "/var/lib/app/.local/share/pnpm/store"
+        df = (
+            self._spec()
+            .env({"HOME": "/var/lib/app/./"})
+            .pnpm_install_lockfile(mounts=[CacheMount(store, sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert f"target={store},sharing=shared" in df
+        assert f'"--store-dir", "{store}"' in df
+
+    def test_caller_mounts_follow_the_derived_store_mount(self) -> None:
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(
+                mounts=[CacheMount("/var/cache/build"), SecretMount("npm_token")]
+            )
+            .to_dockerfile()
+        )
+
+        assert (
+            f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            "--mount=type=cache,target=/var/cache/build,sharing=locked "
+            "--mount=type=secret,id=npm_token "
+            '["pnpm", "install", "--frozen-lockfile", '
+            f'"--store-dir", "{self._ROOT_STORE}"]'
+        ) in df
+        assert (
+            '# pnpm_install_lockfile() mounts=[CacheMount(target="/var/cache/build", '
+            'sharing="locked"), SecretMount(id="npm_token")]'
+        ) in df
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            pytest.param("portable", id="portable"),
+            pytest.param("unknown-user", id="unknown-user"),
+            pytest.param("no-home-account", id="no-home-account"),
+        ],
+    )
+    def test_installs_without_a_store_override_when_no_cache_mount_can_be_created(
+        self, context: str
+    ) -> None:
+        spec = self._spec()
+        if context == "portable":
+            df = spec.pnpm_install_lockfile().to_dockerfile(buildkit=False)
+        elif context == "unknown-user":
+            df = spec.switch_user("nobody").pnpm_install_lockfile().to_dockerfile()
+        else:
+            df = (
+                spec.user(uid=1000, gid=1000, name="app", create_home=False)
+                .pnpm_install_lockfile()
+                .to_dockerfile()
+            )
+
+        assert 'RUN ["pnpm", "install", "--frozen-lockfile"]' in df
+        assert "--store-dir" not in df
+        assert "type=cache" not in df
+        assert '"mkdir"' not in df
+
+    def test_an_active_shell_does_not_change_the_command(self) -> None:
+        df = (
+            self._spec()
+            .shell(["/bin/bash", "-euo", "pipefail", "-c"])
+            .pnpm_install_lockfile(frozen_lockfile=False)
+            .to_dockerfile()
+        )
+
+        assert '"pnpm", "install", "--no-frozen-lockfile"' in df
+
+    def test_comments_false_drops_only_the_annotation(self) -> None:
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(
+                mounts=[CacheMount("/var/cache/build"), SecretMount("npm_token")]
+            )
+            .to_dockerfile(comments=False)
+        )
+
+        assert "# pnpm_install_lockfile" not in df
+        assert (
+            f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            "--mount=type=cache,target=/var/cache/build,sharing=locked "
+            "--mount=type=secret,id=npm_token "
+            '["pnpm", "install"' in df
+        )
+
+    @pytest.mark.parametrize(
+        ("mount", "match"),
+        [
+            pytest.param(
+                BindMount(
+                    "/app/pnpm-lock.yaml", source="pnpm-lock.yaml", content_hash="sha256:abc"
+                ),
+                r"pnpm_install_lockfile\(mounts=\[BindMount.*requires BuildKit",
+                id="bind",
+            ),
+            pytest.param(
+                SecretMount("npm_token"),
+                r"pnpm_install_lockfile\(mounts=\[SecretMount.*requires BuildKit",
+                id="secret",
+            ),
+        ],
+    )
+    def test_portable_rendering_rejects_mounts_it_cannot_express(
+        self, mount: RunMount, match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            self._spec().pnpm_install_lockfile(mounts=[mount]).to_dockerfile(buildkit=False)

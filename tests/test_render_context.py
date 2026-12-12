@@ -997,6 +997,7 @@ class TestCreateHomeDisabledUser:
             pytest.param(lambda base: base.add_python("3.12"), id="add-python"),
             pytest.param(lambda base: base.nvm_install("22"), id="nvm"),
             pytest.param(lambda base: base.pnpm_install("react"), id="pnpm"),
+            pytest.param(lambda base: base.pnpm_setup(), id="pnpm-setup"),
             pytest.param(lambda base: base.rust_install(), id="rust"),
             pytest.param(lambda base: base.brew_install("jq"), id="brew"),
             pytest.param(lambda base: base.uvx_install("ruff"), id="uvx"),

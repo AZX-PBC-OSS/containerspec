@@ -66,6 +66,8 @@ _PUBLIC_EXPORTS = frozenset(
         "NvmInstall",
         "PacmanInstall",
         "PnpmInstall",
+        "PnpmInstallLockfile",
+        "PnpmSetup",
         "RustInstall",
         "SecretMount",
         "Shell",
@@ -186,6 +188,27 @@ class TestPublicApi:
             pytest.param(
                 lambda: ImageSpec.from_registry("base").pnpm_install("pkg", pnpm_version="latest"),
                 id="npm-version",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("node:22-slim").pnpm_setup("9.x"),
+                id="pnpm-setup-version",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("node:22-slim")
+                    .user(uid=1000, gid=1000, name="app", create_home=False)
+                    .pnpm_setup()
+                    .to_dockerfile()
+                ),
+                id="pnpm-setup-unresolvable-home",
+            ),
+            pytest.param(
+                lambda: (
+                    ImageSpec.from_registry("node:22-slim")
+                    .pnpm_install_lockfile(mounts=[SecretMount("token")])
+                    .to_dockerfile(buildkit=False)
+                ),
+                id="pnpm-lockfile-portable-secret",
             ),
             pytest.param(
                 lambda: ImageSpec.from_registry("base").yarn_install("pkg", yarn_version="2.4.3"),

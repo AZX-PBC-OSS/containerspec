@@ -38,6 +38,8 @@ from containerspec.layers import (
     PacmanInstall,
     PipInstall,
     PnpmInstall,
+    PnpmInstallLockfile,
+    PnpmSetup,
     RunCommands,
     RunScript,
     SecretMount,
@@ -1039,6 +1041,99 @@ class TestUvSyncLayer:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
 
         assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync"}
+
+
+class TestPnpmSetupLayer:
+    def test_defaults_to_the_latest_release(self) -> None:
+        assert PnpmSetup().pnpm_version is None
+
+    def test_direct_construction_matches_the_fluent_method(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup("9.12.3")
+
+        assert spec.layers == (PnpmSetup("9.12.3"),)
+
+    def test_rejects_a_floating_release_pin(self) -> None:
+        with pytest.raises(SpecValidationError, match="pnpm_setup pnpm_version"):
+            PnpmSetup("latest")
+
+    def test_takes_no_mounts(self) -> None:
+        with pytest.raises(TypeError):
+            PnpmSetup(mounts=())  # type: ignore[call-arg]  # the layer carries no mounts
+
+    def test_payload_omits_the_default_release(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup()
+
+        assert _layer_payload(spec, "pnpm_setup") == {"type": "pnpm_setup"}
+
+    def test_payload_records_the_pinned_release(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup("9.12.3")
+
+        assert _layer_payload(spec, "pnpm_setup") == {
+            "type": "pnpm_setup",
+            "pnpm_version": "9.12.3",
+        }
+
+
+class TestPnpmInstallLockfileLayer:
+    def test_defaults_to_a_frozen_lockfile_without_extra_options(self) -> None:
+        layer = PnpmInstallLockfile()
+
+        assert layer.frozen_lockfile is True
+        assert layer.prod is False
+        assert layer.offline is False
+        assert layer.ignore_scripts is False
+        assert layer.mounts == ()
+
+    def test_options_are_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            PnpmInstallLockfile(False)  # type: ignore[misc]  # keyword-only contract
+
+    def test_direct_construction_matches_the_fluent_method(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            frozen_lockfile=False, prod=True
+        )
+
+        assert spec.layers == (PnpmInstallLockfile(frozen_lockfile=False, prod=True),)
+
+    @pytest.mark.parametrize("field", ["frozen_lockfile", "prod", "offline", "ignore_scripts"])
+    def test_rejects_a_non_bool_flag(self, field: str) -> None:
+        invalid: dict[str, Any] = {field: 1}
+
+        with pytest.raises(
+            SpecValidationError, match=f"pnpm_install_lockfile {field} must be a bool"
+        ):
+            PnpmInstallLockfile(**invalid)
+
+    def test_rejects_mounts_the_run_layer_does_not_accept(self) -> None:
+        with pytest.raises(TypeError, match="pnpm_install_lockfile mounts"):
+            PnpmInstallLockfile(mounts=("not-a-mount",))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_payload_omits_defaults(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
+
+        assert _layer_payload(spec, "pnpm_install_lockfile") == {"type": "pnpm_install_lockfile"}
+
+    def test_payload_records_every_selected_option(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            frozen_lockfile=False, prod=True, offline=True, ignore_scripts=True
+        )
+
+        assert _layer_payload(spec, "pnpm_install_lockfile") == {
+            "type": "pnpm_install_lockfile",
+            "frozen_lockfile": False,
+            "prod": True,
+            "offline": True,
+            "ignore_scripts": True,
+        }
+
+    def test_payload_records_mounts_in_caller_order(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            mounts=[CacheMount("/var/cache/build")]
+        )
+
+        assert _layer_payload(spec, "pnpm_install_lockfile")["mounts"] == [
+            {"type": "cache", "target": "/var/cache/build", "sharing": "locked"}
+        ]
 
 
 class TestLayerPayloadUnknown:

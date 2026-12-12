@@ -474,6 +474,49 @@ class TestBindMountStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_pnpm_install_lockfile_stages_host_binds_beside_the_derived_store_mount(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "pnpm-lock.yaml").write_text("lockfileVersion: 9.0\n")
+        (project / "package.json").write_text('{"name": "app"}\n')
+        spec = ImageSpec.from_registry(
+            "node:22-slim", pin_digest=False, context_dir=project
+        ).pnpm_install_lockfile(
+            mounts=[
+                BindMount("/app/pnpm-lock.yaml", source="pnpm-lock.yaml"),
+                CacheMount("/app/.cache"),
+                BindMount("/app/package.json", source="package.json"),
+            ]
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            sources = re.findall(r"--mount=type=bind,source=([^,]+)", dockerfile)
+            assert len(sources) == 2
+            assert [(Path(context_dir) / source).read_text() for source in sources] == [
+                "lockfileVersion: 9.0\n",
+                '{"name": "app"}\n',
+            ]
+            assert (
+                "--mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked "
+                f"--mount=type=bind,source={sources[0]},target=/app/pnpm-lock.yaml "
+                "--mount=type=cache,target=/app/.cache,sharing=locked "
+                f"--mount=type=bind,source={sources[1]},target=/app/package.json "
+                '["pnpm", "install", "--frozen-lockfile", "--store-dir", '
+                '"/root/.local/share/pnpm/store"]'
+            ) in dockerfile
+            assert (
+                "# pnpm_install_lockfile() mounts=["
+                f'BindMount(target="/app/pnpm-lock.yaml", source="{sources[0]}"), '
+                'CacheMount(target="/app/.cache", sharing="locked"), '
+                f'BindMount(target="/app/package.json", source="{sources[1]}")]'
+            ) in dockerfile
+            assert str(project) not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_bind_sources_keep_their_positions_beside_other_mounts(self, tmp_path: Path) -> None:
         first = tmp_path / "first.lock"
         second = tmp_path / "second.lock"

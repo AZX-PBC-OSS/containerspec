@@ -614,6 +614,8 @@ class ImageSpec:
         no_group: str | Sequence[str] | None = None,
         extra: str | Sequence[str] | None = None,
         all_extras: bool = False,
+        package: str | Sequence[str] | None = None,
+        all_packages: bool = False,
         mounts: Sequence[RunMount] = (),
     ) -> ImageSpec:
         """Install the project's locked dependencies with ``uv sync``.
@@ -647,6 +649,15 @@ class ImageSpec:
         manifest did not change. It is not a general ``--reinstall``: the
         target ``.venv`` keeps its installed dependencies and only the
         project's build steps run again without the cache.
+
+        In a uv workspace, ``uv sync`` installs the root project by default, and
+        a virtual workspace root (one with no project of its own) installs every
+        member. Narrow that set with ``package`` (``--package``) or request all
+        of it explicitly with ``all_packages`` (``--all-packages``). Both are
+        independent of ``no_install_workspace`` and ``no_install_project``: a
+        two-stage non-editable workspace build installs the selected members'
+        dependencies first (``no_install_workspace=True``) and then their wheels
+        from the copied source trees.
 
         Args:
             locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
@@ -687,6 +698,13 @@ class ImageSpec:
             extra: Extras of the project to install (``--extra``).
             all_extras: Install every declared extra (``--all-extras``);
                 conflicts with ``extra``.
+            package: Workspace members to sync for (``--package``), as a name
+                or a sequence of names. Names are validated against the
+                PEP 508/735 grammar, sorted, and deduplicated, so equivalent
+                requests share one argv and one content hash. Conflicts with
+                ``all_packages``.
+            all_packages: Sync every package in the workspace
+                (``--all-packages``); conflicts with a non-empty ``package``.
             mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
                 order. They behave as they do in :meth:`run_commands`: cache and
                 secret mounts inherit the active non-root user's ownership
@@ -695,14 +713,15 @@ class ImageSpec:
                 secret mount requires BuildKit.
 
         Raises:
-            ValueError: If a flag is not a bool, a group or extra name is not a
-                valid PEP 508/735 name, a uv conflict is requested, or a mount
-                field or source combination is invalid. Rendering also rejects
-                ``no_cache=True`` together with a ``CacheMount`` on the active
-                user's uv cache directory.
-            TypeError: If a group, extra, or ``mounts`` value has the wrong
-                container shape, or a mount is not a :class:`CacheMount`,
-                :class:`SecretMount`, or :class:`BindMount`.
+            ValueError: If a flag is not a bool, a group, extra, or workspace
+                package name is not a valid PEP 508/735 name, a uv conflict is
+                requested, or a mount field or source combination is invalid.
+                Rendering also rejects ``no_cache=True`` together with a
+                ``CacheMount`` on the active user's uv cache directory.
+            TypeError: If a group, extra, workspace package, or ``mounts``
+                value has the wrong container shape, or a mount is not a
+                :class:`CacheMount`, :class:`SecretMount`, or
+                :class:`BindMount`.
             FileNotFoundError: If a host bind source does not exist when its
                 content is hashed.
         """
@@ -724,6 +743,8 @@ class ImageSpec:
                 no_group=validate_python_names(no_group, field="uv_sync no_group"),
                 extra=validate_python_names(extra, field="uv_sync extra"),
                 all_extras=all_extras,
+                package=validate_python_names(package, field="uv_sync package"),
+                all_packages=all_packages,
                 mounts=prepared,
             ),
         )

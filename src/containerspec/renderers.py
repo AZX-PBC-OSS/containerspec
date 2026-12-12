@@ -1495,6 +1495,10 @@ def _render_uv_sync(
         args.extend(("--extra", name))
     if layer.all_extras:
         args.append("--all-extras")
+    for name in layer.package:
+        args.extend(("--package", name))
+    if layer.all_packages:
+        args.append("--all-packages")
 
     mounts_comment = _run_mounts_comment(
         layer.mounts,
@@ -1538,6 +1542,10 @@ def _uv_sync_comment(layer: UvSync) -> str:
         params.append(f"extra={json.dumps(list(layer.extra))}")
     if layer.all_extras:
         params.append("all_extras=True")
+    if layer.package:
+        params.append(f"package={json.dumps(list(layer.package))}")
+    if layer.all_packages:
+        params.append("all_packages=True")
     return f"# uv_sync({', '.join(params)})"
 
 

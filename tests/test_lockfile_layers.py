@@ -14,7 +14,7 @@ from containerspec import (
     SpecValidationError,
 )
 from containerspec.layers import RunMount
-from tests.conftest import single_run
+from tests.conftest import exec_run_argv, single_run
 
 
 class TestUvSyncRendering:
@@ -97,6 +97,39 @@ class TestUvSyncRendering:
             "--all-extras",
         ]
         assert '# uv_sync(locked=False, only_group=["docs"], all_extras=True)' in df
+
+    def test_workspace_packages_render_after_all_extras(self) -> None:
+        df = self._spec().uv_sync(all_extras=True, package=("member-b", "member-a")).to_dockerfile()
+
+        assert single_run(df)[-5:] == [
+            "--all-extras",
+            "--package",
+            "member-a",
+            "--package",
+            "member-b",
+        ]
+        assert '# uv_sync(all_extras=True, package=["member-a", "member-b"])' in df
+
+    def test_all_packages_selects_every_workspace_member(self) -> None:
+        df = self._spec().uv_sync(all_extras=True, all_packages=True).to_dockerfile()
+
+        assert single_run(df)[-2:] == ["--all-extras", "--all-packages"]
+        assert "# uv_sync(all_extras=True, all_packages=True)" in df
+
+    def test_a_two_stage_workspace_build_selects_the_member_in_both_syncs(self) -> None:
+        df = (
+            self._spec()
+            .workdir("/app")
+            .uv_sync(no_install_workspace=True, package="member-a")
+            .uv_sync(no_editable=True, no_cache=True, package="member-a")
+            .to_dockerfile()
+        )
+
+        runs = [exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        assert runs[0][-3:] == ["--no-install-workspace", "--package", "member-a"]
+        assert runs[1][-3:] == ["--no-editable", "--package", "member-a"]
+        assert '# uv_sync(no_install_workspace=True, package=["member-a"])' in df
+        assert '# uv_sync(no_editable=True, no_cache=True, package=["member-a"])' in df
 
     def test_never_sets_the_link_mode_as_an_environment_variable(self) -> None:
         df = self._spec().uv_sync().to_dockerfile()

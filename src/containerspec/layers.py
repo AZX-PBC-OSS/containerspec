@@ -772,6 +772,15 @@ class UvSync(Layer):
     hash and tag (even when portable or unknown-home rendering already emits
     ``--no-cache``) without invalidating Docker's layer cache.
 
+    In a uv workspace, ``uv sync`` installs the root project by default, and a
+    virtual workspace root (one with no project of its own) installs every
+    member. ``package`` narrows that install set to the named members
+    (``--package``) and ``all_packages`` requests every workspace package
+    explicitly (``--all-packages``). Both are independent of
+    ``no_install_workspace`` and ``no_install_project``, so a two-stage
+    non-editable workspace build can install the selected members' dependencies
+    first and then their wheels.
+
     Args:
         locked: Require ``uv.lock`` to be up to date (``--locked``). ``None``
             (the default) keeps that check whenever ``frozen`` is off, matching
@@ -807,20 +816,30 @@ class UvSync(Layer):
         extra: Extras of the project to install (``--extra``).
         all_extras: Install every extra the project declares (``--all-extras``).
             Conflicts with ``extra``.
+        package: Workspace members to sync for (``--package``), named as each
+            member's declared project name. Order and duplicates never change the
+            argv or hash. Conflicts with ``all_packages``.
+        all_packages: Sync every package in the workspace (``--all-packages``).
+            Conflicts with a non-empty ``package``; an empty ``package`` stays
+            valid alongside it.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
             sources are hashed when attached and staged into the build context
             by :meth:`ImageSpec.build`.
 
     Raises:
-        SpecValidationError: If a flag is not a bool, a group or extra name is
-            invalid, a uv conflict is requested, or a mount field is invalid.
+        SpecValidationError: If a flag is not a bool, a group, extra, or
+            workspace package name is invalid, a uv conflict is requested
+            (``locked`` with ``frozen``, ``group`` with ``only_group``,
+            ``extra`` with ``all_extras``, or ``package`` with
+            ``all_packages``), or a mount field is invalid.
             Portable (``buildkit=False``) rendering also raises for a bind or
             secret mount because it cannot express one, and rendering raises
             when ``no_cache=True`` meets a ``CacheMount`` on the active user's
             uv cache directory.
-        TypeError: If a group, extra, or ``mounts`` value has the wrong
-            container shape, or a mount is not one of the supported types.
+        TypeError: If a group, extra, workspace package, or ``mounts`` value
+            has the wrong container shape, or a mount is not one of the
+            supported types.
     """
 
     _: KW_ONLY
@@ -833,13 +852,15 @@ class UvSync(Layer):
     no_cache: bool = False
     compile_bytecode: bool = False
     active: bool = False
-    # Stored as sorted, deduplicated tuples: uv treats groups and extras as sets,
-    # so equivalent spellings must render one argv and share one content hash.
+    # Stored as sorted, deduplicated tuples: uv treats groups, extras, and
+    # workspace package selections as sets, so equivalent inputs share an argv and hash.
     group: tuple[str, ...] = ()
     only_group: tuple[str, ...] = ()
     no_group: tuple[str, ...] = ()
     extra: tuple[str, ...] = ()
     all_extras: bool = False
+    package: tuple[str, ...] = ()
+    all_packages: bool = False
     mounts: tuple[RunMount, ...] = ()
 
     def __post_init__(self) -> None:
@@ -854,6 +875,7 @@ class UvSync(Layer):
         validate_bool(self.compile_bytecode, field="uv_sync compile_bytecode")
         validate_bool(self.active, field="uv_sync active")
         validate_bool(self.all_extras, field="uv_sync all_extras")
+        validate_bool(self.all_packages, field="uv_sync all_packages")
         if self.locked is True and self.frozen:
             raise SpecValidationError(
                 "uv_sync(locked=True, frozen=True) is a uv conflict: --locked requires an "
@@ -873,6 +895,9 @@ class UvSync(Layer):
             self, "no_group", validate_python_names(self.no_group, field="uv_sync no_group")
         )
         object.__setattr__(self, "extra", validate_python_names(self.extra, field="uv_sync extra"))
+        object.__setattr__(
+            self, "package", validate_python_names(self.package, field="uv_sync package")
+        )
         if self.group and self.only_group:
             raise SpecValidationError(
                 "uv_sync(group=..., only_group=...) is a uv conflict: --only-group installs "
@@ -883,6 +908,12 @@ class UvSync(Layer):
             raise SpecValidationError(
                 "uv_sync(extra=..., all_extras=True) is a uv conflict: --all-extras already "
                 "selects every extra. Pass one of extra= or all_extras=."
+            )
+        if self.package and self.all_packages:
+            raise SpecValidationError(
+                "uv_sync(package=..., all_packages=True) is a uv conflict: "
+                "--all-packages already selects every workspace package. Pass one of "
+                "package= or all_packages=."
             )
         _validate_run_mounts(self.mounts, field="uv_sync mounts")
 
@@ -1738,6 +1769,10 @@ def _layer_base_payload(
                 uv_sync_payload["extra"] = list(layer.extra)
             if layer.all_extras:
                 uv_sync_payload["all_extras"] = True
+            if layer.package:
+                uv_sync_payload["package"] = list(layer.package)
+            if layer.all_packages:
+                uv_sync_payload["all_packages"] = True
             return uv_sync_payload
         case PnpmInstallLockfile():
             lockfile_payload: dict[str, Any] = {"type": "pnpm_install_lockfile"}

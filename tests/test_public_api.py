@@ -237,6 +237,16 @@ class TestPublicApi:
                 id="uv-sync-group-name",
             ),
             pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(package="member a"),
+                id="uv-sync-package-name",
+            ),
+            pytest.param(
+                lambda: ImageSpec.from_registry("base").uv_sync(
+                    package="member-a", all_packages=True
+                ),
+                id="uv-sync-package-and-all-packages",
+            ),
+            pytest.param(
                 lambda: (
                     ImageSpec.from_registry("base")
                     .uv_sync(mounts=[SecretMount("token")])

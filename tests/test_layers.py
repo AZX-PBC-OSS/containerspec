@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -903,6 +904,12 @@ class TestRunScriptLayer:
             RunScript("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
 
 
+_UV_SYNC_INSTALL_SCOPE_FLAGS = [
+    pytest.param({"no_install_workspace": True}, id="no-install-workspace"),
+    pytest.param({"no_install_project": True}, id="no-install-project"),
+]
+
+
 class TestUvSyncLayer:
     def test_locked_defaults_to_the_lockfile_check(self) -> None:
         assert UvSync().locked is True
@@ -941,6 +948,59 @@ class TestUvSyncLayer:
             UvSync(group=("dev", "test"), no_group=("docs",), extra=("Uv", "cli")),
         )
 
+    def test_workspace_selection_defaults_to_no_selection(self) -> None:
+        layer = UvSync()
+
+        assert layer.package == ()
+        assert layer.all_packages is False
+
+    def test_workspace_packages_canonicalize_order_and_duplicates(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            package=("member-b", "member-a", "member-b")
+        )
+
+        assert spec.layers == (UvSync(package=("member-a", "member-b")),)
+
+    def test_workspace_package_spellings_are_not_pep_503_folded(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            package=["member.a", "Member_A", "member-a", "Member_A"]
+        )
+
+        layer = spec.layers[0]
+        assert isinstance(layer, UvSync)
+        assert layer.package == ("Member_A", "member-a", "member.a")
+
+    @pytest.mark.parametrize("package", [(), None, []], ids=["tuple", "none", "list"])
+    def test_an_empty_package_selection_combines_with_all_packages(
+        self, package: tuple[str, ...] | list[str] | None
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            package=package, all_packages=True
+        )
+
+        assert spec.layers == (UvSync(all_packages=True),)
+
+    def test_the_layer_accepts_an_empty_package_with_all_packages(self) -> None:
+        assert UvSync(package=(), all_packages=True) == UvSync(all_packages=True)
+
+    @pytest.mark.parametrize("scope", _UV_SYNC_INSTALL_SCOPE_FLAGS)
+    def test_selected_packages_combine_with_the_install_scope_flags(
+        self, scope: dict[str, Any]
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            **scope, package="member-a"
+        )
+
+        assert spec.layers == (UvSync(**scope, package=("member-a",)),)
+
+    @pytest.mark.parametrize("scope", _UV_SYNC_INSTALL_SCOPE_FLAGS)
+    def test_all_packages_combines_with_the_install_scope_flags(
+        self, scope: dict[str, Any]
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync(**scope, all_packages=True)
+
+        assert spec.layers == (UvSync(**scope, all_packages=True),)
+
     @pytest.mark.parametrize(
         ("kwargs", "match"),
         [
@@ -958,6 +1018,11 @@ class TestUvSyncLayer:
                 {"extra": "test", "all_extras": True},
                 r"extra=.*all_extras=True.*uv conflict",
                 id="extra-and-all-extras",
+            ),
+            pytest.param(
+                {"package": ("member-a",), "all_packages": True},
+                r"package=.*all_packages=True.*uv conflict",
+                id="package-and-all-packages",
             ),
         ],
     )
@@ -977,6 +1042,7 @@ class TestUvSyncLayer:
             "compile_bytecode",
             "active",
             "all_extras",
+            "all_packages",
         ],
     )
     def test_rejects_a_non_bool_flag(self, field: str) -> None:
@@ -996,20 +1062,41 @@ class TestUvSyncLayer:
             pytest.param("only_group", "dev;rm", id="only-group-semicolon"),
             pytest.param("no_group", "-dev", id="no-group-leading-dash"),
             pytest.param("extra", "cli[all]", id="extra-bracket"),
+            pytest.param("package", "member a", id="package-space"),
         ],
     )
-    def test_rejects_an_invalid_group_or_extra_name(self, option: str, value: str) -> None:
+    def test_rejects_an_invalid_python_name(self, option: str, value: str) -> None:
         invalid: dict[str, Any] = {option: value}
 
         with pytest.raises(SpecValidationError, match=f"Invalid uv_sync {option}"):
             UvSync(**invalid)
 
-    @pytest.mark.parametrize("option", ["group", "only_group", "no_group", "extra"])
+    @pytest.mark.parametrize("option", ["group", "only_group", "no_group", "extra", "package"])
     def test_rejects_a_bare_bytes_selection(self, option: str) -> None:
         invalid: dict[str, Any] = {option: b"dev"}
 
         with pytest.raises(TypeError, match=f"uv_sync {option} must be a str or a sequence"):
             UvSync(**invalid)
+
+    @pytest.mark.parametrize(
+        ("options", "match"),
+        [
+            pytest.param({"package": "bad name"}, "Invalid uv_sync package", id="name"),
+            pytest.param({"all_packages": 1}, "uv_sync all_packages must be a bool", id="bool"),
+            pytest.param(
+                {"package": "member-a", "all_packages": True},
+                "uv conflict",
+                id="conflict",
+            ),
+        ],
+    )
+    def test_workspace_selection_validation_precedes_host_bind_hashing(
+        self, tmp_path: Path, options: dict[str, Any], match: str
+    ) -> None:
+        mount = BindMount("/app/uv.lock", source=str(tmp_path / "missing.lock"))
+
+        with pytest.raises(SpecValidationError, match=match):
+            ImageSpec.from_registry("base", pin_digest=False).uv_sync(mounts=[mount], **options)
 
     def test_rejects_mounts_the_run_layer_does_not_accept(self) -> None:
         with pytest.raises(TypeError, match="uv_sync mounts"):
@@ -1058,6 +1145,18 @@ class TestUvSyncLayer:
         spec = ImageSpec.from_registry("base", pin_digest=False).uv_sync()
 
         assert _layer_payload(spec, "uv_sync") == {"type": "uv_sync"}
+
+    def test_payload_records_the_workspace_selection(self) -> None:
+        selected = ImageSpec.from_registry("base", pin_digest=False).uv_sync(
+            package=("member-b", "member-a"), all_packages=False
+        )
+        every = ImageSpec.from_registry("base", pin_digest=False).uv_sync(all_packages=True)
+
+        assert _layer_payload(selected, "uv_sync") == {
+            "type": "uv_sync",
+            "package": ["member-a", "member-b"],
+        }
+        assert _layer_payload(every, "uv_sync") == {"type": "uv_sync", "all_packages": True}
 
 
 class TestPnpmSetupLayer:

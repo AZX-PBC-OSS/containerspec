@@ -1163,8 +1163,8 @@ redirect uv into an image layer. `no_dev`, `no_install_project`,
 `uv sync` flag, while `group`, `only_group`, `no_group`, and `extra` accept a
 name or a sequence and are validated, sorted, and deduplicated so equivalent
 requests hash the same. uv's own conflicts (`locked=True` with `frozen`, `group`
-with `only_group`, `extra` with `all_extras`) are rejected when the layer is
-built.
+with `only_group`, `extra` with `all_extras`, `package` with `all_packages`) are
+rejected when the layer is built.
 
 The bind mounts keep both manifests out of the final image while `uv sync` still
 reads them, and their host bytes are hashed into the spec, so editing either
@@ -1190,19 +1190,33 @@ spec = (
 # RUN ["uv", "sync", "--no-cache", "--locked", "--no-dev", "--no-editable"]
 ```
 
-For a uv workspace, use `no_install_workspace=True` on the first sync and copy
-every member manifest before it. `--no-cache` bypasses uv's persistent cache
-rather than forcing a reinstall: dependencies the first sync installed stay in
-`.venv`, only the project's build steps run again, and those steps cannot reuse
-cached artifacts. Build-backend setup is uncached too: unless uv bundles the
-backend (as it does `uv_build`), each local-package build may need to download
-the backend again. Layer-level `no_cache` changes the content hash and tag
-without bypassing Docker's layer cache. It is unrelated to
-`build(no_cache=True)`, which rebuilds every Docker layer and never changes the
-tag. A caller `CacheMount` on the active user's uv cache directory
-(`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises `ValueError`,
-because `--no-cache` would leave the mount unused; other mounts stay attached in
-caller order.
+A uv workspace installs the root project by default, so name what to install:
+`package="member-a"` (or a sequence of members) syncs for those members alone
+(`--package`) and `all_packages=True` syncs every workspace package
+(`--all-packages`). A virtual workspace root has no project of its own, so uv
+installs every member by default; `package=` narrows that set and
+`all_packages=True` states it explicitly:
+
+```python
+.workdir("/app")
+.uv_sync(no_install_workspace=True, package="member-a")  # dependencies only
+.copy("member-a/src", "/app/member-a/src")
+.uv_sync(no_editable=True, no_cache=True, package="member-a")  # member wheel
+```
+
+Copy every member manifest the lockfile resolves before the first sync, and use
+`no_install_workspace=True` there so only dependencies land in that layer.
+`--no-cache` bypasses uv's persistent cache rather than forcing a reinstall: the
+dependencies the first sync installed stay in `.venv`, only the project's build
+steps run again, and those steps cannot reuse cached artifacts. Build-backend
+setup is uncached too: unless uv bundles the backend (as it does `uv_build`),
+each local-package build may need to download the backend again. Layer-level
+`no_cache` changes the content hash and tag without bypassing Docker's layer
+cache. It is unrelated to `build(no_cache=True)`, which rebuilds every Docker
+layer and never changes the tag. A caller `CacheMount` on the active user's uv
+cache directory (`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises
+`ValueError`, because `--no-cache` would leave the mount unused; other mounts
+stay attached in caller order.
 
 Use `active=True` to sync into an environment that `VIRTUAL_ENV` already names,
 such as `add_python()`'s `/opt/venv`, instead of creating a project `.venv`:

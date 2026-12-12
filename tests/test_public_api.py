@@ -45,6 +45,8 @@ _PUBLIC_EXPORTS = frozenset(
         "DockerTarget",
         "FirecrackerRootfsTarget",
         "OciTarget",
+        "PushedImage",
+        "RegistryTarget",
         "BuildBackend",
         "BuildKitBackend",
         "BuildahBackend",

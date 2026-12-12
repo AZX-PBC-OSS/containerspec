@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -21,8 +23,12 @@ from containerspec import (
     BuiltImage,
     DockerBackend,
     DockerTarget,
+    FirecrackerRootfsTarget,
     ImageSpec,
+    OciArtifact,
     OciTarget,
+    PushedImage,
+    RegistryTarget,
     SpecValidationError,
 )
 from tests.conftest import (
@@ -46,6 +52,18 @@ def _multi_stage_spec() -> ImageSpec:
     )
     return ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
         builder, "/app", "/app"
+    )
+
+
+_PUSH_DIGEST = _sha256_digest("cd")
+
+
+async def _write_registry_metadata(**call: Any) -> None:
+    """Write the Buildx metadata record a successful registry push leaves behind."""
+    await asyncio.to_thread(
+        Path(call["metadata_file"]).write_text,
+        json.dumps({"containerimage.digest": _PUSH_DIGEST}),
+        encoding="utf-8",
     )
 
 
@@ -749,6 +767,576 @@ class TestBuildCacheBypass:
             assert target.exports[0]["no_cache"] is True
         else:
             assert target.exports[0]["no_cache_filter"] == ("builder",)
+
+
+def _exec_writing_oci_archive(*args: Any, **_kwargs: Any) -> Any:
+    """Subprocess double that writes a valid OCI archive to Buildx's ``--output`` dest."""
+    cmd = [str(arg) for arg in args]
+    output_record = cmd[cmd.index("--output") + 1]
+    dest = next(
+        field.removeprefix("dest=")
+        for field in next(csv.reader([output_record]))
+        if field.startswith("dest=")
+    )
+    Path(dest).write_bytes(OCI_ARCHIVE_BYTES)
+    return make_proc()
+
+
+def _warm_oci_target(spec: ImageSpec, tmp_path: Path) -> tuple[OciTarget, Path, str]:
+    """Create a warm, integrity-valid OCI artifact and sidecar for ``spec``."""
+    artifact_path = tmp_path / "app.oci.tar"
+    artifact_path.write_bytes(b"stale-artifact")
+    hash_16 = spec.content_hash()[:16]
+    write_artifact_sidecar(
+        Path(f"{artifact_path}.containerspec.json"),
+        artifact_path=artifact_path,
+        hash_16=hash_16,
+    )
+    return OciTarget(path=str(artifact_path)), artifact_path, hash_16
+
+
+class TestAttestationCacheBypass:
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            pytest.param(BuildKitBackend(provenance=True), id="provenance"),
+            pytest.param(BuildKitBackend(sbom=True), id="sbom"),
+            pytest.param(BuildKitBackend(sbom="mode=max"), id="sbom-attributes"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_enabled_attestations_bypass_a_warm_oci_target_cache(
+        self, caplog: pytest.LogCaptureFixture, tmp_path: Path, backend: BuildKitBackend
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        content_hash = spec.content_hash()
+        tag = spec.tag("warden/test")
+        target, artifact_path, hash_16 = _warm_oci_target(spec, tmp_path)
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=_exec_writing_oci_archive,
+            ) as execute,
+        ):
+            result = await spec.build(target, backend=backend)
+
+        assert isinstance(result, OciArtifact)
+        assert result.cached is False
+        assert result.hash == hash_16
+        assert artifact_path.read_bytes() == OCI_ARCHIVE_BYTES
+        assert execute.await_count == 1
+        cmd = list(execute.call_args.args)
+        assert "--no-cache" not in cmd
+        assert "--no-cache-filter" not in cmd
+        # Backend attestation policy never enters the content identity.
+        assert spec.content_hash() == content_hash
+        assert spec.tag("warden/test") == tag
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == "attestations"
+        assert log_records(caplog, "containerspec.build.cache_hit") == []
+
+    @pytest.mark.parametrize(
+        ("controls", "reason"),
+        [
+            pytest.param({"no_cache": True}, "no_cache+attestations", id="whole-build"),
+            pytest.param(
+                {"no_cache_filter": ("builder",)},
+                "no_cache_filter+attestations",
+                id="stage-filter",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_attestation_bypass_combines_with_cache_controls(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
+        controls: dict[str, Any],
+        reason: str,
+    ) -> None:
+        spec = _multi_stage_spec()
+        target, artifact_path, _hash_16 = _warm_oci_target(spec, tmp_path)
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=_exec_writing_oci_archive,
+            ) as execute,
+        ):
+            result = await spec.build(
+                target,
+                backend=BuildKitBackend(provenance=True),
+                **controls,
+            )
+
+        assert isinstance(result, OciArtifact)
+        assert result.cached is False
+        assert artifact_path.read_bytes() == OCI_ARCHIVE_BYTES
+        assert execute.await_count == 1
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == reason
+
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            pytest.param(BuildKitBackend(provenance=False), id="provenance-disabled"),
+            pytest.param(BuildKitBackend(sbom=False), id="sbom-disabled"),
+            pytest.param(BuildKitBackend(provenance=False, sbom=False), id="both-disabled"),
+        ],
+    )
+    @pytest.mark.parametrize("target_kind", ["docker", "oci"])
+    @pytest.mark.asyncio
+    async def test_disabled_attestations_preserve_local_target_cache_hits(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
+        backend: BuildKitBackend,
+        target_kind: str,
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=AssertionError("a cached build must not invoke buildx"),
+            ) as execute,
+        ):
+            if target_kind == "docker":
+                tag = spec.tag("warden/test")
+                client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+                result: object = await spec.build("warden/test", client=client, backend=backend)
+                assert isinstance(result, BuiltImage)
+                assert result.cached is True
+                assert result.tag == tag
+            else:
+                target, _artifact_path, hash_16 = _warm_oci_target(spec, tmp_path)
+                result = await spec.build(target, backend=backend)
+                assert isinstance(result, OciArtifact)
+                assert result.cached is True
+                assert result.hash == hash_16
+
+        execute.assert_not_called()
+        assert log_records(caplog, "containerspec.build.cache_bypassed") == []
+        assert len(log_records(caplog, "containerspec.build.cache_hit")) == 1
+
+    @pytest.mark.asyncio
+    async def test_unset_attestations_keep_the_local_target_cache(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        tag = spec.tag("warden/test")
+        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+
+        with patch(
+            "containerspec.backends.asyncio.create_subprocess_exec",
+            side_effect=AssertionError("a cached build must not invoke buildx"),
+        ) as execute:
+            result = await spec.build("warden/test", client=client, backend=BuildKitBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "target_kind",
+        ["docker", "firecracker-mke2fs", "firecracker-oci2rootfs"],
+    )
+    @pytest.mark.parametrize(
+        ("backend", "option_name"),
+        [
+            pytest.param(BuildKitBackend(provenance=True), "provenance", id="provenance"),
+            pytest.param(BuildKitBackend(sbom="mode=max"), "sbom", id="sbom"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_enabled_attestations_fail_closed_before_client_staging_or_exec(
+        self,
+        tmp_path: Path,
+        target_kind: str,
+        backend: BuildKitBackend,
+        option_name: str,
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        if target_kind == "docker":
+            target: BuildTarget = DockerTarget("warden/test")
+        elif target_kind == "firecracker-mke2fs":
+            target = FirecrackerRootfsTarget(path=str(tmp_path / "rootfs.ext4"), converter="mke2fs")
+        else:
+            target = FirecrackerRootfsTarget(
+                path=str(tmp_path / "rootfs.ext4"), converter="oci2rootfs"
+            )
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ) as open_client,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ) as stage,
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=AssertionError("buildx must not run"),
+            ) as execute,
+            pytest.raises(SpecValidationError, match=option_name),
+        ):
+            await spec.build(target, backend=backend)
+
+        open_client.assert_not_called()
+        stage.assert_not_called()
+        execute.assert_not_called()
+
+
+class TestRegistryPushBuild:
+    @pytest.mark.asyncio
+    async def test_push_forwards_every_invocation_option_and_verifies_the_digest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = _multi_stage_spec()
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1.2.3")
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                target,
+                backend=backend,
+                build_args={"APP_VERSION": "1.2.3"},
+                platform="linux/arm64",
+                pull=True,
+                target_stage="builder",
+                no_cache_filter=("builder",),
+            )
+
+        assert isinstance(result, PushedImage)
+        assert result.tag == "registry.example.com/team/app:v1.2.3"
+        assert result.digest == _PUSH_DIGEST
+        assert result.digest_ref == f"registry.example.com/team/app@{_PUSH_DIGEST}"
+        assert (
+            result.spec_hash
+            == spec.content_hash(
+                client=None,
+                target_stage="builder",
+                build_args={"APP_VERSION": "1.2.3"},
+                platform="linux/arm64",
+            )[:16]
+        )
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "hash", None) == result.spec_hash
+        assert getattr(pushed, "tag", None) == result.tag
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "hash", None) == result.spec_hash
+        assert getattr(complete, "tag", None) == result.tag
+        assert getattr(complete, "digest_ref", None) == result.digest_ref
+        call = backend.calls[0]
+        assert call["output_type"] == "image"
+        assert call["output_path"] is None
+        assert call["push"] is True
+        assert call["pull"] is True
+        assert call["build_args"] == {"APP_VERSION": "1.2.3"}
+        assert call["platform"] == "linux/arm64"
+        assert call["target_stage"] == "builder"
+        assert call["no_cache_filter"] == ("builder",)
+        assert SPEC_LABEL in call["labels"]
+
+    @pytest.mark.asyncio
+    async def test_default_tag_uses_the_content_hash_prefix(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        result: PushedImage = await spec.build(
+            target, backend=FakeBackend(on_export=_write_registry_metadata)
+        )
+
+        assert isinstance(result, PushedImage)
+        assert result.tag == f"registry.example.com/team/app:sha-{spec.content_hash()[:16]}"
+        assert result.spec_hash == spec.content_hash()[:16]
+
+    @pytest.mark.asyncio
+    async def test_push_applies_syntax_resolved_digests_and_whole_build_cache_bypass(
+        self,
+    ) -> None:
+        base_digest = _sha256_digest("12")
+        resolved = {"python:3.12-slim": base_digest}
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+        target = RegistryTarget(name="registry.example.com/team/app")
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        result = await spec.build(
+            target,
+            backend=backend,
+            syntax="docker/dockerfile:1.10",
+            resolved_digests=resolved,
+            no_cache=True,
+        )
+
+        expected_hash = spec.content_hash(
+            resolved_digests=resolved, syntax="docker/dockerfile:1.10"
+        )[:16]
+        assert isinstance(result, PushedImage)
+        assert result.spec_hash == expected_hash
+        assert result.tag == f"registry.example.com/team/app:sha-{expected_hash}"
+        call = backend.calls[0]
+        assert call["no_cache"] is True
+        assert call["dockerfile"].startswith("# syntax=docker/dockerfile:1.10\n")
+        assert f"FROM python:3.12-slim@{base_digest}\n" in call["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_enriches_from_the_selected_stage(self) -> None:
+        spec = _multi_stage_spec()
+
+        targeted = await spec.build(
+            RegistryTarget(name="registry.example.com/team/app"),
+            backend=FakeBackend(on_export=_write_registry_metadata),
+            target_stage="BUILDER",
+        )
+
+        assert isinstance(targeted, PushedImage)
+        assert (targeted.uid, targeted.hf_home) == (1000, "/home/app/.cache/huggingface")
+
+    @pytest.mark.asyncio
+    async def test_custom_backend_keeps_single_manifest_compatibility(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        result = await spec.build(target, backend=backend)
+
+        assert isinstance(result, PushedImage)
+        assert backend.calls[0]["oci_mediatypes"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "backend", [BuildahBackend(), DockerBackend()], ids=["buildah", "docker"]
+    )
+    async def test_explicit_non_buildkit_backend_is_rejected_before_staging(
+        self, backend: BuildahBackend | DockerBackend
+    ) -> None:
+        spec = _multi_stage_spec()
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("a backend must not be detected"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="cannot push a RegistryTarget"),
+        ):
+            await spec.build(target, backend=backend)
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_non_buildkit_backend_is_rejected_before_staging(self) -> None:
+        spec = _multi_stage_spec()
+        target = RegistryTarget(name="registry.example.com/team/app")
+
+        with (
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=DockerBackend()
+            ) as detect,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="cannot push a RegistryTarget"),
+        ):
+            await spec.build(target)
+
+        assert detect.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_without_disabled_attestations_fails_before_staging(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=AssertionError("the builder must not run"),
+            ) as execute,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="oci_mediatypes=False"),
+        ):
+            await spec.build(target, backend=BuildKitBackend())
+
+        execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_buildkit_enforces_single_manifest_before_staging(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        with (
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=BuildKitBackend()
+            ) as detect,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="oci_mediatypes=False"),
+        ):
+            await spec.build(target)
+
+        assert detect.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_push_reaches_buildx_with_disabled_attestations(
+        self,
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", oci_mediatypes=False
+        )
+
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ) as execute,
+            patch("containerspec.targets._read_pushed_image_digest", return_value=_PUSH_DIGEST),
+        ):
+            result = await spec.build(target, backend=BuildKitBackend(provenance=False, sbom=False))
+
+        assert isinstance(result, PushedImage)
+        cmd = list(execute.call_args.args)
+        output = cmd[cmd.index("--output") + 1]
+        assert (
+            output
+            == "type=image,name=registry.example.com/team/app:v1,push=true,oci-mediatypes=false"
+        )
+        assert "--tag" not in cmd
+        assert "--provenance=false" in cmd
+        assert "--metadata-file" in cmd
+
+    @pytest.mark.asyncio
+    async def test_failed_push_reports_the_explicit_registry_tag(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1")
+
+        with pytest.raises(
+            BuildError, match=r"Build failed for registry\.example\.com/team/app:v1"
+        ):
+            await spec.build(
+                target, backend=FakeBackend(error=RuntimeError("registry rejected the push"))
+            )
+
+    @pytest.mark.asyncio
+    async def test_custom_target_cache_hit_marks_a_pushed_image_cached(self) -> None:
+        class CachedPushTarget:
+            name = "registry.example.com/team/app"
+            needs_client = False
+
+            def exists(self, *, hash: str, client: object | None) -> bool:
+                return True
+
+            def result_from_cache(self, *, hash: str, client: object | None) -> PushedImage:
+                return PushedImage(
+                    tag="registry.example.com/team/app:v1",
+                    digest=_PUSH_DIGEST,
+                    digest_ref=f"registry.example.com/team/app@{_PUSH_DIGEST}",
+                    spec_hash=hash,
+                )
+
+            async def export(self, **kwargs: Any) -> PushedImage:
+                raise AssertionError("a cache hit must not export")
+
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        result = await spec.build(cast(BuildTarget, CachedPushTarget()), backend=FakeBackend())
+
+        assert isinstance(result, PushedImage)
+        assert result.cached is True
+        assert result.digest == _PUSH_DIGEST
+
+    @pytest.mark.asyncio
+    async def test_push_logs_pushed_and_complete_events_with_redaction(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "topsecretrepo1234"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        target = RegistryTarget(name=f"registry.example.com/{secret}/app", tag="v1")
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                target, backend=FakeBackend(on_export=_write_registry_metadata)
+            )
+
+        assert isinstance(result, PushedImage)
+        expected_tag = "registry.example.com/<redacted>/app:v1"
+        expected_digest_ref = f"registry.example.com/<redacted>/app@{_PUSH_DIGEST}"
+
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "hash", None) == result.spec_hash
+        assert getattr(pushed, "tag", None) == expected_tag
+
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "hash", None) == result.spec_hash
+        assert getattr(complete, "tag", None) == expected_tag
+        assert getattr(complete, "digest_ref", None) == expected_digest_ref
+
+    @pytest.mark.asyncio
+    async def test_post_push_cancellation_logs_pushed_and_cancelled_without_complete(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "topsecretrepo1234"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        target = RegistryTarget(name=f"registry.example.com/{secret}/app", tag="v1")
+        expected_hash = spec.content_hash()[:16]
+
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocking_read(_meta_path: Path) -> str:
+            entered.set()
+            try:
+                release.wait(timeout=5.0)
+                return _PUSH_DIGEST
+            finally:
+                finished.set()
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch("containerspec.targets._read_pushed_image_digest", side_effect=blocking_read),
+        ):
+            task = asyncio.create_task(
+                spec.build(target, backend=FakeBackend(on_export=_write_registry_metadata))
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+                await asyncio.to_thread(finished.wait, 5.0)
+
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "hash", None) == expected_hash
+        assert getattr(pushed, "tag", None) == "registry.example.com/<redacted>/app:v1"
+
+        (cancelled,) = log_records(caplog, "containerspec.build.cancelled")
+        assert getattr(cancelled, "hash", None) == expected_hash
+        assert log_records(caplog, "containerspec.build.complete") == []
 
 
 class TestCacheFilterBackendSupport:

@@ -842,6 +842,94 @@ class TestOutputRedaction:
         assert late_repass == expected
         assert "<<redacted>>" not in " ".join(active_once)
 
+    @pytest.mark.parametrize(
+        ("flag", "value", "expected_value", "forbidden"),
+        [
+            pytest.param(
+                "--output",
+                "type=image,name=ghcr.io/acme/app:v1,push=true",
+                "type=image,name=ghcr.io/acme/app:v1,push=true",
+                (),
+                id="output-image",
+            ),
+            pytest.param(
+                "--output",
+                "type=s3,bucket=acme,secret_access_key=output-secret",
+                "type=s3,bucket=acme,secret_access_key=<redacted>",
+                ("output-secret",),
+                id="output-sensitive-attribute",
+            ),
+            pytest.param(
+                "--provenance",
+                "mode=max,builder-id=https://builder.example",
+                "mode=max,builder-id=https://builder.example",
+                (),
+                id="provenance-context",
+            ),
+            pytest.param(
+                "--sbom",
+                "mode=max,token=sbom-secret",
+                "mode=max,token=<redacted>",
+                ("sbom-secret",),
+                id="sbom-token",
+            ),
+            pytest.param(
+                "--provenance",
+                "mode=max,builder-id=https://user:pass@builder.example",
+                "mode=max,builder-id=https://<redacted>@builder.example",
+                ("user:pass",),
+                id="provenance-userinfo",
+            ),
+            pytest.param(
+                "--output",
+                'type=local,"dest=/tmp/with,comma"',
+                'type=local,"dest=/tmp/with,comma"',
+                (),
+                id="output-quoted",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("joined", [False, True], ids=["separate", "joined"])
+    def test_redact_cmd_applies_buildx_csv_redaction_to_output_and_attestations(
+        self,
+        flag: str,
+        value: str,
+        expected_value: str,
+        forbidden: tuple[str, ...],
+        joined: bool,
+    ) -> None:
+        cmd = [f"{flag}={value}"] if joined else [flag, value]
+        expected = [f"{flag}={expected_value}"] if joined else [flag, expected_value]
+
+        once = redact_cmd(cmd)
+        twice = redact_cmd(once)
+
+        assert once == expected
+        assert twice == once
+        for secret in forbidden:
+            assert secret not in " ".join(once)
+
+    @pytest.mark.parametrize("flag", ["--output", "--provenance", "--sbom"])
+    def test_redact_cmd_masks_a_whole_unparseable_buildx_csv_value(self, flag: str) -> None:
+        redacted = redact_cmd([flag, 'type=local,"dest=/tmp/s3cr3t'])
+
+        assert redacted == [flag, "<redacted>"]
+
+    @pytest.mark.parametrize("flag", ["--output", "--provenance", "--sbom"])
+    def test_redact_cmd_applies_active_redaction_to_retained_buildx_csv_fields(
+        self, flag: str
+    ) -> None:
+        secret = "attestation-url-secret-123"
+        value = f"mode=max,builder-id=https://{secret}.example"
+        expected = "mode=max,builder-id=https://<redacted>.example"
+
+        with bind_output_redaction({secret: "<redacted>"}):
+            once = redact_cmd([f"{flag}={value}"])
+            twice = redact_cmd(once)
+
+        assert once == [f"{flag}={expected}"]
+        assert twice == once
+
     def test_redact_cmd_is_idempotent_for_build_args_and_cache_values(self) -> None:
         cmd = [
             "docker",

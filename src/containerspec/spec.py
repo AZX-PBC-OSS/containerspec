@@ -90,6 +90,8 @@ if TYPE_CHECKING:
         FirecrackerRootfsTarget,
         OciArtifact,
         OciTarget,
+        PushedImage,
+        RegistryTarget,
     )
 
 
@@ -170,7 +172,8 @@ class ImageSpec:
     """Fluent, immutable image specification.
 
     Build with ``ImageSpec.from_registry(base).apt_install(...).uv_pip_install(...)``
-    and call ``.build(target)`` to produce a Docker image, Firecracker rootfs, or OCI tarball.
+    and call ``.build(target)`` to produce a Docker image, Firecracker rootfs, OCI
+    tarball, or registry-pushed image.
 
     For multi-stage builds, use ``copy_from_stage()`` to compose a build stage
     into a runtime image.
@@ -1625,13 +1628,14 @@ class ImageSpec:
     def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
         """Attach the built image's metadata, resolved from the stage this build targeted.
 
-        ``target_stage`` is the caller's spelling of an already-validated
+        Applies to both local (``BuiltImage``) and registry (``PushedImage``)
+        results. ``target_stage`` is the caller's spelling of an already-validated
         selectable stage; a targeted build reports the metadata of the stage it
         built rather than the final runtime stage's.
         """
-        from containerspec.targets import BuiltImage
+        from containerspec.targets import BuiltImage, PushedImage
 
-        if not isinstance(result, BuiltImage):
+        if not isinstance(result, BuiltImage | PushedImage):
             return result
         source = (
             self
@@ -1673,6 +1677,23 @@ class ImageSpec:
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage: ...
+
+    @overload
+    async def build(
+        self,
+        target: RegistryTarget,
+        *,
+        client: Any = None,
+        backend: BuildBackend | None = None,
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        pull: bool | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
+    ) -> PushedImage: ...
 
     @overload
     async def build(
@@ -1742,6 +1763,9 @@ class ImageSpec:
     ) -> object:
         """Build an artifact for the given target.
 
+        Locally cached targets skip a fresh export when their artifact already
+        exists; ``RegistryTarget`` always pushes fresh.
+
         The build's content hash and tag depend on several inputs that must match
         how you precompute a tag ahead of time:
 
@@ -1792,10 +1816,21 @@ class ImageSpec:
         ``DockerBackend``'s classic builder has no per-stage equivalent, so both
         fail closed; ``BuildKitBackend`` supports it.
 
+        A ``RegistryTarget`` pushes one image to an OCI registry instead of
+        loading it locally and returns a ``PushedImage`` whose ``digest`` was
+        verified from the builder's metadata file. Stage-aware enrichment applies
+        to it exactly as for ``BuiltImage``. A built-in backend that cannot push
+        (``BuildahBackend`` or ``DockerBackend``) and an
+        ``oci_mediatypes=False`` single-manifest request without disabled
+        attestations fail closed before staging.
+
         Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
-        unchanged on default builds: ``target_stage``, ``no_cache``, and
-        ``no_cache_filter`` are omitted from both calls when they hold their
-        defaults (``None``, ``False``, and empty).
+        unchanged with the other built-in targets on default builds:
+        ``target_stage``, ``no_cache``, and ``no_cache_filter`` are omitted from
+        both calls when they hold their defaults (``None``, ``False``, and
+        empty). A custom backend for ``RegistryTarget`` must also accept and
+        honour ``push=True`` and ``metadata_file``, plus ``oci_mediatypes``
+        when configured.
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:

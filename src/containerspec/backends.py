@@ -34,10 +34,15 @@ from containerspec._process import BuildError as BuildError
 from containerspec._staging import run_with_context_lease
 from containerspec.validation import (
     SpecValidationError,
+    require_single_manifest_attestations,
+    validate_artifact_path,
+    validate_bool,
     validate_build_args,
     validate_build_cache_controls,
+    validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_platform,
+    validate_tagged_image_ref,
     validate_tuple,
 )
 
@@ -175,6 +180,9 @@ class BuildBackend(Protocol):
         target_stage: str | None = None,
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
     ) -> None:
         """Build ``dockerfile`` and export the requested output.
 
@@ -184,6 +192,12 @@ class BuildBackend(Protocol):
         default (``None``, ``False``, or empty), so custom backends that predate
         them keep working at runtime; custom implementers using strict static
         type checking should add them to match the protocol.
+
+        ``push``, ``oci_mediatypes``, and ``metadata_file`` are image-export
+        options: only a BuildKit backend can push a tagged image with explicit
+        media types or write Buildx's ``--metadata-file`` record. A backend that
+        cannot honour a non-default value must reject it rather than silently
+        dropping it.
 
         Implementations own the validation of their own capabilities: a backend
         that cannot honour ``no_cache_filter`` must reject a non-empty value
@@ -250,6 +264,134 @@ def ensure_no_cache_filter_supported(backend: BuildBackend, no_cache_filter: Seq
         )
 
 
+def _validated_export_controls(*, push: object, oci_mediatypes: object) -> tuple[bool, bool | None]:
+    """Require actual ``bool`` values for the image-export toggles.
+
+    These select between a local export and a registry push, so a truthy string
+    or int smuggled in by an unchecked caller must fail closed instead of being
+    read as a preference the caller never expressed.
+    """
+    validated_push = validate_bool(push, field="push")
+    validated_mediatypes = (
+        None if oci_mediatypes is None else validate_bool(oci_mediatypes, field="oci_mediatypes")
+    )
+    return validated_push, validated_mediatypes
+
+
+def _validated_metadata_file(value: object) -> str | None:
+    """Validate a ``--metadata-file`` path and reject a flag-shaped value."""
+    if value is None:
+        return None
+    path = validate_artifact_path(value, field="metadata_file")
+    if path.startswith("-"):
+        raise SpecValidationError(
+            "Invalid metadata_file: a path cannot start with '-' because the builder "
+            "would read it as a flag"
+        )
+    return path
+
+
+def ensure_export_options_supported(
+    backend: BuildBackend,
+    *,
+    push: bool,
+    oci_mediatypes: bool | None,
+    metadata_file: str | None,
+) -> None:
+    """Fail closed when ``backend`` cannot honour image-export options.
+
+    Only a BuildKit backend can push a tagged image with explicit media types or
+    write Buildx's metadata record. Buildah and the classic Docker builder have
+    no equivalent, so they reject the options before any preflight, client, or
+    subprocess work rather than silently ignoring them.
+    """
+    requested = [
+        option
+        for option, enabled in (
+            ("push", push),
+            ("oci_mediatypes", oci_mediatypes is not None),
+            ("metadata_file", metadata_file is not None),
+        )
+        if enabled
+    ]
+    if not requested:
+        return
+    raise SpecValidationError(
+        f"{type(backend).__name__} does not support {', '.join(requested)}; "
+        "image export options require BuildKitBackend"
+    )
+
+
+def ensure_registry_push_backend(backend: BuildBackend) -> None:
+    """Reject a built-in backend that cannot push an image reference to a registry.
+
+    Custom backends validate their own capabilities; only the built-ins are
+    rejected here, by type rather than through ``supports_buildkit``, so a
+    third-party BuildKit backend keeps working.
+    """
+    if isinstance(backend, BuildahBackend | DockerBackend):
+        raise SpecValidationError(
+            f"{type(backend).__name__} cannot push a RegistryTarget; a registry push "
+            "requires BuildKitBackend (docker buildx). Pass backend=BuildKitBackend() "
+            "or omit backend to auto-detect one."
+        )
+
+
+_ATTESTATION_SUPPORTED_OUTPUT_TYPES: Final[frozenset[str]] = frozenset({"image", "oci"})
+
+
+def enabled_attestation_options(backend: BuildKitBackend) -> tuple[str, ...]:
+    """Return the attestation option names that ``backend`` explicitly enables.
+
+    ``True`` and attribute strings enable an attestation. ``False`` disables
+    Buildx's default and ``None`` omits the flag, so neither is treated as
+    enabling an attestation.
+    """
+    return tuple(
+        option
+        for option, value in (("provenance", backend.provenance), ("sbom", backend.sbom))
+        if value is True or isinstance(value, str)
+    )
+
+
+def ensure_attestations_supported_for_output(backend: BuildKitBackend, *, output_type: str) -> None:
+    """Fail closed when ``backend`` enables attestations on an unsupported exporter.
+
+    Only ``image`` and ``oci`` exporters can attach provenance and SBOM
+    attestations. Other exporters such as ``docker``, ``local``, and ``tar``
+    cannot carry attestations, so enabling them fails before writing temporary
+    files or spawning Buildx.
+    """
+    enabled = enabled_attestation_options(backend)
+    if not enabled or output_type in _ATTESTATION_SUPPORTED_OUTPUT_TYPES:
+        return
+    options_text = ", ".join(enabled)
+    raise SpecValidationError(
+        f"BuildKitBackend attestation option(s) ({options_text}) are not supported for "
+        f"output_type={output_type!r}. Attestations require output_type='image' or "
+        "output_type='oci'; pass provenance=False / sbom=False to disable BuildKit defaults."
+    )
+
+
+def ensure_single_manifest_compatibility(
+    backend: BuildBackend, *, oci_mediatypes: bool | None
+) -> None:
+    """Enforce the single-manifest attestation rule for the backend's own policy.
+
+    Only ``BuildKitBackend`` declares an attestation policy. A custom backend
+    that pushes through its own machinery owns that policy, so the target cannot
+    judge a combination it cannot observe.
+    """
+    if oci_mediatypes is not False:
+        return
+    if isinstance(backend, BuildKitBackend):
+        require_single_manifest_attestations(
+            oci_mediatypes=oci_mediatypes,
+            provenance=backend.provenance,
+            sbom=backend.sbom,
+        )
+
+
 def _write_dockerfile_temp(dockerfile: str) -> str:
     """Write Dockerfile to a temp file. Returns the path. Caller must clean up."""
     path: str | None = None
@@ -307,6 +449,32 @@ def _format_buildx_output(output_type: str, output_path: str | None) -> str:
     buffer = io.StringIO()
     csv.writer(buffer, lineterminator="").writerow([f"type={output_type}", f"dest={output_path}"])
     return buffer.getvalue()
+
+
+def _format_buildx_image_output(*, tag: str, push: bool, oci_mediatypes: bool | None) -> str:
+    """Format a ``type=image`` Buildx ``--output`` record for one tagged reference.
+
+    The image reference travels in the ``name=`` attribute, so the caller must
+    not also pass ``--tag``: Buildx merges that flag into the same attribute
+    and would overwrite the validated reference. ``push=true`` and
+    ``oci-mediatypes`` are emitted only when requested, leaving Buildx's defaults
+    (push off, its native media types) intact.
+    """
+    attributes = ["type=image", f"name={tag}"]
+    if push:
+        attributes.append("push=true")
+    if oci_mediatypes is not None:
+        attributes.append(f"oci-mediatypes={'true' if oci_mediatypes else 'false'}")
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="").writerow(attributes)
+    return buffer.getvalue()
+
+
+def _format_buildx_attestation(value: bool | str) -> str:
+    """Render an attestation toggle as the single-token value Buildx expects."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
 
 
 def _close_client_in_worker(client: Any) -> None:
@@ -526,12 +694,23 @@ class BuildKitBackend:
     not image content, so they never affect the content hash. Exporting caches
     with ``cache_to`` requires a ``docker-container`` or ``remote`` buildx
     driver rather than the stock ``docker`` driver.
+
+    ``provenance`` and ``sbom`` are Buildx attestation policies. ``None`` omits
+    the flag and keeps Buildx's default, ``False`` emits
+    ``--provenance=false`` / ``--sbom=false`` to disable Buildx's default
+    without bypassing local target caching, and ``True`` or a CSV attribute
+    string enables attestations. Enabling attestations is supported only for
+    ``RegistryTarget`` (``output_type="image"``) and ``OciTarget``
+    (``output_type="oci"``) and bypasses ContainerSpec's local target cache
+    without changing ``content_hash()`` or ``tag()``.
     """
 
     url: str | None = None
     builder: str | None = None
     cache_from: tuple[str, ...] = ()
     cache_to: tuple[str, ...] = ()
+    provenance: bool | str | None = None
+    sbom: bool | str | None = None
 
     def __post_init__(self) -> None:
         if self.url is not None:
@@ -541,6 +720,8 @@ class BuildKitBackend:
             )
         validate_tuple(self.cache_from, field="BuildKitBackend cache_from")
         validate_tuple(self.cache_to, field="BuildKitBackend cache_to")
+        validate_buildx_attestation(self.provenance, field="provenance")
+        validate_buildx_attestation(self.sbom, field="sbom")
         for entry in self.cache_from:
             validate_buildx_cache_spec(entry, field="cache_from entry")
         for entry in self.cache_to:
@@ -565,7 +746,17 @@ class BuildKitBackend:
         target_stage: str | None = None,
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
     ) -> None:
+        """Build ``dockerfile`` with ``docker buildx build``.
+
+        ``output_type="image"`` places the reference named by ``tag`` in the
+        output record, honouring ``push`` and ``oci_mediatypes``, and therefore
+        omits ``--tag``; every other output type keeps the local export form. A
+        ``metadata_file`` writes Buildx's JSON build record to a caller-owned path.
+        """
         options = _validated_solve_options(
             build_args=build_args,
             platform=platform,
@@ -573,6 +764,37 @@ class BuildKitBackend:
             no_cache=no_cache,
             no_cache_filter=no_cache_filter,
         )
+        validated_push, validated_oci_mediatypes = _validated_export_controls(
+            push=push, oci_mediatypes=oci_mediatypes
+        )
+        validated_metadata_file = _validated_metadata_file(metadata_file)
+        if output_type == "image":
+            if output_path is not None:
+                raise SpecValidationError(
+                    "BuildKitBackend output_type='image' does not accept output_path; "
+                    "the destination travels in the output record's name attribute"
+                )
+            validate_tagged_image_ref(tag, field="tag")
+            require_single_manifest_attestations(
+                oci_mediatypes=validated_oci_mediatypes,
+                provenance=self.provenance,
+                sbom=self.sbom,
+            )
+            output_val = _format_buildx_image_output(
+                tag=tag, push=validated_push, oci_mediatypes=validated_oci_mediatypes
+            )
+        else:
+            if validated_push:
+                raise SpecValidationError(
+                    f"BuildKitBackend push=True requires output_type='image', got {output_type!r}"
+                )
+            if validated_oci_mediatypes is not None:
+                raise SpecValidationError(
+                    "BuildKitBackend oci_mediatypes requires output_type='image', "
+                    f"got {output_type!r}"
+                )
+            output_val = _format_buildx_output(output_type, output_path)
+        ensure_attestations_supported_for_output(self, output_type=output_type)
         dockerfile_path = _write_dockerfile_temp(dockerfile)
         dockerfile_bytes = len(dockerfile.encode("utf-8"))
         try:
@@ -587,14 +809,23 @@ class BuildKitBackend:
                 cmd.append("--no-cache")
             for stage in options.no_cache_filter:
                 cmd.extend(["--no-cache-filter", stage])
-            output_val = _format_buildx_output(output_type, output_path)
-            cmd.extend(["--output", output_val, "--tag", tag, "-f", dockerfile_path])
+            cmd.extend(["--output", output_val])
+            if output_type != "image":
+                # An image output's reference already travels in the output record.
+                cmd.extend(["--tag", tag])
+            cmd.extend(["-f", dockerfile_path])
+            if validated_metadata_file is not None:
+                cmd.extend(["--metadata-file", validated_metadata_file])
             if pull:
                 cmd.append("--pull")
             for entry in self.cache_from:
                 cmd.extend(["--cache-from", entry])
             for entry in self.cache_to:
                 cmd.extend(["--cache-to", entry])
+            if self.provenance is not None:
+                cmd.append(f"--provenance={_format_buildx_attestation(self.provenance)}")
+            if self.sbom is not None:
+                cmd.append(f"--sbom={_format_buildx_attestation(self.sbom)}")
             for k, v in labels.items():
                 cmd.extend(["--label", f"{k}={v}"])
             for k, v in options.build_args.items():
@@ -615,7 +846,7 @@ class BuildKitBackend:
                     extra={
                         "dockerfile_path": dockerfile_path,
                         "dockerfile_bytes": dockerfile_bytes,
-                        "tag": tag,
+                        "tag": redact_text(tag),
                     },
                 )
                 raise
@@ -662,6 +893,9 @@ class BuildahBackend:
         target_stage: str | None = None,
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
     ) -> None:
         """Build ``dockerfile`` and export it through ``buildah``.
 
@@ -677,6 +911,8 @@ class BuildahBackend:
         ``--no-cache``. A non-empty ``no_cache_filter`` is rejected with
         :class:`SpecValidationError` before ``buildah`` is probed: this backend
         does not enable ``--layers``, which Buildah's per-stage filter requires.
+        Image export options (``push``, ``oci_mediatypes``, ``metadata_file``)
+        are rejected the same way because Buildah has no equivalent.
         """
         options = _validated_solve_options(
             build_args=build_args,
@@ -684,6 +920,15 @@ class BuildahBackend:
             target_stage=target_stage,
             no_cache=no_cache,
             no_cache_filter=no_cache_filter,
+        )
+        validated_push, validated_oci_mediatypes = _validated_export_controls(
+            push=push, oci_mediatypes=oci_mediatypes
+        )
+        ensure_export_options_supported(
+            self,
+            push=validated_push,
+            oci_mediatypes=validated_oci_mediatypes,
+            metadata_file=metadata_file,
         )
         ensure_no_cache_filter_supported(self, options.no_cache_filter)
 
@@ -881,6 +1126,9 @@ class DockerBackend:
         target_stage: str | None = None,
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
         client: Any = None,
     ) -> None:
         """Build ``dockerfile`` with docker-py's classic builder.
@@ -888,7 +1136,9 @@ class DockerBackend:
         ``target_stage`` becomes ``target=<stage>`` and ``no_cache=True`` becomes
         ``nocache=True``. A non-empty ``no_cache_filter`` is rejected with
         :class:`SpecValidationError` before any Docker client is opened: the
-        classic builder has no per-stage cache equivalent.
+        classic builder has no per-stage cache equivalent. Image export options
+        (``push``, ``oci_mediatypes``, ``metadata_file``) are rejected the same
+        way because the classic builder cannot honour them.
         """
         options = _validated_solve_options(
             build_args=build_args,
@@ -896,6 +1146,15 @@ class DockerBackend:
             target_stage=target_stage,
             no_cache=no_cache,
             no_cache_filter=no_cache_filter,
+        )
+        validated_push, validated_oci_mediatypes = _validated_export_controls(
+            push=push, oci_mediatypes=oci_mediatypes
+        )
+        ensure_export_options_supported(
+            self,
+            push=validated_push,
+            oci_mediatypes=validated_oci_mediatypes,
+            metadata_file=metadata_file,
         )
         ensure_no_cache_filter_supported(self, options.no_cache_filter)
         if output_type != "docker":
@@ -983,8 +1242,11 @@ class DockerBackend:
                     await close_docker_client(deferred_client, primary_failed=primary_failed)
 
 
-def _probe_docker_buildx() -> tuple[bool, str | None]:
+def _probe_docker_buildx(*, allow_docker_fallback: bool = True) -> tuple[bool, str | None]:
     """Return whether the ``docker`` CLI can build with buildx, and why not.
+
+    ``allow_docker_fallback`` controls whether probe failures recommend the
+    classic builder; registry pushes set it to false because they cannot fall back.
 
     Capability absences (``docker`` missing from PATH, or ``docker buildx version``
     exiting non-zero) return ``(False, reason)`` as a low-cardinality token for
@@ -994,6 +1256,13 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
     if shutil.which("docker") is None:
         return False, "docker_not_on_path"
     probe_cmd = ["docker", "buildx", "version"]
+    fallback_advice = (
+        "pass backend=DockerBackend() to opt into the classic builder explicitly"
+        if allow_docker_fallback
+        else "RegistryTarget requires docker buildx; install the Buildx plugin or run "
+        "`docker buildx version` to diagnose it. Registry pushes never fall back to "
+        "Buildah or the classic Docker builder"
+    )
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed docker CLI probe verified on PATH above
             probe_cmd,
@@ -1005,13 +1274,12 @@ def _probe_docker_buildx() -> tuple[bool, str | None]:
     except subprocess.TimeoutExpired as exc:
         raise BuildError(
             f"docker buildx version probe timed out after {_DOCKER_BUILDX_PROBE_TIMEOUT_SECONDS:g}s; "
-            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            f"{fallback_advice}",
             cmd=probe_cmd,
         ) from exc
     except OSError as exc:
         raise BuildError(
-            f"docker buildx version probe failed ({exc}); "
-            "pass backend=DockerBackend() to opt into the classic builder explicitly",
+            f"docker buildx version probe failed ({exc}); {fallback_advice}",
             cmd=probe_cmd,
         ) from exc
     if proc.returncode != 0:
@@ -1026,12 +1294,34 @@ def auto_detect_backend(*, target: BuildTarget | None = None, client: Any = None
     ``DockerBackend`` so a fallback build reuses that connection instead of
     negotiating a second one.
 
+    - RegistryTarget: BuildKitBackend when buildx is available, else an
+      actionable ``BuildError``. A registry push has no Buildah or classic
+      Docker equivalent, so it never falls back.
     - DockerTarget: BuildKitBackend if buildx is available, else DockerBackend.
     - FirecrackerRootfsTarget / OciTarget: BuildahBackend if available (daemonless),
       else BuildKitBackend if buildx is available, else DockerBackend (will error
       for non-Docker output types).
     """
-    from containerspec.targets import DockerTarget
+    from containerspec.targets import DockerTarget, RegistryTarget
+
+    if isinstance(target, RegistryTarget):
+        has_buildx, reason = _probe_docker_buildx(allow_docker_fallback=False)
+        if has_buildx:
+            return BuildKitBackend()
+        logger.warning(
+            "containerspec.backend.buildx_unavailable",
+            extra={
+                "reason": reason,
+                "fallback_backend": "none",
+                "target": type(target).__name__,
+            },
+        )
+        raise BuildError(
+            "RegistryTarget requires docker buildx to push an image, but it is "
+            f"unavailable ({reason}). Install the Buildx plugin or run "
+            "`docker buildx version` to diagnose it; registry pushes never fall "
+            "back to Buildah or the classic Docker builder."
+        )
 
     is_docker_target = isinstance(target, DockerTarget) if target else True
 

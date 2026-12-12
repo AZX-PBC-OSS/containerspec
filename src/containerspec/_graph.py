@@ -387,7 +387,7 @@ def _build_canonical_payload(
             warned_pin[0] = True
             logger.warning(
                 "containerspec.hash.pin_digest_skipped",
-                extra={"reason": "no client available for daemonless target, using tag string"},
+                extra={"reason": "no client or resolved digests available, using tag string"},
             )
         base_entry = {"ref": spec.base}
 
@@ -404,7 +404,7 @@ def _build_canonical_payload(
         warned_pin[0] = True
         logger.warning(
             "containerspec.hash.pin_digest_skipped",
-            extra={"reason": "no client available for daemonless target, using tag string"},
+            extra={"reason": "no client or resolved digests available, using tag string"},
         )
 
     from_ref = pinned_from_ref(spec, resolved_digests)

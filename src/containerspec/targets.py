@@ -20,7 +20,9 @@ try:
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None
 
+from containerspec._graph import hash_canonical_json
 from containerspec._process import (
+    BuildError,
     current_clock,
     observe_abandoned_task,
     redact_text,
@@ -34,7 +36,7 @@ from containerspec._staging import (
     run_with_lease,
     validate_and_hash_artifact,
 )
-from containerspec.backends import BuildBackend
+from containerspec.backends import BuildBackend, ensure_single_manifest_compatibility
 from containerspec.rootfs import (
     check_mke2fs,
     convert_oci_to_rootfs,
@@ -46,10 +48,13 @@ from containerspec.validation import (
     SpecValidationError,
     frozen_mapping,
     validate_artifact_path,
+    validate_bool,
     validate_build_args,
     validate_build_cache_controls,
     validate_image_ref,
+    validate_image_tag,
     validate_label_mapping,
+    validate_oci_digest,
     validate_platform,
     validate_repo_name,
 )
@@ -59,6 +64,11 @@ logger = logging.getLogger("containerspec")
 ARTIFACT_FINALIZATION_TIMEOUT_SECONDS: float = 60.0
 _SLOW_VERIFY_SECONDS: float = 5.0
 _BUILDAH_ROOTFS_CLEANUP_TIMEOUT_SECONDS: float = 30.0
+_METADATA_FILE_PREFIX: Final[str] = "containerspec-metadata-"
+_MAX_METADATA_FILE_BYTES: Final[int] = 16 * 1024 * 1024
+_PUSH_MAY_HAVE_COMPLETED: Final[str] = (
+    "The image may have been pushed to the registry even though its digest could not be verified"
+)
 _PUBLISH_LOCK_UNAVAILABLE_MSG: Final[str] = (
     "File-target publication locking requires POSIX fcntl.flock"
 )
@@ -87,6 +97,38 @@ class BuiltImage:
     hf_home: str | None = None
     uid: int | None = None
     cached: bool = False
+
+
+@dataclass(frozen=True)
+class PushedImage:
+    """Result of pushing an image to a registry.
+
+    ``tag`` is the full pushed reference (``<name>:<tag>``). ``digest`` is the
+    OCI manifest or image-index digest Buildx reported for the push, and
+    ``digest_ref`` pins that digest as ``<name>@<digest>``. ``spec_hash`` is the
+    16-character canonical spec hash the image was built from, so a pushed
+    artifact can be correlated with ``content_hash()``.
+
+    ``hf_home`` and ``uid`` are resolved from the spec when the image is pushed
+    through ``ImageSpec.build()``; both are ``None`` when not enriched and keep
+    the same ``None`` semantics as ``BuiltImage``.
+
+    ``cached`` reports whether the result was served from an existing artifact
+    (``True``) or exported fresh (``False``). A registry push is never served
+    from ContainerSpec's local target cache, so built-in flows always report
+    ``False``.
+    """
+
+    tag: str
+    digest: str
+    digest_ref: str
+    spec_hash: str
+    hf_home: str | None = None
+    uid: int | None = None
+    cached: bool = False
+
+    def __post_init__(self) -> None:
+        validate_oci_digest(self.digest, field="PushedImage digest")
 
 
 @dataclass(frozen=True)
@@ -670,6 +712,218 @@ class DockerTarget:
             return BuiltImage(tag=tag, digest=None, cached=True)
         image = client.images.get(tag)
         return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True)
+
+
+def _metadata_verification_error(reason: str) -> BuildError:
+    """Build the failure a registry push reports when its digest cannot be verified."""
+    return BuildError(
+        f"Could not verify the pushed image digest: {reason}. {_PUSH_MAY_HAVE_COMPLETED}"
+    )
+
+
+def _read_pushed_image_digest(meta_path: Path) -> str:
+    """Read and validate the manifest digest Buildx reported in ``meta_path``.
+
+    The file is builder-written, so it is parsed as untrusted input: the read is
+    bounded before parsing, the root must be a JSON object carrying a string
+    ``containerimage.digest``, and that value must be an OCI digest. The config
+    digest is deliberately not a fallback because it identifies the image
+    configuration rather than the pushed manifest. Nothing read from the file is
+    included in an error message.
+    """
+    try:
+        with meta_path.open("rb") as metadata_file:
+            payload = metadata_file.read(_MAX_METADATA_FILE_BYTES + 1)
+    except OSError as exc:
+        raise _metadata_verification_error("the build metadata file could not be read") from exc
+    if len(payload) > _MAX_METADATA_FILE_BYTES:
+        raise _metadata_verification_error(
+            f"the build metadata file exceeds the {_MAX_METADATA_FILE_BYTES} byte limit"
+        )
+    try:
+        raw: object = json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _metadata_verification_error("the build metadata file is not valid JSON") from exc
+    if not isinstance(raw, dict):
+        raise _metadata_verification_error("the build metadata file does not contain a JSON object")
+    metadata = cast(dict[str, object], raw)
+    digest = metadata.get("containerimage.digest")
+    if not isinstance(digest, str):
+        raise _metadata_verification_error(
+            "the build metadata file has no string 'containerimage.digest'"
+        )
+    try:
+        return validate_oci_digest(digest, field="containerimage.digest")
+    except SpecValidationError:
+        # The validator's own message quotes the invalid value. Keep a useful
+        # exception chain without exposing builder-controlled metadata in tracebacks.
+        safe_cause = SpecValidationError("containerimage.digest is not a valid OCI digest")
+        raise _metadata_verification_error(
+            "the build metadata file's 'containerimage.digest' is not a valid OCI digest"
+        ) from safe_cause
+
+
+@dataclass(frozen=True)
+class RegistryTarget:
+    """Push a single image to an OCI registry without loading it into a local daemon.
+
+    ``name`` is an untagged repository name and ``tag`` is an optional OCI tag.
+    When ``tag`` is ``None`` the build is tagged ``sha-<content hash prefix>``,
+    so a zero-config push behaves like ``DockerTarget`` but publishes to the
+    registry instead of the local daemon.
+
+    ``oci_mediatypes`` controls Buildx's ``oci-mediatypes`` output attribute:
+    ``None`` keeps Buildx's native media types, ``True`` forces OCI media types,
+    and ``False`` forces one Docker v2 manifest. A single manifest cannot carry
+    attestations, so ``False`` requires ``BuildKitBackend(provenance=False,
+    sbom=False)``.
+
+    ``labels`` attach runtime-only image labels such as CI metadata. They are
+    applied to the pushed image config and never enter ``content_hash()``,
+    ``spec_hash``, or the resolved tag, though changing them changes the pushed
+    image config and manifest digest. ``attach_spec_label`` decides whether the
+    canonical spec label is attached last and made unoverridable; ``False``
+    publishes only ``labels``.
+
+    The pushed manifest digest is read from an isolated Buildx
+    ``--metadata-file`` that is removed on success, error, and cancellation.
+    A push is never served from ContainerSpec's local target cache.
+    """
+
+    name: str
+    tag: str | None = None
+    oci_mediatypes: bool | None = None
+    labels: Mapping[str, str] | None = None
+    attach_spec_label: bool = True
+
+    def __post_init__(self) -> None:
+        validate_repo_name(self.name, field="RegistryTarget name")
+        if self.tag is not None:
+            validate_image_tag(self.tag, field="RegistryTarget tag")
+        if self.oci_mediatypes is not None:
+            validate_bool(self.oci_mediatypes, field="RegistryTarget oci_mediatypes")
+        validate_bool(self.attach_spec_label, field="RegistryTarget attach_spec_label")
+        if self.labels is not None:
+            validated = validate_label_mapping(self.labels, allow_empty=True)
+            object.__setattr__(self, "labels", frozen_mapping(validated) if validated else None)
+
+    def __hash__(self) -> int:
+        # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
+        labels = () if self.labels is None else tuple(self.labels.items())
+        return hash((self.name, self.tag, self.oci_mediatypes, labels, self.attach_spec_label))
+
+    @property
+    def needs_client(self) -> bool:
+        return False
+
+    def resolve_tag(self, hash_16: str) -> str:
+        """Return the pushed reference for content-hash prefix ``hash_16``.
+
+        An explicit ``tag`` always wins; otherwise the tag follows the same
+        ``sha-<hash>`` convention as ``DockerTarget``.
+        """
+        suffix = self.tag if self.tag is not None else f"sha-{hash_16}"
+        return f"{self.name}:{suffix}"
+
+    def exists(self, *, hash: str, client: Any | None) -> bool:
+        return False
+
+    def result_from_cache(self, *, hash: str, client: Any | None) -> Any:
+        raise RuntimeError("RegistryTarget does not support local cache lookup")
+
+    async def export(
+        self,
+        *,
+        dockerfile: str,
+        tag: str,
+        canonical_json: str,
+        client: Any | None,
+        backend: BuildBackend,
+        pull: bool,
+        context_path: str = ".",
+        build_args: Mapping[str, str] | None = None,
+        platform: str | None = None,
+        target_stage: str | None = None,
+        no_cache: bool = False,
+        no_cache_filter: Sequence[str] = (),
+    ) -> PushedImage:
+        ensure_single_manifest_compatibility(backend, oci_mediatypes=self.oci_mediatypes)
+        # Runtime labels first: the canonical spec label is always last and wins.
+        labels = dict(self.labels or {})
+        if self.attach_spec_label:
+            labels[SPEC_LABEL] = canonical_json
+        export_options: dict[str, Any] = {"push": True}
+        if self.oci_mediatypes is not None:
+            export_options["oci_mediatypes"] = self.oci_mediatypes
+        spec_hash = hash_canonical_json(canonical_json)[:16]
+        meta_dir = tempfile.mkdtemp(prefix=_METADATA_FILE_PREFIX)
+        meta_path = Path(meta_dir) / "metadata.json"
+        primary_failed = False
+        metadata_read_abandoned = False
+
+        async def _read_metadata() -> str:
+            try:
+                return await asyncio.to_thread(_read_pushed_image_digest, meta_path)
+            finally:
+                if metadata_read_abandoned:
+                    await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
+
+        try:
+            await backend.solve_and_export(
+                dockerfile=dockerfile,
+                tag=tag,
+                output_type="image",
+                output_path=None,
+                labels=labels,
+                pull=pull,
+                context_path=context_path,
+                metadata_file=str(meta_path),
+                **export_options,
+                **_invocation_options(
+                    build_args=build_args,
+                    platform=platform,
+                    target_stage=target_stage,
+                    no_cache=no_cache,
+                    no_cache_filter=no_cache_filter,
+                ),
+            )
+            logger.info(
+                "containerspec.build.pushed",
+                extra={"hash": spec_hash, "tag": redact_text(tag)},
+            )
+            read_task = asyncio.create_task(_read_metadata())
+            try:
+                digest = await asyncio.shield(read_task)
+            except BaseException as exc:
+                # A cancelled caller cannot stop the reader thread. Whichever side
+                # finishes second removes the directory, so cleanup never races an
+                # open metadata file (which Windows would refuse to unlink).
+                metadata_read_abandoned = observe_abandoned_task(
+                    read_task,
+                    exc,
+                    event="containerspec.metadata.read_failed",
+                    extra={"path": str(meta_path)},
+                )
+                raise
+            return PushedImage(
+                tag=tag,
+                digest=digest,
+                digest_ref=f"{self.name}@{digest}",
+                spec_hash=spec_hash,
+            )
+        except BaseException:
+            primary_failed = True
+            raise
+        finally:
+            # The builder's metadata is ephemeral verification material: remove it on
+            # every path, but never mask the build's own failure with a cleanup one.
+            # An abandoned reader owns deferred cleanup in its own finally block.
+            if not metadata_read_abandoned:
+                try:
+                    await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
+                except asyncio.CancelledError:
+                    if not primary_failed:
+                        raise
 
 
 # Closed set of Firecracker rootfs conversion modes; runtime validation in

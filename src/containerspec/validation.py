@@ -93,6 +93,11 @@ _LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?", 
 # The digest suffix is validated separately by :func:`validate_oci_digest` so the
 # OCI digest grammar has a single source of truth.
 _IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", re.ASCII)
+# OCI image tag grammar from upstream ``distribution/reference``'s ``TagRegexp``:
+# an alphanumeric or underscore first character followed by up to 127 alphanumerics,
+# periods, underscores, or dashes. Tags render into a Buildx ``name=`` field, so the
+# grammar doubles as the delimiter check for that CSV record.
+_TAG_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}", re.ASCII)
 # Untagged repository names follow upstream ``distribution/reference``'s
 # ``NameRegexp``: an optional registry ``domain/`` prefix followed by lowercase
 # ``pathComponent`` segments. The separator allows ``.``, a single ``_``, ``__``,
@@ -213,11 +218,20 @@ _PLATFORM_PATTERN = re.compile(
     r"(?:/[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)?",
     re.ASCII,
 )
-# Buildx cache flags are either a shorthand registry reference or one CSV record of
+# Buildx CSV flags (external caches, attestations, output) carry one record of
 # ``key=value`` options. Only the structural grammar is enforced here: provider
 # semantics, required options, and reachability belong to BuildKit.
-_CACHE_SPEC_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
+_BUILDX_CSV_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
 _CACHE_SPEC_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]*", re.ASCII)
+# Attestation attributes Buildx would reinterpret instead of passing through: a
+# supplied ``type=`` overwrites the attestation kind it canonicalizes, and
+# ``disabled=true`` would make a provenance that looks enabled behave as absent.
+_REJECTED_ATTESTATION_ATTRIBUTES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "type": "Buildx would overwrite the attestation kind",
+        "disabled": "disable an attestation with the Python value False instead",
+    }
+)
 
 # Python installs pass each requirement, index URL, and find-links entry as a
 # single exec-form argv element, so shell metacharacters are inert. These checks
@@ -793,6 +807,50 @@ def validate_repo_name(value: object, *, field: str = "repository name") -> str:
     return value
 
 
+def validate_image_tag(value: object, *, field: str = "tag") -> str:
+    """Validate one OCI image tag and preserve it verbatim.
+
+    The grammar is upstream ``distribution/reference``'s ``TagRegexp``: an
+    alphanumeric or underscore first character followed by at most 127
+    alphanumerics, periods, underscores, or dashes. Registry hosts stay
+    authoritative on whether a tag exists; this only rejects values that cannot
+    be a tag.
+    """
+    if not isinstance(value, str):
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if not _TAG_PATTERN.fullmatch(value):
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r}. Must be an OCI tag of at most 128 "
+            "alphanumerics, '.', '_', or '-', starting with an alphanumeric or '_'"
+        )
+    return value
+
+
+def validate_tagged_image_ref(value: object, *, field: str = "image reference") -> str:
+    """Validate a repository reference that names an explicit tag, never a digest.
+
+    Buildx's ``--output type=image,name=`` field takes ``<repository>:<tag>``. A
+    digest reference would bypass tag-based pull semantics and an untagged
+    repository would leave Buildx to guess, so both are rejected here instead of
+    failing later against a registry.
+    """
+    if not isinstance(value, str):
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
+    if "@" in value:
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r}. Must be a tagged repository reference such as "
+            "'registry.example.com/app:v1', not a digest reference"
+        )
+    name, separator, tag = value.rpartition(":")
+    if not separator:
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r}. Must include an explicit ':tag' after the repository"
+        )
+    validate_repo_name(name, field=f"{field} repository")
+    validate_image_tag(tag, field=f"{field} tag")
+    return value
+
+
 def validate_artifact_path(value: object, *, field: str = "output path") -> str:
     """Validate a filesystem path that names a build artifact.
 
@@ -976,8 +1034,30 @@ def validate_build_cache_controls(
     return validated_target, validated_no_cache, validated_filter
 
 
-def parse_buildx_cache_spec_fields(value: str) -> tuple[tuple[str, str], ...] | None:
-    """Parse one Buildx CSV cache specification into ``(key, value)`` pairs.
+def _validate_buildx_csv_value(value: str, *, field: str) -> None:
+    """Reject shapes no single Buildx CSV option record can carry safely.
+
+    Buildx parses these values as one CSV record, so a value that is blank, keeps
+    outer whitespace, or carries control characters, Unicode line separators, or
+    lone surrogates cannot round-trip through argv and logging. A leading ``-``
+    would be read as an adjacent flag.
+    """
+    if not value.strip():
+        raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
+    if value != value.strip():
+        raise SpecValidationError(f"{field} cannot start or end with whitespace")
+    if _has_forbidden_control_character(value):
+        raise SpecValidationError(
+            f"{field} cannot contain control characters or Unicode line separators"
+        )
+    if _LONE_SURROGATE_RE.search(value):
+        raise SpecValidationError(f"{field} cannot contain lone surrogates")
+    if value.startswith("-"):
+        raise SpecValidationError(f"{field} cannot start with '-'")
+
+
+def parse_buildx_csv_fields(value: str) -> tuple[tuple[str, str], ...] | None:
+    """Parse one Buildx CSV option record into ``(key, value)`` pairs.
 
     Returns ``None`` when ``value`` is malformed CSV, spans more than one
     record, has no fields, or contains any field missing ``=`` or with an empty
@@ -1011,18 +1091,7 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
     """
     if not isinstance(value, str):
         raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
-    if not value.strip():
-        raise SpecValidationError(f"{field} cannot be empty or whitespace-only")
-    if value != value.strip():
-        raise SpecValidationError(f"{field} cannot start or end with whitespace")
-    if _has_forbidden_control_character(value):
-        raise SpecValidationError(
-            f"{field} cannot contain control characters or Unicode line separators"
-        )
-    if _LONE_SURROGATE_RE.search(value):
-        raise SpecValidationError(f"{field} cannot contain lone surrogates")
-    if value.startswith("-"):
-        raise SpecValidationError(f"{field} cannot start with '-'")
+    _validate_buildx_csv_value(value, field=field)
 
     if "=" not in value:
         try:
@@ -1032,7 +1101,7 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
                 f"{field} is not a valid BuildKit cache shorthand image reference"
             ) from None
 
-    fields = parse_buildx_cache_spec_fields(value)
+    fields = parse_buildx_csv_fields(value)
     if fields is None:
         raise SpecValidationError(
             f"{field} is not a valid BuildKit cache specification: expected one CSV record of "
@@ -1042,7 +1111,7 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
     seen_keys: set[str] = set()
     has_type = False
     for key, option_value in fields:
-        if not _CACHE_SPEC_KEY_PATTERN.fullmatch(key):
+        if not _BUILDX_CSV_KEY_PATTERN.fullmatch(key):
             raise SpecValidationError(
                 f"{field} is not a valid BuildKit cache specification: every field must be "
                 "a key=value pair with an ASCII key"
@@ -1066,6 +1135,96 @@ def validate_buildx_cache_spec(value: object, *, field: str) -> str:
             f"{field} is not a valid BuildKit cache specification: 'type' is required"
         )
     return value
+
+
+def validate_buildx_attestation(value: object, *, field: str) -> bool | str | None:
+    """Validate a Buildx ``--provenance`` / ``--sbom`` value and preserve it verbatim.
+
+    ``None`` omits the flag and an actual ``bool`` becomes a single-token
+    ``=true`` / ``=false`` argument. A string is one strict CSV record of unique
+    ASCII ``key=value`` attributes, matching how Buildx parses the flag. Bare
+    ``"true"`` / ``"false"`` strings are rejected so a boolean toggle has one
+    canonical type, and attributes Buildx would reinterpret are rejected: a
+    supplied ``type=`` could overwrite the attestation kind and ``disabled=``
+    could make an enabled attestation behave as absent.
+
+    Attribute names are not allowlisted because Buildx forwards unknown
+    attributes to the generated predicate; only the shared CSV structure is
+    enforced. Raw string values are never echoed because attestation attributes
+    may carry builder credentials.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        raise SpecValidationError(
+            f"{field} must be a bool, a Buildx attestation CSV record, or None, "
+            f"got {type(value).__name__}"
+        )
+    _validate_buildx_csv_value(value, field=field)
+    if value.lower() in ("true", "false"):
+        raise SpecValidationError(
+            f"{field} must be a Python bool for a boolean toggle: pass True or False "
+            "instead of a string"
+        )
+
+    fields = parse_buildx_csv_fields(value)
+    if fields is None:
+        raise SpecValidationError(
+            f"{field} is not a valid Buildx attestation: expected one CSV record of "
+            "key=value attributes"
+        )
+
+    seen: set[str] = set()
+    for key, option_value in fields:
+        if not _BUILDX_CSV_KEY_PATTERN.fullmatch(key):
+            raise SpecValidationError(
+                f"{field} is not a valid Buildx attestation: every attribute name must be "
+                "an ASCII key starting with a letter or digit"
+            )
+        normalized_key = key.lower()
+        rejected_reason = _REJECTED_ATTESTATION_ATTRIBUTES.get(normalized_key)
+        if rejected_reason is not None:
+            raise SpecValidationError(
+                f"{field} cannot set the {normalized_key!r} attribute: {rejected_reason}"
+            )
+        if normalized_key in seen:
+            raise SpecValidationError(
+                f"{field} is not a valid Buildx attestation: duplicate attribute {normalized_key!r}"
+            )
+        seen.add(normalized_key)
+        if not option_value:
+            raise SpecValidationError(
+                f"{field} is not a valid Buildx attestation: attribute {normalized_key!r} "
+                "needs a non-empty value"
+            )
+    return value
+
+
+def require_single_manifest_attestations(
+    *,
+    oci_mediatypes: bool | None,
+    provenance: bool | str | None,
+    sbom: bool | str | None,
+) -> None:
+    """Enforce that a single-manifest export cannot carry attestations.
+
+    ``oci-mediatypes=false`` asks Buildx for one Docker v2 manifest, which has no
+    place to attach provenance or SBOM attestations; Buildx fails late instead of
+    dropping them. Requiring provenance to be explicitly disabled and SBOM to be
+    absent or disabled keeps that combination unrepresentable and tells the
+    caller exactly how to opt in to a single manifest.
+    """
+    if oci_mediatypes is not False:
+        return
+    if provenance is False and sbom in (None, False):
+        return
+    raise SpecValidationError(
+        "oci_mediatypes=False requests a single Docker v2 manifest, which cannot carry "
+        "attestations; construct BuildKitBackend(provenance=False, sbom=False) to "
+        "publish a single manifest"
+    )
 
 
 def validate_oci_digest(value: object, *, field: str = "digest") -> str:

@@ -1,17 +1,19 @@
 # containerspec
 
-Fluent, content-hashed image builder for Docker, Firecracker, and OCI.
+Fluent, content-hashed image builder for Docker, registries, Firecracker, and OCI.
 
 ContainerSpec gives you a fluent, immutable `ImageSpec` API that mirrors Modal's
 Image builder but targets any Docker daemon, BuildKit instance, or Buildah
 (daemonless) for producing Docker images, Firecracker rootfs ext4 images, and
-OCI tarballs. Every method returns a new frozen spec, and the spec is
-content-hashed so the same configuration never rebuilds from scratch.
+OCI tarballs, or for pushing an image straight to an OCI registry. Every method
+returns a new frozen spec, and the spec is content-hashed so cached targets can
+reuse the same configuration without rebuilding from scratch.
 
 ## Features
 
 - **Fluent, immutable `ImageSpec`** — every method returns a new frozen spec.
-- **Three output targets** — Docker image, Firecracker rootfs ext4, OCI tarball.
+- **Four output targets** — Docker image, OCI registry push, Firecracker rootfs
+  ext4, and OCI tarball.
 - **Three build backends** — `docker buildx` (BuildKit), `buildah` (daemonless),
   docker-py (fallback).
 - **Multi-stage builds** — `with_stage()`, `from_stage()`, and
@@ -59,12 +61,26 @@ content-hashed so the same configuration never rebuilds from scratch.
   sidecars; they are not a secret channel — use `SecretMount` with an external
   `--secret` for credentials.
 - **Runtime-only image labels and external caches** — `DockerTarget(labels=...)`
-  attaches non-hashing labels such as CI metadata, and
+  and `RegistryTarget(labels=...)` attach non-hashing labels such as CI
+  metadata, and
   `BuildKitBackend(cache_from=..., cache_to=...)` wires external Buildx caches
   (exporting with `cache_to` requires a `docker-container` or `remote` buildx
   driver rather than the stock `docker` driver);
   every result reports `cached` so callers can tell a fresh export from a cache
   hit.
+- **Direct registry push with verified digests** — `RegistryTarget` pushes the
+  image to an OCI registry without loading it into the local daemon and returns
+  a `PushedImage` whose `digest` Buildx reported for the push and whose
+  `digest_ref` pins it as `{name}@{digest}`. Pushes accept an explicit `tag`
+  (default `sha-{hash[:16]}`), `oci_mediatypes` (including a forced single
+  Docker v2 manifest), and `attach_spec_label`; `BuildKitBackend(provenance=...,
+  sbom=...)` controls the Buildx attestation flags: enabling `provenance` or
+  `sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
+  and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`)
+  and bypasses local target caching without changing `tag()`, while `False`
+  disables BuildKit defaults without bypassing local target caching.
+  Registry pushes are Buildx-only: auto-detection never falls back to Buildah or
+  the classic Docker builder.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
   hashing. Builds still require local sources. Ordered `.dockerignore` rules with
@@ -91,8 +107,9 @@ content-hashed so the same configuration never rebuilds from scratch.
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
   optional home cache mounts, and installers that render the home path fail fast.
-- **Content-hash caching** — same spec, same hash, no rebuild. Each target
-  caches on the spec's content hash, and hashes match across targets whenever
+- **Content-hash caching** — same spec, same hash, no rebuild for local targets.
+  Daemon and file targets cache on the spec's content hash; registry pushes
+  always export fresh. Hashes match across targets whenever
   `pin_digest` / `client` digest resolution, `buildkit` mode, `build_args`,
   `platform`, `target_stage`, and BuildKit `syntax` match (in portable
   `buildkit=False` mode, `# syntax=` is omitted so portable hashes stay
@@ -119,7 +136,7 @@ content-hashed so the same configuration never rebuilds from scratch.
 ## Next steps
 
 - [Installation](getting-started/installation.md) — runtime requirements matrix.
-- [Quick Start](getting-started/quick-start.md) — Docker, OCI, Firecracker,
-  multi-stage, and error handling examples.
+- [Quick Start](getting-started/quick-start.md) — Docker, registry push, OCI,
+  Firecracker, multi-stage, and error handling examples.
 - [API Reference](api-reference/containerspec.md) — auto-generated from
   docstrings.

@@ -11,16 +11,19 @@ from containerspec.validation import (
     MAX_UID_GID,
     SpecValidationError,
     is_root_user_part,
+    require_single_manifest_attestations,
     validate_abs_fs_path,
     validate_artifact_path,
     validate_bool,
     validate_build_args,
     validate_build_cache_controls,
+    validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
     validate_directive_value,
     validate_dockerfile_header,
     validate_image_ref,
+    validate_image_tag,
     validate_label_key,
     validate_label_mapping,
     validate_mount_target,
@@ -43,6 +46,7 @@ from containerspec.validation import (
     validate_stage_name,
     validate_stopsignal,
     validate_str,
+    validate_tagged_image_ref,
     validate_target_stage,
     validate_tuple,
     validate_user_spec,
@@ -949,6 +953,87 @@ def test_repo_name_rejects_malformed_or_tagged_names(name: Any, match: str) -> N
 
 
 @pytest.mark.parametrize(
+    "tag",
+    [
+        pytest.param("v1", id="short"),
+        pytest.param("latest", id="latest"),
+        pytest.param("1.2.3-rc.1", id="semver"),
+        pytest.param("_internal", id="leading-underscore"),
+        pytest.param("V1.b-c_9", id="mixed-case-and-separators"),
+        pytest.param("a" * 128, id="at-max-length"),
+    ],
+)
+def test_image_tag_accepts_the_oci_tag_grammar(tag: str) -> None:
+    assert validate_image_tag(tag) == tag
+
+
+@pytest.mark.parametrize(
+    ("tag", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param("", "Invalid tag", id="empty"),
+        pytest.param("-v1", "Invalid tag", id="leading-dash"),
+        pytest.param(".v1", "Invalid tag", id="leading-dot"),
+        pytest.param("v1/beta", "Invalid tag", id="slash"),
+        pytest.param("v 1", "Invalid tag", id="space"),
+        pytest.param("v1\n", "Invalid tag", id="trailing-newline"),
+        pytest.param("v1\x00", "Invalid tag", id="nul"),
+        pytest.param("v\u00e9", "Invalid tag", id="non-ascii"),
+        pytest.param("a" * 129, "Invalid tag", id="over-max-length"),
+    ],
+)
+def test_image_tag_rejects_values_outside_the_oci_grammar(tag: Any, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_image_tag(tag)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        pytest.param("myapp:latest", id="single-component"),
+        pytest.param("ghcr.io/acme/app:v1", id="registry-domain"),
+        pytest.param("localhost:5000/acme/app:1.2.3", id="registry-port"),
+        pytest.param("localhost:5000", id="name-and-tag-without-path"),
+    ],
+)
+def test_tagged_image_ref_accepts_an_explicitly_tagged_repository(ref: str) -> None:
+    assert validate_tagged_image_ref(ref) == ref
+
+
+@pytest.mark.parametrize(
+    ("ref", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param(123, "must be a str", id="int"),
+        pytest.param("ghcr.io/acme/app", "explicit ':tag'", id="untagged-repository"),
+        pytest.param(
+            "registry.example.com:5000/app", "Invalid image reference tag", id="untagged-port"
+        ),
+        pytest.param(
+            "ghcr.io/acme/app@sha256:" + "a" * 64,
+            "not a digest reference",
+            id="digest-only",
+        ),
+        pytest.param(
+            "ghcr.io/acme/app:v1@sha256:" + "a" * 64,
+            "not a digest reference",
+            id="tag-and-digest",
+        ),
+        pytest.param(
+            "ghcr.io/Acme/app:v1", "Invalid image reference repository", id="uppercase-path"
+        ),
+        pytest.param("ghcr.io/acme/app:", "Invalid image reference tag", id="empty-tag"),
+        pytest.param("ghcr.io/acme/app:-v1", "Invalid image reference tag", id="flag-like-tag"),
+        pytest.param("ghcr.io/acme/app:v 1", "Invalid image reference tag", id="space-in-tag"),
+    ],
+)
+def test_tagged_image_ref_rejects_untagged_digest_and_malformed_refs(ref: Any, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_tagged_image_ref(ref)
+
+
+@pytest.mark.parametrize(
     "path",
     [
         pytest.param("rootfs.ext4", id="bare-name"),
@@ -1608,6 +1693,136 @@ def test_dockerfile_header_rejects_values_that_cannot_stay_a_comment(
 ) -> None:
     with pytest.raises(SpecValidationError, match="header"):
         validate_dockerfile_header(header)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(None, None, id="omit"),
+        pytest.param(True, True, id="true"),
+        pytest.param(False, False, id="false"),
+        pytest.param("mode=max", "mode=max", id="single-attribute"),
+        pytest.param(
+            "mode=min,builder-id=https://builder.example",
+            "mode=min,builder-id=https://builder.example",
+            id="multiple-attributes",
+        ),
+        pytest.param(
+            "SOURCE_DATE_EPOCH=1700000000", "SOURCE_DATE_EPOCH=1700000000", id="future-attribute"
+        ),
+        pytest.param(
+            'mode=max,"builder-id=has,comma"', 'mode=max,"builder-id=has,comma"', id="quoted-field"
+        ),
+    ],
+)
+def test_buildx_attestation_accepts_booleans_and_structural_csv(
+    value: object, expected: bool | str | None
+) -> None:
+    assert validate_buildx_attestation(value, field="provenance") == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(0, "must be a bool", id="int-zero"),
+        pytest.param(1, "must be a bool", id="int-one"),
+        pytest.param(b"mode=max", "must be a bool", id="bytes"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("   ", "cannot be empty", id="whitespace"),
+        pytest.param(" mode=max", "start or end with whitespace", id="leading-space"),
+        pytest.param("mode=max ", "start or end with whitespace", id="trailing-space"),
+        pytest.param("-mode=max", "start with '-'", id="flag-like"),
+        pytest.param("mode=max\nbuilder-id=x", "control characters", id="newline"),
+        pytest.param("mode=max\x00", "control characters", id="nul"),
+        pytest.param("mode=max\u2028builder-id=x", "Unicode line separators", id="line-separator"),
+        pytest.param("mode=max\ud800", "lone surrogates", id="lone-surrogate"),
+        pytest.param("true", "Python bool", id="bare-true"),
+        pytest.param("FALSE", "Python bool", id="bare-false"),
+        pytest.param(
+            'mode=max,"builder-id=x', "not a valid Buildx attestation", id="unclosed-quote"
+        ),
+        pytest.param(
+            "mode=max,builder-id", "not a valid Buildx attestation", id="field-without-value"
+        ),
+        pytest.param("mode=max,,builder-id=x", "not a valid Buildx attestation", id="empty-field"),
+        pytest.param("=max", "not a valid Buildx attestation", id="empty-key"),
+        pytest.param("m\u00f6de=max", "ASCII key", id="non-ascii-key"),
+        pytest.param("mode=", "needs a non-empty value", id="empty-attribute-value"),
+        pytest.param("mode=max,mode=min", "duplicate attribute", id="duplicate-key"),
+        pytest.param("mode=max,MODE=min", "duplicate attribute", id="duplicate-key-case"),
+        pytest.param("type=provenance", "cannot set the 'type'", id="type-attribute"),
+        pytest.param(
+            '"type=provenance",mode=max', "cannot set the 'type'", id="quoted-type-attribute"
+        ),
+        pytest.param("TYPE=provenance", "cannot set the 'type'", id="type-attribute-case"),
+        pytest.param("disabled=true", "cannot set the 'disabled'", id="disabled-attribute"),
+        pytest.param(
+            "mode=max,disabled=false", "cannot set the 'disabled'", id="disabled-attribute-after"
+        ),
+    ],
+)
+def test_buildx_attestation_rejects_shapes_buildx_cannot_carry(value: object, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_buildx_attestation(value, field="provenance")
+
+
+def test_buildx_attestation_errors_never_echo_a_value() -> None:
+    secret = "s3cr3t-attestation-value"
+    values = [
+        f"mode={secret},mode={secret}",
+        f"mode=max\ud800{secret}",
+        f" {secret}=max",
+        f"mode={secret}\n",
+    ]
+
+    for value in values:
+        with pytest.raises(SpecValidationError) as exc_info:
+            validate_buildx_attestation(value, field="sbom")
+
+        assert secret not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("provenance", "sbom"),
+    [
+        pytest.param(False, None, id="provenance-disabled"),
+        pytest.param(False, False, id="both-disabled"),
+    ],
+)
+def test_single_manifest_accepts_explicitly_disabled_attestations(
+    provenance: bool, sbom: bool | None
+) -> None:
+    require_single_manifest_attestations(oci_mediatypes=False, provenance=provenance, sbom=sbom)
+
+
+@pytest.mark.parametrize("oci_mediatypes", [None, True])
+def test_single_manifest_guard_is_inert_without_a_single_manifest_request(
+    oci_mediatypes: bool | None,
+) -> None:
+    require_single_manifest_attestations(
+        oci_mediatypes=oci_mediatypes, provenance="mode=max", sbom=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("provenance", "sbom"),
+    [
+        pytest.param(None, None, id="provenance-unset"),
+        pytest.param(True, None, id="provenance-enabled"),
+        pytest.param("mode=max", None, id="provenance-attributes"),
+        pytest.param("false", None, id="provenance-string-false"),
+        pytest.param(False, True, id="sbom-enabled"),
+        pytest.param(False, "mode=max", id="sbom-attributes"),
+        pytest.param(False, "false", id="sbom-string-false"),
+    ],
+)
+def test_single_manifest_requires_attestations_to_be_explicitly_disabled(
+    provenance: bool | str | None, sbom: bool | str | None
+) -> None:
+    with pytest.raises(
+        SpecValidationError, match=r"BuildKitBackend\(provenance=False, sbom=False\)"
+    ):
+        require_single_manifest_attestations(oci_mediatypes=False, provenance=provenance, sbom=sbom)
 
 
 _AVAILABLE_STAGES = {"base": "base", "builder": "Builder", "runtime": "runtime"}

@@ -22,15 +22,17 @@ reuse the same configuration without rebuilding from scratch.
   runtime cache. `build(..., target_stage=...)` builds a single named stage
   instead (matched case-insensitively, part of the tag, and sourcing
   `BuiltImage.uid`/`hf_home` from that stage).
-- **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax
-  and cache mounts by default; pass `buildkit=False` to omit
+- **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax,
+  cache mounts, and bind mount flags by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
   `add_python()` to a SHA-256-verified tarball download (avoiding implicit
-  BuildKit directives and implicit external-image `COPY --from`). Air-gapped
-  builds can instead keep BuildKit and drop or replace the parser directive via
-  `syntax=None` or `syntax="docker/dockerfile:1.10"`, and the same `syntax`
-  value is part of `content_hash()`/`tag()`/`build()` identity in BuildKit mode
-  (portable hashes stay syntax-neutral). Explicit
+  BuildKit directives and implicit external-image `COPY --from`). A spec with a
+  `BindMount` fails closed under `buildkit=False`, because dropping the mount
+  would change what the command reads. Air-gapped builds can instead keep BuildKit
+  and drop or replace the parser directive via `syntax=None` or
+  `syntax="docker/dockerfile:1.10"`, and the same `syntax` value is part of
+  `content_hash()`/`tag()`/`build()` identity in BuildKit mode (portable hashes
+  stay syntax-neutral). Explicit
   `copy_from_image()` layers still emit `COPY --from=<image>` (supported by
   BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders
   that disallow external-image `COPY --from`).
@@ -101,7 +103,13 @@ reuse the same configuration without rebuilding from scratch.
   `copy_from_image()` take a validated `chmod=` (three or four octal digits,
   canonicalized to four), and `run_commands(mounts=[...])` attaches typed
   BuildKit `CacheMount`/`SecretMount` flags that inherit the active user's
-  ownership. Secrets stay out of the spec: the caller passes them with
+  ownership plus `BindMount` flags that expose host build-context files, an
+  earlier stage, or an external image to one `RUN` without copying them into the
+  image. Host binds are hashed, staged, and read-only unless `rw=True`; a raw
+  `--mount=...` flag in the leading `RUN` option region is rejected so those
+  checks cannot be skipped, and a mounted layer names its mounts in the
+  generated layer comment so a rendered Dockerfile stays auditable.
+  Secrets stay out of the spec: the caller passes them with
   `docker buildx build --secret id=...,src=...` (or `buildah build --secret`).
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users

@@ -782,7 +782,12 @@ class TestDockerfile:
             "--mount=type=secret,id=build_token,target=/run/secrets/token,required=true "
             "pip install . && pip check"
         ) in df
-        assert '# run_commands("pip install .", "pip check")' in df
+        assert (
+            '# run_commands("pip install .", "pip check") mounts=['
+            'CacheMount(target="/var/cache/app", sharing="locked", id="team/app", '
+            'mode="0770"), SecretMount(id="build_token", '
+            'target="/run/secrets/token", required=True)]'
+        ) in df
 
     def test_run_commands_omits_cache_mounts_from_portable_output(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
@@ -2611,6 +2616,122 @@ class TestBindMountRendering:
 
         with pytest.raises(SpecValidationError, match="no recorded content hash"):
             spec.to_dockerfile()
+
+
+class TestRunMountComments:
+    """A mounted ``RUN`` annotates its mounts; an unmounted one keeps the old comment."""
+
+    def test_run_commands_lists_each_mount_in_caller_order(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "make",
+            mounts=[
+                CacheMount(
+                    "/var/cache/app", sharing="shared", id="team/app", uid=1000, mode="0770"
+                ),
+                SecretMount("build_token", target="/run/secrets/token", required=True),
+            ],
+        )
+
+        assert (
+            '# run_commands("make") mounts=['
+            'CacheMount(target="/var/cache/app", sharing="shared", id="team/app", '
+            'uid=1000, mode="0770"), SecretMount(id="build_token", '
+            'target="/run/secrets/token", required=True)]'
+        ) in spec.to_dockerfile()
+
+    def test_bind_mount_comment_names_the_stage_without_its_spec(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("assets")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "cp /assets/dist /app",
+            mounts=[BindMount("/assets", from_stage=stage, source="dist", rw=True)],
+        )
+
+        comment = next(
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("# run_commands")
+        )
+
+        assert comment == (
+            '# run_commands("cp /assets/dist /app") mounts=['
+            'BindMount(target="/assets", from_stage="assets", source="/dist", rw=True)]'
+        )
+        assert "StageSpec" not in comment
+
+    def test_host_bind_comment_lists_its_ignore_patterns(self, tmp_path: Path) -> None:
+        root = tmp_path / "pkg"
+        root.mkdir()
+        (root / "mod.py").write_text("x = 1\n")
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_commands(
+            "ls /pkg",
+            mounts=[BindMount("/pkg", source=str(root), ignore=("*.pyc", "!keep.pyc"))],
+        )
+
+        assert (
+            f'# run_commands("ls /pkg") mounts=[BindMount(target="/pkg", '
+            f'source="{root}", ignore=["*.pyc", "!keep.pyc"])]'
+        ) in spec.to_dockerfile()
+
+    def test_run_script_comment_appends_mounts_after_the_shell(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(  # noqa: S604  # interpreter argv, not a subprocess shell
+            "ls /assets\n",
+            shell=["python3", "-u"],
+            mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")],
+        )
+
+        assert (
+            '# run_script(shell=["python3", "-u"]) mounts=['
+            'BindMount(target="/assets", from_image="ghcr.io/acme/assets:1")]'
+        ) in spec.to_dockerfile()
+
+    def test_run_script_mount_comment_does_not_echo_the_script_body(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
+            "echo super-secret-token\n", mounts=[SecretMount("build_token")]
+        )
+
+        comment = next(
+            line for line in spec.to_dockerfile().splitlines() if line.startswith("# run_script")
+        )
+
+        assert comment == '# run_script() mounts=[SecretMount(id="build_token")]'
+        assert "super-secret-token" not in comment
+
+    def test_unmounted_run_commands_comment_keeps_no_suffix(self) -> None:
+        df = ImageSpec.from_registry("base", pin_digest=False).run_commands("make").to_dockerfile()
+
+        assert '# run_commands("make")\n' in df
+
+    def test_portable_rendering_still_annotates_a_configured_cache_mount(self) -> None:
+        df = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .run_commands("make", mounts=[CacheMount("/var/cache/app")])
+            .to_dockerfile(buildkit=False)
+        )
+
+        assert (
+            '# run_commands("make") mounts=[CacheMount(target="/var/cache/app", sharing="locked")]'
+        ) in df
+        assert "--mount" not in df
+
+    @pytest.mark.parametrize("method", ["run_commands", "run_script"])
+    def test_comments_false_drops_a_mount_comment_and_keeps_the_directive(
+        self, method: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        mounts = [CacheMount("/var/cache/app")]
+        spec = (
+            base.run_commands("make", mounts=mounts)
+            if method == "run_commands"
+            else base.run_script("make\n", mounts=mounts)
+        )
+
+        df = spec.to_dockerfile(comments=False)
+
+        directive = (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked make"
+            if method == "run_commands"
+            else "RUN --mount=type=cache,target=/var/cache/app,sharing=locked <<'EOF'\nmake\nEOF"
+        )
+        assert f"# {method}" not in df
+        assert directive in df
 
 
 class TestNonBuildKitRendering:

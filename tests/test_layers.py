@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from containerspec import ImageSpec, StageSpec
+from containerspec import ImageSpec, SpecValidationError, StageSpec
 from containerspec.layers import (
     AddPython,
     AnyLayer,
@@ -1412,6 +1412,55 @@ class TestRunCommandsLayerValidation:
     def test_rejects_a_mount_that_is_not_typed(self) -> None:
         with pytest.raises(TypeError, match=r"run_commands mounts\[0\] must be a CacheMount"):
             RunCommands(("echo hi",), mounts=("--mount=type=cache",))  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("--mount=type=cache,target=/var/cache/app make", id="mount-equals"),
+            pytest.param("--mount make", id="bare-mount"),
+            pytest.param("   --mount=type=bind,target=/src", id="leading-whitespace"),
+            pytest.param(
+                "--network=none --mount=type=cache,target=/var/cache/app make",
+                id="after-another-run-option",
+            ),
+        ],
+    )
+    def test_rejects_raw_mount_options_in_the_run_option_prefix(self, command: str) -> None:
+        with pytest.raises(
+            SpecValidationError,
+            match=(
+                r"Pass mounts=\[CacheMount\(\.\.\.\), SecretMount\(\.\.\.\), "
+                r"BindMount\(\.\.\.\)\]"
+            ),
+        ):
+            RunCommands((command,))
+
+    def test_accepts_commands_that_mention_mount_after_the_program_name(self) -> None:
+        commands = (
+            "echo --mount=foo",
+            "mount --bind /a /b",
+            "python -c \"print('--mount=type=bind')\"",
+            "--network=none make",
+            "--mountpoint=/src make",
+        )
+
+        assert RunCommands(commands).commands == commands
+
+    def test_rejects_a_raw_mount_option_in_a_later_chained_command(self) -> None:
+        with pytest.raises(SpecValidationError, match="run_commands command 1"):
+            RunCommands(("echo ok", "--mount=type=cache,target=/var/cache/app make"))
+
+    def test_fluent_run_commands_applies_the_same_guard(self) -> None:
+        with pytest.raises(SpecValidationError, match="raw Dockerfile flag"):
+            ImageSpec.from_registry("base", pin_digest=False).run_commands(
+                "--mount=type=bind,source=.,target=/src", "make"
+            )
+
+    def test_run_script_bodies_are_never_guarded_for_raw_mount_options(self) -> None:
+        script = "--mount=type=bind,target=/src cat /src/app.py\n"
+
+        assert RunScript(script).script == script
+        ImageSpec.from_registry("base", pin_digest=False).run_script(script)
 
 
 class TestRunMountValidation:

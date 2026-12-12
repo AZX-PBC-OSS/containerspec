@@ -795,6 +795,30 @@ class TestBindMountHash:
         assert f"source={first}" in spec_1.to_dockerfile()
         assert f"source={second}" in spec_2.to_dockerfile()
 
+    @pytest.mark.parametrize("method", ["run_commands", "run_script"])
+    def test_relocated_host_bind_renders_one_comment_identity(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        first, second = self._relocated_file(tmp_path)
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        def attach(source: str) -> ImageSpec:
+            mount = BindMount("/app/uv.lock", source=source)
+            if method == "run_commands":
+                return base.run_commands("cat /app/uv.lock", mounts=[mount])
+            return base.run_script("cat /app/uv.lock\n", mounts=[mount])
+
+        spec_1 = attach(first)
+        spec_2 = attach(second)
+        render_1 = spec_1._canonical_payload(client=None)["render_sha256"]
+        render_2 = spec_2._canonical_payload(client=None)["render_sha256"]
+
+        assert render_1 == render_2
+        assert spec_1.content_hash(client=None) == spec_2.content_hash(client=None)
+        # The layer comment still shows the caller's path in a plain Dockerfile.
+        assert f'source="{first}"' in spec_1.to_dockerfile()
+        assert f'source="{second}"' in spec_2.to_dockerfile()
+
     def test_relocated_host_directory_shares_one_identity_across_context_roots(
         self, tmp_path: Path
     ) -> None:

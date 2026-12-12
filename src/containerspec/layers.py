@@ -9,7 +9,7 @@ serialization and rendering share one definition.
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
@@ -618,21 +618,66 @@ def _validate_run_mounts(mounts: object, *, field: str) -> None:
             )
 
 
+def _leading_run_option_tokens(command: str) -> Iterator[str]:
+    """Yield the Dockerfile ``RUN`` option tokens at the start of ``command``.
+
+    A Dockerfile renders ``RUN --flag[=value] ... <shell command>``, so the
+    builder reads whitespace-separated ``--`` tokens until the first token that
+    is not an option. Parsing stops there, which keeps an ordinary command's
+    ``--mount`` argument (``echo --mount=foo``) as command data rather than an
+    option.
+    """
+    position = 0
+    length = len(command)
+    while position < length:
+        while position < length and command[position].isspace():
+            position += 1
+        if not command.startswith("--", position):
+            return
+        end = position
+        while end < length and not command[end].isspace():
+            end += 1
+        yield command[position:end]
+        position = end
+
+
+def _reject_raw_run_mount_flags(commands: tuple[str, ...]) -> None:
+    """Reject ``--mount`` flags written into a ``RUN`` layer's option prefix.
+
+    A raw flag reaches the builder without typed mount validation, digest
+    pinning, inherited user ownership, and host build-context staging, so the
+    only supported spelling is the typed ``mounts=`` argument.
+    """
+    for index, command in enumerate(commands):
+        for option in _leading_run_option_tokens(command):
+            if option == "--mount" or option.startswith("--mount="):
+                raise SpecValidationError(
+                    f"run_commands command {index} passes the raw Dockerfile flag "
+                    f"{option!r}. Pass mounts=[CacheMount(...), SecretMount(...), "
+                    "BindMount(...)] instead: a raw flag skips mount validation, user "
+                    "ownership, digest pinning, and host build-context staging."
+                )
+
+
 @dataclass(frozen=True)
 class RunCommands(Layer):
     """Chain commands into one ``RUN``, optionally with BuildKit mounts.
 
     Args:
         commands: Non-empty tuple of command strings, chained with ``&&`` in
-            caller order.
+            caller order. A command may not carry a raw ``--mount`` or
+            ``--mount=...`` option in its leading Dockerfile ``RUN`` option
+            region; pass mounts through ``mounts=`` so they are validated,
+            hashed, and staged.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values. Caller order is preserved because builders
             parse mount flags from left to right and overlapping targets are
             order-sensitive.
 
     Raises:
-        SpecValidationError: If a command is not a non-blank string or a mount
-            contains an invalid field.
+        SpecValidationError: If a command is not a non-blank string, a command
+            carries a raw ``--mount`` option, or a mount contains an invalid
+            field.
         TypeError: If ``commands`` or ``mounts`` is not a tuple, or a mount is not
             one of the supported mount types.
     """
@@ -651,6 +696,7 @@ class RunCommands(Layer):
                 raise SpecValidationError(f"run_commands command {index} cannot be blank")
             validated.append(command)
         object.__setattr__(self, "commands", tuple(validated))
+        _reject_raw_run_mount_flags(self.commands)
         _validate_run_mounts(self.mounts, field="run_commands mounts")
 
 

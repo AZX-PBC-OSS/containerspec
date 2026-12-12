@@ -344,6 +344,21 @@ def _bind_mount_from_ref(
     )
 
 
+def _bind_mount_source(
+    mount: BindMount, *, canonical_source: bool, staged_source: str | None
+) -> str | None:
+    """Return the source spelling a bind mount renders, or ``None`` for a root.
+
+    A build renders the staged context path, the canonical payload renders the
+    host-independent spelling, and ``to_dockerfile()`` renders the path the
+    caller wrote. The flag and the layer comment both read this helper so the
+    directive and its annotation can never disagree.
+    """
+    if staged_source is not None:
+        return staged_source
+    return mount.canonical_source if canonical_source else mount.source
+
+
 def _run_mount_flag(
     mount: RunMount,
     ctx: RenderContext,
@@ -405,9 +420,9 @@ def _run_mount_flag(
                 params.append(f"from={from_ref}")
             else:
                 mount.require_content_hash()
-            source = staged_source
-            if source is None:
-                source = mount.canonical_source if canonical_source else mount.source
+            source = _bind_mount_source(
+                mount, canonical_source=canonical_source, staged_source=staged_source
+            )
             if source is not None:
                 params.append(f"source={source}")
             params.append(f"target={mount.target}")
@@ -1388,6 +1403,97 @@ def _run_mount_prefix(
     )
 
 
+def _mount_comment(
+    mount: RunMount, *, canonical_source: bool, staged_source: str | None = None
+) -> str:
+    """Format one mount as a constructor-style annotation for a layer comment.
+
+    Only the fields that distinguish the mount are shown, in a stable, readable
+    order; defaults are omitted except the cache sharing mode, which the
+    rendered flag always states. The annotation stays compact, deterministic,
+    and readable next to the directive. A host bind renders the staged context
+    path when building, otherwise its canonical source when the caller asked
+    for host-independent output, otherwise the path the caller wrote, plus its
+    ``ignore`` patterns because they change what the command sees. Stage mounts
+    name their stage rather than repr the ``StageSpec``, and no host
+    ``context_dir`` or secret value can reach the comment.
+    """
+    match mount:
+        case CacheMount():
+            params = [
+                f"target={json.dumps(mount.target)}",
+                f"sharing={json.dumps(mount.sharing)}",
+            ]
+            if mount.id is not None:
+                params.append(f"id={json.dumps(mount.id)}")
+            if mount.uid is not None:
+                params.append(f"uid={mount.uid}")
+            if mount.gid is not None:
+                params.append(f"gid={mount.gid}")
+            if mount.mode is not None:
+                params.append(f"mode={json.dumps(mount.mode)}")
+            return f"CacheMount({', '.join(params)})"
+        case SecretMount():
+            params = [f"id={json.dumps(mount.id)}"]
+            if mount.target is not None:
+                params.append(f"target={json.dumps(mount.target)}")
+            if mount.required:
+                params.append("required=True")
+            if mount.mode is not None:
+                params.append(f"mode={json.dumps(mount.mode)}")
+            if mount.uid is not None:
+                params.append(f"uid={mount.uid}")
+            if mount.gid is not None:
+                params.append(f"gid={mount.gid}")
+            return f"SecretMount({', '.join(params)})"
+        case BindMount():
+            params = [f"target={json.dumps(mount.target)}"]
+            if mount.from_stage is not None:
+                params.append(f"from_stage={json.dumps(mount.from_stage.name)}")
+            elif mount.from_image is not None:
+                params.append(f"from_image={json.dumps(mount.from_image)}")
+            source = _bind_mount_source(
+                mount, canonical_source=canonical_source, staged_source=staged_source
+            )
+            if source is not None:
+                params.append(f"source={json.dumps(source)}")
+            if mount.ignore:
+                params.append(f"ignore={json.dumps(list(mount.ignore))}")
+            if mount.rw:
+                params.append("rw=True")
+            return f"BindMount({', '.join(params)})"
+        case _:
+            assert_never(mount)
+
+
+def _run_mounts_comment(
+    mounts: Sequence[RunMount],
+    *,
+    canonical_source: bool,
+    staged_bind_sources: Mapping[int, str] | None = None,
+) -> str:
+    """Format the `` mounts=[...]`` suffix for a ``RUN`` layer comment.
+
+    An empty mount tuple adds no suffix, which leaves every existing comment and
+    canonical hash for an unmounted ``RUN`` byte-for-byte unchanged. A staged
+    bind source replaces the host path so a build Dockerfile never names the
+    caller's filesystem.
+    """
+    if not mounts:
+        return ""
+    summaries = ", ".join(
+        _mount_comment(
+            mount,
+            canonical_source=canonical_source,
+            staged_source=(
+                staged_bind_sources.get(index) if staged_bind_sources is not None else None
+            ),
+        )
+        for index, mount in enumerate(mounts)
+    )
+    return f" mounts=[{summaries}]"
+
+
 def _render_run_commands(
     layer: RunCommands,
     ctx: RenderContext,
@@ -1407,7 +1513,12 @@ def _render_run_commands(
         canonical_source=canonical_source,
         staged_bind_sources=staged_bind_sources,
     )
-    return [f"# run_commands({cmds_repr})", f"RUN {prefix}{chained}"]
+    mounts_comment = _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
+    return [f"# run_commands({cmds_repr}){mounts_comment}", f"RUN {prefix}{chained}"]
 
 
 def _heredoc_delimiter(script: str) -> str:
@@ -1462,6 +1573,11 @@ def _render_run_script(
     else:
         comment = f"# run_script(shell={json.dumps(list(layer.shell))})"
         interpreter = f" {shlex.join(layer.shell)}"
+    comment += _run_mounts_comment(
+        layer.mounts,
+        canonical_source=canonical_source,
+        staged_bind_sources=staged_bind_sources,
+    )
     if ctx.buildkit:
         mount_prefix = _run_mount_prefix(
             layer.mounts,

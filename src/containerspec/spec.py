@@ -696,6 +696,15 @@ class ImageSpec:
         Multiple commands render as a single ``RUN cmd1 && cmd2`` (preserving
         order); call ``.run_commands(...)`` again for a separate ``RUN`` layer.
 
+        A command may not carry a raw ``--mount`` or ``--mount=...`` option in
+        its leading Dockerfile ``RUN`` option region, for example
+        ``--mount=type=cache,... make`` or ``--network=none --mount=... make``.
+        Those raw flags would reach the builder without validation, hashing,
+        staging, or digest pinning, so pass typed mounts through ``mounts=``
+        instead. An ordinary command that mentions ``--mount`` after its
+        program name, such as ``echo --mount=foo`` or ``mount --bind /a /b``, is
+        unaffected.
+
         Args:
             commands: One or more non-blank command strings, chained with ``&&`` in
                 caller order.
@@ -724,8 +733,9 @@ class ImageSpec:
                 ``"0444"``) is set.
 
         Raises:
-            ValueError: If called with no commands, a command is invalid, or a mount
-                field or source combination is invalid.
+            ValueError: If called with no commands, a command is invalid, a command
+                carries a raw ``--mount`` option, or a mount field or source
+                combination is invalid.
             TypeError: If a mount is not a :class:`CacheMount`,
                 :class:`SecretMount`, or :class:`BindMount`, or ``mounts`` is not
                 a sequence.

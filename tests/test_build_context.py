@@ -230,6 +230,11 @@ class TestBindMountStaging:
             staged = _staged_file_entries(context_dir)
             assert len(staged) == 1
             assert f"--mount=type=bind,source={staged[0]},target=/app/uv.lock" in dockerfile
+            assert (
+                f'# run_script() mounts=[BindMount(target="/app/uv.lock", '
+                f'source="{staged[0]}")]'
+            ) in dockerfile
+            assert str(lock) not in dockerfile
         finally:
             cleanup_build_context(context_dir)
 
@@ -392,6 +397,14 @@ class TestBindMountStaging:
                 "second\n",
             ]
             assert "--mount=type=cache,target=/cache" in dockerfile
+            assert (
+                f'# run_commands("cat /first /second") mounts=['
+                f'BindMount(target="/first", source="{sources[0]}"), '
+                f'CacheMount(target="/cache", sharing="locked"), '
+                f'BindMount(target="/second", source="{sources[1]}")]'
+            ) in dockerfile
+            assert str(first) not in dockerfile
+            assert str(second) not in dockerfile
         finally:
             cleanup_build_context(context_dir)
 

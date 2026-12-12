@@ -208,6 +208,10 @@ class TestBuildStagedContextHandoff:
         dockerfile = backend.calls[0]["dockerfile"]
         assert "--mount=type=bind,source=ctx_" in dockerfile
         assert str(lock) not in dockerfile
+        comment = next(
+            line for line in dockerfile.splitlines() if line.startswith("# run_commands")
+        )
+        assert 'mounts=[BindMount(target="/app/uv.lock", source="ctx_' in comment
 
 
 class TestBuildCopyCacheKey:

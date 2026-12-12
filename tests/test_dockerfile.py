@@ -278,6 +278,70 @@ class TestDockerfile:
 
         assert "COPY --chmod=0700 run.sh /usr/local/bin/run.sh" in spec.to_dockerfile()
 
+    def test_copy_parents_renders_the_flag_before_ownership_flags(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            ("packages/a/pyproject.toml", "packages/b/pyproject.toml"),
+            "/app/",
+            content_hash="sha256:abc",
+            chown="1000:1000",
+            chmod="755",
+            parents=True,
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "COPY --parents --chown=1000:1000 --chmod=0755 "
+            "packages/a/pyproject.toml packages/b/pyproject.toml /app/"
+        ) in df
+        assert (
+            '# copy(["packages/a/pyproject.toml", "packages/b/pyproject.toml"], "/app/", '
+            'parents=True, chown="1000:1000", chmod="0755")'
+        ) in df
+
+    def test_copy_without_parents_keeps_its_plain_directive_and_comment(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "app.py", "/app/app.py", content_hash="sha256:abc"
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "COPY app.py /app/app.py" in df
+        assert '# copy("app.py", "/app/app.py")' in df
+        assert "--parents" not in df
+        assert "parents=True" not in df
+
+    def test_copy_parents_escapes_glob_characters_in_a_literal_source_name(
+        self, tmp_path: Path
+    ) -> None:
+        """A staged literal filename is still literal under ``--parents``."""
+        repo = tmp_path / "repo"
+        package = repo / "packages" / "a"
+        package.mkdir(parents=True)
+        (package / "artifact[1].whl").write_bytes(b"wheel")
+        spec = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo).copy(
+            "packages/a/artifact[1].whl", "/app/", parents=True
+        )
+
+        df = spec.to_dockerfile()
+
+        assert "COPY --parents packages/a/artifact[[]1].whl /app/" in df
+
+    def test_copy_parents_keeps_an_explicit_hash_pattern_unescaped(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "packages/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        assert "COPY --parents packages/*/pyproject.toml /app/" in spec.to_dockerfile()
+
+    def test_copy_parents_requires_buildkit(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            spec.to_dockerfile(buildkit=False)
+
     def test_copy_with_context_dir_renders_the_same_relative_source(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3855,6 +3919,38 @@ class TestSyntaxDirective:
         # that BuildKit's built-in frontend already supports without it.
         assert "--mount=type=cache,target=/root/.cache/uv,sharing=locked" in df
         assert "COPY --from=ghcr.io/astral-sh/uv:" in df
+
+    def test_copy_parents_promotes_an_omitted_syntax_directive(self) -> None:
+        """``COPY --parents`` is stable from ``docker/dockerfile:1.20`` onwards."""
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        df = spec.to_dockerfile()
+
+        assert df.startswith("# syntax=docker/dockerfile:1.20\nFROM alpine:3.20\n")
+        assert df.count("# syntax=") == 1
+
+    @pytest.mark.parametrize(
+        "syntax",
+        ["docker/dockerfile:1.7", None],
+        ids=["explicit-default", "omitted-directive"],
+    )
+    def test_an_explicit_syntax_is_never_promoted_for_copy_parents(
+        self, syntax: str | None
+    ) -> None:
+        """Choosing the frontend stays the caller's decision."""
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        df = spec.to_dockerfile(syntax=syntax)
+
+        if syntax is None:
+            assert "# syntax=" not in df
+            assert df.startswith("FROM alpine:3.20\n")
+        else:
+            assert df.startswith(f"# syntax={syntax}\nFROM alpine:3.20\n")
 
     @pytest.mark.parametrize(
         "syntax",

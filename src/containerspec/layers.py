@@ -49,6 +49,7 @@ from containerspec.validation import (
     validate_npm_version,
     validate_octal_mode,
     validate_package,
+    validate_parents_copy_src,
     validate_path,
     validate_python_find_links,
     validate_python_index_url,
@@ -171,18 +172,26 @@ def _validate_copy_fields(
     *,
     prefix: str,
     context_dir: str | None = None,
+    parents: bool = False,
 ) -> str | None:
     """Validate the fields shared by every copy layer; return the canonical ``chmod``.
 
     ``context_dir`` is the host root a :class:`Copy` source resolves against; with
     one set every source must stay inside it. Stage and image copies read build
-    state instead of the host, so they never pass one.
+    state instead of the host, so they never pass one. ``parents`` marks a
+    ``COPY --parents`` layer, whose sources must name a relative path below the
+    context root and whose destination must be a directory.
     """
     src_paths = _copy_src_paths(layer.src, prefix=prefix)
-    validate_copy_dest(layer.dest, field=f"{prefix} dest", source_count=len(src_paths))
+    validate_copy_dest(
+        layer.dest, field=f"{prefix} dest", source_count=len(src_paths), parents=parents
+    )
     if context_dir is not None:
         for src in src_paths:
             validate_context_copy_src(src, field=f"{prefix} src")
+    if parents:
+        for src in src_paths:
+            validate_parents_copy_src(src, field=f"{prefix} src")
     if layer.chown is not None:
         validate_user_spec(layer.chown, field=f"{prefix} chown")
     if layer.chmod is None:
@@ -1210,6 +1219,15 @@ class Copy(Layer):
     any filesystem access. ``chmod`` is canonicalized to four octal digits.
     ``content_hash`` stays opaque to this layer: any ``str`` (including ``""``)
     is accepted because a caller-supplied digest need not be an OCI digest.
+
+    ``parents=True`` renders ``COPY --parents`` so each source keeps its relative
+    parent directories under ``dest``, which therefore must end in ``/`` even for
+    one source. Every source must name something below the context root under one
+    literal relative spelling: an absolute path, a ``..`` segment, an internal or
+    trailing ``.`` segment, and the context root itself are rejected. A leading
+    ``./`` stays valid. The flag requires BuildKit: an omitted ``syntax=``
+    argument promotes the directive to ``docker/dockerfile:1.20``, while
+    ``buildkit=False`` rejects the layer.
     """
 
     src: str | tuple[str, ...]
@@ -1235,14 +1253,21 @@ class Copy(Layer):
     # payload, Dockerfile, staged name, and content hash never see it, so identical
     # trees relocated to another root stay relocation-invariant.
     context_dir: str | None = field(default=None, repr=False, compare=True)
+    # ``COPY --parents`` keeps each source's relative parent directories, so the
+    # relative path joins image identity, rendering, and build-context staging.
+    parents: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         context_dir = validate_context_dir(self.context_dir, field="copy context_dir")
         object.__setattr__(self, "context_dir", context_dir)
+        # Before field validation: every later rule branches on this flag.
+        validate_bool(self.parents, field="copy parents")
         object.__setattr__(
             self,
             "chmod",
-            _validate_copy_fields(self, prefix="copy", context_dir=context_dir),
+            _validate_copy_fields(
+                self, prefix="copy", context_dir=context_dir, parents=self.parents
+            ),
         )
         validate_str(self.content_hash, field="copy content_hash")
         validate_tuple(self.ignore, field="copy ignore")
@@ -1271,11 +1296,14 @@ class Copy(Layer):
 
         An explicit ``content_hash=`` source is never statted, so it canonicalises
         as a file: glob patterns stay verbatim and literal paths reduce to their
-        basename.
+        basename. A ``parents=True`` source keeps its relative path instead,
+        because ``COPY --parents`` copies that path into the image.
         """
         is_dir_flags = self.src_is_dir or (False,) * len(self.src_paths)
         names = tuple(
-            canonical_copy_src(path, is_dir=is_dir, is_glob=not self.auto_hashed)
+            canonical_copy_src(
+                path, is_dir=is_dir, is_glob=not self.auto_hashed, parents=self.parents
+            )
             for path, is_dir in zip(self.src_paths, is_dir_flags, strict=True)
         )
         return names[0] if isinstance(self.src, str) else names
@@ -1533,8 +1561,8 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
 
     Portable (``buildkit=False``) rendering has no BuildKit frontend, so a
     custom uv pin, a secret or bind mount, an implicit-interpreter shebang script,
-    or ``COPY --chmod`` would silently change meaning or fail deep inside the
-    builder. Both Dockerfile rendering and
+    ``COPY --chmod``, or ``COPY --parents`` would silently change meaning or fail
+    deep inside the builder. Both Dockerfile rendering and
     unpinned-reference collection call this, so a digest lookup or staging step
     can never run for a spec that cannot be built.
     """
@@ -1564,6 +1592,12 @@ def require_buildkit_for_layer(layer: AnyLayer, *, buildkit: bool) -> None:
                     f"COPY chmod={layer.chmod!r} requires BuildKit: portable (buildkit=False) "
                     "rendering uses the classic builder, which does not support COPY --chmod. "
                     "Build with a BuildKit-capable backend (BuildKit or Buildah), or omit chmod=."
+                )
+            if isinstance(layer, Copy) and layer.parents:
+                raise SpecValidationError(
+                    "COPY --parents requires BuildKit: portable (buildkit=False) rendering "
+                    "uses the classic builder, which does not support COPY --parents. Build "
+                    "with BuildKitBackend, or omit parents=True."
                 )
         case _:
             # Every other layer has a portable rendering, possibly omitting optional caches.
@@ -1869,6 +1903,8 @@ def _layer_base_payload(
                 copy_payload["chown"] = layer.chown
             if layer.chmod is not None:
                 copy_payload["chmod"] = layer.chmod
+            if layer.parents:
+                copy_payload["parents"] = True
             if layer.ignore:
                 copy_payload["ignore"] = list(layer.ignore)
             return copy_payload

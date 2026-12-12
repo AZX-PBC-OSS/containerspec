@@ -71,7 +71,9 @@ def frame(data: bytes) -> bytes:
     return struct.pack(">Q", len(data)) + data
 
 
-def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) -> str:
+def canonical_copy_src(
+    src: str, *, is_dir: bool = False, is_glob: bool = True, parents: bool = False
+) -> str:
     """Return a copy source's host-path-independent identity.
 
     Docker's ``COPY`` never carries a host parent into the image: a directory
@@ -86,7 +88,19 @@ def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) 
     for a literal filename. Auto-hashed callers pass ``is_glob=False`` because
     their paths identify real files, even when a POSIX filename contains glob
     characters.
+
+    ``parents=True`` copies each source under its own relative parent
+    directories, so that relative path *is* the image identity: the same bytes at
+    ``packages/a/pyproject.toml`` and ``packages/b/pyproject.toml`` reach
+    different image paths, and a directory keeps its name instead of collapsing
+    to ``.``. The spelling is normalized (leading ``./`` and repeated separators
+    dropped) so one input has one identity; validation rejects a context-root
+    source, which leaves no parents to carry.
     """
+    if parents:
+        relative = context_relative_path(src)
+        # A leading sign would read as a COPY option; ``./`` keeps it a path.
+        return f"./{relative}" if relative.startswith(("-", "+")) else relative
     if is_dir:
         return "."
     if is_glob and any(char in src for char in "*?["):
@@ -1386,24 +1400,30 @@ class CopySourceHash:
 
 
 def _combine_source_digests(
-    sources: Sequence[tuple[str, bytes, bool]],
+    sources: Sequence[tuple[str, bytes, bool]], *, parents: bool = False
 ) -> str:
     """Combine per-source digests under length-framed canonical identities.
 
-    A single source is the whole copy, so its digest is that source's content
-    digest alone (what ``hash_path()`` returns). Multiple sources must be told
-    apart by content, basename, and order, so each contributes its canonical
-    identity; each content digest is a fixed 32 bytes, so it needs no framing.
+    A single ``parents=False`` source is the whole copy, so its digest is that
+    source's content digest alone (what ``hash_path()`` returns). Multiple
+    sources must be told apart by content, basename, and order, so each
+    contributes its canonical identity; each content digest is a fixed 32 bytes,
+    so it needs no framing. A ``parents=True`` copy always frames the relative
+    path, even for one source, because the image layout depends on it.
 
     Both construction-time hashing and build-time re-verification of staged
     sources combine here, which is what makes their framing identical by
     construction for relocated copies.
     """
-    if len(sources) == 1:
+    if len(sources) == 1 and not parents:
         return sources[0][1].hex()
     h = hashlib.sha256()
     for src, digest, is_dir in sources:
-        h.update(frame(os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False))))
+        h.update(
+            frame(
+                os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False, parents=parents))
+            )
+        )
         h.update(digest)
     return h.hexdigest()
 
@@ -1414,40 +1434,46 @@ def hash_copy_sources(
     ignore: tuple[str, ...] = (),
     context_dir: str | None = None,
     label: str = "copy()",
+    parents: bool = False,
 ) -> CopySourceHash:
     """Hash one or more sources, capturing each source's directory kind and digest.
 
     ``context_dir`` resolves every source against an explicit build-context root;
     the recorded identity stays the context-relative source, so identical trees
-    under different roots share a content hash.
+    under different roots share a content hash. ``parents`` records the
+    context-relative path in that identity, matching ``COPY --parents`` layout.
     """
     sources = [
         (path, *_hash_source(path, ignore=ignore, context_dir=context_dir, label=label))
         for path in paths
     ]
     return CopySourceHash(
-        digest=_combine_source_digests(sources),
+        digest=_combine_source_digests(sources, parents=parents),
         src_is_dir=tuple(is_dir for _, _, is_dir in sources),
         src_hashes=tuple(digest.hex() for _, digest, _ in sources),
     )
 
 
-def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]], *, label: str = "copy()") -> str:
+def hash_staged_copy_sources(
+    pairs: Sequence[tuple[str, Path]], *, label: str = "copy()", parents: bool = False
+) -> str:
     """Recompute a source set's hash over every byte in its staged paths.
 
     ``pairs`` holds each source as the caller wrote it beside the path it was
     staged to, so the canonical identity matches construction-time hashing for
     relocated sources while a changed source kind, content, order, or any
-    over-staged excluded file still busts the comparison. A single-source copy is
-    its own identity, so its staged content digest is compared directly.
+    over-staged excluded file still busts the comparison. A single-source
+    ``parents=False`` copy is its own identity, so its staged content digest is
+    compared directly; ``parents`` always frames the path, exactly as
+    construction-time hashing does.
     """
-    if len(pairs) == 1:
+    if len(pairs) == 1 and not parents:
         return hash_path(str(pairs[0][1]), label=label)
     sources = [
         (original_src, *_hash_source(str(staged_path), ignore=(), label=label))
         for original_src, staged_path in pairs
     ]
-    return _combine_source_digests(sources)
+    return _combine_source_digests(sources, parents=parents)
 
 
 def staged_name(

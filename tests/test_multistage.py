@@ -700,6 +700,25 @@ class TestStageProvenanceAndDigests:
     def test_stage_provenance_does_not_expand_the_public_model_surface(self) -> None:
         assert "base_is_stage" not in ImageSpec.__dict__
 
+    def test_a_stage_hash_ignores_a_sibling_stage_that_uses_copy_parents(self) -> None:
+        """Sibling features must not leak into a stage's invocation-independent hash."""
+        plain_stage = ImageSpec.from_registry("base", pin_digest=False).run_commands("true")
+        parents_stage = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/work/", content_hash="sha256:abc", parents=True
+        )
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .copy_from_stage(plain_stage.with_stage("plain"), "/out", "/out")
+            .copy_from_stage(parents_stage.with_stage("parents"), "/work", "/work")
+        )
+
+        payload = spec._canonical_payload(client=None)
+        hashes = {entry["name"]: entry["hash"] for entry in payload["stages"]}
+
+        assert hashes["plain"] == plain_stage.content_hash(client=None)
+        assert hashes["parents"] == parents_stage.content_hash(client=None)
+        assert spec.to_dockerfile().startswith("# syntax=docker/dockerfile:1.20\n")
+
     def test_from_stage_records_its_parent_stage(self) -> None:
         stage = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
             "builder"
@@ -980,6 +999,23 @@ class TestMultiStageSyntaxDirective:
 
         assert df.startswith(f"# syntax={syntax}\nFROM python:3.12-slim AS builder\n")
         assert df.count("# syntax=") == 1
+
+    def test_a_transitive_stage_using_copy_parents_promotes_the_file_directive(self) -> None:
+        """The single directive heads the whole file, so any stage can promote it."""
+        builder = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/work/", content_hash="sha256:abc", parents=True
+        )
+        spec = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            builder.with_stage("builder"), "/work", "/usr/share/nginx/html"
+        )
+
+        df = spec.to_dockerfile()
+
+        assert df.startswith("# syntax=docker/dockerfile:1.20\nFROM alpine:3.20 AS builder\n")
+        assert df.count("# syntax=") == 1
+        assert spec.content_hash(client=None) == spec.content_hash(
+            client=None, syntax="docker/dockerfile:1.20"
+        )
 
 
 class TestMultiStagePresentationFormatting:

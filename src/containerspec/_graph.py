@@ -19,6 +19,7 @@ from containerspec.layers import (
     AddPython,
     AnyLayer,
     BindMount,
+    Copy,
     CopyFromImage,
     layer_mounts,
     layer_payload,
@@ -37,11 +38,53 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("containerspec")
 
+
+class _DefaultSyntax(str):
+    """Marks a ``syntax=`` argument the caller omitted.
+
+    A plain ``str`` default cannot tell an omitted argument from an explicit
+    ``syntax="docker/dockerfile:1.7"``, and only an omitted one may be promoted to
+    the frontend a spec's features need. Subclassing ``str`` keeps every public
+    signature, type check, and API doc reading ``str | None``.
+    """
+
+
 # Default BuildKit Dockerfile frontend directive. ``to_dockerfile()``,
 # ``content_hash()``, ``tag()``, and ``build()`` all accept ``syntax=`` to
 # override it (or omit the directive with ``syntax=None``); this constant only
 # supplies their default, so changing it changes every default identity.
-DEFAULT_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.7"
+DEFAULT_DOCKERFILE_SYNTAX: Final[str] = _DefaultSyntax("docker/dockerfile:1.7")
+
+# ``COPY --parents`` graduated from labs to stable in this frontend, so a spec
+# that uses it cannot render against the older default.
+COPY_PARENTS_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.20"
+
+
+def has_copy_parents(spec: ImageSpec, *, stages: Sequence[StageSpec] = ()) -> bool:
+    """Whether ``spec`` or any of ``stages`` copies sources with ``COPY --parents``."""
+    return any(
+        isinstance(layer, Copy) and layer.parents
+        for candidate in (*(stage.spec for stage in stages), spec)
+        for layer in candidate.layers
+    )
+
+
+def resolve_dockerfile_syntax(
+    spec: ImageSpec, syntax: str | None, *, stages: Sequence[StageSpec] = ()
+) -> str | None:
+    """Promote an omitted ``syntax=`` to the frontend ``COPY --parents`` requires.
+
+    Only the omitted-argument sentinel is promoted; a caller's explicit
+    ``syntax="docker/dockerfile:1.7"``, a custom or digest-pinned reference, and
+    ``syntax=None`` pass through unchanged, because choosing the frontend stays
+    the caller's decision.
+    """
+    # Identity, not equality: an explicit 1.7 is the caller's choice, not a default.
+    if syntax is not DEFAULT_DOCKERFILE_SYNTAX:
+        return syntax
+    if has_copy_parents(spec, stages=stages):
+        return COPY_PARENTS_DOCKERFILE_SYNTAX
+    return DEFAULT_DOCKERFILE_SYNTAX
 
 
 def serialize_canonical_payload(payload: dict[str, Any]) -> str:
@@ -317,6 +360,8 @@ def render_dockerfile(
     include_comments = validate_bool(comments, field="comments")
     digests: Mapping[str, str] = resolved_digests or {}
     collected_stages = collect_stages(spec)
+    # One directive heads the whole file, so the full transitive graph decides it.
+    resolved_syntax = resolve_dockerfile_syntax(spec, syntax, stages=collected_stages)
     from_ref = pinned_from_ref(spec, digests)
 
     if not collected_stages:
@@ -329,7 +374,7 @@ def render_dockerfile(
             include_header=True,
             stage_as=spec.stage_name,
             resolved_digests=digests,
-            syntax=syntax,
+            syntax=resolved_syntax,
             staged_copy_sources=final_staged,
             staged_bind_sources=final_bind_staged,
             header_lines=header_lines,
@@ -355,7 +400,7 @@ def render_dockerfile(
                 include_header=stage_idx == 0,
                 stage_as=stage.name,
                 resolved_digests=digests,
-                syntax=syntax,
+                syntax=resolved_syntax,
                 staged_copy_sources=stage_staged,
                 staged_bind_sources=stage_bind_staged,
                 header_lines=header_lines,
@@ -378,7 +423,7 @@ def render_dockerfile(
             include_header=False,
             stage_as=spec.stage_name,
             resolved_digests=digests,
-            syntax=syntax,
+            syntax=resolved_syntax,
             staged_copy_sources=final_staged,
             staged_bind_sources=final_bind_staged,
             header_lines=header_lines,
@@ -417,6 +462,15 @@ def _build_canonical_payload(
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     target_stage: str | None = None,
 ) -> dict[str, Any]:
+    """Build the canonical payload, including the rendered identity of this stage.
+
+    ``stages_with_hashes`` is every stage this payload's Dockerfile body depends
+    on: the whole transitive graph for the root, or a stage's own dependencies
+    when hashing a nested stage. The ``# syntax=`` directive is resolved against
+    ``spec`` plus exactly those stages, so an omitted ``syntax=`` promotes on the
+    features this payload actually renders and a nested stage hash stays
+    independent of its siblings.
+    """
     # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
     # never its own ``stage_name``, so that alias is invisible in the emitted
     # Dockerfile and must not reach validation, rendering, or the payload.
@@ -470,7 +524,9 @@ def _build_canonical_payload(
         include_header=True,
         stage_as=effective_stage_name,
         resolved_digests=resolved_digests,
-        syntax=syntax,
+        syntax=resolve_dockerfile_syntax(
+            spec, syntax, stages=tuple(stage for stage, _ in stages_with_hashes)
+        ),
         # Copy sources render canonically so this identity survives a fresh
         # scratch parent per run; every other directive renders verbatim.
         canonical_copy_sources=True,

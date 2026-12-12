@@ -2213,13 +2213,19 @@ def _format_copy_parts(
     dest: str,
     chown: str | None,
     chmod: str | None,
+    *,
+    parents: bool = False,
 ) -> tuple[str, str, str]:
-    """Format already-validated COPY sources, ``--chown``/``--chmod`` flags, and comment args."""
+    """Format already-validated COPY sources, flags, and comment args.
+
+    ``--parents`` precedes ``--chown``/``--chmod`` so the emitted flags read in
+    the order the layer declares them.
+    """
     raw_srcs = (src,) if isinstance(src, str) else src
     srcs_str = " ".join(raw_srcs)
     src_repr = f'"{raw_srcs[0]}"' if isinstance(src, str) else json.dumps(list(raw_srcs))
-    flags = ""
-    comment_opts = ""
+    flags = "--parents " if parents else ""
+    comment_opts = ", parents=True" if parents else ""
     if chown is not None:
         flags += f"--chown={chown} "
         comment_opts += f', chown="{chown}"'
@@ -2253,7 +2259,9 @@ def _render_copy(
 ) -> list[str]:
     """Render a ``COPY`` layer, optionally by canonical or staged source identity."""
     source = layer.canonical_src if canonical_copy_sources else layer.src
-    _, copy_flags, comment_args = _format_copy_parts(source, layer.dest, layer.chown, layer.chmod)
+    _, copy_flags, comment_args = _format_copy_parts(
+        source, layer.dest, layer.chown, layer.chmod, parents=layer.parents
+    )
     if staged_sources is not None:
         if len(staged_sources) != len(layer.src_paths):
             raise ValueError(

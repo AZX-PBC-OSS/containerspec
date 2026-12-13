@@ -177,6 +177,23 @@ def test_dist_directory_verification_accepts_a_build_gated_docker_requirement(
         assert call.cwd_entries == ()
 
 
+def test_relative_dist_directory_installs_paths_valid_from_each_subprocess_cwd(
+    verify_dist: ModuleType, dist_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release command's ``--dist-dir dist`` must survive the install cwd switch."""
+    write_dist(dist_dir)
+    runner = RecordingRunner()
+    monkeypatch.chdir(dist_dir.parent)
+
+    verify_dist.verify_distribution(Path("dist"), uv="uv", run=runner)
+
+    install_calls = [call for call in runner.calls if call.command[1:3] == ("pip", "install")]
+    installed = [Path(call.command[-1]).name for call in install_calls]
+    assert installed == [_WHEEL_NAME, _SDIST_NAME]
+    for call in install_calls:
+        assert (call.cwd / call.command[-1]).is_file()
+
+
 def test_wheel_and_sdist_smoke_checks_use_separate_virtual_environments(
     verify_dist: ModuleType, dist_dir: Path
 ) -> None:

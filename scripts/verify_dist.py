@@ -123,7 +123,13 @@ def verify_distribution(dist_dir: Path, *, uv: str, run: CommandRunner) -> None:
 
 
 def locate_artifacts(dist_dir: Path) -> Artifacts:
-    """Return the single wheel and sdist in ``dist_dir``, rejecting any other count."""
+    """Return the single wheel and sdist in ``dist_dir``, rejecting any other count.
+
+    ``dist_dir`` may be relative to the caller's working directory; the returned
+    paths are absolute so they stay valid when handed to subprocesses that run
+    from a different working directory.
+    """
+    dist_dir = dist_dir.resolve()
     if not dist_dir.is_dir():
         raise VerificationError(f"distribution directory does not exist: {dist_dir}")
     wheels = sorted(dist_dir.glob("*.whl"))

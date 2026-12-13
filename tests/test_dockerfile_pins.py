@@ -320,6 +320,9 @@ class TestParseDockerfilePins:
             pytest.param("echo $(( 1<<2 ))", id="spaced-shift-alone"),
             pytest.param("echo $(( (1 + 1) << 2 ))", id="nested-parentheses"),
             pytest.param("echo $(( $(echo 1) << 2 ))", id="command-substitution"),
+            pytest.param("echo $(( ${x:-(} + 1 << 2 ))", id="parameter-open-parenthesis"),
+            pytest.param("echo $(( ${x:-)} + 1 << 2 ))", id="parameter-close-parenthesis"),
+            pytest.param("echo ${x:-$((1 << 2))}", id="arithmetic-inside-parameter"),
             pytest.param("(( x = 1 << 4 )) && echo $x", id="statement-arithmetic"),
             pytest.param(
                 "for (( i = 0; i < (1 << 4); i++ )); do echo $i; done",
@@ -349,6 +352,7 @@ class TestParseDockerfilePins:
         [
             pytest.param("(( x = (1 + 1) << 2 )) && cat <<EOF", id="after-arithmetic"),
             pytest.param("((cat <<EOF); echo hi)", id="inside-nested-subshell"),
+            pytest.param("echo ${x:-$(cat <<EOF)}", id="inside-parameter-command"),
         ],
     )
     def test_skips_real_heredoc_bodies_around_arithmetic_and_subshells(self, command: str) -> None:
@@ -372,7 +376,14 @@ class TestParseDockerfilePins:
 
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
 
-    @pytest.mark.parametrize("delimiter", ["$((1))", "$(echo)"])
+    @pytest.mark.parametrize(
+        "delimiter",
+        [
+            pytest.param("$((1))", id="arithmetic"),
+            pytest.param("$(echo)", id="command-substitution"),
+            pytest.param("${x#>}", id="parameter-redirection"),
+        ],
+    )
     def test_preserves_expansions_in_heredoc_delimiters(self, delimiter: str) -> None:
         text = (
             f"RUN cat <<{delimiter}\n"
@@ -412,6 +423,22 @@ class TestParseDockerfilePins:
 
     def test_ignores_a_second_marker_inside_a_trailing_comment(self) -> None:
         text = f"RUN cat <<EOF # <<FAKE\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("echo ${x:-;<<EOF}", id="semicolon"),
+            pytest.param("echo ${x:-|<<EOF}", id="pipe"),
+            pytest.param("echo ${x:-&<<EOF}", id="ampersand"),
+            pytest.param("echo ${x:-><<EOF}", id="redirection"),
+            pytest.param("echo ${x:-(<<EOF)}", id="parentheses"),
+            pytest.param("echo ${x:-$(echo ${y:-;<<EOF})}", id="nested-parameter"),
+        ],
+    )
+    def test_does_not_open_heredocs_inside_parameter_expansion_word(self, command: str) -> None:
+        text = f"RUN {command}\nFROM python:3.12-slim@{_BASE}\n"
 
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
 

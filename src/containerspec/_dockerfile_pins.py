@@ -658,8 +658,9 @@ def _run_heredoc_words(text: str) -> list[str]:
     its neighbours, so ``$((1))#`` stays one word and a delimiter containing an
     arithmetic expansion still matches its closing line literally. Balanced
     command substitutions also stay intact in a delimiter, but are scanned
-    elsewhere so heredocs nested in them remain visible. A hash inside a
-    parameter expansion is word content rather than the start of a comment.
+    elsewhere so heredocs nested in them remain visible. Hashes and shell
+    operators inside a parameter expansion are word content, while command
+    substitutions nested in that expansion are still scanned for heredocs.
     """
     matches = _match_shell_parens(text)
     words: list[str] = []
@@ -668,6 +669,8 @@ def _run_heredoc_words(text: str) -> list[str]:
     length = len(text)
     at_word_start = True
     parameter_depth = 0
+    # (Parameter depth, closing index) for command substitutions in expansions.
+    parameter_commands: list[tuple[int, int]] = []
     current_has_heredoc_marker: bool | None = None
 
     def flush_word() -> None:
@@ -676,6 +679,14 @@ def _run_heredoc_words(text: str) -> list[str]:
             words.append("".join(current))
             current.clear()
         current_has_heredoc_marker = None
+
+    def cache_current_word_marker() -> None:
+        nonlocal current_has_heredoc_marker
+        if current_has_heredoc_marker is None:
+            match = _HEREDOC_MARKER_RE.match("".join(current))
+            current_has_heredoc_marker = match is not None and not match.group("word").startswith(
+                "<"
+            )
 
     while index < length:
         character = text[index]
@@ -687,6 +698,7 @@ def _run_heredoc_words(text: str) -> list[str]:
         if at_word_start and character == "#" and parameter_depth == 0:
             break
         if character == "$" and text.startswith("{", index + 1):
+            cache_current_word_marker()
             parameter_depth += 1
             current.append("${")
             index += 2
@@ -694,6 +706,8 @@ def _run_heredoc_words(text: str) -> list[str]:
             continue
         if character == "}" and parameter_depth > 0:
             parameter_depth -= 1
+            while parameter_commands and parameter_commands[-1][0] > parameter_depth:
+                parameter_commands.pop()
             current.append(character)
             index += 1
             at_word_start = False
@@ -706,17 +720,17 @@ def _run_heredoc_words(text: str) -> list[str]:
                 at_word_start = False
                 continue
         if character == "$" and text.startswith("(", index + 1):
-            if current_has_heredoc_marker is None:
-                match = _HEREDOC_MARKER_RE.match("".join(current))
-                current_has_heredoc_marker = match is not None and not match.group(
-                    "word"
-                ).startswith("<")
+            cache_current_word_marker()
             close = matches.get(index + 1)
             if current_has_heredoc_marker and close is not None:
                 current.append(text[index : close + 1])
                 index = close + 1
                 at_word_start = False
                 continue
+            if parameter_depth > 0:
+                # An unmatched substitution stays in command context so malformed
+                # input cannot hide a later marker inside the parameter expansion.
+                parameter_commands.append((parameter_depth, close if close is not None else -1))
         if at_word_start and character == "(" and text.startswith("((", index):
             end = _arithmetic_end(matches, index)
             if end is not None:
@@ -737,16 +751,19 @@ def _run_heredoc_words(text: str) -> list[str]:
             index = end
             at_word_start = False
             continue
-        if character in _SHELL_SEPARATORS:
-            flush_word()
-            words.append("")
-            at_word_start = True
-            index += 1
-            continue
-        if character in _SHELL_TERMINATORS:
-            flush_word()
-            words.append("")
-            at_word_start = False
+        if character in _SHELL_SEPARATORS or character in _SHELL_TERMINATORS:
+            in_parameter_command = bool(
+                parameter_commands and parameter_commands[-1][0] == parameter_depth
+            )
+            if parameter_depth > 0 and (current_has_heredoc_marker or not in_parameter_command):
+                current.append(character)
+                at_word_start = False
+            else:
+                flush_word()
+                words.append("")
+                at_word_start = character in _SHELL_SEPARATORS
+            if character == ")" and in_parameter_command and index == parameter_commands[-1][1]:
+                parameter_commands.pop()
             index += 1
             continue
         current.append(character)
@@ -757,11 +774,12 @@ def _run_heredoc_words(text: str) -> list[str]:
 
 
 def _match_shell_parens(text: str) -> dict[int, int]:
-    """Map every unquoted ``(`` in ``text`` to the index of the ``)`` closing it.
+    """Map structural shell parentheses to the indexes that close them.
 
-    Quotes, escapes, and shell comments are skipped so parentheses inside a
-    string or comment never pair, and an unmatched ``)`` (as in ``case a)``) is
-    ignored instead of ending the scan.
+    Quotes, escapes, shell comments, and literal parameter-expansion text are
+    skipped so their parentheses never pair. Parentheses that open command or
+    arithmetic groups inside a parameter expansion still match. An unmatched
+    ``)`` (as in ``case a)``) is ignored instead of ending the scan.
     """
     matches: dict[int, int] = {}
     open_parens: list[int] = []
@@ -769,6 +787,8 @@ def _match_shell_parens(text: str) -> dict[int, int]:
     length = len(text)
     at_comment_start = True
     parameter_depth = 0
+    # (Parameter depth, opening index) for structural groups in expansions.
+    parameter_parens: list[tuple[int, int]] = []
     while index < length:
         character = text[index]
         if character == "$" and text.startswith("{", index + 1):
@@ -777,6 +797,8 @@ def _match_shell_parens(text: str) -> dict[int, int]:
             index += 2
         elif character == "}" and parameter_depth > 0:
             parameter_depth -= 1
+            while parameter_parens and parameter_parens[-1][0] > parameter_depth:
+                parameter_parens.pop()
             at_comment_start = False
             index += 1
         elif character in "'\"":
@@ -788,12 +810,29 @@ def _match_shell_parens(text: str) -> dict[int, int]:
         elif at_comment_start and character == "#" and parameter_depth == 0:
             break
         elif character == "(":
-            open_parens.append(index)
+            if parameter_depth == 0:
+                open_parens.append(index)
+            else:
+                in_parameter_group = bool(
+                    parameter_parens and parameter_parens[-1][0] == parameter_depth
+                )
+                dollar_open = index > 0 and text[index - 1] == "$"
+                arithmetic_inner = index > 1 and text[index - 2 : index] == "$("
+                if in_parameter_group or dollar_open or arithmetic_inner:
+                    open_parens.append(index)
+                    parameter_parens.append((parameter_depth, index))
             at_comment_start = True
             index += 1
         elif character == ")":
-            if open_parens:
-                matches[open_parens.pop()] = index
+            if parameter_depth == 0:
+                if open_parens:
+                    matches[open_parens.pop()] = index
+            elif parameter_parens and parameter_parens[-1][0] == parameter_depth:
+                _, open_index = parameter_parens[-1]
+                if open_parens and open_parens[-1] == open_index:
+                    open_parens.pop()
+                    parameter_parens.pop()
+                    matches[open_index] = index
             at_comment_start = False
             index += 1
         else:

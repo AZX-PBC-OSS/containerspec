@@ -43,7 +43,7 @@ import pytest
 from tests.conftest import assert_no_secret_in_logs, export_staging_dirs, log_records
 
 if TYPE_CHECKING:
-    from containerspec import BuildBackend, BuildError, BuiltImage, ImageSpec
+    from containerspec import BuildBackend, BuildError, BuiltImage, DockerfileSpec, ImageSpec
     from containerspec.distros import DistroName
 
 pytestmark = pytest.mark.e2e
@@ -426,20 +426,25 @@ def _buildx_build_rendered_dockerfile(
     dockerfile: Path,
     tag: str,
     builder: str | None = None,
+    target: str | None = None,
     cache_from: Path | None = None,
     cache_to: Path | None = None,
     timeout: int = 300,
 ) -> subprocess.CompletedProcess[bytes]:
     """Build a rendered Dockerfile against ``context`` with the real BuildKit CLI.
 
-    ``cache_from`` and ``cache_to`` export or import a Buildx ``type=local`` cache
-    directory, which is how a build shares layers with another isolated builder.
+    ``target`` selects one stage of a multi-target file, so each sibling target
+    is built from the same Dockerfile the way a team ships it. ``cache_from`` and
+    ``cache_to`` export or import a Buildx ``type=local`` cache directory, which
+    is how a build shares layers with another isolated builder.
     """
     cmd = ["docker", "buildx", "build"]
     selected_builder = builder or os.environ.get("BUILDX_BUILDER")
     if selected_builder:
         cmd.extend(["--builder", selected_builder])
     cmd.extend(["--load", "--tag", tag])
+    if target is not None:
+        cmd.extend(["--target", target])
     if cache_from is not None:
         cmd.extend(["--cache-from", f"type=local,src={cache_from}"])
     if cache_to is not None:
@@ -2239,6 +2244,56 @@ class TestBuildInvocationOptions:
         assert runtime_check.stdout == b"runtime-stage\nintermediate-artifact\n"
 
     @pytest.mark.asyncio
+    async def test_target_stage_build_ignores_a_missing_downstream_copy_source(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        pinned_alpine = _pin_e2e_image("alpine:3.20")
+        missing_source = tmp_path / "missing-artifact.txt"
+        builder_stage = (
+            ImageSpec.from_registry(pinned_alpine)
+            .run_commands("printf 'builder-stage\\n' > /etc/builder-marker")
+            .with_stage("builder")
+        )
+        # The copy source exists only as a content hash, so a full build fails at
+        # staging while the targeted builder build never reads it.
+        runtime = (
+            ImageSpec.from_registry(pinned_alpine, stage_name="runtime")
+            .copy_from_stage(builder_stage, "/etc/builder-marker", "/etc/builder-marker")
+            .copy(
+                str(missing_source),
+                "/app/artifact.txt",
+                content_hash="sha256:" + "ab" * 32,
+            )
+            .run_commands("printf 'runtime-stage\\n' > /etc/runtime-marker")
+        )
+        name = docker_tag_factory("containerspec-test-target-stage-missing-source")
+        syntax = _pin_e2e_syntax()
+
+        built = await runtime.build(
+            name,
+            backend=_default_buildkit_backend(),
+            target_stage="builder",
+            syntax=syntax,
+        )
+
+        assert built.cached is False
+        # The targeted tag is exactly the tag a standalone build of the stage produces.
+        assert built.tag == builder_stage.spec.tag(name, client=None, syntax=syntax)
+        assert built.tag == runtime.tag(name, client=None, target_stage="builder", syntax=syntax)
+
+        builder_check = _docker_run_with_entrypoint(
+            built.tag, "", "sh", "-c", "cat /etc/builder-marker && test ! -e /etc/runtime-marker"
+        )
+        assert builder_check.returncode == 0, builder_check.stderr.decode(errors="replace")
+        assert builder_check.stdout == b"builder-stage\n"
+
+        # The same source fails the build once the runtime stage is reachable.
+        with pytest.raises(FileNotFoundError, match=re.escape(missing_source.name)):
+            await runtime.build(name, backend=_default_buildkit_backend(), syntax=syntax)
+
+    @pytest.mark.asyncio
     async def test_no_cache_bypasses_the_local_cache_and_regenerates_layers(
         self, docker_tag_factory: Callable[[str], str]
     ) -> None:
@@ -2319,6 +2374,140 @@ class TestBuildInvocationOptions:
         # The filtered stage rebuilds; the upstream stage keeps BuildKit's cache.
         assert _marker(forced.tag, "/etc/runtime-marker") != warm_runtime
         assert _marker(forced.tag, "/etc/upstream-marker") == warm_upstream
+
+
+def _sibling_target_dockerfile() -> tuple[DockerfileSpec, dict[str, str]]:
+    """Compose shared ``base``/``builder`` stages with sibling ``api`` and ``worker`` targets.
+
+    The pins cover the file's one registry base, so neither rendering nor
+    ``build()`` resolves a digest when the tests run. Every image carries the
+    shared base and builder markers plus its own leaf marker, which is how the
+    tests tell a correctly scoped target from one that leaked the sibling's
+    layers.
+    """
+    from containerspec import DockerfileSpec, ImageSpec
+
+    pinned_alpine = _pin_e2e_image("alpine:3.20")
+    base_ref, separator, base_digest = pinned_alpine.partition("@")
+    assert separator == "@", pinned_alpine
+    base = (
+        ImageSpec.from_registry(base_ref)
+        .run_commands("printf 'shared-base\\n' > /etc/base-marker")
+        .with_stage("base")
+    )
+    builder = (
+        ImageSpec.from_stage(base)
+        .run_commands(
+            "mkdir -p /srv && printf 'shared-builder-artifact\\n' > /srv/builder-artifact"
+        )
+        .with_stage("builder")
+    )
+    api = (
+        ImageSpec.from_stage(builder)
+        .run_commands("printf 'api-leaf\\n' > /etc/api-marker")
+        .with_stage("api")
+    )
+    worker = (
+        ImageSpec.from_stage(builder)
+        .run_commands("printf 'worker-leaf\\n' > /etc/worker-marker")
+        .with_stage("worker")
+    )
+    return DockerfileSpec.from_stages(api, worker), {base_ref: base_digest}
+
+
+class TestDockerfileSpecBuild:
+    """Build a composed multi-target Dockerfile the way a team ships it."""
+
+    @staticmethod
+    def _assert_target_contents(tag: str, *, marker: str, sibling_marker: str, leaf: str) -> None:
+        """Assert the shared, own-leaf, and absent-sibling state of one target image."""
+        paths = " ".join(("/etc/base-marker", "/srv/builder-artifact", marker, sibling_marker))
+        script = (
+            f'for path in {paths}; do echo "$path=$(cat "$path" 2>/dev/null || echo absent)"; done'
+        )
+        check = _docker_run_with_entrypoint(tag, "", "sh", "-c", script)
+        assert check.returncode == 0, check.stderr.decode(errors="replace")
+        # A single listing reports which marker is wrong instead of only an exit code.
+        assert check.stdout == (
+            b"/etc/base-marker=shared-base\n"
+            b"/srv/builder-artifact=shared-builder-artifact\n"
+            + f"{marker}={leaf}\n{sibling_marker}=absent\n".encode()
+        )
+
+    @pytest.mark.asyncio
+    async def test_dockerfile_spec_builds_each_sibling_target_from_one_file(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        df, pins = _sibling_target_dockerfile()
+        dockerfile_path = tmp_path / "Dockerfile"
+        dockerfile_path.write_text(
+            df.to_dockerfile(resolved_digests=pins, syntax=_pin_e2e_syntax()),
+            encoding="utf-8",
+        )
+        context = tmp_path / "context"
+        context.mkdir()
+
+        def _build_target(target: str) -> str:
+            tag = f"{docker_tag_factory(f'containerspec-test-dockerfile-spec-{target}')}:latest"
+            result = _buildx_build_rendered_dockerfile(
+                context=context, dockerfile=dockerfile_path, tag=tag, target=target
+            )
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
+            return tag
+
+        api_tag = _build_target("api")
+        worker_tag = _build_target("worker")
+
+        self._assert_target_contents(
+            api_tag,
+            marker="/etc/api-marker",
+            sibling_marker="/etc/worker-marker",
+            leaf="api-leaf",
+        )
+        self._assert_target_contents(
+            worker_tag,
+            marker="/etc/worker-marker",
+            sibling_marker="/etc/api-marker",
+            leaf="worker-leaf",
+        )
+
+    @pytest.mark.asyncio
+    async def test_dockerfile_spec_loaded_pins_build_the_api_target(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import load_dockerfile_pins
+
+        df, pins = _sibling_target_dockerfile()
+        syntax = _pin_e2e_syntax()
+        dockerfile_path = tmp_path / "Dockerfile"
+        dockerfile_path.write_text(
+            df.to_dockerfile(resolved_digests=pins, syntax=syntax), encoding="utf-8"
+        )
+
+        # Read the pins back from the committed file, as a team feeds Dependabot's
+        # refreshed digests into the build without resolving them again.
+        loaded_pins = load_dockerfile_pins(dockerfile_path)
+        assert loaded_pins == pins
+
+        api_spec = df.stage("api").spec
+        name = docker_tag_factory("containerspec-test-dockerfile-spec-pins")
+
+        built = await api_spec.build(
+            name,
+            backend=_default_buildkit_backend(),
+            resolved_digests=loaded_pins,
+            syntax=syntax,
+        )
+
+        assert built.tag == api_spec.tag(
+            name, client=None, resolved_digests=loaded_pins, syntax=syntax
+        )
+        self._assert_target_contents(
+            built.tag,
+            marker="/etc/api-marker",
+            sibling_marker="/etc/worker-marker",
+            leaf="api-leaf",
+        )
 
 
 class TestBuildkitCacheSharing:

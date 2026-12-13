@@ -173,7 +173,9 @@ import docker
 from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
 
 base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-builder = ImageSpec.from_stage(base).run_commands("make -C /app").with_stage("builder")
+builder = ImageSpec.from_stage(base).run_commands(
+    "mkdir -p /app && touch /app/artifact.txt"
+).with_stage("builder")
 api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
 worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
 
@@ -185,7 +187,7 @@ client = docker.from_env()
 pins = asyncio.run(df.resolve_digests(client=client))
 Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
 
-# Build a target from the committed pins, with no registry lookup:
+# Build from committed pins without resolving base-image digests again:
 pins = load_dockerfile_pins("Dockerfile")
 api_image = asyncio.run(df.stage("api").spec.build("team/api", resolved_digests=pins))
 ```

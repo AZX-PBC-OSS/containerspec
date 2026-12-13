@@ -817,7 +817,9 @@ from pathlib import Path
 from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
 
 base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-builder = ImageSpec.from_stage(base).run_commands("make -C /app").with_stage("builder")
+builder = ImageSpec.from_stage(base).run_commands(
+    "mkdir -p /app && touch /app/artifact.txt"
+).with_stage("builder")
 api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
 worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
 
@@ -833,8 +835,8 @@ FROM python:3.12-slim AS base
 
 FROM base AS builder
 
-# run_commands("make -C /app")
-RUN make -C /app
+# run_commands("mkdir -p /app && touch /app/artifact.txt")
+RUN mkdir -p /app && touch /app/artifact.txt
 
 FROM builder AS api
 

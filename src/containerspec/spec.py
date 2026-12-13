@@ -143,9 +143,11 @@ class DockerfileSpec:
     built from one deterministic, digest-pinned Dockerfile::
 
         base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-        builder = ImageSpec.from_stage(base).apt_install("build-essential").with_stage("builder")
-        api = ImageSpec.from_stage(builder).run_commands("serve-api").with_stage("api")
-        worker = ImageSpec.from_stage(builder).run_commands("run-worker").with_stage("worker")
+        builder = ImageSpec.from_stage(base).run_commands(
+            "mkdir -p /app && touch /app/artifact.txt"
+        ).with_stage("builder")
+        api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
+        worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
 
         df = DockerfileSpec.from_stages(api, worker)
         pins = await df.resolve_digests(client=client)

@@ -1375,6 +1375,14 @@ class TestDockerfileSpec:
         with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
             DockerfileSpec.from_stages(first, second)
 
+    def test_case_only_names_in_the_shared_upstream_graph_are_rejected(self) -> None:
+        shared = ImageSpec.from_registry("alpine:3.20")
+        first = ImageSpec.from_stage(shared.with_stage("base")).with_stage("first")
+        second = ImageSpec.from_stage(shared.with_stage("BASE")).with_stage("second")
+
+        with pytest.raises(SpecValidationError, match="differ only in case"):
+            DockerfileSpec.from_stages(first, second)
+
     def test_a_sibling_from_shadowing_another_targets_stage_is_rejected(self) -> None:
         stage = ImageSpec.from_registry("alpine:3.20").with_stage("base")
         consumer = ImageSpec.from_registry("base").with_stage("consumer")

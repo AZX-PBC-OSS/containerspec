@@ -27,7 +27,7 @@ from containerspec import (
 )
 from containerspec._graph import selectable_stages
 from containerspec.layers import RunCommands
-from tests.conftest import FakeBackend, _sha256_digest
+from tests.conftest import FakeBackend, FakeDockerClient, _sha256_digest
 
 
 def _uv_pipeline_spec() -> ImageSpec:
@@ -880,7 +880,7 @@ class TestStageIdentityAndShadowing:
         shadow_spec = ImageSpec(base="base", pin_digest=False, stages=(prior,))
         shadow = shadow_spec.with_stage("shadow")
 
-        with pytest.raises(ValueError, match="shadows an earlier build stage"):
+        with pytest.raises(ValueError, match="shadows a build stage"):
             ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
                 shadow, "/out", "/out"
             )
@@ -1383,12 +1383,19 @@ class TestDockerfileSpec:
         with pytest.raises(SpecValidationError, match="differ only in case"):
             DockerfileSpec.from_stages(first, second)
 
-    def test_a_sibling_from_shadowing_another_targets_stage_is_rejected(self) -> None:
+    @pytest.mark.parametrize(
+        "reversed_order",
+        [pytest.param(False, id="stage-first"), pytest.param(True, id="consumer-first")],
+    )
+    def test_a_sibling_from_shadowing_another_targets_stage_is_rejected(
+        self, reversed_order: bool
+    ) -> None:
         stage = ImageSpec.from_registry("alpine:3.20").with_stage("base")
         consumer = ImageSpec.from_registry("base").with_stage("consumer")
+        ordered = (consumer, stage) if reversed_order else (stage, consumer)
 
-        with pytest.raises(SpecValidationError, match="shadows an earlier build stage"):
-            DockerfileSpec.from_stages(stage, consumer)
+        with pytest.raises(SpecValidationError, match="shadows a build stage"):
+            DockerfileSpec.from_stages(*ordered)
 
     def test_a_sibling_copy_from_image_shadowing_a_stage_is_rejected(self) -> None:
         tools = ImageSpec.from_registry("ghcr.io/acme/tools:1.2").with_stage("tools")
@@ -1434,8 +1441,67 @@ class TestDockerfileSpec:
         expected = replace(inner, stage_name=None).content_hash(client=None)
 
         assert selected.name == "api"
+        assert selected in df.targets
         assert selected.spec.content_hash(client=None) == expected
+        assert df.targets[0].spec.content_hash(client=None) == expected
         assert df.stages[-1].spec.content_hash(client=None) == expected
+
+    def test_targets_and_stage_lookup_share_identity_when_stage_name_matches_target_name(
+        self,
+    ) -> None:
+        api_spec = ImageSpec.from_registry(
+            "python:3.12-slim", pin_digest=False, stage_name="api"
+        ).workdir("/app")
+        df = DockerfileSpec.from_stages(api_spec.with_stage("api"))
+
+        selected = df.stage("api")
+
+        assert selected in df.targets
+        assert df.targets[0].spec.stage_name is None
+        assert df.targets[0].spec.content_hash(client=None) == selected.spec.content_hash(
+            client=None
+        )
+        assert selected.spec.content_hash(client=None) == replace(
+            api_spec, stage_name=None
+        ).content_hash(client=None)
+
+    def test_nested_stages_and_bind_mounts_share_the_normalized_emitted_identity(self) -> None:
+        dep = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="dep_alias")
+            .run_commands("echo dep")
+            .with_stage("dep")
+        )
+        builder = (
+            ImageSpec.from_stage(dep, stage_name="builder_alias")
+            .run_commands("ls /dep", mounts=[BindMount("/dep", from_stage=dep)])
+            .with_stage("builder")
+        )
+        root = ImageSpec.from_stage(builder, stage_name="root_alias").with_stage("root")
+        df = DockerfileSpec.from_stages(root)
+
+        root_stage = df.stage("root")
+        builder_stage = df.stage("builder")
+        dep_stage = df.stage("dep")
+
+        assert root_stage in df.targets
+        assert root_stage.spec.stages[0].spec.content_hash(
+            client=None
+        ) == builder_stage.spec.content_hash(client=None)
+        assert builder_stage.spec.stages[0].spec.content_hash(
+            client=None
+        ) == dep_stage.spec.content_hash(client=None)
+        layer = builder_stage.spec.layers[0]
+        assert isinstance(layer, RunCommands)
+        mount = layer.mounts[0]
+        assert isinstance(mount, BindMount)
+        assert mount.from_stage is not None
+        assert mount.from_stage.spec.stage_name is None
+        assert mount.from_stage.spec.content_hash(client=None) == dep_stage.spec.content_hash(
+            client=None
+        )
+        assert builder_stage.spec.content_hash(client=None) == root.spec.content_hash(
+            client=None, target_stage="builder"
+        )
 
     @pytest.mark.parametrize(
         ("name", "match"),
@@ -1549,6 +1615,33 @@ class TestDockerfileSpec:
             )
 
         assert calls == []
+
+    async def test_resolve_digests_via_client_covers_whole_file_and_target_stage(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+        df = DockerfileSpec.from_stages(api, worker)
+        digests = {
+            "alpine:3.20": _sha256_digest("11"),
+            "ghcr.io/acme/api-assets:1.0": _sha256_digest("22"),
+            "ghcr.io/acme/tools:1.2": _sha256_digest("33"),
+            "ghcr.io/acme/worker-assets:1.0": _sha256_digest("44"),
+        }
+
+        whole_client = FakeDockerClient(registry_digests=digests)
+        whole_pins = await df.resolve_digests(client=whole_client)
+
+        assert whole_pins == digests
+        assert whole_client.images.registry_calls == [
+            "alpine:3.20",
+            "ghcr.io/acme/api-assets:1.0",
+            "ghcr.io/acme/tools:1.2",
+            "ghcr.io/acme/worker-assets:1.0",
+        ]
+
+        scoped_client = FakeDockerClient(registry_digests=digests)
+        scoped_pins = await df.resolve_digests(client=scoped_client, target_stage="builder")
+
+        assert scoped_pins == {"alpine:3.20": digests["alpine:3.20"]}
+        assert scoped_client.images.registry_calls == ["alpine:3.20"]
 
     async def test_resolve_digests_requires_exactly_one_provider(self) -> None:
         _, _, api, _ = _shared_target_graph()

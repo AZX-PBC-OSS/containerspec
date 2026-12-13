@@ -205,9 +205,11 @@ than rendering an ambiguous file. `to_dockerfile()` takes the same `buildkit`,
 `ImageSpec.to_dockerfile()`, and `resolve_digests(target_stage=...)` resolves
 only one target and its upstream stages.
 
-`DockerfileSpec` renders and pins the file only. `build()`, `content_hash()`,
+`DockerfileSpec` renders and pins the file only, and strips any suppressed inner
+`stage_name` recursively across `targets`, `stages`, `stage(name)`, and nested
+stages so every handle shares one emitted identity. `build()`, `content_hash()`,
 and `tag()` stay on `ImageSpec`, so a target is built and tagged through its
-stage and shares that stage's cache identity.
+stage and shares that emitted stage's cache identity.
 
 ## Stage targeting and cache bypass
 
@@ -242,10 +244,12 @@ assert rebuilt.cached is False
   `with_stage()` and `copy_from_stage()` / `from_stage()` references
   (transitively), plus the root spec's own `stage_name`. Names match
   case-insensitively and are canonicalized to their declared spelling. The
-  selected stage and its transitive upstream stages form the identity, exactly
-  as that stage's own spec does, so a targeted build's tag matches
+  selected stage and its transitive upstream stages form the identity with any
+  suppressed inner `stage_name` removed, so a targeted build's tag matches
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
-  and equals a standalone build of the stage; the returned
+  and matches a standalone build of the stage for the standard `stage_name=None`
+  `.with_stage(...)` idiom (while differing if a nested spec carries its own
+  `stage_name`); the returned
   `BuiltImage.uid`/`hf_home` come from the selected stage rather than the final
   runtime stage. The build also stages and renders only that reachable subgraph,
   whose final stage is `FROM ... AS <selected stage>`, so a downstream or
@@ -301,7 +305,7 @@ persistence); a secret mount instead raises `ValueError`, because the classic
 builder has no way to pass it. `ImageSpec.build()` does not forward build
 secrets and raises `ValueError` when any stage the build reaches contains a
 `SecretMount` (on any backend; an untargeted build reaches every transitive
-stage) — render with `to_dockerfile()` and pass secrets to the builder yourself:
+stage); render with `to_dockerfile()` and pass secrets to the builder yourself:
 
 ```bash
 docker buildx build --secret id=build_token,src=./build_token.txt -f Dockerfile .
@@ -1025,8 +1029,11 @@ Key portable rendering and user-switching behaviors:
   produces a distinct content hash and tag matching `DockerBackend`
   (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
   root identity exactly as `build()` forwards them, while `target_stage` hashes
-  just the selected stage and its transitive upstream stages, identical to that
-  stage's standalone hash (nested stage hashes stay invocation-independent). `build()` automatically passes the backend's
+  just the selected stage and its transitive upstream stages with any suppressed
+  inner `stage_name` removed, matching direct standalone hashing for the
+  standard `stage_name=None` `.with_stage(...)` idiom (while differing if a
+  nested spec carries its own `stage_name`; nested stage hashes stay
+  invocation-independent). `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read
@@ -1667,12 +1674,20 @@ in the README):
   unresolvable; they do not render mountless output in those cases. Default
   `uv_sync()` hashes remain unchanged.
 - **`target_stage` hash and tag recalculation:** a targeted hash now describes
-  exactly the selected stage and its transitive upstream stages, with no separate
-  `target_stage` entry in the canonical payload. `content_hash(...,
-  target_stage="builder")` therefore equals `builder.spec.content_hash()`, and
-  explicitly targeting a spec's own root stage equals its untargeted hash, so
-  specs that pass `target_stage=` recalculate their `:sha-...` tags and rebuild
-  once. Untargeted hashes and tags are unchanged.
+  only the selected stage and its transitive upstream stages, with any
+  suppressed inner `stage_name` removed and no separate `target_stage` entry in
+  the canonical payload. `content_hash(..., target_stage="builder")` therefore
+  equals `builder.spec.content_hash()` for the standard `stage_name=None`
+  `.with_stage(...)` idiom (while differing if a nested spec carries its own
+  `stage_name`), and explicitly targeting a spec's own root stage equals its
+  untargeted hash, so specs that pass `target_stage=` recalculate their
+  `:sha-...` tags and rebuild once. Untargeted hashes and tags are unchanged.
+- **`no_cache_filter` reachability on targeted builds:** when `target_stage=` is
+  set, every stage named in `no_cache_filter` must be reachable from that target
+  (the selected stage or its transitive upstream stages). Downstream or sibling
+  stage names now raise `SpecValidationError` before any daemon, registry, or
+  staging I/O instead of being forwarded to the builder. Untargeted builds are
+  unaffected.
 
 ## Upgrading from 0.6.x to 0.7.0
 

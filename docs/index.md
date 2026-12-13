@@ -20,9 +20,11 @@ reuse the same configuration without rebuilding from scratch.
   `copy_from_stage()` compose build stages into a runtime image (with
   `copy_from_image()` for external registry images); stage changes bust the
   runtime cache. `build(..., target_stage=...)` builds a single named stage
-  instead (matched case-insensitively; its tag is the selected stage's own
-  standalone identity, `BuiltImage.uid`/`hf_home` come from that stage, and only
-  that stage's reachable subgraph is staged and rendered).
+  instead (matched case-insensitively; its tag hashes the selected stage and its
+  transitive upstream stages with any suppressed inner `stage_name` removed,
+  matching a standalone build for the standard `stage_name=None`
+  `.with_stage(...)` idiom, `BuiltImage.uid`/`hf_home` come from that stage, and
+  only that stage's reachable subgraph is staged and rendered).
 - **Multi-target Dockerfiles** via `DockerfileSpec.from_stages(api, worker)`,
   which composes sibling targets that share upstream stages into one
   deterministic, digest-pinned Dockerfile, with eager union-graph validation and
@@ -187,9 +189,12 @@ reuse the same configuration without rebuilding from scratch.
   `spec.tag()` without `client`, and `build()` derives `buildkit` from the
   selected backend whereas `tag()`/`content_hash()` default to `buildkit=True`.
   A selected `target_stage` hashes just that stage and its transitive upstream
-  stages, so its tag equals a standalone build of the stage and ignores
-  downstream or sibling edits, and a targeted build stages and renders only that
-  reachable subgraph, so unreachable sources and references are never read.
+  stages with any suppressed inner `stage_name` removed, so its tag matches a
+  standalone build of the stage for the standard `stage_name=None`
+  `.with_stage(...)` idiom (while differing if a nested spec carries its own
+  `stage_name`) and ignores downstream or sibling edits; a targeted build stages
+  and renders only that reachable subgraph, so unreachable sources and
+  references are never read.
   Pass the same `client` (or `resolved_digests`),
   `buildkit` mode, `build_args`, `platform`, `target_stage`, and `syntax` as
   `build()`, or read `BuiltImage.tag` directly, for an exact tag match. Build-level `no_cache`/`no_cache_filter`

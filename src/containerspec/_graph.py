@@ -22,8 +22,10 @@ from containerspec.layers import (
     BindMount,
     Copy,
     CopyFromImage,
+    RunMount,
     layer_mounts,
     layer_payload,
+    replace_layer_mounts,
     uv_image_ref,
 )
 from containerspec.renderers import build_render_context, render_layer
@@ -162,6 +164,84 @@ def collect_stages(spec: ImageSpec) -> tuple[StageSpec, ...]:
     return stages
 
 
+def _normalize_emitted_spec(
+    spec: ImageSpec,
+    memo: dict[int, ImageSpec],
+) -> ImageSpec:
+    """Return ``spec`` with suppressed ``stage_name`` cleared on it and every nested stage."""
+    spec_id = id(spec)
+    cached = memo.get(spec_id)
+    if cached is not None:
+        return cached
+
+    changed = spec.stage_name is not None
+
+    new_stages_list: list[StageSpec] | None = None
+    for idx, nested in enumerate(spec.stages):
+        normalized_nested = _normalize_emitted_stage(nested, memo)
+        if normalized_nested is not nested:
+            if new_stages_list is None:
+                new_stages_list = list(spec.stages[:idx])
+            changed = True
+        if new_stages_list is not None:
+            new_stages_list.append(normalized_nested)
+
+    new_layers_list: list[AnyLayer] | None = None
+    for idx, layer in enumerate(spec.layers):
+        mounts = layer_mounts(layer)
+        if mounts:
+            new_mounts_list: list[RunMount] | None = None
+            for mount_idx, mount in enumerate(mounts):
+                if isinstance(mount, BindMount) and mount.from_stage is not None:
+                    normalized_from_stage = _normalize_emitted_stage(mount.from_stage, memo)
+                    if normalized_from_stage is not mount.from_stage:
+                        if new_mounts_list is None:
+                            new_mounts_list = list(mounts[:mount_idx])
+                        new_mounts_list.append(replace(mount, from_stage=normalized_from_stage))
+                        continue
+                if new_mounts_list is not None:
+                    new_mounts_list.append(mount)
+            if new_mounts_list is not None:
+                updated_layer = replace_layer_mounts(layer, tuple(new_mounts_list))
+                if new_layers_list is None:
+                    new_layers_list = list(spec.layers[:idx])
+                new_layers_list.append(updated_layer)
+                changed = True
+                continue
+        if new_layers_list is not None:
+            new_layers_list.append(layer)
+
+    if not changed:
+        memo[spec_id] = spec
+        return spec
+
+    normalized = replace(
+        spec,
+        stage_name=None,
+        stages=tuple(new_stages_list) if new_stages_list is not None else spec.stages,
+        layers=tuple(new_layers_list) if new_layers_list is not None else spec.layers,
+    )
+    memo[spec_id] = normalized
+    return normalized
+
+
+def _normalize_emitted_stage(
+    stage: StageSpec,
+    memo: dict[int, ImageSpec],
+) -> StageSpec:
+    """Return ``stage`` with suppressed ``stage_name`` cleared across its spec graph."""
+    normalized_spec = _normalize_emitted_spec(stage.spec, memo)
+    if normalized_spec is stage.spec:
+        return stage
+    return replace(stage, spec=normalized_spec)
+
+
+def normalize_emitted_stages(stages: Sequence[StageSpec]) -> tuple[StageSpec, ...]:
+    """Strip suppressed ``stage_name`` aliases across ``stages`` and their nested graphs."""
+    memo: dict[int, ImageSpec] = {}
+    return tuple(_normalize_emitted_stage(stage, memo) for stage in stages)
+
+
 def collect_target_stages(targets: Sequence[StageSpec]) -> tuple[StageSpec, ...]:
     """Collect several named targets' transitive stages as one emitted Dockerfile sequence.
 
@@ -173,11 +253,12 @@ def collect_target_stages(targets: Sequence[StageSpec]) -> tuple[StageSpec, ...]
 
     Because the collected stages form a single Dockerfile, their union graph is
     validated as one file: a duplicate name with a different spec, a case-only
-    name collision, a ``FROM`` shadowed by an earlier emitted stage, and a
+    name collision, a ``FROM`` shadowed by another emitted stage, and a
     ``copy_from_image()`` / ``BindMount(from_image=...)`` reference shadowed by
     any emitted stage name all fail closed before network or filesystem I/O.
-    Returned specs have any suppressed inner ``stage_name`` removed, so every
-    consumer of the emitted sequence shares the block's standalone identity.
+    Returned specs have any suppressed inner ``stage_name`` removed recursively
+    across nested stages and bind-mount stage references, so every handle in a
+    composed Dockerfile shares the emitted block's identity.
     """
     memo: dict[int, tuple[StageSpec, ...]] = {}
     ordered: list[StageSpec] = []
@@ -187,12 +268,7 @@ def collect_target_stages(targets: Sequence[StageSpec]) -> tuple[StageSpec, ...]
             _add_unique_stage(ordered, seen, stage)
         _add_unique_stage(ordered, seen, target)
     _validate_composed_stage_graph(tuple(ordered))
-    return tuple(
-        stage
-        if stage.spec.stage_name is None
-        else replace(stage, spec=replace(stage.spec, stage_name=None))
-        for stage in ordered
-    )
+    return normalize_emitted_stages(ordered)
 
 
 def _add_unique_stage(
@@ -258,15 +334,15 @@ def _collect_stages_unvalidated(
 def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> None:
     """Reject ambiguous stage references before any network or staging I/O."""
     _validate_final_stage_name(spec, {s.name for s in stages})
-    defined_names = {s.name.lower() for s in stages}
+    stage_names = {s.name.lower() for s in stages}
+    defined_names = set(stage_names)
     if spec.stage_name is not None:
         defined_names.add(spec.stage_name.lower())
 
-    prior_names: set[str] = set()
     for stage in stages:
-        _validate_emitted_stage(stage, defined_names, prior_names)
+        _validate_emitted_stage(stage, defined_names)
 
-    if not is_stage_base(spec) and spec.base.lower() in prior_names:
+    if not is_stage_base(spec) and spec.base.lower() in stage_names:
         raise SpecValidationError(
             f"FROM {spec.base!r} shadows an earlier build stage of the same name; "
             "use ImageSpec.from_stage() to build on a stage"
@@ -274,26 +350,27 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     _reject_stage_shadowing_images(spec, defined_names)
 
 
-def _validate_emitted_stage(
-    stage: StageSpec, defined_names: set[str], prior_names: set[str]
-) -> None:
-    """Validate one emitted stage against the names a Dockerfile defines before it."""
+def _validate_emitted_stage(stage: StageSpec, defined_names: set[str]) -> None:
+    """Validate one emitted stage against every stage name defined in the Dockerfile."""
     stage_spec = stage.spec
-    if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
+    base_key = stage_spec.base.lower()
+    if (
+        not is_stage_base(stage_spec)
+        and base_key != stage.name.lower()
+        and base_key in defined_names
+    ):
         raise SpecValidationError(
-            f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
-            "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
+            f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows a build stage "
+            "of the same name; use ImageSpec.from_stage() to build on a stage"
         )
     _reject_stage_shadowing_images(stage_spec, defined_names)
-    prior_names.add(stage.name.lower())
 
 
 def _validate_composed_stage_graph(stages: tuple[StageSpec, ...]) -> None:
     """Reject stage references one composed Dockerfile would resolve ambiguously."""
     defined_names = {stage.name.lower() for stage in stages}
-    prior_names: set[str] = set()
     for stage in stages:
-        _validate_emitted_stage(stage, defined_names, prior_names)
+        _validate_emitted_stage(stage, defined_names)
 
 
 def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
@@ -344,8 +421,11 @@ def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedT
     """Project ``target_stage`` onto the subgraph reachable from it.
 
     Hashing, digest resolution, and capability checks follow the projection, so a
-    targeted build shares its cache key with building that stage standalone and
-    never depends on a downstream or sibling stage. The full stage graph is always
+    targeted build shares its cache key with hashing that stage's spec with any
+    suppressed inner ``stage_name`` removed (matching a standalone build for the
+    standard ``stage_name=None`` ``.with_stage(...)`` idiom, while differing if a
+    nested spec carries its own ``stage_name``) and never depends on a downstream
+    or sibling stage. The full stage graph is always
     validated first, so a spec with conflicting or shadowing stages fails closed
     even when the selected stage is unrelated. Names are matched
     case-insensitively and reported in their declared spelling; an invalid or
@@ -746,10 +826,11 @@ def canonical_payload(
 
     ``target_stage`` names one stage of a multi-stage spec in any casing. The
     payload then describes only that stage and its transitive upstream stages,
-    exactly as if the stage's spec were hashed on its own, so a targeted build
-    shares its cache key with building that stage standalone. No extra identity
-    entry is recorded, and an untargeted payload is unchanged. The full stage
-    graph is still validated, so a conflicting graph fails closed.
+    with any suppressed inner ``stage_name`` removed, matching direct standalone
+    hashing for the standard ``stage_name=None`` ``.with_stage(...)`` idiom
+    (while differing if a nested spec carries its own ``stage_name``). No extra
+    identity entry is recorded, and an untargeted payload is unchanged. The full
+    stage graph is still validated, so a conflicting graph fails closed.
     """
     resolved = resolve_target_stage(spec, target_stage)
     warned_pin = [False]

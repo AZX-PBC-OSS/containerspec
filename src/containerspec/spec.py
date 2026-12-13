@@ -142,23 +142,42 @@ class DockerfileSpec:
     upstream stages, so sibling images that differ only in their final stage are
     built from one deterministic, digest-pinned Dockerfile::
 
+        import asyncio
+        from pathlib import Path
+
+        import docker
+
+        from containerspec import DockerfileSpec, ImageSpec
+
         base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-        builder = ImageSpec.from_stage(base).run_commands(
-            "mkdir -p /app && touch /app/artifact.txt"
-        ).with_stage("builder")
+        builder = (
+            ImageSpec.from_stage(base)
+            .run_commands("mkdir -p /app && touch /app/artifact.txt")
+            .with_stage("builder")
+        )
         api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
-        worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
+        worker = (
+            ImageSpec.from_stage(builder)
+            .cmd(["python", "-m", "app.worker"])
+            .with_stage("worker")
+        )
 
         df = DockerfileSpec.from_stages(api, worker)
-        pins = await df.resolve_digests(client=client)
+        pins = asyncio.run(df.resolve_digests(client=docker.from_env()))
         Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
 
     The union graph is validated when the Dockerfile spec is constructed, so a
     duplicate, shadowed, or conflicting stage name fails there instead of
-    rendering a file a builder would resolve differently. ``DockerfileSpec``
-    renders the file and resolves its digests only: :class:`ImageSpec` stays the
-    owner of ``build()``, ``content_hash()``, and ``tag()``, so a team builds and
-    tags one target with ``await df.stage("api").spec.build(...)``.
+    rendering a file a builder would resolve differently. Construction also
+    strips any suppressed inner ``ImageSpec.stage_name`` recursively across
+    :attr:`targets`, :attr:`stages`, :meth:`stage`, and nested stages, so every
+    handle in the composed file shares the emitted block's identity (matching
+    direct standalone hashing for the standard ``stage_name=None``
+    ``.with_stage(...)`` idiom, while differing if a nested spec carried its own
+    ``stage_name``). ``DockerfileSpec`` renders the file and resolves its
+    digests only: :class:`ImageSpec` stays the owner of ``build()``,
+    ``content_hash()``, and ``tag()``, so a team builds and tags one target with
+    ``await df.stage("api").spec.build(...)``.
     """
 
     targets: tuple[StageSpec, ...]
@@ -182,6 +201,7 @@ class DockerfileSpec:
                 )
             declared[key] = validated.name
         _graph.collect_target_stages(self.targets)
+        object.__setattr__(self, "targets", _graph.normalize_emitted_stages(self.targets))
 
     @classmethod
     def from_stages(cls, *stages: StageSpec) -> DockerfileSpec:
@@ -196,17 +216,18 @@ class DockerfileSpec:
         case-insensitively: a stage several targets share is emitted once, before
         its first consumer, and sibling leaf targets emit in the order the caller
         listed them, so ``from_stages(api, worker)`` emits ``base, builder, api,
-        worker``. Returned specs suppress any inner ``ImageSpec.stage_name``
-        to match the identity of the block the file emits.
+        worker``. Returned specs have any suppressed inner ``ImageSpec.stage_name``
+        removed recursively, matching :attr:`targets` and :meth:`stage`.
         """
         return _graph.collect_target_stages(self.targets)
 
     def stage(self, name: str) -> StageSpec:
         """Return one emitted stage by name, matched case-insensitively.
 
-        The returned spec follows the emitted block's identity: any inner
-        ``ImageSpec.stage_name`` is suppressed in favour of ``StageSpec.name``,
-        so building or hashing it cannot revive an alias the file does not emit.
+        The returned stage shares the normalized emitted identity stored in
+        :attr:`targets` and :attr:`stages`: any suppressed inner
+        ``ImageSpec.stage_name`` is removed recursively across its spec and
+        nested stages.
 
         Raises:
             ValueError: If ``name`` falls outside BuildKit's stage-name grammar or
@@ -292,9 +313,11 @@ class DockerfileSpec:
             target_stage: Resolve only the references reachable from one emitted
                 stage and its transitive upstream stages, so a targeted pin mapping
                 never resolves a sibling target's references. The scope is exactly
-                the stages the file emits for that target. Names are matched
-                case-insensitively; an invalid or unknown name raises ``ValueError``
-                before any I/O.
+                the stages the file emits for that target. A ``target_stage=`` pin
+                map only covers that target's reachable stages and may be incomplete
+                for whole-file :meth:`to_dockerfile`, which requires pins for every
+                emitted stage. Names are matched case-insensitively; an invalid or
+                unknown name raises ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -2040,13 +2063,14 @@ class ImageSpec:
 
         ``target_stage`` selects one named stage of a multi-stage spec (matched
         case-insensitively and canonicalized to its declared spelling) and hashes
-        only that stage and its transitive upstream stages. The identity is exactly
-        the identity of that stage's spec hashed on its own, so
-        ``runtime.content_hash(target_stage="builder")`` equals
-        ``builder.spec.content_hash()`` and a targeted build shares its cache key
-        with building the stage standalone. No extra identity entry is recorded:
-        targeting the spec's own root stage equals the untargeted hash, and editing
-        a downstream or sibling stage never changes an upstream stage's hash or
+        only that stage and its transitive upstream stages. The identity equals
+        hashing that stage's spec with any suppressed inner ``stage_name``
+        removed, so ``runtime.content_hash(target_stage="builder")`` equals
+        ``builder.spec.content_hash()`` for the standard ``stage_name=None``
+        ``.with_stage(...)`` idiom (while differing if a nested spec carries its
+        own ``stage_name``). No extra identity entry is recorded: targeting the
+        spec's own root stage equals the untargeted hash, and editing a
+        downstream or sibling stage never changes an upstream stage's hash or
         tag. Registry digest resolution, syntax promotion, and portable-rendering
         checks are scoped to the same reachable stages. Invalid or unknown stage
         names raise ``ValueError``, and the full stage graph is still validated
@@ -2112,8 +2136,10 @@ class ImageSpec:
         name (``distribution/reference`` grammar), so a tag or digest suffix
         raises ``ValueError``. The ``target_stage`` identity follows
         :meth:`content_hash`: the selected stage and its transitive upstream stages
-        hash exactly as that stage's spec does on its own, so the tag matches a
-        standalone build of the stage and ignores downstream or sibling edits.
+        hash with any suppressed inner ``stage_name`` removed (matching direct
+        standalone hashing for the standard ``stage_name=None``
+        ``.with_stage(...)`` idiom, while differing if a nested spec carries its
+        own ``stage_name``), and ignore downstream or sibling edits.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(
@@ -2450,11 +2476,14 @@ class ImageSpec:
         ``--target`` (or the backend's equivalent) and enriching the returned
         ``BuiltImage`` from that stage's own spec instead of the final runtime
         stage. It joins the identity exactly as in :meth:`tag` (the selected stage
-        and its transitive upstream stages), so a content-hashed target's returned
-        tag matches ``tag(name, target_stage=...)`` and equals a standalone build
-        of that stage. The build then works only on that reachable subgraph: it
-        stages and renders just those stages, so the emitted Dockerfile's final
-        stage is ``FROM ... AS <selected stage>``, and evaluates ``--pull``,
+        and its transitive upstream stages, with any suppressed inner
+        ``stage_name`` removed), so a content-hashed target's returned tag
+        matches ``tag(name, target_stage=...)`` and matches a standalone build of
+        that stage for the standard ``stage_name=None`` ``.with_stage(...)``
+        idiom (while differing if a nested spec carries its own ``stage_name``).
+        The build then works only on that reachable subgraph: it stages and
+        renders just those stages, so the emitted Dockerfile's final stage is
+        ``FROM ... AS <selected stage>``, and evaluates ``--pull``,
         ``resolved_digests`` completeness, secret mounts, ``COPY --parents``
         support, output redactions, and the reported ``base`` the same way. A
         downstream or sibling stage's local sources are never read, so

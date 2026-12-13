@@ -647,7 +647,7 @@ def collect_output_redactions(
             # non-sensitive fields can contain a secret from another source.
             whole_csv_values.append(entry)
 
-    for candidate in (*(s.spec for s in _graph.collect_stages(spec)), spec):
+    for candidate in _graph.collected_specs(spec):
         for layer in candidate.layers:
             if isinstance(layer, Env):
                 for k, v in layer.vars.items():
@@ -970,8 +970,13 @@ def prepare_build_context(
 
 
 def _reject_secret_mounts_in_build(spec: ImageSpec) -> None:
-    """Reject specs containing ``SecretMount`` before ``build()`` opens clients or stages."""
-    for candidate in (*(stage.spec for stage in _graph.collect_stages(spec)), spec):
+    """Reject ``SecretMount`` layers in the caller's selected build projection.
+
+    ``execute_build`` supplies ``resolved_stage.spec``, so a targeted build
+    checks only the selected stage and its transitive upstream stages before
+    opening clients or staging.
+    """
+    for candidate in _graph.collected_specs(spec):
         for layer in candidate.layers:
             for mount in layer_mounts(layer):
                 if isinstance(mount, SecretMount):

@@ -2218,8 +2218,7 @@ def _format_copy_parts(
 ) -> tuple[str, str, str]:
     """Format already-validated COPY sources, flags, and comment args.
 
-    ``--parents`` precedes ``--chown``/``--chmod`` so the emitted flags read in
-    the order the layer declares them.
+    Emits flags in canonical order: ``--parents``, ``--chown``, ``--chmod``.
     """
     raw_srcs = (src,) if isinstance(src, str) else src
     srcs_str = " ".join(raw_srcs)

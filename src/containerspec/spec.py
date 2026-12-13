@@ -1832,8 +1832,8 @@ class ImageSpec:
         directive; ``buildkit=False`` omits the directive, so portable hashes stay
         syntax-neutral even though a non-``None`` ``syntax`` is still validated.
         An omitted ``syntax=`` resolves exactly as :meth:`to_dockerfile` resolves
-        it — ``docker/dockerfile:1.20`` for a spec or stage using
-        ``copy(..., parents=True)``, otherwise ``docker/dockerfile:1.7`` — so a
+        it (``docker/dockerfile:1.20`` for a spec or stage using
+        ``copy(..., parents=True)``, otherwise ``docker/dockerfile:1.7``), so a
         hash matches the Dockerfile the same inputs render. An explicit
         ``syntax=`` (including ``1.7``) and ``syntax=None`` stay verbatim.
 

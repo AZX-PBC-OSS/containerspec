@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -2579,20 +2580,8 @@ class TestCopyParentsLayer:
 
         assert positional.parents is False
         assert Copy(src="app.py", dest="/app/", parents=True).parents is True
-        with pytest.raises(TypeError):
-            Copy(
-                "app.py",
-                "/app/",
-                "",
-                None,
-                (),
-                False,
-                (),
-                (),
-                None,
-                None,
-                True,  # type: ignore[call-arg]  # runtime arity boundary
-            )
+        assert inspect.signature(Copy).parameters["parents"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert Copy.__dataclass_fields__["parents"].kw_only is True
 
     def test_rejects_a_non_bool_parents(self) -> None:
         with pytest.raises(ValueError, match="copy parents must be a bool"):

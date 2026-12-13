@@ -925,10 +925,10 @@ omitted, ContainerSpec promotes the `# syntax=` directive to that frontend
 automatically (in `to_dockerfile()`, `content_hash()`, `tag()`, and
 `build()`); an explicit `syntax="docker/dockerfile:1.7"` or `syntax=None` is
 honoured verbatim, and choosing an older or custom frontend then becomes the
-caller's responsibility. `buildkit=False` rejects the layer. `BuildahBackend`
-rejects it too, before digest lookup, cache lookup, or staging, because stable
-Buildah `COPY` cannot preserve parent directories (that needs Buildah >= 1.46).
-`BuildKitBackend` is supported.
+caller's responsibility. `buildkit=False` rejects the layer. `Copy(parents=True)`
+is also not enabled on `BuildahBackend` (ContainerSpec does not probe Buildah
+CLI versions), so `BuildahBackend` rejects the spec before digest lookup, cache
+lookup, or staging; use `BuildKitBackend` or `parents=False`.
 
 Staging keeps the image layout correct without handing the host tree to the
 builder. A source with a `context_dir` is staged at its repository-relative

@@ -705,7 +705,7 @@ def validate_copy_dest(
     directories to the destination, so even a single source needs a directory
     destination; without one, ``/app/pyproject.toml`` would silently become a
     directory holding ``packages/a/pyproject.toml``. A trailing slash is the
-    only spelling that is unambiguously a directory — ``.`` is not enough — and
+    only spelling that is unambiguously a directory (``.`` is not enough), and
     callers targeting the WORKDIR write ``./``.
     """
     validated = validate_path(value, field=field)
@@ -719,7 +719,7 @@ def validate_copy_dest(
     if parents:
         raise SpecValidationError(
             f"Invalid {field}: {validated!r}. A COPY with parents=True requires "
-            f"a directory destination ending in '/' — write {validated + '/'!r}"
+            f"a directory destination ending in '/'; write {validated + '/'!r}"
         )
 
 

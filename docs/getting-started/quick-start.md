@@ -528,9 +528,10 @@ raise `ValueError`, while a leading `./` stays valid and normalizes away.
 promotes the `# syntax=` directive to that frontend across `to_dockerfile()`,
 `content_hash()`, `tag()`, and `build()`; an explicit value or `syntax=None`
 is honoured verbatim and becomes the caller's responsibility. `buildkit=False`
-rejects the layer, and so does `BuildahBackend` (before digest lookup, cache
-lookup, or staging) because stable Buildah `COPY` cannot preserve parent
-directories; `BuildKitBackend` supports it.
+rejects the layer. `Copy(parents=True)` is also not enabled on `BuildahBackend`
+(ContainerSpec does not probe Buildah CLI versions), so `BuildahBackend` rejects
+the spec before digest lookup, cache lookup, or staging; use `BuildKitBackend`
+or `parents=False`.
 
 Staging keeps the image layout correct without exposing the host tree. A source
 with `context_dir=` is staged at its repository-relative path whenever the

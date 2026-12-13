@@ -213,6 +213,77 @@ class TestMultiSourceCanonicalIdentity:
         assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
 
 
+class TestDefaultCopyGolden:
+    """Locks the v0.7.0 (40d3bcd) cache and rendering contract for default copy()."""
+
+    _V070_CANONICAL_JSON = (
+        '{"base": {"ref": "python:3.12-slim"}, '
+        '"layers": ['
+        '{"path": "/app", "type": "workdir"}, '
+        '{"content_hash": "3f45f73a4a96b672a0758472c4d030aa2ea6ac2dc50deddaedc1d900d791fc23", '
+        '"dest": "/app/config.toml", "src": "config.toml", "type": "copy"}, '
+        '{"content_hash": "ee7a2ae1d7ecf04a3c920a495056bbe5801cb6dd22372f6dcd27c61b19d836d8", '
+        '"dest": "/app/pkg", "src": ".", "type": "copy"}'
+        '], "pin_digest": false, '
+        '"render_sha256": "3cf788f623b2d941bcae772ab73708d77702e27a399fb9b1eff22ebfc1841024"}'
+    )
+    _V070_CONTENT_HASH = "0c5397e3e4767c90501c20928ac91fbb611bb300f4cf8c78e1ce5e02f6f7cfad"
+    _V070_DOCKERFILE = (
+        "# syntax=docker/dockerfile:1.7\n"
+        "FROM python:3.12-slim\n"
+        "\n"
+        '# workdir("/app")\n'
+        "WORKDIR /app\n"
+        "\n"
+        '# copy("packages/a/config.toml", "/app/config.toml")\n'
+        "COPY packages/a/config.toml /app/config.toml\n"
+        "\n"
+        '# copy("packages/a/pkg", "/app/pkg")\n'
+        "COPY packages/a/pkg /app/pkg\n"
+    )
+
+    @staticmethod
+    def _fixture_repo(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        nested_dir = repo / "packages" / "a" / "pkg" / "nested"
+        nested_dir.mkdir(parents=True)
+        config_file = repo / "packages" / "a" / "config.toml"
+        config_file.write_bytes(b"mode = 'release'\n")
+        main_file = repo / "packages" / "a" / "pkg" / "main.py"
+        main_file.write_bytes(b"print('hello')\n")
+        nested_file = nested_dir / "helper.py"
+        nested_file.write_bytes(b"VALUE = 42\n")
+
+        # Pin modes explicitly so hashed metadata never depends on host umask.
+        nested_dir.chmod(0o755)
+        config_file.chmod(0o644)
+        main_file.chmod(0o644)
+        nested_file.chmod(0o755)
+        return repo
+
+    def test_default_file_and_directory_copy_matches_v070_golden(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        repo = self._fixture_repo(tmp_path)
+        default_spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+            .workdir("/app")
+            .copy("packages/a/config.toml", "/app/config.toml")
+            .copy("packages/a/pkg", "/app/pkg")
+        )
+        explicit_false_spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+            .workdir("/app")
+            .copy("packages/a/config.toml", "/app/config.toml", parents=False)
+            .copy("packages/a/pkg", "/app/pkg", parents=False)
+        )
+
+        for spec in (default_spec, explicit_false_spec):
+            assert spec._canonical_json(client=None) == self._V070_CANONICAL_JSON
+            assert spec.content_hash(client=None) == self._V070_CONTENT_HASH
+            assert spec.to_dockerfile() == self._V070_DOCKERFILE
+
+
 class TestParentsCopyCanonicalIdentity:
     """``COPY --parents`` copies each source's relative path, so that path is identity."""
 

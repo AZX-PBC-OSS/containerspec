@@ -343,15 +343,22 @@ def _apply_preserved_ancestor_modes(
     source into the image with the mode it has in the build context. Setting
     those modes after all writes keeps the staged context faithful to a raw build
     of the same repository, and lets build-time re-verification catch a
-    parent-directory mode edit. Deepest first, so a read-only ancestor is never
-    tightened before its descendants are set.
+    parent-directory mode edit. Ancestors are updated deepest-first so an outer
+    directory without search permission does not block chmod on its descendants.
     """
+    context_root = Path(context_dir).resolve()
     for request, entry in zip(requests, entries, strict=True):
         if not request.parents:
             continue
         ancestor_path = Path(_staged_path(context_dir, entry.disk_path)).parent
         for ancestor in reversed(request.context.ancestors):
-            os.chmod(ancestor_path, ancestor.mode)
+            resolved = ancestor_path.resolve()
+            if resolved == context_root or not resolved.is_relative_to(context_root):
+                raise ValueError(
+                    f"Preserved ancestor path {ancestor_path} escapes staged context root "
+                    f"{context_root}"
+                )
+            os.chmod(resolved, ancestor.mode)
             ancestor_path = ancestor_path.parent
 
 
@@ -985,7 +992,7 @@ async def execute_build(
     closed on a backend that cannot honour per-stage cache bypass, both before
     any Docker I/O when the backend is explicit and right after auto-detection
     otherwise. A spec that uses ``Copy(parents=True)`` fails closed the same way
-    on ``BuildahBackend``, which cannot honour ``COPY --parents``. A
+    on ``BuildahBackend``, where parent-preserving copies are not enabled. A
     ``BuildKitBackend`` with ``provenance`` or ``sbom`` enabled bypasses the same
     target cache because attestations change the exported artifact, although the
     content hash and tag still describe only image content; disabling defaults

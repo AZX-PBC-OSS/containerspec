@@ -1161,10 +1161,16 @@ class TestImageExportOptionsOnLocalBackends:
 
 
 class TestCopyParentsCapability:
-    """The backend capability guard rejects only the built-in backend that cannot honour it."""
+    """The backend capability guard rejects only BuildahBackend, where Copy(parents=True) is not enabled."""
 
     def test_buildah_rejects_a_parent_preserving_copy(self) -> None:
-        with pytest.raises(SpecValidationError, match=r"Copy\(parents=True\)"):
+        with pytest.raises(
+            SpecValidationError,
+            match=(
+                r"Copy\(parents=True\) is not enabled on BuildahBackend.*"
+                r"does not probe Buildah CLI versions.*BuildKitBackend or parents=False"
+            ),
+        ):
             ensure_copy_parents_supported(BuildahBackend(), uses_copy_parents=True)
 
     def test_buildah_accepts_a_spec_without_parent_preserving_copies(self) -> None:

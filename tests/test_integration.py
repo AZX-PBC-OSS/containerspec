@@ -4886,7 +4886,7 @@ class TestLockfileDependencyLayers:
         assert chosen_location.startswith("/app/.venv/")
         unselected = import_member(selected.tag, "member_b")
         assert unselected.returncode != 0
-        assert "ModuleNotFoundError" in unselected.stderr.decode(errors="replace")
+        assert "No module named 'member_b'" in unselected.stderr.decode(errors="replace")
 
         every = await workspace_spec(all_packages=True).build(
             docker_tag_factory("containerspec-test-uv-sync-workspace-all-packages"),

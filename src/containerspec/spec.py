@@ -701,12 +701,14 @@ class ImageSpec:
             extra: Extras of the project to install (``--extra``).
             all_extras: Install every declared extra (``--all-extras``);
                 conflicts with ``extra``.
-            package: Workspace members to sync for (``--package``), as a name
-                or a sequence of names. Names are validated against the
-                PEP 508/735 grammar and keep their exact spelling without PEP 503
-                folding; sorting and deduplication make order and duplicates
-                irrelevant to the argv and content hash. Conflicts with
-                ``all_packages``.
+            package: Workspace members to sync for (``--package``), as a single
+                name or a sequence of names using each member's declared
+                ``[project] name`` (not its directory path). Names are validated
+                against the PEP 508/735 grammar and preserve their exact
+                spelling without PEP 503 folding (making spelling
+                hash-significant); sorting and deduplication make order and
+                duplicates irrelevant to the argv and content hash. Conflicts
+                with ``all_packages``.
             all_packages: Sync every package in the workspace
                 (``--all-packages``); conflicts with a non-empty ``package``.
             mounts: BuildKit mounts attached to the ``RUN``, rendered in caller

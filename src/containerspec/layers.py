@@ -816,10 +816,12 @@ class UvSync(Layer):
         extra: Extras of the project to install (``--extra``).
         all_extras: Install every extra the project declares (``--all-extras``).
             Conflicts with ``extra``.
-        package: Workspace members to sync for (``--package``). Exact name
-            spellings are kept without PEP 503 folding, then sorted and
-            deduplicated, so order and duplicates never change the argv or hash.
-            Conflicts with ``all_packages``.
+        package: Workspace members to sync for (``--package``), given by each
+            member's declared ``[project] name`` (not its directory path). Exact
+            name spellings are preserved without PEP 503 folding and remain
+            hash-significant, then sorted and deduplicated so order and
+            duplicates never change the argv or hash. Conflicts with
+            ``all_packages``.
         all_packages: Sync every package in the workspace (``--all-packages``).
             Conflicts with a non-empty ``package``; an empty ``package`` stays
             valid alongside it.

@@ -1483,9 +1483,11 @@ in the README):
   active user's home and numeric ownership are statically known, the bootstrap
   `RUN` gains
   `--mount=type=cache,target=<home>/.npm,sharing=locked[,uid=...,gid=...]`.
-  Because `render_sha256` hashes the canonical rendered output, those layers
-  recalculate their `:sha-...` tags and rebuild once, so npm's `_cacache` stays
-  out of the image layer and later JS bootstraps reuse the cache.
+  Because `render_sha256` hashes the canonical rendered output, specs using
+  `pnpm_setup()`, `pnpm_install()`, or `yarn_install()` recalculate their
+  `:sha-...` image tags and rebuild once, keeping npm's `_cacache` out of the
+  image layer by default (matching `npm_install()`) and letting later JS
+  bootstraps reuse the cache.
   `buildkit=False` output and hashes are unchanged. So is mountless BuildKit
   output where rendering was already supported, such as `yarn_install()` with
   an unresolved home or pnpm with a known home but an unknown numeric owner.

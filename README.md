@@ -1440,7 +1440,7 @@ those members only, or `all_packages=True` to sync every workspace package. A
 virtual workspace root has no project of its own, so uv installs every member
 by default: `package=` narrows that set and `all_packages=True` states it
 explicitly. Both combine with `no_install_workspace=True`, which installs the
-selected members' dependencies without their sources — the first half of a
+selected members' dependencies without their sources, as the first half of a
 two-stage workspace build:
 
 ```python
@@ -1962,9 +1962,11 @@ has exited and no build or abandoned worker is running.
   active user's home and numeric ownership are statically known, the bootstrap
   `RUN` gains
   `--mount=type=cache,target=<home>/.npm,sharing=locked[,uid=...,gid=...]`.
-  Because `render_sha256` hashes the canonical rendered output, those layers
-  recalculate their `:sha-...` tags and rebuild once, so npm's `_cacache` stops
-  entering the image layer and later JS bootstraps reuse the same cache.
+  Because `render_sha256` hashes the canonical rendered output, specs using
+  `pnpm_setup()`, `pnpm_install()`, or `yarn_install()` recalculate their
+  `:sha-...` image tags and rebuild once, keeping npm's `_cacache` out of the
+  image layer by default (matching `npm_install()`) and letting later JS
+  bootstraps reuse the same cache.
   `buildkit=False` output and hashes are unchanged. So is mountless BuildKit
   output where rendering was already supported, such as `yarn_install()` with
   an unresolved home or pnpm with a known home but an unknown numeric owner.

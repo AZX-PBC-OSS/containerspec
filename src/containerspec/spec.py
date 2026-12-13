@@ -1900,8 +1900,10 @@ class ImageSpec:
         Accepts the same ``client``, ``buildkit``, ``resolved_digests``,
         ``build_args``, ``platform``, ``syntax``, and ``target_stage`` inputs as
         :meth:`content_hash` (``client`` and ``resolved_digests`` are mutually
-        exclusive), so ``tag(name, ...)`` matches ``build(target, ...).tag`` when
-        given the same invocation inputs. ``name`` must be an untagged repository
+        exclusive). For content-hashed targets, ``tag(name, ...)`` matches
+        ``build(target, ...).tag`` when given the same invocation inputs; an explicit
+        ``DockerTarget`` or ``RegistryTarget`` tag takes precedence instead. ``name``
+        must be an untagged repository
         name (``distribution/reference`` grammar), so a tag or digest suffix
         raises ``ValueError``.
         """
@@ -2234,8 +2236,9 @@ class ImageSpec:
         ``target_stage`` builds one named stage of a multi-stage spec, forwarding
         ``--target`` (or the backend's equivalent) and enriching the returned
         ``BuiltImage`` from that stage's own spec instead of the final runtime
-        stage. It joins the root identity exactly as in :meth:`tag`, so the
-        returned tag matches ``tag(name, target_stage=...)``: the full stage
+        stage. It joins the root identity exactly as in :meth:`tag`, so a
+        content-hashed target's returned tag matches ``tag(name, target_stage=...)``:
+        the full stage
         graph is still rendered and staged, because the builder receives the
         whole Dockerfile and selects the stage itself.
 
@@ -2256,6 +2259,22 @@ class ImageSpec:
         (``BuildahBackend`` or ``DockerBackend``) and an
         ``oci_mediatypes=False`` single-manifest request without disabled
         attestations fail closed before staging.
+
+        A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is
+        explicit and ``{name}:sha-{hash[:16]}`` otherwise. An explicit tag is a
+        mutable reference the caller owns, so it bypasses the local target cache
+        and always exports fresh with ``cached=False``. A content-hashed target is
+        reusable, but its cache lookup fails closed on the target's spec-label
+        policy: an image is a hit only when its own ``SPEC_LABEL`` matches what
+        this build would attach, so toggling ``attach_spec_label`` in either
+        direction exports once instead of reusing an image with the wrong label
+        state. Extra local aliases from ``extra_tags`` are applied as
+        ``{name}:{extra_tag}`` on both a fresh export and a cache hit, so a
+        mutable alias such as ``latest`` can follow a content-hashed image without
+        making the primary tag mutable or disabling caching. An alias that spells
+        the resolved primary tag is skipped, and a failed alias tag fails the
+        build rather than returning a partly tagged image. ``extra_tags`` neither
+        enters ``content_hash()`` nor changes ``tag()``.
 
         Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
         unchanged with the other built-in targets on default builds:
@@ -2305,7 +2324,8 @@ class ImageSpec:
         resolution, cache lookup, or staging; ``BuildKitBackend`` supports it.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
-        (or pass the same invocation inputs to ``tag()`` / ``content_hash()``).
+        (or, for a content-hashed target, pass the same invocation inputs to
+        ``tag()`` / ``content_hash()``).
 
         Blocking Docker client, digest lookup, cache check, and build-context
         staging operations are offloaded to leased worker threads so concurrent

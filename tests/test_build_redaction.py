@@ -23,8 +23,10 @@ from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
     assert_no_secret_in_logs,
+    docker_cache_hit_client,
     log_records,
     make_proc,
+    record_local_image,
 )
 
 
@@ -797,6 +799,98 @@ class TestBuildSecretRedaction:
             "echoed <redacted>\n"
         )
         assert_no_secret_in_logs(caplog, (label_secret,))
+
+    @pytest.mark.asyncio
+    async def test_sensitive_runtime_labels_stay_redacted_when_the_spec_label_is_detached(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        label_secret = "detached-label-secret"
+        target = DockerTarget(
+            "myapp",
+            labels={"com.example.api_token": label_secret, "com.example.ci": "42"},
+            attach_spec_label=False,
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        stderr_payload = (
+            f"--label com.example.api_token={label_secret}\n"
+            f"--label com.example.ci=42\n"
+            f"echoed {label_secret}\n"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=stderr_payload)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(target, client=FakeDockerClient(), backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr == (
+            "--label com.example.api_token=<redacted>\n"
+            "--label com.example.ci=42\n"
+            "echoed <redacted>\n"
+        )
+        assert_no_secret_in_logs(caplog, (label_secret,))
+
+    @pytest.mark.parametrize("cached", [False, True], ids=["fresh-export", "cache-hit"])
+    @pytest.mark.asyncio
+    async def test_extra_tag_log_fields_redact_sensitive_aliases(
+        self, caplog: pytest.LogCaptureFixture, cached: bool
+    ) -> None:
+        alias_secret = "ci-alias-token-778899"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"CI_TOKEN": alias_secret}
+        )
+        if cached:
+            client = docker_cache_hit_client(spec, name="myapp")
+            backend = FakeBackend()
+        else:
+            client = FakeDockerClient()
+
+            async def record_export(**call: object) -> None:
+                record_local_image(client, call, image_id="sha256:fresh")
+
+            backend = FakeBackend(on_export=record_export)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build(
+                DockerTarget("myapp", extra_tags=(alias_secret,)),
+                client=client,
+                backend=backend,
+            )
+
+        event_name = "containerspec.build.cache_hit" if cached else "containerspec.build.complete"
+        (event,) = log_records(caplog, event_name)
+        assert getattr(event, "extra_tags", None) == ["myapp:<redacted>"]
+        assert_no_secret_in_logs(caplog, (alias_secret,))
+
+    @pytest.mark.asyncio
+    async def test_explicit_docker_tag_is_redacted_from_classic_backend_and_digest_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tag_secret = "ci-tag-token-778899"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"CI_TOKEN": tag_secret}
+        )
+        client = FakeDockerClient(get_error=RuntimeError("image unavailable"))
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                DockerTarget("myapp", tag=tag_secret),
+                client=client,
+                backend=DockerBackend(client=client),
+            )
+
+        assert result.tag == f"myapp:{tag_secret}"
+        for event_name in (
+            "containerspec.docker.build",
+            "containerspec.docker.complete",
+            "containerspec.docker.digest_unavailable",
+        ):
+            (event,) = log_records(caplog, event_name)
+            assert getattr(event, "tag", None) == "myapp:<redacted>"
+        assert_no_secret_in_logs(caplog, (tag_secret,))
 
     @pytest.mark.asyncio
     async def test_sensitive_registry_target_labels_and_tag_are_redacted(

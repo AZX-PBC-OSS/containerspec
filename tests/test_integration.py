@@ -406,6 +406,20 @@ def _docker_inspect(tag: str, *, timeout: int = 30) -> list[dict[str, object]]:
     return json.loads(result.stdout.decode())
 
 
+def _local_image_id(ref: str) -> str:
+    """Return the daemon image ID a local reference currently resolves to."""
+    (inspected,) = _docker_inspect(ref)
+    return cast("str", inspected["Id"])
+
+
+def _local_image_labels(ref: str) -> dict[str, str]:
+    """Return the labels recorded on a local image, including inherited parent labels."""
+    (inspected,) = _docker_inspect(ref)
+    config = cast("dict[str, object]", inspected["Config"])
+    labels = cast("dict[str, object]", config["Labels"] or {})
+    return {str(key): str(value) for key, value in labels.items()}
+
+
 def _buildx_build_rendered_dockerfile(
     *,
     context: Path,
@@ -1005,6 +1019,38 @@ def _image_config_labels(
     return cast("dict[str, object]", labels)
 
 
+async def _build_spec_labeled_parent(
+    ephemeral_registry: _EphemeralRegistry, *, syntax: str | None
+) -> tuple[str, str]:
+    """Push a minimal parent image carrying its own canonical spec label.
+
+    Publishing the parent into ``ephemeral_registry`` and building child images
+    with ``ephemeral_registry.builder`` keeps the ``FROM`` reference reachable
+    regardless of the host's default Buildx driver (a ``docker-container``
+    builder cannot pull daemon-local images). Returns ``(digest_ref, label)``.
+    """
+    from containerspec import SPEC_LABEL, BuildKitBackend, ImageSpec, RegistryTarget
+
+    parent_spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
+    parent_target = RegistryTarget(
+        name=ephemeral_registry.image_ref("labeled-parent"),
+        oci_mediatypes=False,
+        attach_spec_label=True,
+    )
+    pushed = await parent_spec.build(
+        parent_target,
+        backend=BuildKitBackend(builder=ephemeral_registry.builder, provenance=False, sbom=False),
+        syntax=syntax,
+    )
+    manifest = ephemeral_registry.manifest(pushed.tag)
+    document = _json_object(manifest.body, context="pushed parent manifest")
+    parent_spec_label = _image_config_labels(ephemeral_registry, pushed.tag, document).get(
+        SPEC_LABEL
+    )
+    assert isinstance(parent_spec_label, str), "pushed parent image is missing SPEC_LABEL"
+    return pushed.digest_ref, parent_spec_label
+
+
 def _is_attestation_descriptor(descriptor: dict[str, object]) -> bool:
     """Whether an index descriptor points at a Buildx attestation manifest."""
     annotations = descriptor.get("annotations")
@@ -1209,6 +1255,276 @@ class TestDockerTargetBuild:
         result = _docker_run(built.tag, timeout=30)
         assert result.returncode == 0, result.stderr.decode()
         assert b"cmd-works" in result.stdout
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_explicit_tag_exports_fresh_and_omits_spec_label(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """An explicit tag exports fresh, carries runtime labels, and skips the spec label."""
+        from containerspec import SPEC_LABEL, DockerTarget, ImageSpec
+
+        base = _pin_e2e_image("alpine:3.20")
+        name = docker_tag_factory("containerspec-test-explicit-tag")
+        target = DockerTarget(
+            name=name,
+            labels={"com.example.env": "dev"},
+            tag="dev",
+            attach_spec_label=False,
+        )
+        backend = _make_backend(backend_name)
+        syntax = _e2e_syntax_for_backend(backend_name)
+
+        first_spec = (
+            ImageSpec.from_registry(base)
+            .run_commands("echo first > /etc/content.txt")
+            .entrypoint([])
+        )
+        first = await first_spec.build(target, backend=backend, syntax=syntax)
+        assert first.tag == f"{name}:dev"
+        assert first.cached is False
+        first_labels = _local_image_labels(first.tag)
+        assert first_labels["com.example.env"] == "dev"
+        assert SPEC_LABEL not in first_labels
+        first_id = _local_image_id(first.tag)
+
+        # An explicit tag is mutable and caller owned: updated content moves the
+        # same reference to a freshly exported image instead of being cached.
+        updated_spec = (
+            ImageSpec.from_registry(base)
+            .run_commands("echo second > /etc/content.txt")
+            .entrypoint([])
+        )
+        second = await updated_spec.build(target, backend=backend, syntax=syntax)
+        assert second.tag == f"{name}:dev"
+        assert second.cached is False
+        assert _local_image_id(f"{name}:dev") != first_id
+
+    @pytest.mark.asyncio
+    async def test_explicit_tag_bypasses_cache_and_attaches_spec_label(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """With an explicit tag, an identical rebuild exports fresh even when the tag exists."""
+        from containerspec import SPEC_LABEL, DockerTarget, ImageSpec
+
+        spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
+        name = docker_tag_factory("containerspec-test-explicit-tag-cache")
+        target = DockerTarget(name=name, tag="dev")
+        syntax = _pin_e2e_syntax()
+
+        first = await spec.build(target, backend=_default_buildkit_backend(), syntax=syntax)
+        assert first.tag == f"{name}:dev"
+        assert first.cached is False
+        assert SPEC_LABEL in _local_image_labels(first.tag)
+
+        second = await spec.build(target, backend=_default_buildkit_backend(), syntax=syntax)
+        assert second.cached is False
+        assert second.tag == f"{name}:dev"
+
+    @pytest.mark.asyncio
+    async def test_attach_spec_label_true_to_false_misses_then_hits_cache(
+        self,
+        docker_tag_factory: Callable[[str], str],
+        ephemeral_registry: _EphemeralRegistry,
+    ) -> None:
+        """Dropping the spec label misses once, then caches despite an inherited parent label."""
+        from containerspec import SPEC_LABEL, BuildKitBackend, DockerTarget, ImageSpec
+
+        syntax = _pin_e2e_syntax()
+        backend = BuildKitBackend(builder=ephemeral_registry.builder)
+        parent_ref, parent_spec_label = await _build_spec_labeled_parent(
+            ephemeral_registry, syntax=syntax
+        )
+
+        child_spec = (
+            ImageSpec.from_registry(parent_ref).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-label-toggle")
+        attached = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=True),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert attached.cached is False
+        # The child overwrites the inherited label with its own canonical payload.
+        attached_labels = _local_image_labels(attached.tag)
+        assert SPEC_LABEL in attached_labels
+        assert attached_labels[SPEC_LABEL] != parent_spec_label
+
+        detached = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=False),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert detached.cached is False
+        detached_labels = _local_image_labels(detached.tag)
+        assert detached_labels.get(SPEC_LABEL) == parent_spec_label
+
+        cached = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=False),
+            backend=_FailOnRebuildBackend(),
+            syntax=syntax,
+        )
+        assert cached.cached is True
+        assert cached.tag == detached.tag
+
+    @pytest.mark.asyncio
+    async def test_attach_spec_label_false_to_true_restores_matching_spec_label(
+        self,
+        docker_tag_factory: Callable[[str], str],
+        ephemeral_registry: _EphemeralRegistry,
+    ) -> None:
+        """Re-attaching the spec label misses an inherited parent label, then caches warm."""
+        from containerspec import SPEC_LABEL, BuildKitBackend, DockerTarget, ImageSpec
+
+        syntax = _pin_e2e_syntax()
+        backend = BuildKitBackend(builder=ephemeral_registry.builder)
+        parent_ref, parent_spec_label = await _build_spec_labeled_parent(
+            ephemeral_registry, syntax=syntax
+        )
+
+        child_spec = (
+            ImageSpec.from_registry(parent_ref).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
+        )
+        name = docker_tag_factory("containerspec-test-label-restore")
+        detached = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=False),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert detached.cached is False
+        # Only the inherited parent label is present; the image has no self label.
+        assert _local_image_labels(detached.tag).get(SPEC_LABEL) == parent_spec_label
+
+        restored = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=True),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert restored.cached is False
+        restored_labels = _local_image_labels(restored.tag)
+        assert SPEC_LABEL in restored_labels
+        assert restored_labels[SPEC_LABEL] != parent_spec_label
+        # The restored label hashes to this build's own content hash, which the
+        # content-hashed tag already spells out.
+        restored_hash = hashlib.sha256(restored_labels[SPEC_LABEL].encode()).hexdigest()[:16]
+        assert restored.tag.endswith(f":sha-{restored_hash}")
+
+        cached = await child_spec.build(
+            DockerTarget(name=name, attach_spec_label=True),
+            backend=_FailOnRebuildBackend(),
+            syntax=syntax,
+        )
+        assert cached.cached is True
+        assert cached.tag == restored.tag
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
+    async def test_extra_tags_follow_fresh_stale_and_cached_builds(
+        self, backend_name: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """Extra aliases track the primary tag on fresh exports, re-pointing, and cache hits."""
+        from containerspec import DockerTarget, ImageSpec
+
+        base = _pin_e2e_image("alpine:3.20")
+        name = docker_tag_factory("containerspec-test-extra-tags")
+        extra_tags = ("latest", "dev")
+        backend = _make_backend(backend_name)
+        syntax = _e2e_syntax_for_backend(backend_name)
+
+        first_spec = (
+            ImageSpec.from_registry(base).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
+        )
+        first = await first_spec.build(
+            DockerTarget(name=name, extra_tags=extra_tags), backend=backend, syntax=syntax
+        )
+        assert first.cached is False
+        first_id = _local_image_id(first.tag)
+        assert _local_image_id(f"{name}:latest") == first_id
+        assert _local_image_id(f"{name}:dev") == first_id
+
+        # Newer content must pull both aliases off the older image onto the new one.
+        second_spec = (
+            ImageSpec.from_registry(base)
+            .run_commands("echo repointed > /etc/alias-check")
+            .entrypoint([])
+        )
+        second = await second_spec.build(
+            DockerTarget(name=name, extra_tags=extra_tags), backend=backend, syntax=syntax
+        )
+        assert second.cached is False
+        second_id = _local_image_id(second.tag)
+        assert second_id != first_id
+        assert _local_image_id(f"{name}:latest") == second_id
+        assert _local_image_id(f"{name}:dev") == second_id
+
+        # Point both aliases back at the older image. The identical spec is cached
+        # under the content-hashed primary tag, and the cache-hit path must repair
+        # both stale aliases without exporting again.
+        for extra_tag in extra_tags:
+            alias = f"{name}:{extra_tag}"
+            _require_docker_ok(
+                _docker("tag", first_id, alias),
+                action=f"`docker tag {first_id} {alias}`",
+            )
+            assert _local_image_id(alias) == first_id
+
+        cached = await second_spec.build(
+            DockerTarget(name=name, extra_tags=extra_tags),
+            backend=_FailOnRebuildBackend(supports_buildkit=backend.supports_buildkit),
+            syntax=syntax,
+        )
+        assert cached.cached is True
+        assert cached.tag == second.tag
+        assert _local_image_id(f"{name}:latest") == second_id
+        assert _local_image_id(f"{name}:dev") == second_id
+
+    @pytest.mark.asyncio
+    async def test_extra_tags_apply_with_docker_container_builder(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """Extra aliases land in the daemon image store after a docker-container builder export."""
+        from containerspec import BuildKitBackend, DockerTarget, ImageSpec
+
+        base = _pin_e2e_image("alpine:3.20")
+        spec = ImageSpec.from_registry(base).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
+        decoy_spec = ImageSpec.from_registry(base).env({"CONTAINERSPEC_DECOY": "1"}).entrypoint([])
+        name = docker_tag_factory("containerspec-test-extra-tags-container-builder")
+        decoy_name = docker_tag_factory("containerspec-test-extra-tags-container-decoy")
+        syntax = _pin_e2e_syntax()
+        with _temporary_buildx_container_builder() as builder:
+            backend = BuildKitBackend(builder=builder)
+            built = await spec.build(
+                DockerTarget(name=name, extra_tags=("latest",)),
+                backend=backend,
+                syntax=syntax,
+            )
+            decoy = await decoy_spec.build(
+                DockerTarget(name=decoy_name),
+                backend=backend,
+                syntax=syntax,
+            )
+        assert built.cached is False
+        built_id = _local_image_id(built.tag)
+        decoy_id = _local_image_id(decoy.tag)
+        assert decoy_id != built_id
+        alias = f"{name}:latest"
+        assert _local_image_id(alias) == built_id
+
+        _require_docker_ok(
+            _docker("tag", decoy_id, alias),
+            action=f"`docker tag {decoy_id} {alias}`",
+        )
+        assert _local_image_id(alias) == decoy_id
+
+        cached = await spec.build(
+            DockerTarget(name=name, extra_tags=("latest",)),
+            backend=_FailOnRebuildBackend(),
+            syntax=syntax,
+        )
+        assert cached.cached is True
+        assert cached.tag == built.tag
+        assert _local_image_id(alias) == built_id
 
 
 class TestOciTargetBuild:

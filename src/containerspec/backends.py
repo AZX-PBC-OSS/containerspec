@@ -1230,7 +1230,7 @@ class DockerBackend:
 
         primary_failed = False
         try:
-            logger.info("containerspec.docker.build", extra={"tag": tag})
+            logger.info("containerspec.docker.build", extra={"tag": redact_text(tag)})
             docker_build_errors: tuple[type[Exception], ...]
             try:
                 from docker.errors import BuildError as DockerBuildError
@@ -1286,7 +1286,7 @@ class DockerBackend:
                 operation="docker_build",
                 additional_leases=() if client_owner is None else (client_owner,),
             )
-            logger.info("containerspec.docker.complete", extra={"tag": tag})
+            logger.info("containerspec.docker.complete", extra={"tag": redact_text(tag)})
         except BaseException:
             primary_failed = True
             raise

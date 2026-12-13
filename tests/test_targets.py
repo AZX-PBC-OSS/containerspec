@@ -1182,6 +1182,71 @@ class TestDockerTarget:
         assert client.images.get_calls == [tag]
         assert client.images.tag_calls == [("warden/test", "latest")]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra_tags",
+        [
+            pytest.param((), id="no-aliases"),
+            pytest.param(("sha-abc123def4567890",), id="duplicate-primary-tag"),
+        ],
+    )
+    async def test_export_resolves_the_advisory_digest_from_the_docker_backend_client(
+        self, extra_tags: tuple[str, ...]
+    ) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient(local_images={tag: "sha256:img"})
+
+        result = await DockerTarget(name="warden/test", extra_tags=extra_tags).export(
+            dockerfile="FROM base\n",
+            tag=tag,
+            canonical_json=_SPEC_JSON,
+            client=None,
+            backend=DockerBackend(client=client),
+            pull=False,
+        )
+
+        assert result == BuiltImage(tag=tag, digest="sha256:img")
+        assert client.images.get_calls == [tag]
+
+    @pytest.mark.asyncio
+    async def test_export_keeps_the_build_when_the_backend_client_cannot_report_the_digest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient(get_error=RuntimeError("daemon unavailable"))
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            result = await DockerTarget(name="warden/test").export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                canonical_json=_SPEC_JSON,
+                client=None,
+                backend=DockerBackend(client=client),
+                pull=False,
+            )
+
+        assert result == BuiltImage(tag=tag, digest=None)
+        assert len(log_records(caplog, "containerspec.docker.digest_unavailable")) == 1
+
+    @pytest.mark.asyncio
+    async def test_export_without_a_docker_client_reports_no_digest(self) -> None:
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=lambda *_args, **_kwargs: make_proc(),
+            ),
+        ):
+            result = await DockerTarget(name="warden/test").export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json=_SPEC_JSON,
+                client=None,
+                backend=BuildKitBackend(),
+                pull=False,
+            )
+
+        assert result == BuiltImage(tag="warden/test:sha-abc123def4567890", digest=None)
+
 
 class TestPushedImage:
     def test_validates_and_preserves_the_manifest_digest(self) -> None:

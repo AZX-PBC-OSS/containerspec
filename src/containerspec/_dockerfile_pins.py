@@ -70,7 +70,7 @@ def parse_dockerfile_pins(text: str) -> dict[str, str]:
     :meth:`ImageSpec.build`.
 
     The text is tokenized the way Docker tokenizes it: a leading UTF-8
-    byte-order mark (``\ufeff``) is stripped, top-of-file ``# escape=``,
+    byte-order mark (``\\ufeff``) is stripped, top-of-file ``# escape=``,
     ``# syntax=``, and ``# check=`` directives are honoured, comments
     (including comments interleaved between continued lines) are skipped, and
     BuildKit heredoc bodies are skipped instead of being read as instructions.

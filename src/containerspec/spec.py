@@ -78,6 +78,7 @@ from containerspec.validation import (
     validate_python_requirement,
     validate_repo_name,
     validate_run_script_shell,
+    validate_sequence,
     validate_shell_commands,
     validate_stage_name,
     validate_stopsignal,
@@ -341,15 +342,13 @@ class DockerfileSpec:
         )
 
 
-def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
+def _normalize_copy_src(src: object, *, method: str) -> str | tuple[str, ...]:
     """Normalize a COPY source argument to a single str or multi-element tuple."""
     if isinstance(src, str):
         return src
-    if not isinstance(src, Sequence):
-        raise TypeError(f"copy() src must be a str or sequence of str, got {type(src).__name__}")
     # Elements are validated by the copy layer the caller constructs; this only
     # narrows the container shape so the collapse below is well typed.
-    paths = tuple(cast(Sequence[object], src))
+    paths = validate_sequence(src, requirement=f"{method}() src must be a str or sequence of str")
     if not paths:
         raise SpecValidationError("copy source sequence cannot be empty")
     if len(paths) == 1 and isinstance(paths[0], str):
@@ -359,16 +358,16 @@ def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
     return cast(tuple[str, ...], paths)
 
 
-def _normalize_commands(commands: Sequence[str] | None, *, method: str) -> tuple[str, ...] | None:
-    """Normalize a fluent command sequence, rejecting a bare ``str``/``bytes``."""
+def _normalize_commands(commands: object, *, method: str) -> tuple[str, ...] | None:
+    """Normalize a fluent command sequence into a tuple, or ``None`` for no override."""
     if commands is None:
         return None
-    if isinstance(commands, str | bytes):
-        raise TypeError(
-            f"{method}() expects a sequence of command arguments, not a bare "
-            f"{type(commands).__name__}"
-        )
-    return tuple(commands)
+    return cast(
+        tuple[str, ...],
+        validate_sequence(
+            commands, requirement=f"{method}() expects a sequence of command arguments"
+        ),
+    )
 
 
 def _normalize_python_sources(value: object, *, option: str) -> tuple[str, ...]:
@@ -377,11 +376,12 @@ def _normalize_python_sources(value: object, *, option: str) -> tuple[str, ...]:
         return ()
     if isinstance(value, str):
         return (value,)
-    if isinstance(value, bytes | bytearray) or not isinstance(value, Sequence):
-        raise TypeError(f"{option} must be a str or a sequence of str, got {type(value).__name__}")
     # Elements are validated by the layer the caller constructs; this only
     # narrows the container shape. Caller order and duplicates stay intact.
-    return cast(tuple[str, ...], tuple(cast(Sequence[object], value)))
+    return cast(
+        tuple[str, ...],
+        validate_sequence(value, requirement=f"{option} must be a str or a sequence of str"),
+    )
 
 
 @dataclass(frozen=True)
@@ -541,7 +541,11 @@ class ImageSpec:
         so an invalid stage graph or image reference can never be masked by a
         missing file.
         """
-        prepared = tuple(self._inherit_bind_mount_context(mount) for mount in mounts)
+        validated_mounts = cast(
+            tuple[RunMount, ...],
+            validate_sequence(mounts, requirement=f"{method}() mounts must be a sequence"),
+        )
+        prepared = tuple(self._inherit_bind_mount_context(mount) for mount in validated_mounts)
         if not any(isinstance(mount, BindMount) for mount in prepared):
             # Cache and secret mounts never change the stage graph, so a run
             # layer without bind mounts keeps the original single-construction
@@ -1173,8 +1177,8 @@ class ImageSpec:
                 mounts require BuildKit.
 
         Raises:
-            TypeError: If ``shell`` is a bare ``bytes``/``bytearray`` or not a
-                sequence, if ``mounts`` is not a sequence, or if a mount is not a
+            TypeError: If ``shell`` is a bare ``bytes``/``bytearray``/``memoryview``
+                or not a sequence, if ``mounts`` is not a sequence, or if a mount is not a
                 :class:`CacheMount`, :class:`SecretMount`, or :class:`BindMount`.
             ValueError: If ``script`` is not a ``str``, is blank, or carries a
                 character that would corrupt the heredoc (``SpecValidationError``),
@@ -1421,7 +1425,7 @@ class ImageSpec:
 
         Raises:
             TypeError: If ``commands`` is ``None``, a bare
-                ``str``/``bytes``/``bytearray``, or not a sequence.
+                ``str``/``bytes``/``bytearray``/``memoryview``, or not a sequence.
             ValueError: If ``commands`` is empty, an element is not a ``str``,
                 the executable is blank, or an element contains a control
                 character, a Unicode line separator, or a lone surrogate.
@@ -1445,9 +1449,16 @@ class ImageSpec:
         Pass a shell string for ``HEALTHCHECK CMD <cmd>`` or a sequence of strings
         for exec-form ``HEALTHCHECK CMD [...]``.
         """
-        normalized_cmd: str | tuple[str, ...] | None = (
-            cmd if cmd is None or isinstance(cmd, str) else tuple(cmd)
-        )
+        normalized_cmd: str | tuple[str, ...] | None
+        if cmd is None or isinstance(cmd, str):
+            normalized_cmd = cmd
+        else:
+            normalized_cmd = cast(
+                tuple[str, ...],
+                validate_sequence(
+                    cmd, requirement="healthcheck() cmd must be a str or a sequence of str"
+                ),
+            )
         return self._with(
             Healthcheck(
                 cmd=normalized_cmd,
@@ -1591,7 +1602,7 @@ class ImageSpec:
         """
         ignore_patterns = normalize_ignore_patterns(ignore, label="copy()", field="copy")
 
-        normalized_src = _normalize_copy_src(src)
+        normalized_src = _normalize_copy_src(src, method="copy")
         auto_hashed = content_hash is None
         # Construct and validate the layer before any stat/hash so an invalid
         # source, destination, chown, ignore pattern, or content_hash fails fast
@@ -1664,7 +1675,7 @@ class ImageSpec:
         ``ValueError``.
         """
         stage = _require_stage_spec(stage)
-        normalized_src = _normalize_copy_src(src)
+        normalized_src = _normalize_copy_src(src, method="copy_from_stage")
         layer = CopyFromStage(
             stage_name=stage.name,
             src=normalized_src,
@@ -1711,7 +1722,7 @@ class ImageSpec:
         An ``image`` matching a defined stage name is rejected to prevent
         stage/registry ambiguity; use ``copy_from_stage()``.
         """
-        normalized_src = _normalize_copy_src(src)
+        normalized_src = _normalize_copy_src(src, method="copy_from_image")
         updated = self._with(
             CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown, chmod=chmod)
         )

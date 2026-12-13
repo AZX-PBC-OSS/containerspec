@@ -25,7 +25,7 @@ from containerspec._process import (
     track_abandoned_task,
     wait_absorbing_cancel,
 )
-from containerspec.validation import SpecValidationError, validate_str
+from containerspec.validation import SpecValidationError, validate_sequence, validate_str
 
 logger = logging.getLogger("containerspec")
 
@@ -366,9 +366,7 @@ def _compile_ignore_rules(patterns: tuple[str, ...]) -> tuple[_CompiledIgnoreRul
     return tuple(_compile_ignore_rule(raw) for raw in patterns)
 
 
-def normalize_ignore_patterns(
-    ignore: Sequence[str] | None, *, label: str, field: str
-) -> tuple[str, ...]:
+def normalize_ignore_patterns(ignore: object | None, *, label: str, field: str) -> tuple[str, ...]:
     """Validate and canonicalize ignore patterns shared by ``copy()`` and bind mounts.
 
     A purely positive list is a commutative set, so it is sorted and deduplicated
@@ -376,15 +374,19 @@ def normalize_ignore_patterns(
     negation is last-match-wins, so the caller's exact order and duplicates are
     preserved. ``label`` names the caller in the container-shape error and
     ``field`` prefixes the per-pattern validation error.
+
+    A wrong container shape (text, binary, a set, a mapping, or a one-shot
+    generator) raises :class:`TypeError`, matching every other list-shaped option.
     """
     if ignore is None:
         return ()
-    if isinstance(ignore, str | bytes):
-        raise SpecValidationError(f"{label} ignore must be a sequence of patterns, not a bare str")
     cleaned: list[str] = []
-    for pattern in ignore:
-        compile_glob_pattern(validate_str(pattern, field=f"{field} ignore pattern"))
-        cleaned.append(pattern)
+    for pattern in validate_sequence(
+        ignore, requirement=f"{label} ignore must be a sequence of patterns"
+    ):
+        validated = validate_str(pattern, field=f"{field} ignore pattern")
+        compile_glob_pattern(validated)
+        cleaned.append(validated)
     if any(pattern.startswith("!") for pattern in cleaned):
         return tuple(cleaned)
     return tuple(sorted(set(cleaned)))

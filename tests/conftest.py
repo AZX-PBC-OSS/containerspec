@@ -723,6 +723,25 @@ def integrity_reasons(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+def rejected_sequence_shapes() -> list[object]:
+    """Container shapes every option that promises a sequence rejects with ``TypeError``.
+
+    Binary containers iterate into integers, sets and mappings carry no caller
+    order, and a generator can only be read once, so none of them can fulfil a
+    sequence option. Boundaries that intentionally accept one text value add
+    their own ``str`` case; the rest add it here. Each call returns fresh values
+    because a generator object is consumed on first use.
+    """
+    return [
+        pytest.param(b"entry", id="bytes"),
+        pytest.param(bytearray(b"entry"), id="bytearray"),
+        pytest.param(memoryview(b"entry"), id="memoryview"),
+        pytest.param({"entry"}, id="set"),
+        pytest.param({"entry": "value"}, id="dict"),
+        pytest.param(iter(["entry"]), id="generator"),
+    ]
+
+
 def exec_run_argv(line: str) -> list[str]:
     """Parse the exec-form JSON argv from a rendered ``RUN`` line."""
     assert line.startswith("RUN "), line

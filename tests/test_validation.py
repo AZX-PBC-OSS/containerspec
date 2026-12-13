@@ -49,6 +49,7 @@ from containerspec.validation import (
     validate_run_script_shell,
     validate_script,
     validate_secret_mount_id,
+    validate_sequence,
     validate_shell_commands,
     validate_stage_name,
     validate_stopsignal,
@@ -59,7 +60,7 @@ from containerspec.validation import (
     validate_user_spec,
     validate_version,
 )
-from tests.conftest import _sha256_digest
+from tests.conftest import _sha256_digest, rejected_sequence_shapes
 
 _SHA256_DIGEST = _sha256_digest("ab")
 _SHA512_DIGEST = "sha512:" + "cd" * 64
@@ -1155,11 +1156,7 @@ class TestPythonNameValidation:
 
     @pytest.mark.parametrize(
         "value",
-        [
-            pytest.param(b"dev", id="bytes"),
-            pytest.param(bytearray(b"dev"), id="bytearray"),
-            pytest.param(7, id="int"),
-        ],
+        [*rejected_sequence_shapes(), pytest.param(7, id="int")],
     )
     def test_rejects_a_wrong_container_shape(self, value: object) -> None:
         with pytest.raises(TypeError, match="must be a str or a sequence of str"):
@@ -1271,6 +1268,34 @@ def test_validate_str_rejects_non_str(bad: object) -> None:
 
 def test_validate_tuple_accepts_a_tuple_unchanged() -> None:
     assert validate_tuple((1, "a"), field="field") is None
+
+
+def test_validate_sequence_materializes_a_sequence_into_a_tuple() -> None:
+    source = ["a", "b"]
+
+    validated = validate_sequence(source, requirement="option must be a sequence")
+    source.append("c")
+
+    assert validated == ("a", "b")
+    assert isinstance(validated, tuple)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [pytest.param("entry", id="str"), *rejected_sequence_shapes()],
+)
+def test_validate_sequence_rejects_text_binary_and_non_sequence_containers(
+    value: object,
+) -> None:
+    with pytest.raises(TypeError, match="option must be a sequence"):
+        validate_sequence(value, requirement="option must be a sequence")
+
+
+def test_validate_sequence_names_the_rejected_shape() -> None:
+    with pytest.raises(TypeError, match="option must be a sequence, not a bare bytes"):
+        validate_sequence(b"a", requirement="option must be a sequence")
+    with pytest.raises(TypeError, match="option must be a sequence, got set"):
+        validate_sequence({"a"}, requirement="option must be a sequence")
 
 
 @pytest.mark.parametrize(
@@ -1402,11 +1427,7 @@ def test_image_tag_rejects_values_outside_the_oci_grammar(tag: Any, match: str) 
     [
         pytest.param(None, id="none"),
         pytest.param("latest", id="bare-string"),
-        pytest.param(b"latest", id="bytes"),
-        pytest.param(bytearray(b"latest"), id="bytearray"),
-        pytest.param({"latest"}, id="set"),
-        pytest.param({"latest": "ci"}, id="dict"),
-        pytest.param(iter(["latest"]), id="generator"),
+        *rejected_sequence_shapes(),
     ],
 )
 def test_image_tags_rejects_non_sequence_containers(value: Any) -> None:
@@ -1930,10 +1951,8 @@ def test_shell_commands_preserve_argument_text_verbatim() -> None:
     [
         pytest.param(None, id="none"),
         pytest.param("/bin/sh", id="bare-string"),
-        pytest.param(b"/bin/sh", id="bytes"),
-        pytest.param(bytearray(b"/bin/sh"), id="bytearray"),
+        *rejected_sequence_shapes(),
         pytest.param(42, id="int"),
-        pytest.param({"/bin/sh"}, id="set"),
     ],
 )
 def test_shell_commands_reject_a_non_sequence_container(commands: object) -> None:
@@ -2021,15 +2040,7 @@ def test_run_script_shell_normalizes_to_an_optional_tuple(
     assert validate_run_script_shell(shell) == expected
 
 
-@pytest.mark.parametrize(
-    "shell",
-    [
-        pytest.param(b"python3", id="bytes"),
-        pytest.param(bytearray(b"python3"), id="bytearray"),
-        pytest.param(42, id="int"),
-        pytest.param({"python3"}, id="set"),
-    ],
-)
+@pytest.mark.parametrize("shell", [*rejected_sequence_shapes(), pytest.param(42, id="int")])
 def test_run_script_shell_rejects_non_sequence_containers(shell: object) -> None:
     with pytest.raises(TypeError, match="run_script shell"):
         validate_run_script_shell(shell)
@@ -2090,16 +2101,7 @@ def test_dockerfile_header_normalizes_every_line_into_a_comment(
     assert validate_dockerfile_header(header) == expected
 
 
-@pytest.mark.parametrize(
-    "header",
-    [
-        pytest.param(b"DO NOT EDIT", id="bytes"),
-        pytest.param(bytearray(b"DO NOT EDIT"), id="bytearray"),
-        pytest.param(42, id="int"),
-        pytest.param({"DO NOT EDIT"}, id="set"),
-        pytest.param({"owner": "platform"}, id="mapping"),
-    ],
-)
+@pytest.mark.parametrize("header", [*rejected_sequence_shapes(), pytest.param(42, id="int")])
 def test_dockerfile_header_rejects_non_sequence_containers(header: object) -> None:
     with pytest.raises(TypeError, match="header"):
         validate_dockerfile_header(header)
@@ -2335,10 +2337,7 @@ class TestNoCacheFilterValidation:
         [
             pytest.param(None, id="none"),
             pytest.param("builder", id="str"),
-            pytest.param(b"builder", id="bytes"),
-            pytest.param(bytearray(b"builder"), id="bytearray"),
-            pytest.param({"builder"}, id="set"),
-            pytest.param({"builder": "builder"}, id="mapping"),
+            *rejected_sequence_shapes(),
             pytest.param(42, id="int"),
         ],
     )

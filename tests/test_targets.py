@@ -56,6 +56,7 @@ from tests.conftest import (
     integrity_reasons,
     log_records,
     make_proc,
+    rejected_sequence_shapes,
     write_artifact_sidecar,
     write_ext4_image,
     write_fresh_bytes,
@@ -435,11 +436,7 @@ class TestDockerTarget:
         [
             pytest.param(None, id="none"),
             pytest.param("latest", id="bare-string"),
-            pytest.param(b"latest", id="bytes"),
-            pytest.param(bytearray(b"latest"), id="bytearray"),
-            pytest.param({"latest"}, id="set"),
-            pytest.param({"latest": "ci"}, id="dict"),
-            pytest.param(iter(["latest"]), id="generator"),
+            *rejected_sequence_shapes(),
         ],
     )
     def test_extra_tags_reject_non_sequence_containers(self, extra_tags: object) -> None:

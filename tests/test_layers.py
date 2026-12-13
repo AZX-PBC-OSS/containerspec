@@ -61,6 +61,7 @@ from containerspec.layers import (
     require_buildkit_for_layer,
 )
 from containerspec.validation import MAX_UID_GID
+from tests.conftest import rejected_sequence_shapes
 
 
 def _layer_payload(spec: ImageSpec, layer_type: str) -> dict[str, Any]:
@@ -2014,13 +2015,34 @@ class TestBindMountValidation:
         assert isinstance(hash(mount), int)
 
     @pytest.mark.parametrize("source_kind", ["stage", "image"])
-    def test_stage_and_image_binds_reject_a_bare_ignore_string(self, source_kind: str) -> None:
-        with pytest.raises(ValueError, match="ignore must be a sequence"):
+    @pytest.mark.parametrize(
+        "ignore",
+        [pytest.param("*.pyc", id="str"), *rejected_sequence_shapes()],
+    )
+    def test_stage_and_image_binds_reject_invalid_ignore_containers(
+        self, source_kind: str, ignore: object
+    ) -> None:
+        with pytest.raises(TypeError, match="ignore must be a sequence"):
             BindMount(
                 "/app",
                 from_stage=self._stage() if source_kind == "stage" else None,
                 from_image="ghcr.io/acme/assets:1" if source_kind == "image" else None,
-                ignore="",
+                ignore=ignore,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    @pytest.mark.parametrize(
+        "ignore",
+        [pytest.param("*.pyc", id="str"), *rejected_sequence_shapes()],
+    )
+    def test_host_bind_ignore_rejects_text_binary_and_non_sequence_containers(
+        self, ignore: object
+    ) -> None:
+        with pytest.raises(TypeError, match="bind mount ignore must be a sequence of patterns"):
+            BindMount(
+                "/app",
+                source="pkg",
+                content_hash="sha256:abc",
+                ignore=ignore,  # type: ignore[arg-type]  # runtime type boundary
             )
 
     def test_internal_staging_metadata_stays_out_of_the_representation(self) -> None:

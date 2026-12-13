@@ -22,6 +22,7 @@ from containerspec.validation import (
     validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
+    validate_copy_dest,
     validate_directive_value,
     validate_dockerfile_header,
     validate_image_ref,
@@ -35,6 +36,7 @@ from containerspec.validation import (
     validate_oci_digest,
     validate_octal_mode,
     validate_package,
+    validate_parents_copy_src,
     validate_path,
     validate_platform,
     validate_python_find_links,
@@ -424,6 +426,83 @@ def test_mount_target_normalizes_container_paths(value: str, expected: str) -> N
 def test_mount_target_rejects_unsafe_paths(value: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_mount_target(value)
+
+
+class TestCopyParentsValidation:
+    """``COPY --parents`` keeps relative parents, so a source must name one unambiguously."""
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            pytest.param(
+                "/repo/packages/a/pyproject.toml",
+                "must be relative for copy parents=True",
+                id="absolute",
+            ),
+            pytest.param(
+                "packages/../a/pyproject.toml",
+                "must not contain a '..' segment",
+                id="parent-segment",
+            ),
+            pytest.param("a/./b", r"must not contain a '\.' segment", id="internal-dot"),
+            pytest.param("a/./", r"must not contain a '\.' segment", id="dot-then-separator"),
+            pytest.param("a/.", r"must not contain a '\.' segment", id="trailing-dot"),
+            pytest.param("a//./b", r"must not contain a '\.' segment", id="repeated-slash-dot"),
+            pytest.param("./a/./b", r"must not contain a '\.' segment", id="relative-then-dot"),
+        ],
+    )
+    def test_rejects_sources_whose_parents_cannot_be_preserved(
+        self, value: str, match: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match=match):
+            validate_parents_copy_src(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(".", id="dot"),
+            pytest.param("./", id="dot-slash"),
+            pytest.param("././", id="repeated-dot-slash"),
+        ],
+    )
+    def test_rejects_the_context_root(self, value: str) -> None:
+        """The root has no parents to preserve, and BuildKit rejects the copy."""
+        with pytest.raises(SpecValidationError, match="is the context root"):
+            validate_parents_copy_src(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("./packages/a/pyproject.toml", id="leading-relative"),
+            pytest.param("packages/a/pyproject.toml", id="plain-relative"),
+            pytest.param("packages/a/", id="directory"),
+            pytest.param("packages//a", id="repeated-separator"),
+            pytest.param("packages/*/pyproject.toml", id="explicit-hash-pattern"),
+            pytest.param("./-pkg/app.py", id="leading-sign-after-relative-prefix"),
+        ],
+    )
+    def test_accepts_a_relative_source_below_the_context_root(self, value: str) -> None:
+        assert validate_parents_copy_src(value) is None
+
+
+class TestCopyDestValidation:
+    @pytest.mark.parametrize("dest", ["/app/", "./", "/"])
+    def test_accepts_a_directory_destination(self, dest: str) -> None:
+        assert validate_copy_dest(dest, field="copy dest", source_count=1, parents=True) is None
+
+    def test_single_source_without_parents_needs_no_trailing_slash(self) -> None:
+        assert validate_copy_dest("/app/pyproject.toml", field="copy dest", source_count=1) is None
+
+    def test_single_parents_source_requires_a_directory_destination(self) -> None:
+        """Without the slash, the relative parents silently become a directory name."""
+        with pytest.raises(SpecValidationError, match="parents=True requires"):
+            validate_copy_dest(
+                "/app/pyproject.toml", field="copy dest", source_count=1, parents=True
+            )
+
+    def test_multiple_sources_keep_the_multi_source_message(self) -> None:
+        with pytest.raises(SpecValidationError, match="2 sources requires"):
+            validate_copy_dest("/app", field="copy dest", source_count=2, parents=True)
 
 
 class TestBindMountPathValidation:

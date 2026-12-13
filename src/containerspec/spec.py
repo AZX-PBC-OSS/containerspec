@@ -1250,6 +1250,7 @@ class ImageSpec:
         content_hash: str | None = None,
         chown: str | None = None,
         chmod: str | None = None,
+        parents: bool = False,
         ignore: Sequence[str] | None = None,
         context_dir: str | os.PathLike[str] | None = None,
     ) -> ImageSpec:
@@ -1258,7 +1259,37 @@ class ImageSpec:
         A sequence of two or more sources renders ``COPY s1 s2 ... <dest>``,
         where ``dest`` must be a directory ending in ``/`` — ``docker build``
         treats any other destination as a single file name and rejects the
-        copy. Single-source destinations have no such rule.
+        copy. Single-source destinations have no such rule unless ``parents`` is
+        set.
+
+        ``parents=True`` renders ``COPY --parents``: every source keeps its own
+        relative directory chain under ``dest`` instead of being flattened into
+        it. That is what copies a set of monorepo workspace manifests without
+        same-named files colliding::
+
+            repo = Path("path/to/monorepo")
+            manifests = sorted(
+                path.relative_to(repo).as_posix()
+                for path in repo.glob("packages/*/pyproject.toml")
+            )
+            spec = spec.copy(manifests, "/app/", context_dir=repo, parents=True)
+
+        The caller owns source discovery: every source is a literal path that is
+        hashed and staged, so an explicit ``content_hash=`` glob pattern keeps
+        its Dockerfile-only meaning. Because each source carries its relative
+        parents, ``dest`` must end in ``/`` even for a single source, and every
+        source must be a literal relative path below the context root: a
+        leading ``/``, ``..`` segments, internal or trailing ``.`` segments, and
+        the context root itself (``.``/``./``) are rejected at construction. A
+        leading ``./`` stays valid. The parent directories are part of image
+        identity, so the same bytes at ``packages/a/pyproject.toml`` and
+        ``packages/b/pyproject.toml`` produce different hashes; so does each
+        preserved directory's mode, because BuildKit copies those directories
+        into the image with it.
+
+        ``COPY --parents`` is BuildKit-only: :meth:`to_dockerfile` promotes an
+        omitted ``syntax=`` to ``docker/dockerfile:1.20``, the first frontend
+        where it is stable, and ``buildkit=False`` rendering raises ``ValueError``.
 
         ``context_dir`` resolves every source against an explicit host root, so a
         monorepo service or per-repository context can be copied without changing
@@ -1356,6 +1387,7 @@ class ImageSpec:
             ignore=ignore_patterns,
             auto_hashed=auto_hashed,
             chmod=chmod,
+            parents=parents,
             context_dir=(
                 self.context_dir
                 if context_dir is None
@@ -1368,7 +1400,10 @@ class ImageSpec:
             ensure_ignore_has_directory(layer.src_paths, context_dir=layer.context_dir)
         try:
             source_hash = hash_copy_sources(
-                layer.src_paths, ignore=ignore_patterns, context_dir=layer.context_dir
+                layer.src_paths,
+                ignore=ignore_patterns,
+                context_dir=layer.context_dir,
+                parents=parents,
             )
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
@@ -1655,8 +1690,8 @@ class ImageSpec:
                 ``BindMount`` on ``run_commands()``, ``run_script()``,
                 ``uv_sync()``, or ``pnpm_install_lockfile()``, a ``run_script()``
                 body with a leading ``#!``
-                shebang, or ``COPY --chmod``) requires ``buildkit=True`` and raises
-                ``ValueError`` before any I/O.
+                shebang, ``COPY --chmod``, or ``COPY --parents``) requires
+                ``buildkit=True`` and raises ``ValueError`` before any I/O.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -1796,6 +1831,11 @@ class ImageSpec:
         identity in ``buildkit=True`` mode, where it renders the ``# syntax=``
         directive; ``buildkit=False`` omits the directive, so portable hashes stay
         syntax-neutral even though a non-``None`` ``syntax`` is still validated.
+        An omitted ``syntax=`` resolves exactly as :meth:`to_dockerfile` resolves
+        it (``docker/dockerfile:1.20`` for a spec or stage using
+        ``copy(..., parents=True)``, otherwise ``docker/dockerfile:1.7``), so a
+        hash matches the Dockerfile the same inputs render. An explicit
+        ``syntax=`` (including ``1.7``) and ``syntax=None`` stay verbatim.
 
         ``target_stage`` selects one named stage of a multi-stage spec for the
         identity: the declared stage name (canonicalized case-insensitively) joins
@@ -1807,7 +1847,7 @@ class ImageSpec:
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
         ``run_commands()``, ``run_script()``, ``uv_sync()``, or
         ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
-        ``#!`` shebang, or ``COPY --chmod``) requires
+        ``#!`` shebang, ``COPY --chmod``, or ``COPY --parents``) requires
         ``buildkit=True`` and raises ``ValueError`` otherwise.
 
         To match a build's exact hash, pass the same ``client`` (or
@@ -1895,7 +1935,10 @@ class ImageSpec:
         With ``buildkit=True`` (default), emits ``# syntax=docker/dockerfile:1.7``
         (overridable via ``syntax=``), flags for typed cache, secret, and bind
         mounts, and, for ``add_python()`` without a custom ``uv_version``,
-        digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``.
+        digest-pinned ``COPY --from=ghcr.io/astral-sh/uv:...``. A spec whose own
+        layers or any transitive stage use ``copy(..., parents=True)`` promotes an
+        omitted ``syntax=`` to ``# syntax=docker/dockerfile:1.20``, the first
+        frontend where ``COPY --parents`` is stable.
 
         The ``syntax=`` argument controls the ``# syntax=`` header for callers that
         pin a custom or digest-pinned frontend image (for example
@@ -1907,7 +1950,10 @@ class ImageSpec:
         reject injection or malformed digests with ``ValueError``. The directive is
         emitted only when ``buildkit=True`` and ``syntax`` is not ``None``, so
         ``buildkit=False`` stays the master portable switch regardless of
-        ``syntax``. The same ``syntax`` value participates in
+        ``syntax``. An explicit ``syntax=`` (including
+        ``"docker/dockerfile:1.7"``) and ``syntax=None`` are emitted verbatim;
+        only an omitted ``syntax=`` is promoted. The same ``syntax`` value
+        participates in
         ``content_hash()``, ``tag()``, and ``build()`` identity in BuildKit mode;
         passing ``syntax=`` here alone never changes a hash you did not ask those
         methods to compute with it.
@@ -1932,7 +1978,7 @@ class ImageSpec:
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
         ``run_commands()``, ``run_script()``, ``uv_sync()``, or
         ``pnpm_install_lockfile()``, a ``run_script()`` body with a leading
-        ``#!`` shebang, or ``COPY --chmod``, requires
+        ``#!`` shebang, ``COPY --chmod``, or ``COPY --parents``, requires
         ``buildkit=True`` and raises ``ValueError`` otherwise. Portable ``add_python()`` rendering can
         only verify the built-in uv tarball against its baked-in checksums.
 
@@ -2236,11 +2282,27 @@ class ImageSpec:
         ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
         ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
         ``run_script()`` body with a leading
-        ``#!`` shebang and no explicit interpreter, or ``COPY --chmod`` requires a BuildKit-capable
-        backend and raises ``ValueError`` before staging or backend execution
+        ``#!`` shebang and no explicit interpreter, ``COPY --chmod``, or
+        ``COPY --parents`` requires a BuildKit-capable backend and raises
+        ``ValueError`` before staging or backend execution
         otherwise. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
         Docker client is opened or a backend is detected.
+
+        A ``copy(parents=True)`` layer keeps each source's relative directories
+        under its destination. The build stages those sources at their
+        repository-relative paths when ``context_dir=`` allows an unambiguous
+        placement, sharing bytes and BuildKit layers with a ``COPY .`` of the
+        same root; otherwise it stages them under a deterministic
+        ``ctx_<digest>`` prefix and renders ``COPY --parents
+        ctx_<digest>/./<relative path> ...`` so the prefix never reaches the
+        image. Each preserved directory is staged with its host mode, so image
+        directory permissions match a raw build of the same repository. An
+        omitted ``syntax=`` is promoted to
+        ``docker/dockerfile:1.20`` (where ``COPY --parents`` is stable), while
+        an explicit ``syntax=`` or ``syntax=None`` is honoured verbatim. A
+        ``BuildahBackend`` build of such a spec fails closed before digest
+        resolution, cache lookup, or staging; ``BuildKitBackend`` supports it.
 
         Callers that need the exact built tag should consume ``BuiltImage.tag``
         (or pass the same invocation inputs to ``tag()`` / ``content_hash()``).

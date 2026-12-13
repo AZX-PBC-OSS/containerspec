@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from containerspec._staging import hash_staged_copy_sources
 from tests.conftest import staged_relative_files
 
 if TYPE_CHECKING:
@@ -212,6 +213,279 @@ class TestMultiSourceCanonicalIdentity:
         assert spec_a.content_hash(client=None) != spec_b.content_hash(client=None)
 
 
+class TestDefaultCopyGolden:
+    """Locks the v0.7.0 (40d3bcd) cache and rendering contract for default copy()."""
+
+    _V070_CANONICAL_JSON = (
+        '{"base": {"ref": "python:3.12-slim"}, '
+        '"layers": ['
+        '{"path": "/app", "type": "workdir"}, '
+        '{"content_hash": "3f45f73a4a96b672a0758472c4d030aa2ea6ac2dc50deddaedc1d900d791fc23", '
+        '"dest": "/app/config.toml", "src": "config.toml", "type": "copy"}, '
+        '{"content_hash": "ee7a2ae1d7ecf04a3c920a495056bbe5801cb6dd22372f6dcd27c61b19d836d8", '
+        '"dest": "/app/pkg", "src": ".", "type": "copy"}'
+        '], "pin_digest": false, '
+        '"render_sha256": "3cf788f623b2d941bcae772ab73708d77702e27a399fb9b1eff22ebfc1841024"}'
+    )
+    _V070_CONTENT_HASH = "0c5397e3e4767c90501c20928ac91fbb611bb300f4cf8c78e1ce5e02f6f7cfad"
+    _V070_DOCKERFILE = (
+        "# syntax=docker/dockerfile:1.7\n"
+        "FROM python:3.12-slim\n"
+        "\n"
+        '# workdir("/app")\n'
+        "WORKDIR /app\n"
+        "\n"
+        '# copy("packages/a/config.toml", "/app/config.toml")\n'
+        "COPY packages/a/config.toml /app/config.toml\n"
+        "\n"
+        '# copy("packages/a/pkg", "/app/pkg")\n'
+        "COPY packages/a/pkg /app/pkg\n"
+    )
+
+    @staticmethod
+    def _fixture_repo(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        nested_dir = repo / "packages" / "a" / "pkg" / "nested"
+        nested_dir.mkdir(parents=True)
+        config_file = repo / "packages" / "a" / "config.toml"
+        config_file.write_bytes(b"mode = 'release'\n")
+        main_file = repo / "packages" / "a" / "pkg" / "main.py"
+        main_file.write_bytes(b"print('hello')\n")
+        nested_file = nested_dir / "helper.py"
+        nested_file.write_bytes(b"VALUE = 42\n")
+
+        # Pin modes explicitly so hashed metadata never depends on host umask.
+        nested_dir.chmod(0o755)
+        config_file.chmod(0o644)
+        main_file.chmod(0o644)
+        nested_file.chmod(0o755)
+        return repo
+
+    def test_default_file_and_directory_copy_matches_v070_golden(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        repo = self._fixture_repo(tmp_path)
+        default_spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+            .workdir("/app")
+            .copy("packages/a/config.toml", "/app/config.toml")
+            .copy("packages/a/pkg", "/app/pkg")
+        )
+        explicit_false_spec = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+            .workdir("/app")
+            .copy("packages/a/config.toml", "/app/config.toml", parents=False)
+            .copy("packages/a/pkg", "/app/pkg", parents=False)
+        )
+
+        for spec in (default_spec, explicit_false_spec):
+            assert spec._canonical_json(client=None) == self._V070_CANONICAL_JSON
+            assert spec.content_hash(client=None) == self._V070_CONTENT_HASH
+            assert spec.to_dockerfile() == self._V070_DOCKERFILE
+
+
+class TestParentsCopyCanonicalIdentity:
+    """``COPY --parents`` copies each source's relative path, so that path is identity."""
+
+    @staticmethod
+    def _workspace(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text("name = 'shared'\n")
+            (package / "mod.py").write_text("x = 1\n")
+        return repo
+
+    @staticmethod
+    def _base(context_dir: Path) -> ImageSpec:
+        from containerspec import ImageSpec
+
+        return ImageSpec.from_registry("base", pin_digest=False, context_dir=context_dir)
+
+    @staticmethod
+    def _source_identity(spec: ImageSpec) -> str:
+        """The copy layer's combined source digest as the canonical payload records it."""
+        return spec._canonical_payload(client=None)["layers"][0]["content_hash"]
+
+    def test_same_bytes_under_different_parents_are_distinct_identities(
+        self, tmp_path: Path
+    ) -> None:
+        """Two same-named manifests must not collapse to one basename identity."""
+        repo = self._workspace(tmp_path)
+        base = self._base(repo)
+
+        first = base.copy("packages/a/pyproject.toml", "/app/", parents=True)
+        second = base.copy("packages/b/pyproject.toml", "/app/", parents=True)
+
+        assert first._canonical_payload(client=None)["layers"][0]["src"] == (
+            "packages/a/pyproject.toml"
+        )
+        assert self._source_identity(first) != self._source_identity(second)
+        assert first.content_hash(client=None) != second.content_hash(client=None)
+        assert first.tag("app", client=None) != second.tag("app", client=None)
+
+    def test_same_named_parent_directories_with_identical_trees_are_distinct(
+        self, tmp_path: Path
+    ) -> None:
+        repo = self._workspace(tmp_path)
+        base = self._base(repo)
+
+        first = base.copy("packages/a", "/app/", parents=True)
+        second = base.copy("packages/b", "/app/", parents=True)
+
+        assert first._canonical_payload(client=None)["layers"][0]["src"] == "packages/a"
+        assert self._source_identity(first) != self._source_identity(second)
+        assert first.content_hash(client=None) != second.content_hash(client=None)
+
+    def test_parent_preserved_directory_root_mode_changes_identity(self, tmp_path: Path) -> None:
+        """Unlike a flat directory copy, --parents places the source directory itself."""
+        repo = self._workspace(tmp_path)
+        package = repo / "packages" / "a"
+        package.chmod(0o700)
+        base = self._base(repo)
+        original = base.copy("packages/a", "/app/", parents=True)
+
+        package.chmod(0o755)
+        changed = base.copy("packages/a", "/app/", parents=True)
+
+        assert changed.content_hash(client=None) != original.content_hash(client=None)
+
+    @pytest.mark.parametrize("ancestor", ["packages", "packages/a"])
+    def test_preserved_parent_directory_mode_changes_identity(
+        self, tmp_path: Path, ancestor: str
+    ) -> None:
+        """BuildKit carries every preserved ancestor's mode, not only the source root's."""
+        repo = self._workspace(tmp_path)
+        (repo / ancestor).chmod(0o700)
+        base = self._base(repo)
+        original = base.copy("packages/a/pyproject.toml", "/app/", parents=True)
+
+        (repo / ancestor).chmod(0o755)
+        changed = base.copy("packages/a/pyproject.toml", "/app/", parents=True)
+
+        assert changed.content_hash(client=None) != original.content_hash(client=None)
+
+    def test_relative_spelling_and_relocated_context_share_one_identity(
+        self, tmp_path: Path
+    ) -> None:
+        first_repo = self._workspace(tmp_path)
+        second_repo = tmp_path / "checkout-2" / "packages" / "a"
+        second_repo.mkdir(parents=True)
+        (second_repo / "pyproject.toml").write_text("name = 'shared'\n")
+
+        plain = self._base(first_repo).copy("packages/a/pyproject.toml", "/app/", parents=True)
+        dotted = self._base(first_repo).copy("./packages/a/pyproject.toml", "/app/", parents=True)
+        relocated = self._base(tmp_path / "checkout-2").copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        )
+
+        assert plain.content_hash(client=None) == dotted.content_hash(client=None)
+        assert plain.content_hash(client=None) == relocated.content_hash(client=None)
+        assert plain.tag("app", client=None) == relocated.tag("app", client=None)
+
+    @pytest.mark.parametrize(
+        ("plain_source", "equivalent_source", "canonical"),
+        [
+            pytest.param(
+                "packages/a/pyproject.toml",
+                "./packages//a//pyproject.toml",
+                "packages/a/pyproject.toml",
+                id="repeated-separators",
+            ),
+            pytest.param(
+                "packages/a",
+                "./packages//a/",
+                "packages/a",
+                id="directory-trailing-separator",
+            ),
+        ],
+    )
+    def test_equivalent_separator_spellings_share_one_identity(
+        self,
+        tmp_path: Path,
+        plain_source: str,
+        equivalent_source: str,
+        canonical: str,
+    ) -> None:
+        base = self._base(self._workspace(tmp_path))
+
+        plain = base.copy(plain_source, "/app/", parents=True)
+        equivalent = base.copy(equivalent_source, "/app/", parents=True)
+
+        assert equivalent._canonical_payload(client=None)["layers"][0]["src"] == canonical
+        assert equivalent.content_hash(client=None) == plain.content_hash(client=None)
+
+    def test_omitted_parents_matches_an_explicit_false(self, tmp_path: Path) -> None:
+        """The default keeps the flat COPY identity and rendering unchanged."""
+        repo = self._workspace(tmp_path)
+        base = self._base(repo)
+
+        default = base.copy("packages/a/pyproject.toml", "/app/pyproject.toml")
+        explicit = base.copy("packages/a/pyproject.toml", "/app/pyproject.toml", parents=False)
+
+        assert "parents" not in default._canonical_payload(client=None)["layers"][0]
+        assert default._canonical_payload(client=None) == explicit._canonical_payload(client=None)
+        assert default.content_hash(client=None) == explicit.content_hash(client=None)
+        assert default.to_dockerfile() == explicit.to_dockerfile()
+
+    def test_explicit_hash_pattern_keeps_its_dockerfile_identity(self, tmp_path: Path) -> None:
+        """A caller-supplied hash source stays a pattern; the caller owns discovery."""
+        repo = self._workspace(tmp_path)
+        base = self._base(repo)
+
+        pyproject = base.copy(
+            "packages/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+        manifests = base.copy(
+            "services/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        assert pyproject._canonical_payload(client=None)["layers"][0]["src"] == (
+            "packages/*/pyproject.toml"
+        )
+        assert pyproject.content_hash(client=None) != manifests.content_hash(client=None)
+
+    def test_staged_reverification_uses_the_same_parent_aware_identity(
+        self, tmp_path: Path
+    ) -> None:
+        """Build-time re-verification of staged bytes must agree with construction hashing."""
+        repo = self._workspace(tmp_path)
+        spec = self._base(repo).copy("packages/a/pyproject.toml", "/app/", parents=True)
+        staged = tmp_path / "context" / "packages" / "a" / "pyproject.toml"
+        staged.parent.mkdir(parents=True)
+        staged.write_text("name = 'shared'\n")
+
+        assert hash_staged_copy_sources(
+            (("packages/a/pyproject.toml", staged),), parents=True
+        ) == self._source_identity(spec)
+        assert hash_staged_copy_sources(
+            (("packages/a/pyproject.toml", staged),), parents=False
+        ) != self._source_identity(spec)
+
+    def test_multi_source_workspace_manifests_keep_distinct_relative_identities(
+        self, tmp_path: Path
+    ) -> None:
+        """The motivating case: same-named manifests stay apart and render ``--parents``."""
+        repo = self._workspace(tmp_path)
+        base = self._base(repo)
+        manifests = ["packages/a/pyproject.toml", "packages/b/pyproject.toml"]
+
+        spec = base.copy(manifests, "/app/", parents=True)
+        payload = spec._canonical_payload(client=None)["layers"][0]
+
+        assert payload["src"] == manifests
+        assert " ".join(manifests) in spec.to_dockerfile()
+        # The pair is one identity that differs from either manifest alone and
+        # from the same manifests in another order.
+        assert spec.content_hash(client=None) != base.copy(
+            manifests[0], "/app/", parents=True
+        ).content_hash(client=None)
+        assert spec.content_hash(client=None) != base.copy(
+            list(reversed(manifests)), "/app/", parents=True
+        ).content_hash(client=None)
+
+
 class TestExplicitHashCanonicalIdentity:
     def test_relocated_explicit_hash_sources_share_a_cache_key(self, tmp_path: Path) -> None:
         """An explicit ``content_hash=`` never stats the source, so only its name counts."""
@@ -308,6 +582,18 @@ class TestValidationErrors:
 
         with pytest.raises(FileNotFoundError, match="does not exist"):
             ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app")
+
+    def test_copy_missing_parent_preserving_source_raises_file_not_found(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing parents source keeps the same absent-source diagnostic."""
+        from containerspec import ImageSpec
+
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                "missing/pyproject.toml", "/app/", parents=True
+            )
 
     @pytest.mark.parametrize("target_exists", [True, False], ids=["valid-target", "dangling"])
     def test_copy_symlinked_source_root_raises(self, tmp_path: Path, target_exists: bool) -> None:

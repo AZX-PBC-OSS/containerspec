@@ -316,6 +316,9 @@ class TestResolveDigests:
             ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy(
                 "app.py", "/app/app.py", content_hash="sha256:abc", chmod="755"
             ),
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True).copy(
+                "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+            ),
         ]
 
         for spec in specs:

@@ -71,7 +71,9 @@ def frame(data: bytes) -> bytes:
     return struct.pack(">Q", len(data)) + data
 
 
-def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) -> str:
+def canonical_copy_src(
+    src: str, *, is_dir: bool = False, is_glob: bool = True, parents: bool = False
+) -> str:
     """Return a copy source's host-path-independent identity.
 
     Docker's ``COPY`` never carries a host parent into the image: a directory
@@ -86,7 +88,19 @@ def canonical_copy_src(src: str, *, is_dir: bool = False, is_glob: bool = True) 
     for a literal filename. Auto-hashed callers pass ``is_glob=False`` because
     their paths identify real files, even when a POSIX filename contains glob
     characters.
+
+    ``parents=True`` copies each source under its own relative parent
+    directories, so that relative path *is* the image identity: the same bytes at
+    ``packages/a/pyproject.toml`` and ``packages/b/pyproject.toml`` reach
+    different image paths, and a directory keeps its name instead of collapsing
+    to ``.``. The spelling is normalized (leading ``./`` and repeated separators
+    dropped) so one input has one identity; validation rejects a context-root
+    source, which leaves no parents to carry.
     """
+    if parents:
+        relative = context_relative_path(src)
+        # A leading sign would read as a COPY option; ``./`` keeps it a path.
+        return f"./{relative}" if relative.startswith(("-", "+")) else relative
     if is_dir:
         return "."
     if is_glob and any(char in src for char in "*?["):
@@ -1034,6 +1048,40 @@ def context_paths_overlap(left: str, right: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class PreservedAncestor:
+    """One directory ``COPY --parents`` carries above a source.
+
+    ``relative_path`` is the ancestor's context-relative path and ``mode`` its
+    permission bits on disk, which is what BuildKit copies into the image.
+    """
+
+    relative_path: str
+    mode: int
+
+
+def preserved_ancestors(path: Path, preserved: str) -> tuple[PreservedAncestor, ...]:
+    """The strict directory ancestors a ``COPY --parents`` source carries, shallowest first.
+
+    ``path`` is the source on disk and ``preserved`` its normalized
+    context-relative path. BuildKit creates every directory between the context
+    root and the source in the image with the mode that directory has in the
+    build context, so identity and staging both need that chain. The source's own
+    mode is hashed and staged with the source, so it is not repeated here. Modes
+    are read through symlinked ancestors, matching the directory a context path
+    resolves to.
+    """
+    segments = preserved.split("/")
+    current = path.parent
+    ancestors: list[PreservedAncestor] = []
+    for depth in range(len(segments) - 1, 0, -1):
+        st = os.stat(current)
+        ancestors.append(PreservedAncestor("/".join(segments[:depth]), stat.S_IMODE(st.st_mode)))
+        current = current.parent
+    ancestors.reverse()
+    return tuple(ancestors)
+
+
+@dataclass(frozen=True, slots=True)
 class ContextSource:
     """One local source offered for staging inside an isolated build context.
 
@@ -1042,7 +1090,8 @@ class ContextSource:
     must keep a synthetic ``ctx_<sha256>`` path. ``relative_path`` is the
     source's normalized path inside that root (``""`` is the root itself) and
     ``entries`` is the selection ``iter_tree_entries`` made once for a directory
-    source, reused for collision analysis and staging.
+    source, reused for collision analysis and staging. ``ancestors`` is the
+    directory chain a ``COPY --parents`` source carries, empty for a flat copy.
     """
 
     real_path: str
@@ -1050,6 +1099,7 @@ class ContextSource:
     relative_path: str
     is_dir: bool
     entries: tuple[tuple[str, Path, os.stat_result], ...] = ()
+    ancestors: tuple[PreservedAncestor, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1122,10 +1172,11 @@ def plan_context_layout(
 
     A source keeps the path it has in its ``context_dir`` only when every other
     source in the build agrees about what that path holds: the same real root,
-    the same kind, and exactly the same selected entries, or a strict subtree
-    that the descendant's own selection reproduces. Anything ambiguous falls back
-    to a synthetic ``ctx_<sha256>`` path, because a wrong guess would ship the
-    wrong bytes or let ``COPY .`` capture synthetic siblings.
+    the same kind, exactly the same selected entries, or a strict subtree that
+    the descendant's own selection reproduces, and the same mode on every
+    preserved ancestor directory they share. Anything ambiguous falls back to a
+    synthetic ``ctx_<sha256>`` path, because a wrong guess would ship the wrong
+    bytes, modes, or ``COPY .`` visibility.
 
     ``embed_dockerfile`` reserves the context root and the root-level
     ``Dockerfile``, ``.dockerignore``, and ``.containerignore`` paths because
@@ -1214,14 +1265,34 @@ def _context_conflict(
         ancestor, ancestor_selection = right, right_selection
         descendant, descendant_selection = left, left_selection
     else:
-        case_fold_collides = _case_fold_collides(left.relative_path, right.relative_path)
-        return FALLBACK_PATH_CONFLICT if case_fold_collides else None
+        if _case_fold_collides(left.relative_path, right.relative_path) or (
+            _ancestor_metadata_conflict(left, right)
+        ):
+            return FALLBACK_PATH_CONFLICT
+        return None
 
     if ancestor.context_root != descendant.context_root or not ancestor.is_dir:
         return FALLBACK_PATH_CONFLICT
     if _covers(ancestor, ancestor_selection, descendant, descendant_selection):
         return None
     return FALLBACK_IGNORE_CONFLICT
+
+
+def _ancestor_metadata_conflict(left: ContextSource, right: ContextSource) -> bool:
+    """Whether two sources disagree about a shared preserved ancestor's mode.
+
+    Two disjoint sources from different host roots can name one context-relative
+    ancestor path with different directory modes, and staging can materialize
+    only one of them. Falling back keeps the staged image honest instead of
+    shipping whichever mode happened to stage first. Names are case-folded for
+    the same case-insensitive-destination reason as ``_case_fold_collides``.
+    """
+    left_modes = {ancestor.relative_path.casefold(): ancestor.mode for ancestor in left.ancestors}
+    for ancestor in right.ancestors:
+        mode = left_modes.get(ancestor.relative_path.casefold())
+        if mode is not None and mode != ancestor.mode:
+            return True
+    return False
 
 
 def _covers(
@@ -1308,7 +1379,12 @@ def _case_fold_collides(left: str, right: str) -> bool:
 
 
 def hash_source_into(
-    path: str, h: Hasher, *, ignore: tuple[str, ...] = (), label: str = "copy()"
+    path: str,
+    h: Hasher,
+    *,
+    ignore: tuple[str, ...] = (),
+    label: str = "copy()",
+    include_root_mode: bool = False,
 ) -> bool:
     """Hash a regular file or a directory tree into ``h``; return whether it is a directory.
 
@@ -1335,11 +1411,14 @@ def hash_source_into(
         raise ValueError(f"Unsupported file type for {label} hashing: {path}")
 
     if is_dir:
-        # Docker's ``COPY dir/ /dest/`` copies the directory's contents, so the
-        # host root directory's own mode never reaches the image. Hashing it
-        # would make identical trees depend on the build host's umask.
-        h.update(b"D")
-        h.update(frame(b""))
+        if include_root_mode:
+            # ``COPY --parents dir /dest/`` places ``dir`` itself in the image,
+            # including its mode. A flat copy places only its contents, so the
+            # default remains independent of the host root's mode and umask.
+            hash_entry(h, rel_path="", full_path=p, st=st, label=label)
+        else:
+            h.update(b"D")
+            h.update(frame(b""))
     else:
         hash_entry(h, rel_path="", full_path=p, st=st, label=label)
     if not is_dir:
@@ -1368,11 +1447,28 @@ def _hash_source(
     ignore: tuple[str, ...],
     context_dir: str | None = None,
     label: str = "copy()",
+    preserved: str | None = None,
 ) -> tuple[bytes, bool]:
-    """Digest one source in isolation and report whether it is a directory."""
+    """Digest one source in isolation and report whether it is a directory.
+
+    ``preserved`` is the context-relative path a ``COPY --parents`` source keeps
+    in the image; each ancestor directory's path and mode then join the digest
+    because BuildKit carries them into the image too. ``None`` is a flat copy,
+    whose identity never depends on host parent directories or their modes.
+    """
     h = hashlib.sha256()
     host_path = resolve_copy_host_path(src, context_dir, label=label)
-    is_dir = hash_source_into(str(host_path), h, ignore=ignore, label=label)
+    is_dir = hash_source_into(
+        str(host_path), h, ignore=ignore, label=label, include_root_mode=preserved is not None
+    )
+    if preserved is not None:
+        # ``COPY --parents`` also places every ancestor directory, each with its
+        # own mode, so a mode edit anywhere on the chain changes the identity.
+        # Hashed after the source so a missing source keeps its own diagnostic.
+        for ancestor in preserved_ancestors(host_path, preserved):
+            h.update(b"A")
+            h.update(struct.pack(">I", ancestor.mode))
+            h.update(frame(os.fsencode(ancestor.relative_path)))
     return h.digest(), is_dir
 
 
@@ -1386,24 +1482,30 @@ class CopySourceHash:
 
 
 def _combine_source_digests(
-    sources: Sequence[tuple[str, bytes, bool]],
+    sources: Sequence[tuple[str, bytes, bool]], *, parents: bool = False
 ) -> str:
     """Combine per-source digests under length-framed canonical identities.
 
-    A single source is the whole copy, so its digest is that source's content
-    digest alone (what ``hash_path()`` returns). Multiple sources must be told
-    apart by content, basename, and order, so each contributes its canonical
-    identity; each content digest is a fixed 32 bytes, so it needs no framing.
+    A single ``parents=False`` source is the whole copy, so its digest is that
+    source's content digest alone (what ``hash_path()`` returns). Multiple
+    sources must be told apart by content, basename, and order, so each
+    contributes its canonical identity; each content digest is a fixed 32 bytes,
+    so it needs no framing. A ``parents=True`` copy always frames the relative
+    path, even for one source, because the image layout depends on it.
 
     Both construction-time hashing and build-time re-verification of staged
     sources combine here, which is what makes their framing identical by
     construction for relocated copies.
     """
-    if len(sources) == 1:
+    if len(sources) == 1 and not parents:
         return sources[0][1].hex()
     h = hashlib.sha256()
     for src, digest, is_dir in sources:
-        h.update(frame(os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False))))
+        h.update(
+            frame(
+                os.fsencode(canonical_copy_src(src, is_dir=is_dir, is_glob=False, parents=parents))
+            )
+        )
         h.update(digest)
     return h.hexdigest()
 
@@ -1414,40 +1516,69 @@ def hash_copy_sources(
     ignore: tuple[str, ...] = (),
     context_dir: str | None = None,
     label: str = "copy()",
+    parents: bool = False,
 ) -> CopySourceHash:
     """Hash one or more sources, capturing each source's directory kind and digest.
 
     ``context_dir`` resolves every source against an explicit build-context root;
     the recorded identity stays the context-relative source, so identical trees
-    under different roots share a content hash.
+    under different roots share a content hash. ``parents`` records the
+    context-relative path in that identity, matching ``COPY --parents`` layout,
+    and folds in the mode of every directory above the source, which that layout
+    also places in the image.
     """
     sources = [
-        (path, *_hash_source(path, ignore=ignore, context_dir=context_dir, label=label))
+        (
+            path,
+            *_hash_source(
+                path,
+                ignore=ignore,
+                context_dir=context_dir,
+                label=label,
+                preserved=context_relative_path(path) if parents else None,
+            ),
+        )
         for path in paths
     ]
     return CopySourceHash(
-        digest=_combine_source_digests(sources),
+        digest=_combine_source_digests(sources, parents=parents),
         src_is_dir=tuple(is_dir for _, _, is_dir in sources),
         src_hashes=tuple(digest.hex() for _, digest, _ in sources),
     )
 
 
-def hash_staged_copy_sources(pairs: Sequence[tuple[str, Path]], *, label: str = "copy()") -> str:
+def hash_staged_copy_sources(
+    pairs: Sequence[tuple[str, Path]], *, label: str = "copy()", parents: bool = False
+) -> str:
     """Recompute a source set's hash over every byte in its staged paths.
 
     ``pairs`` holds each source as the caller wrote it beside the path it was
     staged to, so the canonical identity matches construction-time hashing for
     relocated sources while a changed source kind, content, order, or any
-    over-staged excluded file still busts the comparison. A single-source copy is
-    its own identity, so its staged content digest is compared directly.
+    over-staged excluded file still busts the comparison. A single-source
+    ``parents=False`` copy is its own identity, so its staged content digest is
+    compared directly; ``parents`` always frames the path and re-reads every
+    preserved ancestor's mode from the staged tree, exactly as construction-time
+    hashing did.
     """
-    if len(pairs) == 1:
+    if len(pairs) == 1 and not parents:
         return hash_path(str(pairs[0][1]), label=label)
     sources = [
-        (original_src, *_hash_source(str(staged_path), ignore=(), label=label))
+        (
+            original_src,
+            *_hash_source(
+                str(staged_path),
+                ignore=(),
+                label=label,
+                # The staged path may sit under a synthetic prefix, so the
+                # preserved path (and therefore the ancestor count) comes from
+                # the source the caller wrote, exactly as at construction time.
+                preserved=context_relative_path(original_src) if parents else None,
+            ),
+        )
         for original_src, staged_path in pairs
     ]
-    return _combine_source_digests(sources)
+    return _combine_source_digests(sources, parents=parents)
 
 
 def staged_name(
@@ -1459,6 +1590,7 @@ def staged_name(
     content_hash: str = "",
     ignore: tuple[str, ...] = (),
     duplicate_index: int = 0,
+    parents_path: str | None = None,
 ) -> str:
     """Name a source under the staged build context, independent of host parents.
 
@@ -1475,6 +1607,12 @@ def staged_name(
     layers never renames an untouched ``COPY`` source. When distinct host sources
     collide on the same base key within one build context, ``duplicate_index``
     deterministically disambiguates them without depending on host paths.
+
+    A ``COPY --parents`` fallback passes the preserved ``parents_path``, which
+    mixes a distinct domain marker into the same digest so it can never collide
+    with a flat ``parents=False`` name for the same source. Its caller passes an
+    empty ``basename`` because it nests the preserved path under the returned
+    ``ctx_<sha256>`` prefix.
     """
     canonical = canonical_copy_src(src, is_dir=is_dir, is_glob=False)
     h = hashlib.sha256(b"containerspec.staged_name.v2\0")
@@ -1485,6 +1623,9 @@ def staged_name(
     h.update(struct.pack(">I", len(ignore)))
     for pat in ignore:
         h.update(frame(os.fsencode(pat)))
+    if parents_path is not None:
+        h.update(b"P")
+        h.update(frame(os.fsencode(parents_path)))
     if duplicate_index:
         h.update(struct.pack(">Q", duplicate_index))
     digest = h.hexdigest()

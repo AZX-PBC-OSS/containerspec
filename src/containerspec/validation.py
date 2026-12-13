@@ -653,20 +653,73 @@ def validate_context_copy_src(
         )
 
 
-def validate_copy_dest(value: object, *, field: str, source_count: int) -> None:
-    """Validate a COPY destination, requiring a directory form for multiple sources.
+def validate_parents_copy_src(value: str, *, field: str = "copy src") -> None:
+    """Reject a ``COPY --parents`` source whose relative parents cannot be preserved.
+
+    ``--parents`` places a source under ``dest`` followed by its own relative
+    directory chain, so the source must name something below the build-context
+    root under one unambiguous spelling. An absolute path has no
+    context-relative parents, ``..`` would climb out of the context, and an
+    internal ``.`` segment is a BuildKit pivot whose meaning the canonical hash
+    and staged layout do not model. The context root itself has no parents to
+    preserve, and BuildKit 1.20 rejects ``COPY --parents .`` outright. A leading
+    ``./`` is only the conventional relative spelling and stays valid.
+    """
+    if value.startswith("/"):
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r} must be relative for copy parents=True; "
+            "pass context_dir= and a source relative to it"
+        )
+    segments = value.split("/")
+    # Only leading ``.`` segments are the relative spelling; any later one is a
+    # pivot. Empty segments are repeated separators, which normalize away.
+    first = 0
+    while first < len(segments) and segments[first] == ".":
+        first += 1
+    preserved = segments[first:]
+    if not any(preserved):
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r} is the context root and has no parent directories "
+            "to preserve; omit parents=True to copy the root's contents"
+        )
+    if ".." in segments:
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r} must not contain a '..' segment for copy parents=True"
+        )
+    if "." in preserved:
+        raise SpecValidationError(
+            f"Invalid {field}: {value!r} must not contain a '.' segment after its leading "
+            "relative spelling for copy parents=True; pass context_dir= and a literal "
+            "relative source"
+        )
+
+
+def validate_copy_dest(
+    value: object, *, field: str, source_count: int, parents: bool = False
+) -> None:
+    """Validate a COPY destination, requiring a directory form where COPY needs one.
 
     ``COPY a b /dest`` treats ``/dest`` as a single file name, so classic
     ``docker build`` rejects a multi-source copy whose destination is not a
-    directory. A trailing slash is the only spelling that is unambiguously a
-    directory — ``.`` is not enough — and callers targeting the WORKDIR write
-    ``./``.
+    directory. ``COPY --parents`` appends every source's relative parent
+    directories to the destination, so even a single source needs a directory
+    destination; without one, ``/app/pyproject.toml`` would silently become a
+    directory holding ``packages/a/pyproject.toml``. A trailing slash is the
+    only spelling that is unambiguously a directory (``.`` is not enough), and
+    callers targeting the WORKDIR write ``./``.
     """
     validated = validate_path(value, field=field)
-    if source_count > 1 and not validated.endswith("/"):
+    if validated.endswith("/"):
+        return
+    if source_count > 1:
         raise SpecValidationError(
             f"Invalid {field}: {validated!r}. A COPY with {source_count} sources requires "
             f"a directory destination ending in '/' — write {validated + '/'!r}"
+        )
+    if parents:
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. A COPY with parents=True requires "
+            f"a directory destination ending in '/'; write {validated + '/'!r}"
         )
 
 

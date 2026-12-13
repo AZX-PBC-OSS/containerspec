@@ -1222,6 +1222,20 @@ class TestRunScriptHash:
         with pytest.raises(ValueError, match="requires BuildKit"):
             spec.tag("app", client=None, buildkit=False)
 
+    def test_portable_identity_fails_closed_for_copy_parents_before_registry_work(self) -> None:
+        """A parents copy fails closed before any digest lookup, not inside rendering."""
+        spec = ImageSpec.from_registry("base").copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+        client = MagicMock()
+        client.images.get_registry_data.side_effect = RuntimeError("registry unavailable")
+
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            spec.content_hash(client=client, buildkit=False)
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            spec.tag("app", client=client, buildkit=False)
+        client.images.get_registry_data.assert_not_called()
+
     def test_buildkit_identity_is_available_for_shebang_and_secret_mounts(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).run_script(
             "#!/usr/bin/env python3\nprint('hi')\n", mounts=[SecretMount("build_token")]
@@ -1588,6 +1602,33 @@ class TestRootInvocationIdentity:
 
         assert baseline["stages"]
         assert invocation["stages"] == baseline["stages"]
+
+    def test_an_omitted_syntax_promotes_to_the_frontend_copy_parents_requires(self) -> None:
+        """The default hash describes the promoted Dockerfile, not the stale default."""
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        assert spec.content_hash(client=None) == spec.content_hash(
+            client=None, syntax="docker/dockerfile:1.20"
+        )
+        assert spec.tag("app", client=None) == spec.tag(
+            "app", client=None, syntax="docker/dockerfile:1.20"
+        )
+
+    @pytest.mark.parametrize(
+        "syntax",
+        ["docker/dockerfile:1.7", None],
+        ids=["explicit-default", "omitted-directive"],
+    )
+    def test_an_explicit_syntax_keeps_the_identity_the_promotion_would_change(
+        self, syntax: str | None
+    ) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        assert spec.content_hash(client=None, syntax=syntax) != spec.content_hash(client=None)
 
     def test_invalid_invocation_inputs_are_rejected_before_hashing(self) -> None:
         spec = self._spec()

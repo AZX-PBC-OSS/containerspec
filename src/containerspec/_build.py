@@ -53,6 +53,7 @@ from containerspec._staging import (
     hash_staged_copy_sources,
     iter_tree_entries,
     plan_context_layout,
+    preserved_ancestors,
     remove_tree,
     remove_tree_async,
     require_ignore_directory,
@@ -77,6 +78,7 @@ from containerspec.backends import (
     enabled_attestation_options,
     ensure_attestations_supported_for_output,
     ensure_compatible_docker_clients,
+    ensure_copy_parents_supported,
     ensure_no_cache_filter_supported,
     ensure_registry_push_backend,
     ensure_single_manifest_compatibility,
@@ -118,10 +120,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("containerspec")
 
-# Memoization key for staged content hashes: the (source, staged path) pairs
-# plus the layer's ignore patterns. The same sources at the same staged paths
-# hash once.
-type _StagedHashKey = tuple[tuple[tuple[str, Path], ...], tuple[str, ...]]
+# Memoization key for staged content hashes: the (source, staged path) pairs,
+# the layer's ``parents`` mode, and its ignore patterns. The same sources at the
+# same staged paths hash once per framing mode.
+type _StagedHashKey = tuple[tuple[tuple[str, Path], ...], bool, tuple[str, ...]]
 # Build-scoped directory walk cache keyed by (real host path, ignore rules) so
 # repeated references to the same directory tree walk and retain one selection.
 type _WalkedTreeEntries = tuple[tuple[str, Path, os.stat_result], ...]
@@ -131,12 +133,28 @@ type _WalkedTreeCache = dict[tuple[str, tuple[str, ...]], _WalkedTreeEntries]
 # different context roots) stage separately, while equivalent spellings of the
 # same real host path (such as "./pkg" and "pkg") stage once.
 type _StagedSourceKey = tuple[str, bool, tuple[str, ...]]
-# A ledger key: one source's identity plus the destination it was placed at, so
-# a repository-relative reference and a relocated one stage their own copies
-# instead of silently sharing whichever path was claimed first.
-type _StagedPlacementKey = tuple[_StagedSourceKey, str | None]
+# A ledger key: one source's identity plus the destination it was placed at and,
+# for a synthetic ``COPY --parents`` fallback, its preserved relative path and
+# real context root. A repository-relative reference, a flat synthetic copy, and
+# parent-preserving synthetic copies of one host file each stage their own entry
+# instead of silently sharing whichever preserved ancestor metadata was claimed first.
+type _StagedPlacementKey = tuple[_StagedSourceKey, str | None, str | None, str | None]
 # Staged bind sources by spec index, then layer index, then mount index.
 type _StagedBindSources = dict[int, dict[int, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedEntry:
+    """One staged source: where its bytes sit and what the Dockerfile selects.
+
+    The two differ for a synthetic ``COPY --parents`` fallback, which reads
+    ``ctx_<digest>/./<relative path>`` so BuildKit preserves the relative path
+    while the bytes live under the ``ctx_<digest>`` prefix. Every other
+    placement reads the same path it writes.
+    """
+
+    disk_path: str
+    selector: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +174,7 @@ class _StagingRequest:
     content_hash: str
     label: str
     context: ContextSource
+    parents: bool = False
 
     @property
     def identity(self) -> _StagedSourceKey:
@@ -170,31 +189,34 @@ class _StagedSources:
     references at the same destination reuse their staged content. A source
     whose layout placement is repository-relative keeps that path; the rest get
     a name derived from content and canonical identity, never from a host parent,
-    so relocating a checkout keeps the emitted Dockerfile stable.
+    so relocating a checkout keeps the emitted Dockerfile stable. A synthetic
+    ``COPY --parents`` fallback nests its preserved relative path under that
+    generated prefix, so the image never receives the ``ctx_<sha256>`` wrapper.
     """
 
-    __slots__ = ("_name_by_placement", "_taken", "context_dir")
+    __slots__ = ("_root_by_placement", "_taken", "context_dir")
 
     def __init__(self, context_dir: str, *, reserved: Sequence[str] = ()) -> None:
         self.context_dir = context_dir
-        self._name_by_placement: dict[_StagedPlacementKey, str] = {}
+        self._root_by_placement: dict[_StagedPlacementKey, str] = {}
         # Every context-relative name in use: the repository paths this build
         # reserves plus each generated name handed out below. Generated names
         # avoid all of them, so a synthetic root can never shadow a real path.
         self._taken: set[str] = {name for name in reserved if name}
 
     def __len__(self) -> int:
-        return len(self._name_by_placement)
+        return len(self._root_by_placement)
 
-    def stage(self, request: _StagingRequest, placement: ContextPlacement) -> str:
-        """Stage one source, returning the context-relative path the build reads.
+    def stage(self, request: _StagingRequest, placement: ContextPlacement) -> _StagedEntry:
+        """Stage one source, returning where it landed and what the build selects.
 
         A repository-relative placement is already planned: copy into that path
         when ``writes_content`` is set, and otherwise record the path an ancestor
         already staged. A synthetic placement allocates ``ctx_<sha256>`` and
-        stages there. The same source placed at the same destination always
-        resolves to the same name, so a source read by several layers, or by both
-        a copy and a bind mount, is staged once.
+        stages there, nested under the source's preserved relative path for a
+        ``COPY --parents`` fallback. The same source placed at the same
+        destination stages once; each request still selects its own spelling, so
+        ``"web"`` and ``"./web"`` both render exactly as the caller wrote them.
         """
         if stat.S_ISLNK(request.source_stat.st_mode):
             raise symlinked_source_error(request.source, label=request.label)
@@ -204,28 +226,38 @@ class _StagedSources:
                 f"Unsupported file type for {request.label} staging: {request.host_path}"
             )
 
-        key: _StagedPlacementKey = (request.identity, placement.destination)
-        existing = self._name_by_placement.get(key)
-        if existing is not None:
-            return existing
+        preserved = _preserved_relative_path(request, placement)
+        key: _StagedPlacementKey = (
+            request.identity,
+            placement.destination,
+            preserved,
+            request.context.context_root if preserved is not None else None,
+        )
+        if key in self._root_by_placement:
+            return _staged_entry(request, placement, preserved, self._root_by_placement[key])
 
-        name = placement.destination
-        if name is None:
-            name = self._allocate(request)
-        self._name_by_placement[key] = name
-        if name:
-            self._taken.add(name)
+        root = (
+            placement.destination
+            if placement.destination is not None
+            else self._allocate(request, parents_path=preserved)
+        )
+        entry = _staged_entry(request, placement, preserved, root)
+        self._root_by_placement[key] = root
+        if entry.disk_path:
+            self._taken.add(entry.disk_path)
         if not placement.writes_content:
             if is_dir:
                 # Reusing an ancestor's bytes must not widen this source's own
                 # symlink containment boundary or skip its special-file checks.
-                staged_root = Path(self.context_dir) / name
+                staged_root = Path(self.context_dir) / entry.disk_path
                 validate_tree_selection(
                     staged_root, iter_tree_entries(staged_root, ()), label=request.label
                 )
-            return name
+            return entry
 
-        destination = Path(self.context_dir) / name if name else Path(self.context_dir)
+        destination = (
+            Path(self.context_dir) / entry.disk_path if entry.disk_path else Path(self.context_dir)
+        )
         if is_dir:
             stage_directory_tree(
                 request.host_path,
@@ -233,24 +265,27 @@ class _StagedSources:
                 request.ignore,
                 label=request.label,
                 entries=request.context.entries,
-                dirs_exist_ok=name == "",
+                dirs_exist_ok=entry.disk_path == "",
             )
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(request.host_path, destination)
-        return name
+        return entry
 
-    def _allocate(self, request: _StagingRequest) -> str:
+    def _allocate(self, request: _StagingRequest, *, parents_path: str | None) -> str:
         """Allocate a deterministic synthetic name that collides with nothing in use."""
         for duplicate_index in range(len(self._taken) + 1):
             candidate = staged_name(
                 request.source,
-                basename=request.host_path.name,
+                # A ``COPY --parents`` fallback nests the preserved path under a
+                # single deterministic prefix rather than a basename.
+                basename="" if parents_path is not None else request.host_path.name,
                 is_dir=request.context.is_dir,
                 src_hash=request.source_hash,
                 content_hash=request.content_hash,
                 ignore=request.ignore,
                 duplicate_index=duplicate_index,
+                parents_path=parents_path,
             )
             if not any(
                 context_paths_overlap(candidate.casefold(), taken.casefold())
@@ -260,6 +295,71 @@ class _StagedSources:
         raise RuntimeError(  # pragma: no cover - pigeonhole bound guarantees a slot
             f"Failed to allocate staged path for {request.source!r}"
         )
+
+
+def _staged_entry(
+    request: _StagingRequest,
+    placement: ContextPlacement,
+    preserved: str | None,
+    root: str,
+) -> _StagedEntry:
+    """Pair a staged source's disk path with the selector the Dockerfile carries.
+
+    A repository-relative source selects the caller's own spelling, so the
+    emitted ``COPY`` and bind ``source=`` read exactly as ``to_dockerfile()``
+    wrote them. A synthetic ``COPY --parents`` fallback reads
+    ``ctx_<digest>/./<relative path>``: BuildKit strips everything up to ``/./``
+    before appending the path, so the prefix never reaches the image while the
+    source keeps its parent directories.
+    """
+    if placement.destination is not None:
+        return _StagedEntry(disk_path=root, selector=request.source)
+    if preserved is None:
+        return _StagedEntry(disk_path=root, selector=root)
+    return _StagedEntry(disk_path=f"{root}/{preserved}", selector=f"{root}/./{preserved}")
+
+
+def _preserved_relative_path(request: _StagingRequest, placement: ContextPlacement) -> str | None:
+    """The relative path a synthetic ``COPY --parents`` fallback must preserve.
+
+    Repository-relative placements and flat ``parents=False`` copies keep the
+    generated name itself, so only a fallback ``parents=True`` source contributes
+    a preserved path (and therefore its own ledger key).
+    """
+    if placement.destination is not None or not request.parents:
+        return None
+    return context_relative_path(request.source)
+
+
+def _apply_preserved_ancestor_modes(
+    context_dir: str,
+    requests: Sequence[_StagingRequest],
+    entries: Sequence[_StagedEntry],
+) -> None:
+    """Give each staged ``COPY --parents`` ancestor the mode BuildKit carries into the image.
+
+    Staging creates missing parent directories with the process umask, but
+    ``COPY --parents`` copies every directory between the context root and the
+    source into the image with the mode it has in the build context. Setting
+    those modes after all writes keeps the staged context faithful to a raw build
+    of the same repository, and lets build-time re-verification catch a
+    parent-directory mode edit. Ancestors are updated deepest-first so an outer
+    directory without search permission does not block chmod on its descendants.
+    """
+    context_root = Path(context_dir).resolve()
+    for request, entry in zip(requests, entries, strict=True):
+        if not request.parents:
+            continue
+        ancestor_path = Path(_staged_path(context_dir, entry.disk_path)).parent
+        for ancestor in reversed(request.context.ancestors):
+            resolved = ancestor_path.resolve()
+            if resolved == context_root or not resolved.is_relative_to(context_root):
+                raise ValueError(
+                    f"Preserved ancestor path {ancestor_path} escapes staged context root "
+                    f"{context_root}"
+                )
+            os.chmod(resolved, ancestor.mode)
+            ancestor_path = ancestor_path.parent
 
 
 def _staging_request(
@@ -273,6 +373,7 @@ def _staging_request(
     label: str,
     context_dir: str | None,
     walked_trees: _WalkedTreeCache,
+    parents: bool = False,
 ) -> _StagingRequest:
     """Build one staging request, walking each distinct directory tree once per build."""
     real_path = os.path.realpath(host_path)
@@ -287,6 +388,7 @@ def _staging_request(
             cached = tuple(iter_tree_entries(host_path, ignore))
             walked_trees[walk_key] = cached
         entries = cached
+    preserved = context_relative_path(source)
     return _StagingRequest(
         source=source,
         host_path=host_path,
@@ -298,10 +400,12 @@ def _staging_request(
         context=ContextSource(
             real_path=real_path,
             context_root=os.path.realpath(context_dir) if context_dir is not None else None,
-            relative_path=context_relative_path(source) if context_dir is not None else "",
+            relative_path=preserved if context_dir is not None else "",
             is_dir=is_dir,
             entries=entries,
+            ancestors=(preserved_ancestors(host_path, preserved) if parents else ()),
         ),
+        parents=parents,
     )
 
 
@@ -335,6 +439,7 @@ def _copy_requests(layer: Copy, *, walked_trees: _WalkedTreeCache) -> list[_Stag
                 label="copy()",
                 context_dir=layer.context_dir,
                 walked_trees=walked_trees,
+                parents=layer.parents,
             )
         )
     if layer.ignore:
@@ -373,21 +478,9 @@ def _bind_request(mount: BindMount, *, walked_trees: _WalkedTreeCache) -> _Stagi
     )
 
 
-def _rendered_source(
-    request: _StagingRequest, placement: ContextPlacement, staged_name: str
-) -> str:
-    """Return the selector the build Dockerfile carries for one staged source.
-
-    A repository-relative source keeps the caller's spelling, so the emitted
-    ``COPY`` and bind ``source=`` read exactly as ``to_dockerfile()`` wrote them
-    and the builder resolves them against the same relative path.
-    """
-    return request.source if placement.destination is not None else staged_name
-
-
-def _staged_path(context_dir: str, staged_name: str) -> str:
-    """Absolute path of a context-relative staged name, with ``""`` the context root."""
-    return str(Path(context_dir) / staged_name) if staged_name else context_dir
+def _staged_path(context_dir: str, disk_path: str) -> str:
+    """Absolute path of a context-relative disk path, with ``""`` the context root."""
+    return str(Path(context_dir) / disk_path) if disk_path else context_dir
 
 
 def _save_failed_dockerfile(dockerfile: str, *, hash_16: str) -> tuple[str | None, OSError | None]:
@@ -667,6 +760,17 @@ def prepare_build_context(
     layer caches can be shared. Every conflict, and every source without a
     ``context_dir``, falls back to a synthetic ``ctx_<sha256>`` path.
 
+    A ``Copy(parents=True)`` source keeps the same placement rules and then reads
+    the repository-relative path it needs. A repository-relative placement
+    selects the caller's spelling, so it shares staged bytes with a ``COPY .`` of
+    the same root. A synthetic fallback stages the source's preserved relative
+    path under its ``ctx_<sha256>`` prefix and selects
+    ``ctx_<sha256>/./<relative path>``, which BuildKit resolves to the preserved
+    path under the destination without ever writing the prefix into the image.
+    Either way each preserved ancestor directory receives its own host mode in
+    the staged context, because ``COPY --parents`` copies those modes into the
+    image alongside the path.
+
     ``embed_dockerfile`` writes the rendered Dockerfile into the staged context
     and reserves the paths it occupies. A backend that receives the Dockerfile
     separately passes ``False`` so a context-root ``COPY .`` keeps its path.
@@ -749,9 +853,12 @@ def prepare_build_context(
                 if placement.destination is not None
             ],
         )
-        staged_names: list[str] = [""] * len(requests)
-        for index, placement in layout.staging_order():
-            staged_names[index] = staged.stage(requests[index], placement)
+        entries_by_index = {
+            index: staged.stage(requests[index], placement)
+            for index, placement in layout.staging_order()
+        }
+        staged_entries = [entries_by_index[index] for index in range(len(requests))]
+        _apply_preserved_ancestor_modes(context_dir, requests, staged_entries)
 
         staged_by_spec: list[dict[int, tuple[str, ...]]] = [{} for _ in all_specs]
         staged_bind_by_spec: list[_StagedBindSources] = [{} for _ in all_specs]
@@ -760,22 +867,25 @@ def prepare_build_context(
 
         for spec_idx, layer_idx, layer, indices in copy_groups:
             staged_by_spec[spec_idx][layer_idx] = tuple(
-                _rendered_source(requests[index], layout.placements[index], staged_names[index])
-                for index in indices
+                staged_entries[index].selector for index in indices
             )
             if not layer.auto_hashed:
                 continue
             # Every staged byte is hashed again without re-filtering, so any
             # over-staged excluded file fails verification even when an ancestor
-            # copy already placed this source.
+            # copy already placed this source. A ``COPY --parents`` layer frames
+            # the preserved path exactly as construction-time hashing did.
             staged_pairs = tuple(
-                (requests[index].source, Path(_staged_path(context_dir, staged_names[index])))
+                (
+                    requests[index].source,
+                    Path(_staged_path(context_dir, staged_entries[index].disk_path)),
+                )
                 for index in indices
             )
-            hash_key = (staged_pairs, layer.ignore)
+            hash_key: _StagedHashKey = (staged_pairs, layer.parents, layer.ignore)
             staged_hash = staged_hashes.get(hash_key)
             if staged_hash is None:
-                staged_hash = hash_staged_copy_sources(staged_pairs)
+                staged_hash = hash_staged_copy_sources(staged_pairs, parents=layer.parents)
                 staged_hashes[hash_key] = staged_hash
             if staged_hash != layer.content_hash:
                 raise ValueError(
@@ -787,12 +897,12 @@ def prepare_build_context(
         for spec_idx, layer_idx, mount_idx, mount, index in bind_groups:
             expected_hash = mount.require_content_hash()
             source = requests[index].source
-            staged_bind_by_spec[spec_idx].setdefault(layer_idx, {})[mount_idx] = _rendered_source(
-                requests[index], layout.placements[index], staged_names[index]
-            )
+            staged_bind_by_spec[spec_idx].setdefault(layer_idx, {})[mount_idx] = staged_entries[
+                index
+            ].selector
             if not mount.auto_hashed:
                 continue
-            staged_path = _staged_path(context_dir, staged_names[index])
+            staged_path = _staged_path(context_dir, staged_entries[index].disk_path)
             bind_hash_key = (source, staged_path)
             staged_hash = staged_bind_hashes.get(bind_hash_key)
             if staged_hash is None:
@@ -881,10 +991,12 @@ async def execute_build(
     cache and force a fresh export. A non-empty ``no_cache_filter`` also fails
     closed on a backend that cannot honour per-stage cache bypass, both before
     any Docker I/O when the backend is explicit and right after auto-detection
-    otherwise. A ``BuildKitBackend`` with ``provenance`` or ``sbom`` enabled
-    bypasses the same target cache because attestations change the exported
-    artifact, although the content hash and tag still describe only image
-    content; disabling defaults with ``False`` preserves local target caching.
+    otherwise. A spec that uses ``Copy(parents=True)`` fails closed the same way
+    on ``BuildahBackend``, where parent-preserving copies are not enabled. A
+    ``BuildKitBackend`` with ``provenance`` or ``sbom`` enabled bypasses the same
+    target cache because attestations change the exported artifact, although the
+    content hash and tag still describe only image content; disabling defaults
+    with ``False`` preserves local target caching.
     Enabling attestations is supported only for ``RegistryTarget`` and
     ``OciTarget`` and fails closed before staging on ``DockerTarget`` and
     ``FirecrackerRootfsTarget``.
@@ -909,6 +1021,7 @@ async def execute_build(
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
     _reject_secret_mounts_in_build(spec)
+    copy_parents = _graph.has_copy_parents(spec, stages=_graph.collect_stages(spec))
     validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
         build_args=build_args, platform=platform, syntax=syntax
     )
@@ -930,6 +1043,7 @@ async def execute_build(
         # Fail before any Docker I/O when the caller named a backend that cannot
         # honour per-stage cache bypass, a registry push, or enabled attestations.
         ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
+        ensure_copy_parents_supported(backend, uses_copy_parents=copy_parents)
         _ensure_registry_push_supported(resolved_target, backend)
         _ensure_attestations_supported(resolved_target, backend)
     prevalidated_digests = (
@@ -996,6 +1110,7 @@ async def execute_build(
             # reject before digest resolution or staging. The self-created client is
             # closed by the outer finally on this exit path.
             ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
+            ensure_copy_parents_supported(backend, uses_copy_parents=copy_parents)
             _ensure_registry_push_supported(resolved_target, backend)
             _ensure_attestations_supported(resolved_target, backend)
 

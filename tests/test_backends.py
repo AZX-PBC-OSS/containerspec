@@ -36,6 +36,7 @@ from containerspec.backends import (
     _BUILDAH_CLEANUP_TIMEOUT_SECONDS,
     _DOCKER_CLIENT_CLOSE_TIMEOUT_SECONDS,
     close_docker_client,
+    ensure_copy_parents_supported,
 )
 from tests.conftest import FakeClock, log_records, make_proc
 
@@ -1157,6 +1158,33 @@ class TestImageExportOptionsOnLocalBackends:
                 pull=False,
                 **options,
             )
+
+
+class TestCopyParentsCapability:
+    """The backend capability guard rejects only BuildahBackend, where Copy(parents=True) is not enabled."""
+
+    def test_buildah_rejects_a_parent_preserving_copy(self) -> None:
+        with pytest.raises(
+            SpecValidationError,
+            match=(
+                r"Copy\(parents=True\) is not enabled on BuildahBackend.*"
+                r"does not probe Buildah CLI versions.*BuildKitBackend or parents=False"
+            ),
+        ):
+            ensure_copy_parents_supported(BuildahBackend(), uses_copy_parents=True)
+
+    def test_buildah_accepts_a_spec_without_parent_preserving_copies(self) -> None:
+        ensure_copy_parents_supported(BuildahBackend(), uses_copy_parents=False)
+
+    @pytest.mark.parametrize(
+        "backend", [BuildKitBackend(), DockerBackend()], ids=["buildkit", "docker"]
+    )
+    def test_other_backends_are_left_to_their_own_capability_checks(
+        self, backend: BuildKitBackend | DockerBackend
+    ) -> None:
+        # Docker's portable rendering rejects COPY --parents through
+        # require_buildkit_for_layer(); this guard owns only Buildah.
+        ensure_copy_parents_supported(backend, uses_copy_parents=True)
 
 
 class TestTempDockerfile:

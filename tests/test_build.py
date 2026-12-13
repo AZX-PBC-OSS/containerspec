@@ -261,6 +261,45 @@ class TestBuildCopyCacheKey:
         assert len(backend.calls) == 1
 
 
+class TestBuildCopyParents:
+    @pytest.mark.asyncio
+    async def test_custom_buildkit_backend_stages_and_renders_parent_preserving_copies(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / "packages" / "a").mkdir(parents=True)
+        (repo / "packages" / "b").mkdir()
+        (repo / "packages" / "a" / "pyproject.toml").write_text("name = 'a'\n")
+        (repo / "packages" / "b" / "pyproject.toml").write_text("name = 'b'\n")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo).copy(
+            ["packages/a/pyproject.toml", "packages/b/pyproject.toml"],
+            "/app/",
+            parents=True,
+        )
+        staged_manifests: dict[str, str] = {}
+
+        async def inspect_staged_context(**kwargs: object) -> None:
+            context = Path(str(kwargs["context_path"]))
+            for name in ("a", "b"):
+                staged_manifests[name] = (
+                    context / "packages" / name / "pyproject.toml"
+                ).read_text()
+
+        client = FakeDockerClient()
+        backend = FakeBackend(on_export=inspect_staged_context)
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == spec.tag("warden/test", client=client)
+        assert backend.calls[0]["dockerfile"].startswith("# syntax=docker/dockerfile:1.20\n")
+        assert (
+            "COPY --parents packages/a/pyproject.toml packages/b/pyproject.toml /app/"
+            in backend.calls[0]["dockerfile"]
+        )
+        assert staged_manifests == {"a": "name = 'a'\n", "b": "name = 'b'\n"}
+
+
 class TestBuildContextCleanup:
     @pytest.mark.asyncio
     async def test_removes_read_only_staged_tree(self, tmp_path: Path) -> None:

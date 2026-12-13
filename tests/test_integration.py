@@ -36,7 +36,7 @@ import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, cast
 
 import pytest
 
@@ -3976,6 +3976,214 @@ class TestPresentationFormattingBuild:
         script = _docker_run(tag, "cat", "/etc/assembled-script.txt", timeout=30)
         assert script.returncode == 0, script.stderr.decode()
         assert script.stdout.decode().splitlines() == ["one", "two"]
+
+
+class TestCopyParentsBuildkitSemantics:
+    """Real Docker BuildKit builds for ``Copy(parents=True)``.
+
+    The syntax frontend is pinned to ``docker/dockerfile:1.20``, the first
+    stable frontend for ``COPY --parents``. Every assertion inspects the files
+    inside the built image, never the rendered Dockerfile.
+    """
+
+    # Same-basename manifests, a nested directory tree, and a filename Docker's
+    # glob parser would treat as a character class. Workspace paths double as
+    # image paths under ``/app/``, so the expected contents stay one mapping.
+    _MONOREPO_FILES: ClassVar[Mapping[str, str]] = {
+        "packages/a/pyproject.toml": "[project]\nname = 'a'\n",
+        "packages/b/pyproject.toml": "[project]\nname = 'b'\n",
+        "src/main.py": "print('hello from main')\n",
+        "src/lib/util.py": "VALUE = 'util'\n",
+        "[draft].txt": "draft notes\n",
+    }
+    _IMAGE_FILES: ClassVar[Mapping[str, str]] = {
+        f"/app/{path}": content for path, content in _MONOREPO_FILES.items()
+    }
+
+    @classmethod
+    def _write_monorepo_workspace(cls, root: Path) -> None:
+        for path, content in cls._MONOREPO_FILES.items():
+            destination = root / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+
+    @staticmethod
+    def _monorepo_spec(base: ImageSpec) -> ImageSpec:
+        return (
+            base.copy(
+                ["packages/a/pyproject.toml", "packages/b/pyproject.toml"],
+                "/app/",
+                parents=True,
+            )
+            .copy("src", "/app/", parents=True)
+            .copy("[draft].txt", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+    @classmethod
+    def _assert_preserved_image_contents(cls, tag: str) -> None:
+        """Every copied source sits at its preserved relative path, bytes intact."""
+        for path, content in cls._IMAGE_FILES.items():
+            result = _docker_run(tag, "cat", path, timeout=30)
+            assert result.returncode == 0, f"{path}: {result.stderr.decode(errors='replace')}"
+            assert result.stdout.decode() == content, path
+        leak = _docker_run(tag, "find", "/app", "-name", "ctx_*", timeout=30)
+        assert leak.returncode == 0, leak.stderr.decode(errors="replace")
+        assert leak.stdout.decode().strip() == "", leak.stdout.decode()
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_directory_modes_match_a_raw_buildx_build(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        (repo / "packages" / "a").mkdir(parents=True)
+        (repo / "packages").chmod(0o701)
+        (repo / "packages" / "a").chmod(0o700)
+        (repo / "packages" / "a" / "pyproject.toml").write_text("name = 'a'\n")
+        syntax = _pin_e2e_image("docker/dockerfile:1.20")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("packages/a/", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        staged = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-staged-modes"),
+            backend=_default_buildkit_backend(),
+            syntax=syntax,
+        )
+        raw_tag = docker_tag_factory("containerspec-test-copy-parents-raw-modes")
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(spec.to_dockerfile(syntax=syntax))
+        raw = _buildx_build_rendered_dockerfile(context=repo, dockerfile=dockerfile, tag=raw_tag)
+        assert raw.returncode == 0, raw.stderr.decode(errors="replace")
+
+        for path in ("/app/packages", "/app/packages/a"):
+            staged_mode = _docker_run(staged.tag, "stat", "-c", "%a", path)
+            raw_mode = _docker_run(raw_tag, "stat", "-c", "%a", path)
+            assert staged_mode.returncode == 0, staged_mode.stderr.decode(errors="replace")
+            assert raw_mode.returncode == 0, raw_mode.stderr.decode(errors="replace")
+            assert staged_mode.stdout == raw_mode.stdout, path
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_repo_relative_build_preserves_monorepo_paths(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        spec = self._monorepo_spec(
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+        )
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-repo-relative"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_image("docker/dockerfile:1.20"),
+        )
+
+        self._assert_preserved_image_contents(built.tag)
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_synthetic_fallback_build_strips_the_pivot_prefix(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        # No context root: every source stages under a synthetic ctx_<sha256>
+        # prefix, and BuildKit strips it at the /./ pivot so the image keeps
+        # only the preserved relative paths.
+        monkeypatch.chdir(repo)
+        spec = self._monorepo_spec(ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")))
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-fallback"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_image("docker/dockerfile:1.20"),
+        )
+
+        self._assert_preserved_image_contents(built.tag)
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_manifest_layer_cache_survives_a_source_only_edit(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        # BuildKit's cache outlives this test. Unique manifest bytes prevent
+        # earlier runs from supplying the markers this cache check compares.
+        cache_namespace = uuid.uuid4().hex
+        (repo / "packages" / "b" / "pyproject.toml").write_text(
+            f"[project]\nname = 'b-{cache_namespace}'\n", encoding="utf-8"
+        )
+        (repo / "app").mkdir()
+        (repo / "app" / "main.py").write_text("print('v1')\n", encoding="utf-8")
+        base = _pin_e2e_image("alpine:3.20")
+        syntax = _pin_e2e_image("docker/dockerfile:1.20")
+
+        def build_spec() -> ImageSpec:
+            return (
+                ImageSpec.from_registry(base, context_dir=repo)
+                .copy(
+                    ["packages/a/pyproject.toml", "packages/b/pyproject.toml"],
+                    "/app/",
+                    parents=True,
+                )
+                .run_commands(_CACHE_MARKER_COMMAND)
+                .copy("app/main.py", "/app/bin/main.py")
+                .entrypoint([])
+            )
+
+        def read_marker(tag: str) -> str:
+            result = _docker_run(tag, "cat", "/etc/cache-marker", timeout=30)
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
+            marker = result.stdout.strip()
+            assert len(marker) == 32, marker
+            return marker.decode()
+
+        backend = _default_buildkit_backend()
+        cold = await build_spec().build(
+            docker_tag_factory("containerspec-test-copy-parents-cache-cold"),
+            backend=backend,
+            syntax=syntax,
+        )
+
+        # A source-only edit sits below the marker layer, so an equal marker
+        # proves the COPY --parents manifest layer and the install marker were
+        # both replayed from cache.
+        (repo / "app" / "main.py").write_text("print('v2')\n", encoding="utf-8")
+        warm = await build_spec().build(
+            docker_tag_factory("containerspec-test-copy-parents-cache-warm"),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert read_marker(warm.tag) == read_marker(cold.tag), (
+            "a source-only edit invalidated the COPY --parents manifest layer"
+        )
+
+        # Editing one workspace manifest must invalidate that layer and rerun
+        # the marker.
+        (repo / "packages" / "a" / "pyproject.toml").write_text(
+            "[project]\nname = 'a-edited'\n", encoding="utf-8"
+        )
+        rebuilt = await build_spec().build(
+            docker_tag_factory("containerspec-test-copy-parents-cache-rebuilt"),
+            backend=backend,
+            syntax=syntax,
+        )
+        assert read_marker(rebuilt.tag) != read_marker(cold.tag), (
+            "editing a copied manifest did not invalidate the COPY --parents layer"
+        )
 
 
 class TestBuildkitCopyChmodAndMounts:

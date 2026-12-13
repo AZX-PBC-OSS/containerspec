@@ -55,6 +55,25 @@ def _multi_stage_spec() -> ImageSpec:
     )
 
 
+def _copy_parents_spec() -> ImageSpec:
+    """A spec whose only copy layer preserves its relative parent directories."""
+    return ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
+        "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+    )
+
+
+def _copy_parents_stage_spec() -> ImageSpec:
+    """A spec whose parent-preserving copy lives in a transitive stage."""
+    assets = (
+        ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        .copy("packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True)
+        .with_stage("assets")
+    )
+    return ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+        assets, "/app", "/app"
+    )
+
+
 _PUSH_DIGEST = _sha256_digest("cd")
 
 
@@ -1422,3 +1441,144 @@ class TestCacheFilterBackendSupport:
             )
 
         assert detect.call_count == 1
+
+
+class TestCopyParentsBackendSupport:
+    @pytest.mark.asyncio
+    async def test_explicit_buildah_backend_is_rejected_before_preflight_or_staging(
+        self,
+    ) -> None:
+        spec = _copy_parents_spec()
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("a backend must not be detected"),
+            ),
+            patch.object(
+                BuildahBackend,
+                "preflight",
+                side_effect=AssertionError("backend preflight must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match=r"Copy\(parents=True\)"),
+        ):
+            await spec.build("warden/test", backend=BuildahBackend())
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_buildah_backend_is_rejected_before_staging(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _copy_parents_spec()
+
+        with (
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=BuildahBackend()
+            ) as detect,
+            patch.object(
+                BuildahBackend,
+                "preflight",
+                side_effect=AssertionError("backend preflight must not run"),
+            ),
+            patch.object(
+                OciTarget,
+                "lookup_cache",
+                side_effect=AssertionError("cache lookup must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match=r"Copy\(parents=True\)"),
+        ):
+            await spec.build(OciTarget(path=str(tmp_path / "app.oci.tar")))
+
+        assert detect.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_transitive_stage_copy_parents_is_rejected_on_buildah_before_staging(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _copy_parents_stage_spec()
+
+        with (
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=BuildahBackend()
+            ) as detect,
+            patch.object(
+                BuildahBackend,
+                "preflight",
+                side_effect=AssertionError("backend preflight must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match=r"Copy\(parents=True\)"),
+        ):
+            await spec.build(OciTarget(path=str(tmp_path / "app.oci.tar")))
+
+        assert detect.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_docker_backend_rejects_copy_parents_and_closes_its_client(
+        self,
+    ) -> None:
+        spec = _copy_parents_spec()
+        client = FakeDockerClient(
+            registry_error=AssertionError("digest resolution must not run"),
+        )
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client),
+            patch(
+                "containerspec._build.auto_detect_backend", return_value=DockerBackend()
+            ) as detect,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="COPY --parents"),
+        ):
+            await spec.build("warden/test")
+
+        assert detect.call_count == 1
+        assert client.images.registry_calls == []
+        assert client.images.get_calls == []
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_explicit_docker_backend_rejects_copy_parents_before_staging(self) -> None:
+        spec = _copy_parents_spec()
+        client = FakeDockerClient(
+            registry_error=AssertionError("digest resolution must not run"),
+        )
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("the caller's client must be reused"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="COPY --parents"),
+        ):
+            await spec.build("warden/test", backend=DockerBackend(client=client))
+
+        assert client.images.registry_calls == []
+        assert client.images.get_calls == []
+        assert client.closed is False

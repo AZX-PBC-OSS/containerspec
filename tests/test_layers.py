@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +58,7 @@ from containerspec.layers import (
     YarnInstall,
     ZypperInstall,
     layer_payload,
+    require_buildkit_for_layer,
 )
 from containerspec.validation import MAX_UID_GID
 
@@ -2568,6 +2570,76 @@ class TestCopyLayerFieldValidation:
                 dest="/app/app.py",
                 src_hashes=(1,),  # type: ignore[arg-type]  # runtime type boundary
             )
+
+
+class TestCopyParentsLayer:
+    """``parents`` is a keyword-only, eagerly validated COPY flag."""
+
+    def test_is_keyword_only_so_positional_copy_calls_keep_working(self) -> None:
+        positional = Copy("app.py", "/app/", "")
+
+        assert positional.parents is False
+        assert Copy(src="app.py", dest="/app/", parents=True).parents is True
+        assert inspect.signature(Copy).parameters["parents"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert Copy.__dataclass_fields__["parents"].kw_only is True
+
+    def test_rejects_a_non_bool_parents(self) -> None:
+        with pytest.raises(ValueError, match="copy parents must be a bool"):
+            Copy(
+                src="app.py",
+                dest="/app/",
+                parents=1,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_requires_a_directory_destination(self) -> None:
+        with pytest.raises(ValueError, match="parents=True requires"):
+            Copy(src="packages/a/pyproject.toml", dest="/app/pyproject.toml", parents=True)
+
+    def test_fluent_copy_rejects_a_non_bool_before_hashing_sources(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, context_dir=tmp_path)
+
+        with pytest.raises(SpecValidationError, match="copy parents must be a bool"):
+            spec.copy(
+                "missing.py",
+                "/app/",
+                parents=1,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_validates_every_source_even_without_a_context_directory(self) -> None:
+        with pytest.raises(ValueError, match=r"copy src.*'\.' segment"):
+            Copy(src=("packages/a/pyproject.toml", "packages/./b"), dest="/app/", parents=True)
+
+    def test_stays_out_of_the_payload_unless_set(self) -> None:
+        default = Copy(src="packages/a/pyproject.toml", dest="/app/")
+        parents = Copy(src="packages/a/pyproject.toml", dest="/app/", parents=True)
+
+        assert "parents" not in layer_payload(default)
+        assert layer_payload(parents)["parents"] is True
+
+    def test_keeps_the_relative_source_path_as_its_identity(self) -> None:
+        layer = Copy(src="./packages/a/pyproject.toml", dest="/app/", parents=True)
+
+        assert layer.canonical_src == "packages/a/pyproject.toml"
+
+    def test_keeps_a_directory_name_instead_of_collapsing_to_the_context_root(self) -> None:
+        layer = Copy(
+            src="packages/a", dest="/app/", parents=True, src_is_dir=(True,), auto_hashed=True
+        )
+
+        assert layer.canonical_src == "packages/a"
+
+    def test_keeps_a_leading_sign_inside_the_source_allowlist(self) -> None:
+        """Normalizing the relative spelling must not turn a directory into a COPY option."""
+        layer = Copy(src="./-pkg/app.py", dest="/app/", parents=True)
+
+        assert layer.canonical_src == "./-pkg/app.py"
+
+    def test_requires_buildkit_for_portable_rendering(self) -> None:
+        layer = Copy(src="packages/a/pyproject.toml", dest="/app/", parents=True)
+
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            require_buildkit_for_layer(layer, buildkit=False)
+        require_buildkit_for_layer(layer, buildkit=True)
 
 
 class TestCopyFromStageLayerValidation:

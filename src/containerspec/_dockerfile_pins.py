@@ -52,14 +52,10 @@ _HEREDOC_INSTRUCTIONS: Final[frozenset[str]] = frozenset({"RUN", "COPY", "ADD"})
 # ``secret``, ``ssh``, and ``tmpfs`` mounts carry no external image reference.
 _MOUNT_TYPES_WITH_SOURCE: Final[frozenset[str]] = frozenset({"bind", "cache"})
 
-# Shell characters that end a word and let the next token start a command: after
-# them an unquoted ``#`` begins a comment. ``(`` is here because a command
-# substitution or subshell hands its contents a fresh command position.
-_SHELL_SEPARATORS: Final[frozenset[str]] = frozenset({";", "&", "|", "("})
-
-# Shell characters that end a word without starting a command: ``#`` after them
-# belongs to a filename or argument (``>#file``), not to a comment.
-_SHELL_TERMINATORS: Final[frozenset[str]] = frozenset({")", ">"})
+# Shell metacharacters that end a word and begin a fresh token position: after
+# them an unquoted ``#`` begins a comment, except after a ``)`` that closes a
+# ``$(...)`` command substitution (which sits inside a word).
+_SHELL_OPERATORS: Final[frozenset[str]] = frozenset({";", "&", "|", "(", ")", "<", ">"})
 
 
 def parse_dockerfile_pins(text: str) -> dict[str, str]:
@@ -652,53 +648,54 @@ def _run_heredoc_words(text: str) -> list[str]:
 
     Unlike :func:`_shell_words`, this tokenizer understands the shell grammar
     that surrounds a heredoc marker: it elides shell arithmetic so a bitshift
-    ``<<`` never looks like a marker, splits words at shell operators and
-    redirections, and stops at a token-start ``#`` so a trailing comment cannot
-    open a heredoc. An elided arithmetic block keeps its original text between
-    its neighbours, so ``$((1))#`` stays one word and a delimiter containing an
-    arithmetic expansion still matches its closing line literally. Balanced
-    command substitutions also stay intact in a delimiter, but are scanned
-    elsewhere so heredocs nested in them remain visible. Hashes and shell
-    operators inside a parameter expansion are word content, while command
+    ``<<`` never looks like a marker, tokenizes ``<`` / ``<<`` / ``<<-`` /
+    ``<<<`` and other shell operators so glued markers such as ``cat<<EOF``
+    split cleanly, honours ANSI-C ``$'...'`` quoting escapes, and stops at a
+    token-start ``#`` so a trailing comment cannot open a heredoc. An elided
+    arithmetic block keeps its original text between its neighbours, so
+    ``$((1))#`` stays one word and a delimiter containing an arithmetic
+    expansion still matches its closing line literally. Balanced command
+    substitutions also stay intact in a delimiter, but are scanned elsewhere so
+    heredocs nested in them remain visible. Hashes, whitespace, and shell
+    operators inside a parameter expansion stay word content, while command
     substitutions nested in that expansion are still scanned for heredocs.
     """
-    matches = _match_shell_parens(text)
+    matches, command_substitution_closes = _match_shell_parens(text)
     words: list[str] = []
     current: list[str] = []
     index = 0
     length = len(text)
     at_word_start = True
+    expecting_heredoc_delimiter = False
     parameter_depth = 0
     # (Parameter depth, closing index) for command substitutions in expansions.
     parameter_commands: list[tuple[int, int]] = []
-    current_has_heredoc_marker: bool | None = None
 
     def flush_word() -> None:
-        nonlocal current_has_heredoc_marker
+        nonlocal expecting_heredoc_delimiter
         if current:
             words.append("".join(current))
             current.clear()
-        current_has_heredoc_marker = None
-
-    def cache_current_word_marker() -> None:
-        nonlocal current_has_heredoc_marker
-        if current_has_heredoc_marker is None:
-            match = _HEREDOC_MARKER_RE.match("".join(current))
-            current_has_heredoc_marker = match is not None and not match.group("word").startswith(
-                "<"
-            )
+            expecting_heredoc_delimiter = False
 
     while index < length:
         character = text[index]
+        in_parameter_command = bool(
+            parameter_commands and parameter_commands[-1][0] == parameter_depth
+        )
+        in_parameter_word = parameter_depth > 0 and not in_parameter_command
         if character in " \t":
-            flush_word()
-            at_word_start = True
+            if in_parameter_word:
+                current.append(character)
+                at_word_start = False
+            else:
+                flush_word()
+                at_word_start = True
             index += 1
             continue
         if at_word_start and character == "#" and parameter_depth == 0:
             break
         if character == "$" and text.startswith("{", index + 1):
-            cache_current_word_marker()
             parameter_depth += 1
             current.append("${")
             index += 2
@@ -712,6 +709,17 @@ def _run_heredoc_words(text: str) -> list[str]:
             index += 1
             at_word_start = False
             continue
+        if character == "$" and text.startswith("$", index + 1):
+            current.append("$$")
+            index += 2
+            at_word_start = False
+            continue
+        if character == "$" and text.startswith("'", index + 1):
+            end = _skip_quoted(text, index + 1, escape_single=True)
+            current.append(text[index:end])
+            index = end
+            at_word_start = False
+            continue
         if character == "$" and text.startswith("((", index + 1):
             end = _arithmetic_end(matches, index + 1)
             if end is not None:
@@ -720,9 +728,8 @@ def _run_heredoc_words(text: str) -> list[str]:
                 at_word_start = False
                 continue
         if character == "$" and text.startswith("(", index + 1):
-            cache_current_word_marker()
             close = matches.get(index + 1)
-            if current_has_heredoc_marker and close is not None:
+            if expecting_heredoc_delimiter and close is not None:
                 current.append(text[index : close + 1])
                 index = close + 1
                 at_word_start = False
@@ -731,11 +738,17 @@ def _run_heredoc_words(text: str) -> list[str]:
                 # An unmatched substitution stays in command context so malformed
                 # input cannot hide a later marker inside the parameter expansion.
                 parameter_commands.append((parameter_depth, close if close is not None else -1))
-        if at_word_start and character == "(" and text.startswith("((", index):
+        if (
+            at_word_start
+            and not in_parameter_word
+            and character == "("
+            and text.startswith("((", index)
+        ):
             end = _arithmetic_end(matches, index)
             if end is not None:
                 flush_word()
                 words.append("")
+                expecting_heredoc_delimiter = False
                 index = end
                 at_word_start = True
                 continue
@@ -751,17 +764,42 @@ def _run_heredoc_words(text: str) -> list[str]:
             index = end
             at_word_start = False
             continue
-        if character in _SHELL_SEPARATORS or character in _SHELL_TERMINATORS:
-            in_parameter_command = bool(
-                parameter_commands and parameter_commands[-1][0] == parameter_depth
-            )
-            if parameter_depth > 0 and (current_has_heredoc_marker or not in_parameter_command):
+        if character == "<":
+            if in_parameter_word:
+                current.append(character)
+                at_word_start = False
+                index += 1
+                continue
+            flush_word()
+            if text.startswith("<<<", index):
+                words.append("")
+                expecting_heredoc_delimiter = False
+                index += 3
+            elif text.startswith("<<", index):
+                if expecting_heredoc_delimiter:
+                    words.append("")
+                if text.startswith("<<-", index):
+                    words.append("<<-")
+                    index += 3
+                else:
+                    words.append("<<")
+                    index += 2
+                expecting_heredoc_delimiter = True
+            else:
+                words.append("")
+                expecting_heredoc_delimiter = False
+                index += 1
+            at_word_start = True
+            continue
+        if character in _SHELL_OPERATORS:
+            if in_parameter_word:
                 current.append(character)
                 at_word_start = False
             else:
                 flush_word()
                 words.append("")
-                at_word_start = character in _SHELL_SEPARATORS
+                expecting_heredoc_delimiter = False
+                at_word_start = not (character == ")" and index in command_substitution_closes)
             if character == ")" and in_parameter_command and index == parameter_commands[-1][1]:
                 parameter_commands.pop()
             index += 1
@@ -773,16 +811,23 @@ def _run_heredoc_words(text: str) -> list[str]:
     return words
 
 
-def _match_shell_parens(text: str) -> dict[int, int]:
+def _match_shell_parens(text: str) -> tuple[dict[int, int], set[int]]:
     """Map structural shell parentheses to the indexes that close them.
 
-    Quotes, escapes, shell comments, and literal parameter-expansion text are
-    skipped so their parentheses never pair. Parentheses that open command or
-    arithmetic groups inside a parameter expansion still match. An unmatched
-    ``)`` (as in ``case a)``) is ignored instead of ending the scan.
+    Also returns the closing-parenthesis indexes that end a ``$(...)`` command
+    substitution so the word tokenizer knows a following ``#`` stays inside the
+    current word rather than starting a comment.
+
+    Quotes (including ANSI-C ``$'...'``), escapes, shell comments, and literal
+    parameter-expansion text are skipped so their parentheses never pair.
+    Parentheses that open command or arithmetic groups inside a parameter
+    expansion still match. An unmatched ``)`` (as in ``case a)``) is ignored
+    instead of ending the scan.
     """
     matches: dict[int, int] = {}
-    open_parens: list[int] = []
+    command_substitution_closes: set[int] = set()
+    # (Opening index, whether it opened a $(...) command substitution)
+    open_parens: list[tuple[int, bool]] = []
     index = 0
     length = len(text)
     at_comment_start = True
@@ -801,6 +846,19 @@ def _match_shell_parens(text: str) -> dict[int, int]:
                 parameter_parens.pop()
             at_comment_start = False
             index += 1
+        elif character == "$" and text.startswith("$", index + 1):
+            at_comment_start = False
+            index += 2
+        elif character == "$" and text.startswith("'", index + 1):
+            index = _skip_quoted(text, index + 1, escape_single=True)
+            at_comment_start = False
+        elif character == "$" and text.startswith("(", index + 1):
+            open_index = index + 1
+            open_parens.append((open_index, True))
+            if parameter_depth > 0:
+                parameter_parens.append((parameter_depth, open_index))
+            at_comment_start = True
+            index += 2
         elif character in "'\"":
             index = _skip_quoted(text, index)
             at_comment_start = False
@@ -811,34 +869,36 @@ def _match_shell_parens(text: str) -> dict[int, int]:
             break
         elif character == "(":
             if parameter_depth == 0:
-                open_parens.append(index)
+                open_parens.append((index, False))
             else:
                 in_parameter_group = bool(
                     parameter_parens and parameter_parens[-1][0] == parameter_depth
                 )
-                dollar_open = index > 0 and text[index - 1] == "$"
-                arithmetic_inner = index > 1 and text[index - 2 : index] == "$("
-                if in_parameter_group or dollar_open or arithmetic_inner:
-                    open_parens.append(index)
+                if in_parameter_group:
+                    open_parens.append((index, False))
                     parameter_parens.append((parameter_depth, index))
             at_comment_start = True
             index += 1
         elif character == ")":
+            closes_command_substitution = False
             if parameter_depth == 0:
                 if open_parens:
-                    matches[open_parens.pop()] = index
+                    open_index, closes_command_substitution = open_parens.pop()
+                    matches[open_index] = index
             elif parameter_parens and parameter_parens[-1][0] == parameter_depth:
-                _, open_index = parameter_parens[-1]
-                if open_parens and open_parens[-1] == open_index:
-                    open_parens.pop()
+                _, expected_open = parameter_parens[-1]
+                if open_parens and open_parens[-1][0] == expected_open:
+                    open_index, closes_command_substitution = open_parens.pop()
                     parameter_parens.pop()
                     matches[open_index] = index
-            at_comment_start = False
+            if closes_command_substitution:
+                command_substitution_closes.add(index)
+            at_comment_start = not closes_command_substitution
             index += 1
         else:
-            at_comment_start = character in " \t" or character in _SHELL_SEPARATORS
+            at_comment_start = character in " \t" or character in _SHELL_OPERATORS
             index += 1
-    return matches
+    return matches, command_substitution_closes
 
 
 def _arithmetic_end(matches: dict[int, int], open_outer: int) -> int | None:
@@ -886,10 +946,11 @@ def _shell_words(text: str) -> list[str]:
     return words
 
 
-def _skip_quoted(text: str, index: int) -> int:
+def _skip_quoted(text: str, index: int, *, escape_single: bool = False) -> int:
     """Return the index just past the quoted span that starts at ``index``."""
     quote = text[index]
+    allows_escapes = quote == '"' or (quote == "'" and escape_single)
     index += 1
     while index < len(text) and text[index] != quote:
-        index += 2 if quote == '"' and text[index] == "\\" else 1
+        index += 2 if allows_escapes and text[index] == "\\" else 1
     return min(index + 1, len(text))

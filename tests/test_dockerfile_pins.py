@@ -277,7 +277,7 @@ class TestParseDockerfilePins:
         with pytest.raises(SpecValidationError, match="missing its mount options"):
             parse_dockerfile_pins("RUN --mount\n")
 
-    @pytest.mark.parametrize("marker", ["<<EOF", "3<<EOF", "<<-EOF", "<< EOF"])
+    @pytest.mark.parametrize("marker", ["<<EOF", "0<<EOF", "3<<EOF", "3<<-EOF", "<<-EOF", "<< EOF"])
     def test_skips_heredoc_bodies_instead_of_reading_them_as_instructions(
         self, marker: str
     ) -> None:
@@ -408,11 +408,57 @@ class TestParseDockerfilePins:
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
 
     @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("cat<<EOF", id="glued-to-command"),
+            pytest.param("cat<<'EOF' >/etc/motd", id="glued-quoted-with-redirection"),
+            pytest.param("cat >out<<EOF", id="after-output-redirection"),
+            pytest.param("env FOO=1<<EOF", id="after-env-assignment"),
+            pytest.param("foo2<<EOF", id="word-ending-in-digit"),
+            pytest.param("0<<EOF", id="fd-zero-at-word-start"),
+            pytest.param("cat <in <<EOF", id="after-spaced-input-redirection"),
+            pytest.param("cat<in<<EOF", id="after-glued-input-redirection"),
+            pytest.param("echo hi#<<EOF", id="after-mid-word-hash"),
+            pytest.param(r"echo $'a\'b' <<EOF", id="after-ansi-c-escaped-quote"),
+            pytest.param(r"echo $'a\\' <<EOF", id="after-ansi-c-escaped-backslash"),
+        ],
+    )
+    def test_skips_heredoc_bodies_for_adjacent_redirections_and_ansi_c_quotes(
+        self, command: str
+    ) -> None:
+        text = f"RUN {command}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        ("command", "second_terminator"),
+        [
+            pytest.param("cat<<EOF1<<EOF2", "EOF2", id="two-glued-heredocs"),
+            pytest.param("cat<<EOF1<<-EOF2", "\tEOF2", id="glued-heredoc-then-tab-stripped"),
+        ],
+    )
+    def test_skips_adjacent_multiple_heredoc_bodies(
+        self, command: str, second_terminator: str
+    ) -> None:
+        text = (
+            f"RUN {command}\n"
+            f"FROM evil:1@{_EVIL}\n"
+            "EOF1\n"
+            f"FROM evil:2@{_EVIL}\n"
+            f"{second_terminator}\n"
+            f"FROM python:3.12-slim@{_BASE}\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
         "instruction",
         [
             pytest.param("RUN echo hi # <<EOF", id="space-before-comment"),
             pytest.param("RUN echo hi #<<EOF", id="comment-without-space"),
             pytest.param("RUN echo hi;#<<EOF", id="after-semicolon"),
+            pytest.param("RUN (echo a) # <<EOF", id="after-subshell-and-space"),
+            pytest.param("RUN (echo a)#<<EOF", id="immediately-after-subshell"),
             pytest.param("ONBUILD RUN echo hi # <<EOF", id="onbuild-run"),
         ],
     )
@@ -433,6 +479,8 @@ class TestParseDockerfilePins:
             pytest.param("echo ${x:-|<<EOF}", id="pipe"),
             pytest.param("echo ${x:-&<<EOF}", id="ampersand"),
             pytest.param("echo ${x:-><<EOF}", id="redirection"),
+            pytest.param("echo ${x<<y}", id="direct-shift-syntax"),
+            pytest.param("echo ${x:- <<EOF}", id="space-before-marker"),
             pytest.param("echo ${x:-(<<EOF)}", id="parentheses"),
             pytest.param("echo ${x:-$(echo ${y:-;<<EOF})}", id="nested-parameter"),
         ],
@@ -454,7 +502,9 @@ class TestParseDockerfilePins:
             pytest.param("echo \\# <<EOF", id="escaped"),
             pytest.param("echo $((1 << 2))#foo <<EOF", id="after-arithmetic"),
             pytest.param("echo $(echo hi)#foo <<EOF", id="after-command-substitution"),
-            pytest.param("echo >#file <<EOF", id="after-redirection"),
+            pytest.param(r"echo >\#file <<EOF", id="escaped-hash-after-redirection"),
+            pytest.param("echo >'#file' <<EOF", id="quoted-hash-after-redirection"),
+            pytest.param("echo hi#<<EOF", id="mid-word-hash-before-glued-marker"),
         ],
     )
     def test_opens_heredocs_that_follow_non_comment_hash_tokens(self, command: str) -> None:
@@ -472,6 +522,9 @@ class TestParseDockerfilePins:
         [
             pytest.param("RUN cat <<; echo hi\n", id="before-semicolon"),
             pytest.param("RUN cat << ((1))\n", id="before-arithmetic"),
+            pytest.param("RUN cat << <<EOF\n", id="before-second-heredoc"),
+            pytest.param("RUN cat << <<<word\n", id="before-herestring"),
+            pytest.param("RUN cat << <in\n", id="before-input-redirection"),
         ],
     )
     def test_fails_closed_when_a_marker_has_no_delimiter_word(self, text: str) -> None:
@@ -482,6 +535,8 @@ class TestParseDockerfilePins:
         "line",
         [
             pytest.param('RUN cat <<< "from evil:1"', id="herestring"),
+            pytest.param("RUN cat<<<EOF", id="glued-herestring"),
+            pytest.param("RUN 0<<<EOF", id="fd-herestring"),
             pytest.param('RUN echo "<<EOF"', id="quoted-marker"),
             pytest.param('RUN ["sh", "-c", "cat <<EOF"]', id="json-exec-form"),
             pytest.param('RUN ["sh", "-c", "echo $((1 << 2))"]', id="json-exec-form-arithmetic"),

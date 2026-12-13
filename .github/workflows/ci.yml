@@ -126,8 +126,11 @@ jobs:
       - name: Set up Python
         run: uv python install 3.14
 
-      - name: Verify package build and isolated installs
-        run: make build-check
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify package contents and smoke-test wheel and sdist
+        run: uv run --no-project python scripts/verify_dist.py --dist-dir dist
 
   integration:
     runs-on: ubuntu-latest

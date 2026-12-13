@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
 import re
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -376,6 +378,71 @@ def test_main_fails_closed_when_uv_is_not_on_path(
 
     with pytest.raises(verify_dist.VerificationError, match="uv executable not found"):
         verify_dist.main(["--dist-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize(
+    ("argv", "expect_build"),
+    [
+        pytest.param(["--build"], True, id="build-mode"),
+        pytest.param(["--dist-dir", "dist"], False, id="dist-dir-mode"),
+    ],
+)
+def test_main_dispatches_both_verification_modes(
+    verify_dist: ModuleType,
+    dist_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    expect_build: bool,
+) -> None:
+    write_dist(dist_dir)
+    monkeypatch.chdir(dist_dir.parent)
+    runner = BuildingRunner()
+    monkeypatch.setattr(verify_dist, "require_uv", lambda: "uv")
+    monkeypatch.setattr(verify_dist, "run_command", runner)
+
+    assert verify_dist.main(argv) == 0
+
+    build_calls = [call for call in runner.calls if call.command[1:2] == ("build",)]
+    assert len(build_calls) == (1 if expect_build else 0)
+    smoke_calls = [
+        call for call in runner.calls if call.command[-1:] == (str(verify_dist.SMOKE_CHECK),)
+    ]
+    assert len(smoke_calls) == 2
+    if not expect_build:
+        installs = [
+            call.command[-1] for call in runner.calls if call.command[1:3] == ("pip", "install")
+        ]
+        assert installs == [
+            str((dist_dir / _WHEEL_NAME).resolve()),
+            str((dist_dir / _SDIST_NAME).resolve()),
+        ]
+
+
+def test_smoke_check_fails_when_docker_is_importable(
+    verify_dist: ModuleType, tmp_path: Path
+) -> None:
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    (stub_dir / "docker.py").write_text("", encoding="utf-8")
+    empty_cwd = tmp_path / "cwd"
+    empty_cwd.mkdir()
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(stub_dir)
+
+    result = subprocess.run(  # noqa: S603  # fixed interpreter and repo smoke script
+        [sys.executable, "-S", str(verify_dist.SMOKE_CHECK)],
+        cwd=empty_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "'docker' is installed" in result.stderr
+    assert "'build' extra" in result.stderr
 
 
 def test_build_mode_builds_in_a_temporary_directory_and_verifies_it(

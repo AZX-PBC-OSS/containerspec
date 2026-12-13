@@ -28,15 +28,16 @@ from tests.integration.helpers import (
     _find_debugfs,
     _read_file_from_oci_tar,
     _unlink_if_present,
+    _xdist_worker_count,
 )
 
 pytestmark = [pytest.mark.buildah_e2e, pytest.mark.usefixtures("_require_buildah")]
 
 
 @pytest.fixture(scope="session")
-def _require_buildah() -> None:
-    """Gate the Buildah integration module on one Buildah availability check per worker."""
-    _ensure_buildah_available()
+def _require_buildah(request: pytest.FixtureRequest) -> None:
+    """Gate the Buildah integration module on one Buildah availability check per session and require serial execution."""
+    _ensure_buildah_available(worker_count=_xdist_worker_count(request.config))
 
 
 def _buildah_rmi(tag: str) -> None:

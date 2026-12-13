@@ -27,6 +27,7 @@ from tests.integration.helpers import (
     _pin_e2e_syntax,
     _provisioned_registry,
     _temporary_buildx_container_builder,
+    _xdist_worker_count,
 )
 
 
@@ -281,6 +282,125 @@ class TestBuildahAvailabilityGate:
         with pytest.raises(pytest.fail.Exception, match="storage error"):
             _ensure_buildah_available()
 
+    @pytest.mark.parametrize(
+        ("worker_input", "expected"),
+        [
+            pytest.param(None, 1, id="absent"),
+            pytest.param({"workercount": 1}, 1, id="single-worker"),
+            pytest.param({"workercount": 4}, 4, id="four-workers"),
+            pytest.param({"workercount": True}, 1, id="bool-ignored"),
+        ],
+    )
+    def test_xdist_worker_count_reads_config_workerinput(
+        self,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+        worker_input: dict[str, object] | None,
+        expected: int,
+    ) -> None:
+        if worker_input is None:
+            monkeypatch.delattr(request.config, "workerinput", raising=False)
+        else:
+            monkeypatch.setattr(request.config, "workerinput", worker_input, raising=False)
+        assert _xdist_worker_count(request.config) == expected
+
+    def test_fails_before_checking_path_when_running_under_parallel_workers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_BUILDAH_E2E", "1")
+
+        def unexpected_which(_name: str) -> None:
+            pytest.fail("shutil.which must not be called when parallel workers are rejected")
+
+        monkeypatch.setattr(shutil, "which", unexpected_which)
+        with pytest.raises(pytest.fail.Exception, match="2 xdist workers") as exc_info:
+            _ensure_buildah_available(worker_count=2)
+        assert "-n 0" in str(exc_info.value)
+
+    def test_skips_under_parallel_workers_when_flag_is_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONTAINERSPEC_BUILDAH_E2E", raising=False)
+        with pytest.raises(pytest.skip.Exception, match="CONTAINERSPEC_BUILDAH_E2E=1"):
+            _ensure_buildah_available(worker_count=4)
+
+    def test_succeeds_for_serial_execution_when_buildah_is_available(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONTAINERSPEC_BUILDAH_E2E", "1")
+        monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/buildah")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=["buildah", "--version"], returncode=0, stdout=b"buildah version 1.35\n"
+            ),
+        )
+        _ensure_buildah_available(worker_count=1)
+
+    def test_parallel_buildah_run_fails_closed_before_checking_path(self) -> None:
+        env = os.environ.copy()
+        env["CONTAINERSPEC_BUILDAH_E2E"] = "1"
+        env["PATH"] = ""
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "tests/integration/test_buildah.py",
+                "-k",
+                "test_buildah_oci_tarball_builds_and_caches",
+                "-q",
+                "--no-header",
+                "--tb=short",
+            ],
+            env=env,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert "4 xdist workers" in result.stdout
+        assert "-n 0" in result.stdout
+
+    def test_serial_buildah_run_passes_worker_guard_even_with_inherited_xdist_env(self) -> None:
+        env = os.environ.copy()
+        env["CONTAINERSPEC_BUILDAH_E2E"] = "1"
+        env["PATH"] = ""
+        env["PYTEST_XDIST_WORKER_COUNT"] = "4"
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "tests/integration/test_buildah.py",
+                "-k",
+                "test_buildah_oci_tarball_builds_and_caches",
+                "-n",
+                "0",
+                "-q",
+                "--no-header",
+                "--tb=short",
+            ],
+            env=env,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert "`buildah` is not on PATH" in result.stdout
+        assert "xdist workers" not in result.stdout
+
     def test_fail_on_skip_exits_nonzero_when_buildah_e2e_flag_is_unset(self) -> None:
         env = os.environ.copy()
         env.pop("CONTAINERSPEC_BUILDAH_E2E", None)
@@ -317,6 +437,7 @@ class TestIntegrationTempdirIsolation:
     def test_marked_tests_keep_the_host_temp_root(self, tmp_path: Path, marker: str) -> None:
         host_temp = tmp_path / "host-temp"
         host_temp.mkdir()
+        host_temp = host_temp.resolve()
         test_file = tmp_path / "test_marked_tempdir.py"
         test_file.write_text(
             f"""\
@@ -329,7 +450,7 @@ import pytest
 
 @pytest.mark.{marker}
 def test_uses_host_tempdir(_isolate_tempdir: Path) -> None:
-    expected = Path(os.environ["TMPDIR"])
+    expected = Path({str(host_temp)!r})
     assert _isolate_tempdir == expected
     assert Path(tempfile.gettempdir()) == expected
     for name in ("TMPDIR", "TEMP", "TMP"):

@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -225,10 +225,26 @@ def _ensure_docker_available() -> None:
         pytest.fail(f"CONTAINERSPEC_E2E=1 but `docker info` exited {result.returncode}: {detail}")
 
 
-def _ensure_buildah_available() -> None:
-    """Skip when Buildah E2E is not opted in; fail closed when it is but Buildah is unusable."""
+def _xdist_worker_count(config: pytest.Config) -> int:
+    """Return the active xdist worker count for ``config``, or ``1`` when serial."""
+    worker_input = getattr(config, "workerinput", None)
+    if isinstance(worker_input, Mapping):
+        worker_count = worker_input.get("workercount")
+        if isinstance(worker_count, int) and not isinstance(worker_count, bool):
+            return worker_count
+    return 1
+
+
+def _ensure_buildah_available(*, worker_count: int = 1) -> None:
+    """Skip when Buildah E2E is not opted in; fail closed on parallel workers or missing Buildah."""
     if os.environ.get("CONTAINERSPEC_BUILDAH_E2E") != "1":
         pytest.skip("Set CONTAINERSPEC_BUILDAH_E2E=1 to run Buildah integration tests")
+    if worker_count > 1:
+        pytest.fail(
+            f"CONTAINERSPEC_BUILDAH_E2E=1 requires serial execution (`-n 0` or `-n 1`), "
+            f"not {worker_count} xdist workers, because Buildah tests inspect global Buildah "
+            "inventories"
+        )
     if shutil.which("buildah") is None:
         pytest.fail("CONTAINERSPEC_BUILDAH_E2E=1 but `buildah` is not on PATH")
     try:

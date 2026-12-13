@@ -33,7 +33,9 @@ DOCKER_DISTRIBUTION: Final = "docker"
 
 _COMMAND_TIMEOUT_SECONDS: Final = 600
 _METADATA_SUFFIX: Final = ".dist-info/METADATA"
-_DOCKER_BUILD_MARKER: Final = re.compile(r"""extra\s*==\s*(?:"build"|'build')""")
+_DOCKER_BUILD_MARKER: Final = re.compile(
+    rf"""extra\s*==\s*(?:"{re.escape(BUILD_EXTRA)}"|'{re.escape(BUILD_EXTRA)}')"""
+)
 _REQUIREMENT_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _NAME_SEPARATORS: Final = re.compile(r"[-_.]+")
 

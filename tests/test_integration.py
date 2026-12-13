@@ -578,21 +578,6 @@ def _e2e_syntax_for_backend(backend_name: str) -> str | None:
     raise ValueError(f"Unknown backend_name: {backend_name!r}")
 
 
-async def _build_spec_labeled_parent(
-    name: str, *, backend: BuildBackend, syntax: str | None
-) -> BuiltImage:
-    """Build a minimal parent image carrying its own canonical spec label.
-
-    Basing a child spec's ``FROM`` on the returned tag means every exported
-    child image inherits the parent's label, so the local cache has to tell an
-    inherited parent label apart from the child's own one.
-    """
-    from containerspec import DockerTarget, ImageSpec
-
-    parent_spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
-    return await parent_spec.build(DockerTarget(name=name), backend=backend, syntax=syntax)
-
-
 async def _build_failing(spec: ImageSpec, tag: str) -> BuildError:
     """Build ``spec`` through BuildKit expecting ``BuildError``, removing its Dockerfile."""
     from containerspec import BuildError
@@ -1034,6 +1019,38 @@ def _image_config_labels(
     return cast("dict[str, object]", labels)
 
 
+async def _build_spec_labeled_parent(
+    ephemeral_registry: _EphemeralRegistry, *, syntax: str | None
+) -> tuple[str, str]:
+    """Push a minimal parent image carrying its own canonical spec label.
+
+    Publishing the parent into ``ephemeral_registry`` and building child images
+    with ``ephemeral_registry.builder`` keeps the ``FROM`` reference reachable
+    regardless of the host's default Buildx driver (a ``docker-container``
+    builder cannot pull daemon-local images). Returns ``(digest_ref, label)``.
+    """
+    from containerspec import SPEC_LABEL, BuildKitBackend, ImageSpec, RegistryTarget
+
+    parent_spec = ImageSpec.from_registry(_pin_e2e_image("alpine:3.20")).entrypoint([])
+    parent_target = RegistryTarget(
+        name=ephemeral_registry.image_ref("labeled-parent"),
+        oci_mediatypes=False,
+        attach_spec_label=True,
+    )
+    pushed = await parent_spec.build(
+        parent_target,
+        backend=BuildKitBackend(builder=ephemeral_registry.builder, provenance=False, sbom=False),
+        syntax=syntax,
+    )
+    manifest = ephemeral_registry.manifest(pushed.tag)
+    document = _json_object(manifest.body, context="pushed parent manifest")
+    parent_spec_label = _image_config_labels(ephemeral_registry, pushed.tag, document).get(
+        SPEC_LABEL
+    )
+    assert isinstance(parent_spec_label, str), "pushed parent image is missing SPEC_LABEL"
+    return pushed.digest_ref, parent_spec_label
+
+
 def _is_attestation_descriptor(descriptor: dict[str, object]) -> bool:
     """Whether an index descriptor points at a Buildx attestation manifest."""
     annotations = descriptor.get("annotations")
@@ -1306,31 +1323,27 @@ class TestDockerTargetBuild:
 
     @pytest.mark.asyncio
     async def test_attach_spec_label_true_to_false_misses_then_hits_cache(
-        self, docker_tag_factory: Callable[[str], str]
+        self,
+        docker_tag_factory: Callable[[str], str],
+        ephemeral_registry: _EphemeralRegistry,
     ) -> None:
         """Dropping the spec label misses once, then caches despite an inherited parent label."""
-        from containerspec import SPEC_LABEL, DockerTarget, ImageSpec
+        from containerspec import SPEC_LABEL, BuildKitBackend, DockerTarget, ImageSpec
 
         syntax = _pin_e2e_syntax()
-        backend = _default_buildkit_backend()
-        parent = await _build_spec_labeled_parent(
-            docker_tag_factory("containerspec-test-labeled-parent"),
-            backend=backend,
-            syntax=syntax,
+        backend = BuildKitBackend(builder=ephemeral_registry.builder)
+        parent_ref, parent_spec_label = await _build_spec_labeled_parent(
+            ephemeral_registry, syntax=syntax
         )
-        parent_spec_label = _local_image_labels(parent.tag)[SPEC_LABEL]
 
         child_spec = (
-            ImageSpec.from_registry(parent.tag, pin_digest=False)
-            .run_commands(_CACHE_MARKER_COMMAND)
-            .entrypoint([])
+            ImageSpec.from_registry(parent_ref).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-label-toggle")
         attached = await child_spec.build(
             DockerTarget(name=name, attach_spec_label=True),
             backend=backend,
             syntax=syntax,
-            pull=False,
         )
         assert attached.cached is False
         # The child overwrites the inherited label with its own canonical payload.
@@ -1342,7 +1355,6 @@ class TestDockerTargetBuild:
             DockerTarget(name=name, attach_spec_label=False),
             backend=backend,
             syntax=syntax,
-            pull=False,
         )
         assert detached.cached is False
         detached_labels = _local_image_labels(detached.tag)
@@ -1352,38 +1364,33 @@ class TestDockerTargetBuild:
             DockerTarget(name=name, attach_spec_label=False),
             backend=_FailOnRebuildBackend(),
             syntax=syntax,
-            pull=False,
         )
         assert cached.cached is True
         assert cached.tag == detached.tag
 
     @pytest.mark.asyncio
     async def test_attach_spec_label_false_to_true_restores_matching_spec_label(
-        self, docker_tag_factory: Callable[[str], str]
+        self,
+        docker_tag_factory: Callable[[str], str],
+        ephemeral_registry: _EphemeralRegistry,
     ) -> None:
         """Re-attaching the spec label misses an inherited parent label, then caches warm."""
-        from containerspec import SPEC_LABEL, DockerTarget, ImageSpec
+        from containerspec import SPEC_LABEL, BuildKitBackend, DockerTarget, ImageSpec
 
         syntax = _pin_e2e_syntax()
-        backend = _default_buildkit_backend()
-        parent = await _build_spec_labeled_parent(
-            docker_tag_factory("containerspec-test-labeled-parent"),
-            backend=backend,
-            syntax=syntax,
+        backend = BuildKitBackend(builder=ephemeral_registry.builder)
+        parent_ref, parent_spec_label = await _build_spec_labeled_parent(
+            ephemeral_registry, syntax=syntax
         )
-        parent_spec_label = _local_image_labels(parent.tag)[SPEC_LABEL]
 
         child_spec = (
-            ImageSpec.from_registry(parent.tag, pin_digest=False)
-            .run_commands(_CACHE_MARKER_COMMAND)
-            .entrypoint([])
+            ImageSpec.from_registry(parent_ref).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
         )
         name = docker_tag_factory("containerspec-test-label-restore")
         detached = await child_spec.build(
             DockerTarget(name=name, attach_spec_label=False),
             backend=backend,
             syntax=syntax,
-            pull=False,
         )
         assert detached.cached is False
         # Only the inherited parent label is present; the image has no self label.
@@ -1393,7 +1400,6 @@ class TestDockerTargetBuild:
             DockerTarget(name=name, attach_spec_label=True),
             backend=backend,
             syntax=syntax,
-            pull=False,
         )
         assert restored.cached is False
         restored_labels = _local_image_labels(restored.tag)
@@ -1408,7 +1414,6 @@ class TestDockerTargetBuild:
             DockerTarget(name=name, attach_spec_label=True),
             backend=_FailOnRebuildBackend(),
             syntax=syntax,
-            pull=False,
         )
         assert cached.cached is True
         assert cached.tag == restored.tag

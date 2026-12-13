@@ -1488,26 +1488,34 @@ class TestDockerTargetBuild:
 
         base = _pin_e2e_image("alpine:3.20")
         spec = ImageSpec.from_registry(base).run_commands(_CACHE_MARKER_COMMAND).entrypoint([])
+        decoy_spec = ImageSpec.from_registry(base).env({"CONTAINERSPEC_DECOY": "1"}).entrypoint([])
         name = docker_tag_factory("containerspec-test-extra-tags-container-builder")
+        decoy_name = docker_tag_factory("containerspec-test-extra-tags-container-decoy")
         syntax = _pin_e2e_syntax()
         with _temporary_buildx_container_builder() as builder:
+            backend = BuildKitBackend(builder=builder)
             built = await spec.build(
                 DockerTarget(name=name, extra_tags=("latest",)),
-                backend=BuildKitBackend(builder=builder),
+                backend=backend,
+                syntax=syntax,
+            )
+            decoy = await decoy_spec.build(
+                DockerTarget(name=decoy_name),
+                backend=backend,
                 syntax=syntax,
             )
         assert built.cached is False
         built_id = _local_image_id(built.tag)
+        decoy_id = _local_image_id(decoy.tag)
+        assert decoy_id != built_id
         alias = f"{name}:latest"
         assert _local_image_id(alias) == built_id
 
-        base_id = _local_image_id(base)
-        assert base_id != built_id
         _require_docker_ok(
-            _docker("tag", base_id, alias),
-            action=f"`docker tag {base_id} {alias}`",
+            _docker("tag", decoy_id, alias),
+            action=f"`docker tag {decoy_id} {alias}`",
         )
-        assert _local_image_id(alias) == base_id
+        assert _local_image_id(alias) == decoy_id
 
         cached = await spec.build(
             DockerTarget(name=name, extra_tags=("latest",)),

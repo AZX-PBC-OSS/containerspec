@@ -1244,6 +1244,24 @@ class TestDockerTarget:
 
         assert result == BuiltImage(tag="warden/test:sha-abc123def4567890", digest=None)
 
+    @pytest.mark.asyncio
+    async def test_export_rejects_conflicting_explicit_and_docker_backend_clients(self) -> None:
+        explicit_client = FakeDockerClient()
+        backend_client = FakeDockerClient()
+
+        with pytest.raises(SpecValidationError, match="Conflicting Docker clients"):
+            await DockerTarget(name="warden/test").export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json=_SPEC_JSON,
+                client=explicit_client,
+                backend=DockerBackend(client=backend_client),
+                pull=False,
+            )
+
+        assert explicit_client.images.build_calls == []
+        assert backend_client.images.build_calls == []
+
 
 class TestPushedImage:
     def test_validates_and_preserves_the_manifest_digest(self) -> None:

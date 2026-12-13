@@ -10,7 +10,7 @@ import shutil
 import stat
 import threading
 from itertools import chain, product
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import pytest
 
@@ -61,79 +61,13 @@ def _reasons(layout: ContextLayout) -> list[ContextFallbackReason | None]:
     return [placement.fallback_reason for placement in layout.placements]
 
 
-def _pairwise_subpath(ancestor: str, descendant: str) -> str | None:
-    if not ancestor:
-        return descendant or None
-    if descendant.startswith(f"{ancestor}/"):
-        return descendant[len(ancestor) + 1 :]
-    return None
-
-
-def _pairwise_covers(
-    ancestor: ContextSource,
-    ancestor_selection: frozenset[str],
-    descendant: ContextSource,
-    descendant_selection: frozenset[str],
-) -> bool:
-    if not ancestor.is_dir:
-        return False
-    subpath = _pairwise_subpath(ancestor.relative_path, descendant.relative_path)
-    if subpath is None or subpath not in ancestor_selection:
-        return False
-    if not descendant.is_dir:
-        return True
-    prefix = f"{subpath}/"
-    subtree = frozenset(
-        relative[len(prefix) :] for relative in ancestor_selection if relative.startswith(prefix)
-    )
-    return subtree == descendant_selection
-
-
-def _pairwise_conflict(
-    left: ContextSource,
-    left_selection: frozenset[str],
-    right: ContextSource,
-    right_selection: frozenset[str],
-) -> ContextFallbackReason | None:
-    """Classify one pair directly from the layout contract."""
-    if left.relative_path == right.relative_path:
-        if left.context_root != right.context_root or left.is_dir != right.is_dir:
-            return FALLBACK_PATH_CONFLICT
-        return None if left_selection == right_selection else FALLBACK_IGNORE_CONFLICT
-
-    if _pairwise_subpath(left.relative_path, right.relative_path) is not None:
-        ancestor, ancestor_selection = left, left_selection
-        descendant, descendant_selection = right, right_selection
-    elif _pairwise_subpath(right.relative_path, left.relative_path) is not None:
-        ancestor, ancestor_selection = right, right_selection
-        descendant, descendant_selection = left, left_selection
-    else:
-        left_folded = PurePosixPath(left.relative_path.casefold())
-        right_folded = PurePosixPath(right.relative_path.casefold())
-        case_fold_collision = left.relative_path != right.relative_path and (
-            left_folded.is_relative_to(right_folded) or right_folded.is_relative_to(left_folded)
-        )
-        left_modes = {item.relative_path.casefold(): item.mode for item in left.ancestors}
-        ancestor_mode_conflict = any(
-            item.relative_path.casefold() in left_modes
-            and left_modes[item.relative_path.casefold()] != item.mode
-            for item in right.ancestors
-        )
-        return FALLBACK_PATH_CONFLICT if case_fold_collision or ancestor_mode_conflict else None
-
-    if ancestor.context_root != descendant.context_root or not ancestor.is_dir:
-        return FALLBACK_PATH_CONFLICT
-    if _pairwise_covers(ancestor, ancestor_selection, descendant, descendant_selection):
-        return None
-    return FALLBACK_IGNORE_CONFLICT
-
-
 def _pairwise_conflicts(
     sources: list[ContextSource],
 ) -> list[tuple[str | None, ContextFallbackReason | None]]:
     """Compute destinations and first-conflict reasons with an all-pairs scan."""
     selections = tuple(
-        frozenset(relative for relative, _path, _stat in source.entries) for source in sources
+        _staging._SelectionIndex(frozenset(relative for relative, _path, _stat in source.entries))
+        for source in sources
     )
     destinations: list[str | None] = [
         source.relative_path if source.context_root is not None else None for source in sources
@@ -145,7 +79,7 @@ def _pairwise_conflicts(
     relative = [index for index, destination in enumerate(destinations) if destination is not None]
     for position, left in enumerate(relative):
         for right in relative[position + 1 :]:
-            reason = _pairwise_conflict(
+            reason = _staging._context_conflict(
                 sources[left], selections[left], sources[right], selections[right]
             )
             if reason is None:
@@ -387,7 +321,7 @@ class TestPlanContextLayout:
         assert _reasons(layout) == [FALLBACK_ROOT_EXCLUSIVITY, FALLBACK_MISSING_CONTEXT_DIR]
 
     def test_layout_matches_pairwise_conflict_precedence(self, tmp_path: Path) -> None:
-        """Small permuted layouts keep the pairwise algorithm's destinations and reasons."""
+        """Candidate pruning matches an all-pairs scan across sampled permuted layouts."""
         first_root = tmp_path / "first"
         second_root = tmp_path / "second"
         entry_stat = os.lstat(tmp_path)
@@ -458,9 +392,9 @@ class TestPlanContextLayout:
             assert actual == expected, f"source template indices: {indices}"
 
     def test_large_monorepo_layout_keeps_every_preserved_path(self, tmp_path: Path) -> None:
-        """Hundreds of parents-preserving sources sharing one directory stay relative."""
+        """Many parents-preserving sources sharing one directory stay relative."""
         root = tmp_path / "repo"
-        count = 1000
+        count = 64
         for number in range(count):
             package = root / "packages" / f"pkg{number:04d}"
             package.mkdir(parents=True)

@@ -1581,10 +1581,12 @@ class ImageSpec:
         Symlinks inside a copied directory must use a relative target that stays
         inside that directory tree (``link -> target.txt``,
         ``sub/link -> ../shared.txt``) and are staged verbatim. Absolute targets,
-        targets that escape the tree, and symlinked copy sources raise
-        ``ValueError``, because the build context would otherwise link outside
-        itself. Pass the resolved target path (or its parent directory) instead of
-        a symlink source.
+        targets that escape the tree, targets whose resolved intermediate
+        prefixes leave the copied directory even if the final target re-enters it
+        (such as ``a -> .`` with ``link -> a/../<copied dir name>/file.txt``),
+        and symlinked copy sources raise ``ValueError``, because the build
+        context would otherwise link outside itself. Pass the resolved target
+        path (or its parent directory) instead of a symlink source.
 
         Invalid arguments fail before any disk access: a non-``str``
         ``content_hash``, an invalid ``src``/``dest``/``chown``/``chmod``, an

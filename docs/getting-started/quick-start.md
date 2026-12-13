@@ -1531,6 +1531,14 @@ bypass](#stage-targeting-and-cache-bypass).
 
 ## Error handling
 
+Invalid caller input raises `SpecValidationError` (a `ValueError` subclass),
+while wrong container shapes raise `TypeError`. When upgrading from `0.8.0` or
+earlier, note that `copy(ignore=...)` and `BindMount(ignore=...)` now raise
+`TypeError` (previously `SpecValidationError`/`ValueError` for bare strings)
+when given a bare string, `bytes`, `bytearray`, `memoryview`, or any
+non-sequence container; update `except ValueError` handlers around dynamic
+`ignore` inputs accordingly.
+
 `ImageSpec.build()` wraps build and export failures in `BuildError`, including a
 concise failure reason in the exception message alongside `.dockerfile_path`
 (the saved failed Dockerfile path when written) while keeping the underlying

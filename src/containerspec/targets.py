@@ -936,10 +936,12 @@ class DockerTarget:
         """Export the image and then apply any additional local aliases.
 
         ``extra_tags`` are applied after ``backend.solve_and_export`` through one
-        leased daemon lookup, so backends stay unaware of them. Without effective
-        extras that lookup stays advisory: a daemon that cannot report the image
-        ID yields ``digest=None`` instead of failing a completed build. With
-        extras it is part of the export contract and fails closed.
+        leased daemon lookup, so backends stay unaware of them. When ``client``
+        is ``None`` and ``backend`` is a ``DockerBackend``, ``export()`` uses
+        ``backend.client`` for alias tagging and advisory local-digest lookup.
+        Without effective extras that lookup stays advisory: a daemon that cannot
+        report the image ID yields ``digest=None`` instead of failing a completed
+        build. With extras it is part of the export contract and fails closed.
         """
         from containerspec.backends import DockerBackend, docker_client_lease
 

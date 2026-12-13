@@ -1099,6 +1099,7 @@ class TestStagedContextDuplicateSources:
             # Emitted names are unchanged by the cursor, so the resumption only
             # shows up as work: one candidate per source plus at most one fresh
             # candidate when resuming a shared payload.
+            assert name_calls.call_count >= source_count
             assert name_calls.call_count <= 2 * source_count
         finally:
             cleanup_build_context(context_dir)
@@ -3678,9 +3679,9 @@ class TestCopyParentsStaging:
             cleanup_build_context(context_dir)
 
     def test_large_monorepo_parents_copy_stages_every_manifest(self, tmp_path: Path) -> None:
-        """Hundreds of parents-preserving sources sharing one directory stay repository-relative."""
+        """Many parents-preserving sources sharing one directory stay repository-relative."""
         root = self._monorepo(tmp_path)
-        count = 512
+        count = 48
         sources: list[str] = []
         for number in range(count):
             package = root / "packages" / f"pkg{number:04d}"

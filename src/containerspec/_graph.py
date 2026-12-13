@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from containerspec.layers import (
@@ -28,6 +29,7 @@ from containerspec.layers import (
 from containerspec.renderers import build_render_context, render_layer
 from containerspec.validation import (
     SpecValidationError,
+    resolve_stage,
     validate_bool,
     validate_dockerfile_header,
     validate_image_ref,
@@ -160,6 +162,62 @@ def collect_stages(spec: ImageSpec) -> tuple[StageSpec, ...]:
     return stages
 
 
+def collect_target_stages(targets: Sequence[StageSpec]) -> tuple[StageSpec, ...]:
+    """Collect several named targets' transitive stages as one emitted Dockerfile sequence.
+
+    Traversal is depth-first post-order over ``targets`` in caller order,
+    deduplicated by case-folded stage name: a stage shared by several targets is
+    emitted once, before its first consumer, and sibling leaf targets emit in the
+    order the caller listed them. A target that is an ancestor of another is
+    emitted once, before its descendant, in either caller order.
+
+    Because the collected stages form a single Dockerfile, their union graph is
+    validated as one file: a duplicate name with a different spec, a case-only
+    name collision, a ``FROM`` shadowed by an earlier emitted stage, and a
+    ``copy_from_image()`` / ``BindMount(from_image=...)`` reference shadowed by
+    any emitted stage name all fail closed before network or filesystem I/O.
+    Returned specs have any suppressed inner ``stage_name`` removed, so every
+    consumer of the emitted sequence shares the block's standalone identity.
+    """
+    memo: dict[int, tuple[StageSpec, ...]] = {}
+    ordered: list[StageSpec] = []
+    seen: dict[str, tuple[str, ImageSpec]] = {}
+    for target in targets:
+        for stage in _collect_stages_unvalidated(target.spec, _memo=memo):
+            _add_unique_stage(ordered, seen, stage)
+        _add_unique_stage(ordered, seen, target)
+    _validate_composed_stage_graph(tuple(ordered))
+    return tuple(
+        stage
+        if stage.spec.stage_name is None
+        else replace(stage, spec=replace(stage.spec, stage_name=None))
+        for stage in ordered
+    )
+
+
+def _add_unique_stage(
+    ordered: list[StageSpec], seen: dict[str, tuple[str, ImageSpec]], stage: StageSpec
+) -> None:
+    """Append ``stage`` once, rejecting a case-only or conflicting duplicate name."""
+    key = stage.name.lower()
+    existing = seen.get(key)
+    if existing is not None:
+        existing_name, existing_spec = existing
+        if existing_name != stage.name:
+            raise SpecValidationError(
+                f"Conflicting stage names {existing_name!r} and {stage.name!r} "
+                "differ only in case; BuildKit stage names are case-insensitive"
+            )
+        if existing_spec is not stage.spec and existing_spec != stage.spec:
+            raise SpecValidationError(
+                f"Conflicting duplicate stage name {stage.name!r}: "
+                f"two stages share the name {stage.name!r} with different specs"
+            )
+        return
+    seen[key] = (stage.name, stage.spec)
+    ordered.append(stage)
+
+
 def _collect_stages_unvalidated(
     spec: ImageSpec,
     *,
@@ -174,25 +232,6 @@ def _collect_stages_unvalidated(
     ordered: list[StageSpec] = []
     seen: dict[str, tuple[str, ImageSpec]] = {}
 
-    def _add(stage: StageSpec) -> None:
-        key = stage.name.lower()
-        existing = seen.get(key)
-        if existing is not None:
-            existing_name, existing_spec = existing
-            if existing_name != stage.name:
-                raise SpecValidationError(
-                    f"Conflicting stage names {existing_name!r} and {stage.name!r} "
-                    "differ only in case; BuildKit stage names are case-insensitive"
-                )
-            if existing_spec is not stage.spec and existing_spec != stage.spec:
-                raise SpecValidationError(
-                    f"Conflicting duplicate stage name {stage.name!r}: "
-                    f"two stages share the name {stage.name!r} with different specs"
-                )
-            return
-        seen[key] = (stage.name, stage.spec)
-        ordered.append(stage)
-
     def _visit(stage: StageSpec) -> None:
         spec_id = id(stage.spec)
         deps = memo.get(spec_id)
@@ -200,8 +239,8 @@ def _collect_stages_unvalidated(
             deps = _collect_stages_unvalidated(stage.spec, _memo=memo)
             memo[spec_id] = deps
         for dep in deps:
-            _add(dep)
-        _add(stage)
+            _add_unique_stage(ordered, seen, dep)
+        _add_unique_stage(ordered, seen, stage)
 
     for stage in spec.stages:
         _visit(stage)
@@ -225,14 +264,7 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
 
     prior_names: set[str] = set()
     for stage in stages:
-        stage_spec = stage.spec
-        if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
-            raise SpecValidationError(
-                f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
-                "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
-            )
-        _reject_stage_shadowing_images(stage_spec, defined_names)
-        prior_names.add(stage.name.lower())
+        _validate_emitted_stage(stage, defined_names, prior_names)
 
     if not is_stage_base(spec) and spec.base.lower() in prior_names:
         raise SpecValidationError(
@@ -240,6 +272,28 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
             "use ImageSpec.from_stage() to build on a stage"
         )
     _reject_stage_shadowing_images(spec, defined_names)
+
+
+def _validate_emitted_stage(
+    stage: StageSpec, defined_names: set[str], prior_names: set[str]
+) -> None:
+    """Validate one emitted stage against the names a Dockerfile defines before it."""
+    stage_spec = stage.spec
+    if not is_stage_base(stage_spec) and stage_spec.base.lower() in prior_names:
+        raise SpecValidationError(
+            f"Stage {stage.name!r} has FROM {stage_spec.base!r}, which shadows an earlier "
+            "build stage of the same name; use ImageSpec.from_stage() to build on a stage"
+        )
+    _reject_stage_shadowing_images(stage_spec, defined_names)
+    prior_names.add(stage.name.lower())
+
+
+def _validate_composed_stage_graph(stages: tuple[StageSpec, ...]) -> None:
+    """Reject stage references one composed Dockerfile would resolve ambiguously."""
+    defined_names = {stage.name.lower() for stage in stages}
+    prior_names: set[str] = set()
+    for stage in stages:
+        _validate_emitted_stage(stage, defined_names, prior_names)
 
 
 def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
@@ -273,10 +327,11 @@ class ResolvedTarget(NamedTuple):
 
     ``declared_name`` is the canonical declared spelling of the selected stage,
     or ``None`` for an untargeted build. ``spec`` is the root of the projection:
-    the selected stage's spec, or ``spec`` itself when the selected stage is its
-    own root stage name. ``include_stage_name`` is true only for that root spec,
-    whose own ``stage_name`` is the name its Dockerfile body emits. ``stage_as``
-    is the stage name a rendered build Dockerfile emits on its final stage.
+    the selected stage's spec with any suppressed inner alias removed, or ``spec``
+    itself when the selected stage is its own root stage name.
+    ``include_stage_name`` is true only for that root spec, whose own
+    ``stage_name`` is the name its Dockerfile body emits. ``stage_as`` is the
+    stage name a rendered build Dockerfile emits on its final stage.
     """
 
     declared_name: str | None
@@ -303,9 +358,15 @@ def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedT
     if declared is None:
         return ResolvedTarget(None, spec, True, spec.stage_name)
     is_root_stage = spec.stage_name is not None and declared.lower() == spec.stage_name.lower()
+    target_spec = selectable[declared.lower()][1]
+    if not is_root_stage and target_spec.stage_name is not None:
+        # A nested stage renders under its StageSpec.name, not its inner alias.
+        # Remove that alias from the projection so every downstream graph walk
+        # applies the same emitted-stage semantics as hashing and rendering.
+        target_spec = replace(target_spec, stage_name=None)
     return ResolvedTarget(
         declared_name=declared,
-        spec=selectable[declared.lower()][1],
+        spec=target_spec,
         include_stage_name=is_root_stage,
         stage_as=declared,
     )
@@ -324,6 +385,24 @@ def reachable_stage_names(resolved: ResolvedTarget) -> dict[str, str]:
     if resolved.stage_as is not None:
         names[resolved.stage_as.lower()] = resolved.stage_as
     return names
+
+
+def resolve_dockerfile_target(stages: Sequence[StageSpec], target_stage: str) -> StageSpec:
+    """Resolve one stage name against an emitted stage sequence, case-insensitively.
+
+    Names are matched case-insensitively and reported in their declared spelling,
+    because BuildKit stage identity is case-insensitive and a rendered file emits
+    the name the author wrote. ``stages`` is the sequence a composed Dockerfile
+    emits, so the resolved stage is exactly the block a builder selects with
+    ``--target``; any suppressed inner ``ImageSpec.stage_name`` is removed from
+    its returned spec. An invalid or unknown name raises
+    :class:`SpecValidationError` naming the stages the file offers.
+    """
+    by_key = {stage.name.lower(): stage for stage in stages}
+    declared = resolve_stage(
+        target_stage, field="target_stage", available={key: s.name for key, s in by_key.items()}
+    )
+    return by_key[declared.lower()]
 
 
 def pinned_from_ref(spec: ImageSpec, resolved_digests: Mapping[str, str]) -> str:
@@ -398,7 +477,7 @@ def _render_stage_body(
     return lines
 
 
-def _render_stage_sequence(
+def render_stage_sequence(
     stages: Sequence[tuple[ImageSpec, str | None]],
     *,
     buildkit: bool,
@@ -479,7 +558,7 @@ def render_dockerfile(
         *((stage.spec, stage.name) for stage in collect_stages(resolved.spec)),
         (resolved.spec, resolved.stage_as),
     )
-    return _render_stage_sequence(
+    return render_stage_sequence(
         stages,
         buildkit=buildkit,
         syntax=syntax,

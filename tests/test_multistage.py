@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,12 +16,14 @@ from containerspec import (
     BindMount,
     Copy,
     CopyFromStage,
+    DockerfileSpec,
     ImageSpec,
     PushedImage,
     RegistryTarget,
     SecretMount,
     SpecValidationError,
     StageSpec,
+    load_dockerfile_pins,
 )
 from containerspec._graph import selectable_stages
 from containerspec.layers import RunCommands
@@ -1273,3 +1276,324 @@ class TestBindMountStageGraph:
                     ],
                 )
             )
+
+
+def _shared_target_graph() -> tuple[StageSpec, StageSpec, StageSpec, StageSpec]:
+    """``base`` and ``builder`` shared by sibling ``api`` and ``worker`` targets.
+
+    Each leaf also copies one reference only it uses, so a test can tell a
+    whole-file digest sweep apart from a target-scoped one.
+    """
+    base = ImageSpec.from_registry("alpine:3.20").run_commands("setup-base").with_stage("base")
+    builder = ImageSpec.from_stage(base).run_commands("build-artifacts").with_stage("builder")
+    api = (
+        ImageSpec.from_stage(builder)
+        .copy_from_image("ghcr.io/acme/api-assets:1.0", "/srv/api", "/srv/api")
+        .copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool")
+        .run_commands("serve-api")
+        .with_stage("api")
+    )
+    worker = (
+        ImageSpec.from_stage(builder)
+        .copy_from_image("ghcr.io/acme/worker-assets:1.0", "/srv/worker", "/srv/worker")
+        .copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool")
+        .run_commands("run-worker")
+        .with_stage("worker")
+    )
+    return base, builder, api, worker
+
+
+def _recording_resolver(calls: list[str]) -> Callable[[str], str]:
+    """A digest resolver that records each reference it is asked to pin."""
+
+    def resolve(ref: str) -> str:
+        calls.append(ref)
+        return _sha256_digest("ab")
+
+    return resolve
+
+
+class TestDockerfileSpec:
+    def test_shared_stages_emit_once_in_caller_leaf_order(self) -> None:
+        base, builder, api, worker = _shared_target_graph()
+
+        df = DockerfileSpec.from_stages(api, worker)
+
+        assert df.stages == (base, builder, api, worker)
+        text = df.to_dockerfile()
+        assert text.count("FROM alpine:3.20 AS base") == 1
+        assert text.count("FROM base AS builder") == 1
+        assert text.index("AS builder") < text.index("AS api") < text.index("AS worker")
+
+    def test_reversing_the_targets_reverses_only_the_leaf_order(self) -> None:
+        base, builder, api, worker = _shared_target_graph()
+
+        assert DockerfileSpec.from_stages(worker, api).stages == (base, builder, worker, api)
+
+    def test_an_ancestor_and_a_descendant_target_emit_the_ancestor_once(self) -> None:
+        base, builder, api, _ = _shared_target_graph()
+
+        assert DockerfileSpec.from_stages(builder, api).stages == (base, builder, api)
+        assert DockerfileSpec.from_stages(api, builder).stages == (base, builder, api)
+
+    def test_construction_requires_at_least_one_target(self) -> None:
+        with pytest.raises(SpecValidationError, match="at least one target"):
+            DockerfileSpec(targets=())
+
+    def test_construction_requires_a_tuple_of_targets(self) -> None:
+        _, _, api, _ = _shared_target_graph()
+
+        with pytest.raises(TypeError, match="targets must be a tuple"):
+            DockerfileSpec(targets=[api])  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "stage_name", [pytest.param(None, id="unnamed"), pytest.param("api", id="named")]
+    )
+    def test_a_raw_image_spec_target_is_rejected(self, stage_name: str | None) -> None:
+        image = ImageSpec.from_registry("alpine:3.20", stage_name=stage_name)
+
+        with pytest.raises(TypeError, match=r"create one with ImageSpec\.with_stage\(name\)"):
+            DockerfileSpec.from_stages(image)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_duplicate_targets_are_rejected_before_the_graph_deduplicates_them(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+
+        for targets in (
+            (api, api),
+            (api, worker, api),
+            (api, StageSpec(name="API", spec=api.spec)),
+        ):
+            with pytest.raises(SpecValidationError, match="Duplicate DockerfileSpec target"):
+                DockerfileSpec.from_stages(*targets)
+
+    def test_a_shared_stage_name_with_different_specs_is_rejected(self) -> None:
+        first_base = ImageSpec.from_registry("alpine:3.20").with_stage("base")
+        second_base = ImageSpec.from_registry("alpine:3.21").with_stage("base")
+        first = ImageSpec.from_stage(first_base).with_stage("first")
+        second = ImageSpec.from_stage(second_base).with_stage("second")
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
+            DockerfileSpec.from_stages(first, second)
+
+    def test_a_sibling_from_shadowing_another_targets_stage_is_rejected(self) -> None:
+        stage = ImageSpec.from_registry("alpine:3.20").with_stage("base")
+        consumer = ImageSpec.from_registry("base").with_stage("consumer")
+
+        with pytest.raises(SpecValidationError, match="shadows an earlier build stage"):
+            DockerfileSpec.from_stages(stage, consumer)
+
+    def test_a_sibling_copy_from_image_shadowing_a_stage_is_rejected(self) -> None:
+        tools = ImageSpec.from_registry("ghcr.io/acme/tools:1.2").with_stage("tools")
+        consumer = (
+            ImageSpec.from_registry("alpine:3.20")
+            .copy_from_image("tools", "/bin/tool", "/usr/local/bin/tool")
+            .with_stage("consumer")
+        )
+
+        with pytest.raises(SpecValidationError, match=r"copy_from_image\('tools'\) shadows"):
+            DockerfileSpec.from_stages(tools, consumer)
+
+    def test_a_sibling_bind_mount_image_shadowing_a_stage_is_rejected(self) -> None:
+        tools = ImageSpec.from_registry("ghcr.io/acme/tools:1.2").with_stage("tools")
+        consumer = (
+            ImageSpec.from_registry("alpine:3.20")
+            .run_commands("ls /tools", mounts=[BindMount("/tools", from_image="tools")])
+            .with_stage("consumer")
+        )
+
+        with pytest.raises(SpecValidationError, match=r"BindMount\(from_image='tools'\) shadows"):
+            DockerfileSpec.from_stages(tools, consumer)
+
+    def test_stage_lookup_is_case_insensitive(self) -> None:
+        _, builder, api, _ = _shared_target_graph()
+
+        df = DockerfileSpec.from_stages(api)
+
+        assert df.stage("BUILDER") == builder
+        assert df.stage("api") == api
+
+    def test_stage_lookup_uses_the_emitted_stage_identity(self) -> None:
+        ancestor = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("internal")
+        inner = ImageSpec(
+            base="python:3.12-slim",
+            pin_digest=False,
+            stages=(ancestor,),
+            stage_name="internal",
+        )
+        df = DockerfileSpec.from_stages(inner.with_stage("api"))
+
+        selected = df.stage("api")
+        expected = replace(inner, stage_name=None).content_hash(client=None)
+
+        assert selected.name == "api"
+        assert selected.spec.content_hash(client=None) == expected
+        assert df.stages[-1].spec.content_hash(client=None) == expected
+
+    @pytest.mark.parametrize(
+        ("name", "match"),
+        [
+            pytest.param("missing", "available stages: api, base, builder", id="unknown"),
+            pytest.param("bad name", "Invalid target_stage", id="invalid-syntax"),
+        ],
+    )
+    def test_stage_lookup_rejects_a_name_the_file_cannot_select(
+        self, name: str, match: str
+    ) -> None:
+        _, _, api, _ = _shared_target_graph()
+
+        with pytest.raises(SpecValidationError, match=match):
+            DockerfileSpec.from_stages(api).stage(name)
+
+    def test_presentation_options_apply_once_across_every_stage(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+
+        text = DockerfileSpec.from_stages(api, worker).to_dockerfile(
+            header=["deploy: api", "deploy: worker"], comments=False
+        )
+
+        lines = text.splitlines()
+        assert lines[0] == "# syntax=docker/dockerfile:1.7"
+        assert lines[1:4] == ["# deploy: api", "# deploy: worker", ""]
+        assert text.count("# syntax=") == 1
+        assert "# run_commands(" not in text
+
+    def test_copy_parents_in_one_sibling_promotes_the_omitted_syntax(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+        parents_worker = worker.spec.copy(
+            "packages/a/pyproject.toml", "/work/", content_hash="sha256:abc", parents=True
+        ).with_stage("worker")
+
+        df = DockerfileSpec.from_stages(api, parents_worker)
+
+        assert df.to_dockerfile().splitlines()[0] == "# syntax=docker/dockerfile:1.20"
+        explicit = df.to_dockerfile(syntax="docker/dockerfile:1.7").splitlines()[0]
+        assert explicit == "# syntax=docker/dockerfile:1.7"
+
+    def test_portable_rendering_rejects_a_sibling_buildkit_only_feature(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+        parents_worker = worker.spec.copy(
+            "packages/a/pyproject.toml", "/work/", content_hash="sha256:abc", parents=True
+        ).with_stage("worker")
+
+        assert "# syntax=" not in DockerfileSpec.from_stages(api).to_dockerfile(buildkit=False)
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            DockerfileSpec.from_stages(api, parents_worker).to_dockerfile(buildkit=False)
+
+    async def test_resolve_digests_resolves_each_unique_reference_once(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+        calls: list[str] = []
+
+        pins = await DockerfileSpec.from_stages(api, worker).resolve_digests(
+            resolver=_recording_resolver(calls)
+        )
+
+        assert calls == [
+            "alpine:3.20",
+            "ghcr.io/acme/api-assets:1.0",
+            "ghcr.io/acme/tools:1.2",
+            "ghcr.io/acme/worker-assets:1.0",
+        ]
+        assert list(pins) == calls
+
+    @pytest.mark.parametrize(
+        ("target_stage", "expected"),
+        [
+            pytest.param(
+                "api",
+                [
+                    "alpine:3.20",
+                    "ghcr.io/acme/api-assets:1.0",
+                    "ghcr.io/acme/tools:1.2",
+                ],
+                id="selected-stage",
+            ),
+            pytest.param("builder", ["alpine:3.20"], id="ancestor-stage"),
+            pytest.param(
+                "WORKER",
+                [
+                    "alpine:3.20",
+                    "ghcr.io/acme/worker-assets:1.0",
+                    "ghcr.io/acme/tools:1.2",
+                ],
+                id="case-insensitive-sibling",
+            ),
+        ],
+    )
+    async def test_resolve_digests_scopes_to_one_target_stage(
+        self, target_stage: str, expected: list[str]
+    ) -> None:
+        _, _, api, worker = _shared_target_graph()
+        calls: list[str] = []
+
+        await DockerfileSpec.from_stages(api, worker).resolve_digests(
+            resolver=_recording_resolver(calls), target_stage=target_stage
+        )
+
+        assert calls == expected
+
+    async def test_resolve_digests_rejects_an_unknown_target_before_any_lookup(self) -> None:
+        _, _, api, _ = _shared_target_graph()
+        calls: list[str] = []
+
+        with pytest.raises(SpecValidationError, match="Unknown target_stage"):
+            await DockerfileSpec.from_stages(api).resolve_digests(
+                resolver=_recording_resolver(calls), target_stage="missing"
+            )
+
+        assert calls == []
+
+    async def test_resolve_digests_requires_exactly_one_provider(self) -> None:
+        _, _, api, _ = _shared_target_graph()
+        df = DockerfileSpec.from_stages(api)
+
+        with pytest.raises(SpecValidationError, match="exactly one of 'client' or 'resolver'"):
+            await df.resolve_digests()
+        with pytest.raises(SpecValidationError, match="exactly one of 'client' or 'resolver'"):
+            await df.resolve_digests(client=MagicMock(), resolver=_recording_resolver([]))
+
+    async def test_targeted_resolution_ignores_a_sibling_buildkit_only_layer(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+        parents_worker = worker.spec.copy(
+            "packages/a/pyproject.toml", "/work/", content_hash="sha256:abc", parents=True
+        ).with_stage("worker")
+        df = DockerfileSpec.from_stages(api, parents_worker)
+        calls: list[str] = []
+
+        await df.resolve_digests(
+            resolver=_recording_resolver(calls), buildkit=False, target_stage="api"
+        )
+
+        assert calls == [
+            "alpine:3.20",
+            "ghcr.io/acme/api-assets:1.0",
+            "ghcr.io/acme/tools:1.2",
+        ]
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            await df.resolve_digests(resolver=_recording_resolver([]), buildkit=False)
+
+    def test_resolved_digests_must_cover_every_emitted_stage(self) -> None:
+        _, _, api, worker = _shared_target_graph()
+
+        with pytest.raises(SpecValidationError, match="missing digest"):
+            DockerfileSpec.from_stages(api, worker).to_dockerfile(
+                resolved_digests={"alpine:3.20": _sha256_digest("ab")}
+            )
+
+    async def test_a_pinned_dockerfile_round_trips_through_load_dockerfile_pins(
+        self, tmp_path: Path
+    ) -> None:
+        _, _, api, worker = _shared_target_graph()
+        df = DockerfileSpec.from_stages(api, worker)
+        pins = await df.resolve_digests(resolver=_recording_resolver([]))
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(df.to_dockerfile(resolved_digests=pins), encoding="utf-8")
+
+        loaded = load_dockerfile_pins(dockerfile)
+
+        assert loaded == pins
+        assert df.stage("api").spec.content_hash(resolved_digests=loaded) == api.spec.content_hash(
+            resolved_digests=pins
+        )
+        assert df.stage("worker").spec.tag(
+            "acme/worker", resolved_digests=loaded
+        ) == worker.spec.tag("acme/worker", resolved_digests=pins)

@@ -274,6 +274,29 @@ so changes to the stage's spec bust the cache. Both fields are validated when
 the stage is constructed: an invalid stage name or a non-`ImageSpec` body
 raises immediately.
 
+### `DockerfileSpec`
+
+A frozen, multi-target Dockerfile composed from named stages, created by
+`DockerfileSpec.from_stages(...)`:
+
+```python
+@dataclass(frozen=True)
+class DockerfileSpec:
+    targets: tuple[StageSpec, ...]
+```
+
+| Member | Returns | Notes |
+|--------|---------|-------|
+| `from_stages(*stages)` | `DockerfileSpec` | Compose one or more `StageSpec` targets into a single Dockerfile. Raises `TypeError` for a non-`StageSpec` target and `ValueError` for an empty `targets`, a target name repeated in any casing, or a union graph that would resolve ambiguously. See [Multi-target Dockerfiles](#multi-target-dockerfiles). |
+| `stages` | `tuple[StageSpec, ...]` | Every emitted stage in deterministic depth-first topological order, deduplicated case-insensitively. |
+| `stage(name)` | `StageSpec` | Look an emitted stage up by name, matched case-insensitively; an unknown or invalid name raises `ValueError`. |
+| `to_dockerfile(*, buildkit=True, syntax="docker/dockerfile:1.7", resolved_digests=None, header=None, comments=True)` | `str` | Render every stage once. Pure: no Docker or network I/O. Arguments behave as they do for `ImageSpec.to_dockerfile()`, and `resolved_digests` must cover every eligible unpinned reference in the file. |
+| `resolve_digests(*, client=None, resolver=None, buildkit=True, target_stage=None)` | awaitable | **Async.** Resolve each unique unpinned reference in the file once. `target_stage` narrows resolution to one target and its transitive upstream stages. |
+
+`DockerfileSpec` deliberately has no `build()`, `content_hash()`, or `tag()`:
+build a target with `await df.stage("api").spec.build(...)`, so an image's
+identity stays the identity of the stage it was built from.
+
 ## Build targets
 
 `build()` accepts a target that determines the output format and result type.
@@ -780,6 +803,101 @@ assert runtime_a.content_hash(client=None) != runtime_b.content_hash(client=None
 To build one named stage instead of the full runtime image, pass `target_stage=`
 to `build()`; see [Stage targeting and cache
 bypass](#stage-targeting-and-cache-bypass).
+
+### Multi-target Dockerfiles
+
+When several images share upstream stages (an `api` and a `worker` built from
+the same `base` and `builder`), compose them into one Dockerfile with
+`DockerfileSpec`. Each target is a `StageSpec`, so every stage keeps one
+definition and one content hash:
+
+```python
+from pathlib import Path
+
+from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
+
+base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
+builder = ImageSpec.from_stage(base).run_commands("make -C /app").with_stage("builder")
+api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
+worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
+
+df = DockerfileSpec.from_stages(api, worker)
+print(df.to_dockerfile())
+```
+
+The emitted file carries each stage once, in emitted order:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM python:3.12-slim AS base
+
+FROM base AS builder
+
+# run_commands("make -C /app")
+RUN make -C /app
+
+FROM builder AS api
+
+# cmd(["uvicorn", "app.main:app"])
+CMD ["uvicorn", "app.main:app"]
+
+FROM builder AS worker
+
+# cmd(["python", "-m", "app.worker"])
+CMD ["python", "-m", "app.worker"]
+```
+
+Emission order is deterministic: depth-first topological order, deduplicated
+case-insensitively, so shared upstream stages come before their first consumer
+and sibling targets keep the order you listed them, `from_stages(api, worker)`
+emits `base, builder, api, worker`. A target that is an ancestor of another
+target is still emitted once, before its descendant, whichever order you list
+them in. `df.stage("builder")` returns any emitted stage by name, matched
+case-insensitively.
+
+The union graph is validated when the `DockerfileSpec` is constructed, before
+any I/O. A raw `ImageSpec` target (build it with `.with_stage(name)` first), an
+empty or non-tuple `targets`, a target name repeated in any casing, two
+different specs sharing a stage name, and a `FROM` / `copy_from_image()` /
+`BindMount(from_image=...)` reference that another target's stage name would
+shadow in the composed file all fail there with `TypeError`/`ValueError`
+instead of rendering a Dockerfile a builder resolves differently.
+
+`to_dockerfile()` accepts the same `buildkit`, `syntax`, `resolved_digests`,
+`header`, and `comments` arguments as `ImageSpec.to_dockerfile()` and applies
+them to the whole file, including promoting an omitted `syntax=` to
+`docker/dockerfile:1.20` when any emitted stage copies with `parents=True`.
+`await df.resolve_digests(...)` resolves each unique unpinned reference once
+across the emitted stages; pass `target_stage=` to resolve only one target and
+its transitive upstream stages.
+
+A composed file is one build context for every target, so a `copy()` source
+renders as written and must be resolvable from the context you build with.
+`context_dir` stays a host-side root that `ImageSpec.build()` applies while
+staging sources; it never appears in the Dockerfile, so top-level targets rooted
+at different directories cannot be built from one committed file and a single
+build context.
+
+`DockerfileSpec` renders and pins the file only: `ImageSpec` remains the owner of
+`build()`, `content_hash()`, and `tag()`, so a target is built through its
+stage. That keeps one committed Dockerfile as the single source of pins, which
+Dependabot can refresh:
+
+```python
+import docker
+
+client = docker.from_env()
+pins = await df.resolve_digests(client=client)
+Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
+
+# Later, read the committed pins instead of resolving digests again.
+pins = load_dockerfile_pins("Dockerfile")
+built = await df.stage("api").spec.build("team/api", resolved_digests=pins)
+```
+
+See [Reading digest pins from a
+Dockerfile](#reading-digest-pins-from-a-dockerfile) for the loader's
+Dependabot coverage.
 
 ## copy() with content hashing
 

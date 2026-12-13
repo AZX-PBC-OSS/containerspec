@@ -1145,12 +1145,14 @@ def validate_invocation_identity(
     return validated_build_args, validated_platform, validated_syntax
 
 
-def _resolve_stage(value: object, *, field: str, available: Mapping[str, str]) -> str:
-    """Validate one stage name and canonicalize it against the spec's stage universe.
+def resolve_stage(value: object, *, field: str, available: Mapping[str, str]) -> str:
+    """Validate one stage name and canonicalize it against a known stage universe.
 
     ``available`` maps case-folded stage names to their declared spelling. An
     unknown name raises :class:`SpecValidationError` naming every stage the spec
-    offers, or noting that it defines none.
+    offers, or noting that it defines none. This is the shared resolution step
+    behind ``target_stage``, ``no_cache_filter``, and an emitted Dockerfile's
+    stage lookup, so every caller rejects and reports stage names the same way.
     """
     stage_name = validate_stage_name(value, field=field)
     declared = available.get(stage_name.lower())
@@ -1180,7 +1182,7 @@ def validate_target_stage(value: object, *, available: Mapping[str, str] | None)
         return None
     if available is None:
         return validate_stage_name(value, field="target_stage")
-    return _resolve_stage(value, field="target_stage", available=available)
+    return resolve_stage(value, field="target_stage", available=available)
 
 
 def validate_no_cache_filter(
@@ -1209,7 +1211,7 @@ def validate_no_cache_filter(
         stage_name = (
             validate_stage_name(element, field="no_cache_filter stage")
             if available is None
-            else _resolve_stage(element, field="no_cache_filter stage", available=available)
+            else resolve_stage(element, field="no_cache_filter stage", available=available)
         )
         key = stage_name.lower()
         if key in seen:

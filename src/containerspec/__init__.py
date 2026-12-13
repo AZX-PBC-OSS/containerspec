@@ -73,7 +73,7 @@ from containerspec.layers import (
     ZypperInstall,
 )
 from containerspec.rootfs import MissingToolError
-from containerspec.spec import ImageSpec, StageSpec
+from containerspec.spec import DockerfileSpec, ImageSpec, StageSpec
 from containerspec.targets import (
     AtomicCacheTarget,
     BuildTarget,
@@ -115,6 +115,7 @@ __all__ = [
     "DnfInstall",
     "DockerBackend",
     "DockerTarget",
+    "DockerfileSpec",
     "Entrypoint",
     "Env",
     "Expose",

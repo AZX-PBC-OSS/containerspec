@@ -1817,6 +1817,23 @@ class TestTargetStageIdentity:
             client=None
         )
 
+    def test_suppressed_inner_stage_name_does_not_conflict_with_an_ancestor(self) -> None:
+        ancestor = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("internal")
+        inner = ImageSpec(
+            base="python:3.12-slim",
+            pin_digest=False,
+            stages=(ancestor,),
+            stage_name="internal",
+        )
+        builder = inner.with_stage("builder")
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, stage_name="runtime"
+        ).copy_from_stage(builder, "/build", "/build")
+
+        assert spec.content_hash(client=None, target_stage="builder") == replace(
+            inner, stage_name=None
+        ).content_hash(client=None)
+
     def test_tag_uses_the_selected_stage_hash(self) -> None:
         spec = self._multistage()
         targeted_hash = spec.content_hash(client=None, target_stage="builder")

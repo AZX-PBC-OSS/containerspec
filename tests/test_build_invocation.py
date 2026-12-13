@@ -1051,6 +1051,35 @@ class TestTargetStageBuild:
             )
 
     @pytest.mark.asyncio
+    async def test_targeted_build_suppresses_the_selected_specs_inner_stage_alias(self) -> None:
+        ancestor = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("internal")
+        inner = ImageSpec(
+            base="python:3.12-slim",
+            pin_digest=False,
+            stages=(ancestor,),
+            stage_name="internal",
+        )
+        builder = inner.with_stage("builder")
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/build", "/build"
+        )
+
+        backend = FakeBackend()
+        result = await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=backend, target_stage="builder"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == spec.tag("warden/test", client=None, target_stage="builder")
+        from_lines = [
+            line for line in backend.calls[0]["dockerfile"].splitlines() if line.startswith("FROM ")
+        ]
+        assert from_lines == [
+            "FROM alpine:3.20 AS internal",
+            "FROM python:3.12-slim AS builder",
+        ]
+
+    @pytest.mark.asyncio
     async def test_targeted_build_rejects_a_conflicting_full_graph_before_io(self) -> None:
         shared_a = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)

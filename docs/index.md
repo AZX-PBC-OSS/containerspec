@@ -23,6 +23,12 @@ reuse the same configuration without rebuilding from scratch.
   instead (matched case-insensitively; its tag is the selected stage's own
   standalone identity, `BuiltImage.uid`/`hf_home` come from that stage, and only
   that stage's reachable subgraph is staged and rendered).
+- **Multi-target Dockerfiles** via `DockerfileSpec.from_stages(api, worker)`,
+  which composes sibling targets that share upstream stages into one
+  deterministic, digest-pinned Dockerfile, with eager union-graph validation and
+  one `resolve_digests()` pass over the whole file. Builds stay on `ImageSpec`,
+  so each target keeps its stage's cache identity and the committed Dockerfile
+  can be refreshed by Dependabot.
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax,
   cache mounts, and bind mount flags by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch

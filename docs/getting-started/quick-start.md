@@ -159,6 +159,52 @@ files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
 
+### Multi-target Dockerfiles
+
+Sibling images that share upstream stages (an `api` and a `worker` built from
+the same `base` and `builder`) go in one file with `DockerfileSpec`:
+
+```python
+import asyncio
+from pathlib import Path
+
+import docker
+
+from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
+
+base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
+builder = ImageSpec.from_stage(base).run_commands("make -C /app").with_stage("builder")
+api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
+worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
+
+df = DockerfileSpec.from_stages(api, worker)
+print([stage.name for stage in df.stages])  # ['base', 'builder', 'api', 'worker']
+
+# Pin every reference once and commit the rendered file:
+client = docker.from_env()
+pins = asyncio.run(df.resolve_digests(client=client))
+Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
+
+# Build a target from the committed pins, with no registry lookup:
+pins = load_dockerfile_pins("Dockerfile")
+api_image = asyncio.run(df.stage("api").spec.build("team/api", resolved_digests=pins))
+```
+
+Emission order is deterministic (depth-first topological, deduplicated
+case-insensitively), so shared upstream stages come before their first consumer
+and sibling targets keep the order you listed them. The union graph is validated
+when the `DockerfileSpec` is constructed, so a repeated target name, two specs
+sharing a stage name, or a `FROM`/`copy_from_image()` reference that another
+target's stage name would shadow fails with `ValueError` before any I/O rather
+than rendering an ambiguous file. `to_dockerfile()` takes the same `buildkit`,
+`syntax`, `resolved_digests`, `header`, and `comments` arguments as
+`ImageSpec.to_dockerfile()`, and `resolve_digests(target_stage=...)` resolves
+only one target and its upstream stages.
+
+`DockerfileSpec` renders and pins the file only. `build()`, `content_hash()`,
+and `tag()` stay on `ImageSpec`, so a target is built and tagged through its
+stage and shares that stage's cache identity.
+
 ## Stage targeting and cache bypass
 
 `build()` can build one named stage and can force layers to rebuild:

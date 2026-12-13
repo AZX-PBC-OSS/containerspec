@@ -38,14 +38,12 @@ def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
         raise RuntimeError(f"Digest resolution failed for {ref!r}: {err}") from err
 
 
-def _collect_unpinned_refs_from_specs(
-    specs: Sequence[ImageSpec], *, buildkit: bool
-) -> tuple[str, ...]:
+def collect_unpinned_refs(specs: Sequence[ImageSpec], *, buildkit: bool) -> tuple[str, ...]:
     """Collect deduplicated unpinned image refs across an emitted spec sequence.
 
     Validates ``buildkit=False`` compatibility for every layer in the sequence
-    before returning, so a span portable rendering cannot express fails before any
-    registry work.
+    before returning, so a layer that portable rendering cannot express fails
+    before any registry work.
     """
     if not buildkit:
         # A layer that portable rendering cannot express is already known to be
@@ -101,11 +99,11 @@ def validate_resolved_digest_entries(resolved_digests: object) -> dict[str, str]
     return validated
 
 
-def _require_complete_from_specs(
+def require_complete_digests(
     specs: Sequence[ImageSpec], resolved_digests: Mapping[str, str], *, buildkit: bool
 ) -> None:
     """Require a validated mapping to cover every eligible unpinned ref in ``specs``."""
-    required_refs = _collect_unpinned_refs_from_specs(specs, buildkit=buildkit)
+    required_refs = collect_unpinned_refs(specs, buildkit=buildkit)
     missing = [ref for ref in required_refs if ref not in resolved_digests]
     if missing:
         missing_str = ", ".join(repr(ref) for ref in missing)
@@ -125,9 +123,24 @@ def require_complete_resolved_digests(
     Extra valid entries are accepted and inert, so a caller may share one pin
     mapping across several build targets.
     """
-    _require_complete_from_specs(
-        collected_specs(resolved.spec), resolved_digests, buildkit=buildkit
-    )
+    require_complete_digests(collected_specs(resolved.spec), resolved_digests, buildkit=buildkit)
+
+
+def validate_spec_digests(
+    specs: Sequence[ImageSpec],
+    resolved_digests: object,
+    *,
+    buildkit: bool,
+) -> dict[str, str]:
+    """Validate caller-supplied ``resolved_digests`` against an emitted spec sequence.
+
+    A malformed mapping fails eagerly, and completeness is required only for
+    refs in ``specs``, so a caller sharing one mapping across several targets may
+    leave another target's pins out. Extra valid entries are accepted and inert.
+    """
+    validated = validate_resolved_digest_entries(resolved_digests)
+    require_complete_digests(specs, validated, buildkit=buildkit)
+    return validated
 
 
 def validate_resolved_digests(
@@ -136,17 +149,17 @@ def validate_resolved_digests(
     *,
     buildkit: bool,
 ) -> dict[str, str]:
-    """Validate caller-supplied ``resolved_digests`` and verify completeness.
+    """Validate caller-supplied ``resolved_digests`` and verify reachable completeness.
 
     A malformed mapping fails eagerly, and completeness is required only for
     refs reachable from the resolved target.
     """
-    validated = validate_resolved_digest_entries(resolved_digests)
-    _require_complete_from_specs(collected_specs(resolved.spec), validated, buildkit=buildkit)
-    return validated
+    return validate_spec_digests(
+        collected_specs(resolved.spec), resolved_digests, buildkit=buildkit
+    )
 
 
-async def _resolve_digests_for_specs(
+async def resolve_spec_digests(
     specs: Sequence[ImageSpec],
     *,
     client: Any = None,
@@ -163,7 +176,7 @@ async def _resolve_digests_for_specs(
             f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"
         )
 
-    refs = _collect_unpinned_refs_from_specs(specs, buildkit=buildkit)
+    refs = collect_unpinned_refs(specs, buildkit=buildkit)
     if not refs:
         return {}
 
@@ -198,7 +211,7 @@ async def resolve_digests(
 ) -> dict[str, str]:
     """Resolve manifest digests for the unpinned image references of one build target."""
     resolved_target = resolve_target_stage(spec, target_stage)
-    return await _resolve_digests_for_specs(
+    return await resolve_spec_digests(
         collected_specs(resolved_target.spec),
         client=client,
         resolver=resolver,
@@ -210,7 +223,7 @@ def resolve_all_digests(resolved: ResolvedTarget, *, client: Any, buildkit: bool
     """Resolve registry digests once for every unique pinned ref of one build target."""
     if client is None:
         return {}
-    refs = _collect_unpinned_refs_from_specs(collected_specs(resolved.spec), buildkit=buildkit)
+    refs = collect_unpinned_refs(collected_specs(resolved.spec), buildkit=buildkit)
     resolved_digests: dict[str, str] = {}
     for ref in refs:
         registry_data = client.images.get_registry_data(ref)

@@ -68,6 +68,7 @@ from containerspec.validation import (
     SpecValidationError,
     validate_bool,
     validate_context_dir,
+    validate_dockerfile_header,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
@@ -106,10 +107,13 @@ def _require_image_spec(spec: object) -> None:
         raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
 
 
-def _require_stage_spec(stage: object) -> StageSpec:
+def _require_stage_spec(stage: object, *, field: str = "stage") -> StageSpec:
     """Reject a non-``StageSpec`` argument at the construction boundary."""
     if not isinstance(stage, StageSpec):
-        raise TypeError(f"stage must be a StageSpec, got {type(stage).__name__}")
+        raise TypeError(
+            f"{field} must be a StageSpec, got {type(stage).__name__}; "
+            "create one with ImageSpec.with_stage(name)"
+        )
     return stage
 
 
@@ -127,6 +131,189 @@ class StageSpec(_StageHandle):
     def __post_init__(self) -> None:
         validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
+
+
+@dataclass(frozen=True)
+class DockerfileSpec:
+    """A multi-target Dockerfile composed from named build stages.
+
+    Each :attr:`targets` entry is one ``--target`` the rendered file can build:
+    a ``StageSpec`` such as ``spec.with_stage("api")``. Targets may share
+    upstream stages, so sibling images that differ only in their final stage are
+    built from one deterministic, digest-pinned Dockerfile::
+
+        base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
+        builder = ImageSpec.from_stage(base).apt_install("build-essential").with_stage("builder")
+        api = ImageSpec.from_stage(builder).run_commands("serve-api").with_stage("api")
+        worker = ImageSpec.from_stage(builder).run_commands("run-worker").with_stage("worker")
+
+        df = DockerfileSpec.from_stages(api, worker)
+        pins = await df.resolve_digests(client=client)
+        Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
+
+    The union graph is validated when the Dockerfile spec is constructed, so a
+    duplicate, shadowed, or conflicting stage name fails there instead of
+    rendering a file a builder would resolve differently. ``DockerfileSpec``
+    renders the file and resolves its digests only: :class:`ImageSpec` stays the
+    owner of ``build()``, ``content_hash()``, and ``tag()``, so a team builds and
+    tags one target with ``await df.stage("api").spec.build(...)``.
+    """
+
+    targets: tuple[StageSpec, ...]
+
+    def __post_init__(self) -> None:
+        validate_tuple(self.targets, field="targets")
+        if not self.targets:
+            raise SpecValidationError("DockerfileSpec requires at least one target stage")
+        declared: dict[str, str] = {}
+        for target in self.targets:
+            validated = _require_stage_spec(target, field="DockerfileSpec target")
+            # Two identical targets collapse to the same name, so the duplicate
+            # check catches them before the union graph deduplicates them silently.
+            key = validated.name.lower()
+            existing = declared.get(key)
+            if existing is not None:
+                raise SpecValidationError(
+                    f"Duplicate DockerfileSpec target {validated.name!r} "
+                    f"(already targeting {existing!r}); target stage names must be distinct "
+                    "when compared case-insensitively"
+                )
+            declared[key] = validated.name
+        _graph.collect_target_stages(self.targets)
+
+    @classmethod
+    def from_stages(cls, *stages: StageSpec) -> DockerfileSpec:
+        """Compose several named stages as the build targets of one Dockerfile."""
+        return cls(targets=stages)
+
+    @property
+    def stages(self) -> tuple[StageSpec, ...]:
+        """Every stage the Dockerfile emits, in deterministic topological order.
+
+        Depth-first post-order over :attr:`targets` in caller order, deduplicated
+        case-insensitively: a stage several targets share is emitted once, before
+        its first consumer, and sibling leaf targets emit in the order the caller
+        listed them, so ``from_stages(api, worker)`` emits ``base, builder, api,
+        worker``. Returned specs suppress any inner ``ImageSpec.stage_name``
+        to match the identity of the block the file emits.
+        """
+        return _graph.collect_target_stages(self.targets)
+
+    def stage(self, name: str) -> StageSpec:
+        """Return one emitted stage by name, matched case-insensitively.
+
+        The returned spec follows the emitted block's identity: any inner
+        ``ImageSpec.stage_name`` is suppressed in favour of ``StageSpec.name``,
+        so building or hashing it cannot revive an alias the file does not emit.
+
+        Raises:
+            ValueError: If ``name`` falls outside BuildKit's stage-name grammar or
+                the Dockerfile defines no stage of that name.
+        """
+        return _graph.resolve_dockerfile_target(self.stages, name)
+
+    def to_dockerfile(
+        self,
+        *,
+        buildkit: bool = True,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
+    ) -> str:
+        """Render this multi-target Dockerfile. Pure: no Docker or network I/O.
+
+        Every stage in :attr:`stages` is emitted exactly once, in that order, so
+        each ``StageSpec.name`` is the ``--target`` a builder selects. The
+        ``syntax``, ``buildkit``, ``resolved_digests``, ``header``, and
+        ``comments`` arguments behave exactly as they do for
+        :meth:`ImageSpec.to_dockerfile`, except that an omitted ``syntax=`` is
+        promoted to ``docker/dockerfile:1.20`` while any emitted stage uses
+        ``copy(..., parents=True)``. ``resolved_digests`` must cover every
+        eligible unpinned reference in the whole file (extra valid entries are
+        allowed), so the mapping :meth:`resolve_digests` returns pins the whole
+        file a team commits for Dependabot to refresh.
+
+        Raises:
+            ValueError: If ``syntax`` or ``header`` is malformed, if
+                ``resolved_digests`` is malformed or misses a reference the file
+                emits, or if ``buildkit=False`` is incompatible with a layer in
+                any emitted stage.
+        """
+        if syntax is not None:
+            validate_image_ref(syntax, field="syntax")
+        header_lines = validate_dockerfile_header(header)
+        include_comments = validate_bool(comments, field="comments")
+        stages = self.stages
+        digests = (
+            _digests.validate_spec_digests(
+                tuple(stage.spec for stage in stages), resolved_digests, buildkit=buildkit
+            )
+            if resolved_digests is not None
+            else None
+        )
+        return _graph.render_stage_sequence(
+            tuple((stage.spec, stage.name) for stage in stages),
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=digests or {},
+            header_lines=header_lines,
+            comments=include_comments,
+        )
+
+    async def resolve_digests(
+        self,
+        *,
+        client: Any = None,
+        resolver: Callable[[str], str | Awaitable[str]] | None = None,
+        buildkit: bool = True,
+        target_stage: str | None = None,
+    ) -> dict[str, str]:
+        """Resolve manifest digests for this Dockerfile's unpinned image references.
+
+        Collects every unique eligible unpinned reference across the emitted
+        stages (base images, ``copy_from_image()`` references,
+        ``BindMount(from_image=...)`` references, and custom
+        ``add_python(uv_version=...)`` images when ``buildkit=True``) and resolves
+        each one once, so the returned mapping pins the whole file.
+
+        Args:
+            client: A Docker SDK client exposing ``client.images.get_registry_data(ref)``.
+                Blocking lookups are offloaded via ``asyncio.to_thread``. Mutually
+                exclusive with ``resolver``.
+            resolver: A sync or async callable accepting an image reference ``str``
+                and returning an OCI digest string. Sync callables are offloaded via
+                ``asyncio.to_thread``. Mutually exclusive with ``client``.
+            buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
+                rendering (``False``). A layer portable rendering cannot express in
+                the resolved scope raises ``ValueError`` before any I/O.
+            target_stage: Resolve only the references reachable from one emitted
+                stage and its transitive upstream stages, so a targeted pin mapping
+                never resolves a sibling target's references. The scope is exactly
+                the stages the file emits for that target. Names are matched
+                case-insensitively; an invalid or unknown name raises ``ValueError``
+                before any I/O.
+
+        Returns:
+            A fresh ``dict[str, str]`` mapping each resolved image reference to its
+            validated OCI digest.
+
+        Raises:
+            ValueError: If neither or both of ``client`` and ``resolver`` are given,
+                if ``buildkit=False`` is incompatible with a reachable layer, or if
+                ``target_stage`` is invalid or unknown.
+            TypeError: If ``resolver`` is not callable.
+            RuntimeError: If the client or resolver returns a malformed digest.
+        """
+        stages = self.stages
+        if target_stage is None:
+            specs = tuple(stage.spec for stage in stages)
+        else:
+            target = _graph.resolve_dockerfile_target(stages, target_stage)
+            specs = tuple(stage.spec for stage in _graph.collect_target_stages((target,)))
+        return await _digests.resolve_spec_digests(
+            specs, client=client, resolver=resolver, buildkit=buildkit
+        )
 
 
 def _normalize_copy_src(src: object) -> str | tuple[str, ...]:

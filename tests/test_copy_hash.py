@@ -338,6 +338,20 @@ class TestParentsCopyCanonicalIdentity:
         assert self._source_identity(first) != self._source_identity(second)
         assert first.content_hash(client=None) != second.content_hash(client=None)
 
+    def test_parent_preserved_symlink_assisted_escape_and_reenter_raises(
+        self, tmp_path: Path
+    ) -> None:
+        """A ``COPY --parents`` source is hashed through the same containment check."""
+        from containerspec import SpecValidationError
+
+        repo = self._workspace(tmp_path)
+        package = repo / "packages" / "a"
+        (package / "a").symlink_to(".")
+        (package / "link").symlink_to("a/../a/mod.py")
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            self._base(repo).copy("packages/a", "/app/", parents=True)
+
     def test_parent_preserved_directory_root_mode_changes_identity(self, tmp_path: Path) -> None:
         """Unlike a flat directory copy, --parents places the source directory itself."""
         repo = self._workspace(tmp_path)
@@ -643,6 +657,34 @@ class TestValidationErrors:
         (tree / "alias").symlink_to("hop")
 
         with pytest.raises(ValueError, match="outside the copied directory"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
+
+    @pytest.mark.parametrize(
+        ("links", "link_rel"),
+        [
+            pytest.param({"a": "."}, "link.txt", id="dot-symlink"),
+            pytest.param({"sub/a": ".."}, "sub/link.txt", id="nested-parent-symlink"),
+        ],
+    )
+    def test_copy_symlink_assisted_escape_and_reenter_raises(
+        self, tmp_path: Path, links: dict[str, str], link_rel: str
+    ) -> None:
+        """An intra-tree link that cancels a ``..`` still walks above the copied tree.
+
+        ``a/../tree/target.txt`` resolves back inside the tree, so the final
+        whole-target check alone accepts it even though an intermediate directory
+        on the way left the tree.
+        """
+        from containerspec import ImageSpec, SpecValidationError
+
+        tree = tmp_path / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "target.txt").write_text("inside\n")
+        for relative, target in links.items():
+            (tree / relative).symlink_to(target)
+        (tree / link_rel).symlink_to("a/../tree/target.txt")
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
             ImageSpec.from_registry("base", pin_digest=False).copy(str(tree), "/app")
 
 
@@ -2238,6 +2280,19 @@ class TestCopyContextDir:
 
         with pytest.raises(ValueError, match="outside copy\\(\\) context_dir"):
             self._spec(root, "linked/missing.txt", "/app/missing.txt")
+
+    def test_symlink_assisted_escape_and_reenter_under_the_root_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        """A context-relative tree rejects links that walk above it and come back by name."""
+        from containerspec import SpecValidationError
+
+        root = self._write_project(tmp_path / "repo")
+        (root / "web" / "a").symlink_to(".")
+        (root / "web" / "link.txt").symlink_to("a/../web/index.html")
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            self._spec(root, "web", "/app")
 
     def test_symlinked_context_root_is_resolved_for_a_dot_source(self, tmp_path: Path) -> None:
         root = self._write_project(tmp_path / "real")

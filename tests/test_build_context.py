@@ -339,6 +339,27 @@ class TestBindMountStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_bind_directory_rejects_a_symlink_assisted_escape_and_reenter(
+        self, tmp_path: Path
+    ) -> None:
+        """A staged bind directory gets the same containment check as ``copy()``."""
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "app.py").write_text("x = 1\n")
+        (root / "web" / "a").symlink_to(".")
+        (root / "web" / "link").symlink_to("a/../web/app.py")
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=root
+        ).run_commands(
+            "ls /src", mounts=[BindMount("/src", source="web", content_hash="sha256:abc")]
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
     def test_equivalent_relative_spellings_share_staging_between_copy_and_bind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1100,12 +1121,16 @@ class TestStagedContextLiteralGlobSource:
 
 class TestStagedContextSymlinksAndIntegrity:
     def test_intra_tree_symlinks_are_staged_verbatim(self, tmp_path: Path) -> None:
-        """Intra-tree relative links stay links: sibling, parent, cycle, dangling, loop."""
+        """Intra-tree relative links stay links, including through directory aliases."""
         root = tmp_path / "tree"
         (root / "sub").mkdir(parents=True)
         (root / "target.txt").write_text("hello\n")
+        (root / "sub" / "nested.txt").write_text("nested\n")
         (root / "link.txt").symlink_to("target.txt")
         (root / "sub" / "up.txt").symlink_to("../target.txt")
+        (root / "alias").symlink_to("sub")
+        (root / "through-alias.txt").symlink_to("alias/nested.txt")
+        (root / "alias-parent.txt").symlink_to("alias/../target.txt")
         (root / "loop").symlink_to(".")
         (root / "dangling.txt").symlink_to("missing.txt")
         (root / "ping").symlink_to("pong")
@@ -1117,6 +1142,8 @@ class TestStagedContextSymlinksAndIntegrity:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert os.readlink(staged_root / "link.txt") == "target.txt"
             assert os.readlink(staged_root / "sub" / "up.txt") == "../target.txt"
+            assert os.readlink(staged_root / "through-alias.txt") == "alias/nested.txt"
+            assert os.readlink(staged_root / "alias-parent.txt") == "alias/../target.txt"
             assert os.readlink(staged_root / "loop") == "."
             assert os.readlink(staged_root / "dangling.txt") == "missing.txt"
             assert os.readlink(staged_root / "ping") == "pong"
@@ -1280,20 +1307,32 @@ class TestStagedContextSymlinksAndIntegrity:
         assert _leaked_context_dirs() == before
 
     @pytest.mark.parametrize(
-        ("link_rel", "target"),
+        ("links", "link_rel", "target"),
         [
-            pytest.param("link.txt", "/etc/hostname", id="absolute-target"),
-            pytest.param("link.txt", "../outside.txt", id="parent-escape"),
-            pytest.param("sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+            pytest.param({}, "link.txt", "/etc/hostname", id="absolute-target"),
+            pytest.param({}, "link.txt", "../outside.txt", id="parent-escape"),
+            pytest.param({}, "sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+            pytest.param(
+                {"a": "."}, "link.txt", "a/../tree/target.txt", id="dot-symlink-walks-above"
+            ),
+            pytest.param(
+                {"sub/a": ".."},
+                "sub/link.txt",
+                "a/../tree/target.txt",
+                id="nested-parent-symlink-walks-above",
+            ),
         ],
     )
     def test_escaping_symlink_rejected_at_staging(
-        self, tmp_path: Path, link_rel: str, target: str
+        self, tmp_path: Path, links: dict[str, str], link_rel: str, target: str
     ) -> None:
         """content_hash= skips construction-time hashing, never containment validation."""
         tree = tmp_path / "tree"
         (tree / "sub").mkdir(parents=True)
+        (tree / "target.txt").write_text("inside\n")
         (tmp_path / "outside.txt").write_text("outside\n")
+        for relative, link_target in links.items():
+            (tree / relative).symlink_to(link_target)
         (tree / link_rel).symlink_to(target)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(tree), "/app", content_hash="sha256:abc"
@@ -2651,6 +2690,46 @@ class TestRepoRelativeContextStaging:
             assert str(root) not in dockerfile
         finally:
             cleanup_build_context(context_dir)
+
+    def test_repo_relative_source_rejects_a_symlink_materialized_during_staging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Post-copy validation resolves every intermediate directory of a staged link.
+
+        ``a/../web/logo.png`` resolves back inside the staged ``web`` tree, so the
+        re-entry is only visible once the intermediate directory above it is resolved.
+        """
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n")
+        (root / "web" / "logo.png").write_bytes(b"logo")
+        (root / "web" / "a").symlink_to(".")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "web", "/srv/web", content_hash="sha256:abc"
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_after_replacement(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+            dirs_exist_ok: bool = False,
+        ) -> Path:
+            (root / "web" / "index.html").unlink()
+            (root / "web" / "index.html").symlink_to(f"a/../{Path(dst).name}/logo.png")
+            return real_copytree(
+                src, dst, symlinks=symlinks, ignore=ignore, dirs_exist_ok=dirs_exist_ok
+            )
+
+        monkeypatch.setattr(shutil, "copytree", copytree_after_replacement)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
 
     def test_lockfile_layer_host_binds_keep_their_repository_paths(self, tmp_path: Path) -> None:
         root = tmp_path / "repo"

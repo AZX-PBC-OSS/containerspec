@@ -766,9 +766,10 @@ def validate_intra_tree_symlink(
 
     Symlinks are staged verbatim and backends read the staged directory in place,
     so an escaping link would let the build read arbitrary host paths. Targets must
-    therefore be relative, must never walk above the copied root lexically, and must
-    still resolve inside it once multi-hop chains are followed. Intra-tree relative
-    dangling links and cycles (``loop -> .``) stay valid.
+    therefore be relative, must never walk above the copied root lexically, must
+    keep every intermediate directory inside it once symlinks are resolved, and must
+    still resolve inside it as a whole. Intra-tree relative dangling links and
+    cycles (``loop -> .``) stay valid.
     """
     if os.path.isabs(target):
         raise intra_tree_symlink_error(
@@ -786,9 +787,20 @@ def validate_intra_tree_symlink(
         elif segment != ".":
             depth += 1
 
-    # ``os.path.realpath`` rather than ``Path.resolve``: a valid intra-tree cycle
-    # such as ``a -> b, b -> a`` makes ``Path.resolve`` raise ``RuntimeError``
-    # instead of returning the path that is still inside the tree.
+    # Resolve each proper target prefix before the target as a whole: lexical depth
+    # alone lets an intra-tree link such as ``a -> .`` cancel a later ``..``, so
+    # ``link -> a/../<root_name>/file`` re-enters the tree by name and the whole
+    # target below looks contained. ``os.path.realpath`` rather than
+    # ``Path.resolve``, which raises ``RuntimeError`` on the valid intra-tree
+    # cycle ``a -> b, b -> a``.
+    prefix = link_path.parent
+    for segment in PurePosixPath(target).parts[:-1]:
+        prefix = Path(os.path.realpath(os.path.join(prefix, segment)))
+        if not prefix.is_relative_to(root_real):
+            raise intra_tree_symlink_error(
+                link_path, target, "its target walks above the copied directory", label=label
+            )
+
     resolved = os.path.realpath(os.path.join(link_path.parent, target))
     if not Path(resolved).is_relative_to(root_real):
         raise intra_tree_symlink_error(

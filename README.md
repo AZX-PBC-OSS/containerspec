@@ -1254,9 +1254,13 @@ relative target that stays inside the copied tree (`link -> target.txt`,
 
 Absolute targets, targets that escape the tree such as `../outside.txt`, and
 symlinked copy sources raise `ValueError`: the staged context would otherwise
-link outside itself. Pass the resolved target path (or its parent directory)
-instead of a symlink source. `ignore=` is applied first, so a link inside a
-pruned excluded subtree is never validated or staged.
+link outside itself. So do targets that leave the tree on the way and re-enter
+it by name, such as `a -> .` with `link -> a/../<copied dir name>/file.txt` (or
+the nested `sub/a -> ..` equivalent): every intermediate directory is resolved
+before the target as a whole and must stay inside the copied tree. Pass the
+resolved target path (or its parent directory) instead of a symlink source.
+`ignore=` is applied first, so a link inside a pruned excluded subtree is never
+validated or staged.
 
 ## Context-aware rendering
 

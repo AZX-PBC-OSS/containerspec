@@ -513,8 +513,10 @@ does not exist and no `content_hash` is provided, `copy()` raises
 
 Symlinks inside a copied directory are staged verbatim and must use a relative
 target that stays inside the copied tree (`link -> target.txt`). Absolute
-targets, targets that escape the tree, and symlinked copy sources raise
-`ValueError`; pass the resolved target path instead of a symlink.
+targets, targets that escape the tree, targets that leave it on the way and
+re-enter it by name (`a -> .` with `link -> a/../<copied dir name>/file.txt`),
+and symlinked copy sources raise `ValueError`; pass the resolved target path
+instead of a symlink.
 
 ### Host-path-independent source identity
 

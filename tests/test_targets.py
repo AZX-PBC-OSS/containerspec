@@ -40,6 +40,7 @@ from containerspec import (
     RegistryTarget,
     SpecValidationError,
 )
+from containerspec._graph import hash_canonical_json
 from containerspec._staging import validate_and_hash_artifact
 from containerspec.rootfs import write_sidecar
 from tests.conftest import (
@@ -47,6 +48,7 @@ from tests.conftest import (
     OCI_ARCHIVE_BYTES,
     FakeBackend,
     FakeDockerClient,
+    FakeDockerImage,
     LegacyShapeBackend,
     _sha256_digest,
     export_staging_dirs,
@@ -69,6 +71,23 @@ ROOTFS_CLEANUP_LABEL = "buildah.rootfs_cleanup"
 
 
 _DIGEST = _sha256_digest("ab")
+
+# A canonical spec payload and the content hash a cached image carries for it.
+_SPEC_JSON = '{"base": {"ref": "python:3.12"}}'
+_SPEC_HASH_16 = hash_canonical_json(_SPEC_JSON)[:16]
+_PARENT_SPEC_JSON = '{"base": {"ref": "python:3.11"}}'
+
+
+def _client_returning(image: FakeDockerImage) -> FakeDockerClient:
+    """Return a fake client whose single image is ``image``, whatever its labels look like."""
+    client = FakeDockerClient()
+
+    def get(tag: str) -> FakeDockerImage:
+        client.images.get_calls.append(tag)
+        return image
+
+    client.images.get = get  # type: ignore[method-assign]  # fixed daemon state
+    return client
 
 
 async def _write_metadata(**call: Any) -> None:
@@ -348,10 +367,174 @@ class TestDockerTarget:
     def test_needs_client_true(self) -> None:
         assert DockerTarget(name="x").needs_client is True
 
-    def test_exists_true_when_image_in_daemon(self) -> None:
-        client = FakeDockerClient(local_images={"warden/test:sha-abc123": "sha256:img"})
+    def test_positional_labels_stay_compatible_and_new_options_are_keyword_only(self) -> None:
+        target = DockerTarget("warden/test", {"com.example.ci": "123"})
+
+        assert dict(target.labels or {}) == {"com.example.ci": "123"}
+        assert target.tag is None
+        assert target.attach_spec_label is True
+
+        with pytest.raises(TypeError):
+            DockerTarget("warden/test", None, "dev")  # pyright: ignore[reportCallIssue]
+        with pytest.raises(TypeError):
+            DockerTarget("warden/test", None, None, False)  # pyright: ignore[reportCallIssue]
+
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("has space", id="space"),
+            pytest.param("a/b", id="slash"),
+            pytest.param("-leading", id="leading-dash"),
+            pytest.param("a" * 129, id="too-long"),
+        ],
+    )
+    def test_rejects_invalid_tags(self, tag: str) -> None:
+        with pytest.raises(SpecValidationError, match="DockerTarget tag"):
+            DockerTarget(name="warden/test", tag=tag)
+
+    @pytest.mark.parametrize(
+        "attach_spec_label",
+        [
+            pytest.param(1, id="int-one"),
+            pytest.param(0, id="int-zero"),
+            pytest.param("true", id="string"),
+        ],
+    )
+    def test_rejects_non_bool_attach_spec_label(self, attach_spec_label: object) -> None:
+        with pytest.raises(SpecValidationError, match="DockerTarget attach_spec_label"):
+            DockerTarget(
+                name="warden/test",
+                attach_spec_label=attach_spec_label,  # type: ignore[arg-type]  # runtime boundary
+            )
+
+    def test_legacy_hash_shapes_survive_the_default_options(self) -> None:
+        assert hash(DockerTarget("app")) == hash(("app",))
+        assert hash(DockerTarget("app", {"a": "1"})) == hash(("app", (("a", "1"),)))
+
+    def test_non_default_options_compare_and_hash_by_value(self) -> None:
+        base = DockerTarget("app")
+        explicit = DockerTarget("app", tag="dev")
+        detached = DockerTarget("app", attach_spec_label=False)
+
+        assert len({base, explicit, detached}) == 3
+        assert explicit == DockerTarget("app", tag="dev")
+        assert hash(explicit) == hash(DockerTarget("app", tag="dev"))
+        assert detached == DockerTarget("app", attach_spec_label=False)
+
+    def test_resolve_tag_uses_the_explicit_tag_or_the_content_hash(self) -> None:
+        assert DockerTarget("warden/test").resolve_tag("abc123def4567890") == (
+            "warden/test:sha-abc123def4567890"
+        )
+        assert DockerTarget("warden/test", tag="dev").resolve_tag("abc123def4567890") == (
+            "warden/test:dev"
+        )
+
+    @pytest.mark.parametrize("attach_spec_label", [True, False])
+    def test_explicit_tag_never_reads_or_writes_the_local_cache(
+        self, attach_spec_label: bool
+    ) -> None:
+        tag = "warden/test:dev"
+        client = FakeDockerClient(
+            local_images={tag: "sha256:stale"},
+            local_image_labels={tag: {SPEC_LABEL: _SPEC_JSON}},
+        )
+        target = DockerTarget(name="warden/test", tag="dev", attach_spec_label=attach_spec_label)
+
+        assert target.lookup_cache(hash=_SPEC_HASH_16, client=client) is None
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is False
+        with pytest.raises(RuntimeError, match="explicit tag"):
+            target.result_from_cache(hash=_SPEC_HASH_16, client=None)
+
+        assert client.images.get_calls == []
+        assert client.images.build_calls == []
+
+    @pytest.mark.parametrize(
+        ("spec_label", "expected_hit"),
+        [
+            pytest.param(_SPEC_JSON, True, id="own-label"),
+            pytest.param(None, False, id="unlabeled"),
+            pytest.param(123, False, id="non-string"),
+            pytest.param(_PARENT_SPEC_JSON, False, id="inherited-parent-label"),
+            pytest.param("not-canonical-json", False, id="malformed-label"),
+        ],
+    )
+    def test_attaching_target_hits_only_on_an_image_carrying_its_own_label(
+        self, spec_label: object, expected_hit: bool
+    ) -> None:
+        labels = {} if spec_label is None else {SPEC_LABEL: spec_label}
+        client = _client_returning(
+            FakeDockerImage(
+                id="sha256:img",
+                labels=cast(dict[str, str], labels),  # runtime boundary for the fake daemon
+            )
+        )
         target = DockerTarget(name="warden/test")
-        assert target.exists(hash="abc123", client=client) is True
+
+        result = target.lookup_cache(hash=_SPEC_HASH_16, client=client)
+
+        assert (result is not None) is expected_hit
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is expected_hit
+        assert client.images.get_calls == [
+            f"warden/test:sha-{_SPEC_HASH_16}",
+            f"warden/test:sha-{_SPEC_HASH_16}",
+        ]
+
+    def test_attaching_target_misses_when_image_labels_are_not_a_mapping(self) -> None:
+        client = _client_returning(
+            FakeDockerImage(id="sha256:img", labels=cast(dict[str, str], "not-a-mapping"))
+        )
+
+        assert DockerTarget("warden/test").lookup_cache(hash=_SPEC_HASH_16, client=client) is None
+
+    @pytest.mark.parametrize(
+        ("labels", "expected_hit"),
+        [
+            pytest.param({SPEC_LABEL: _SPEC_JSON}, False, id="own-label-from-attaching-build"),
+            pytest.param({}, True, id="unlabeled"),
+            pytest.param({SPEC_LABEL: _PARENT_SPEC_JSON}, True, id="inherited-parent-label"),
+            pytest.param({SPEC_LABEL: 123}, True, id="non-string"),
+        ],
+    )
+    def test_detached_target_blocks_an_image_carrying_its_own_label(
+        self, labels: dict[str, object], expected_hit: bool
+    ) -> None:
+        client = _client_returning(
+            FakeDockerImage(
+                id="sha256:img",
+                labels=cast(dict[str, str], labels),
+            )
+        )
+        target = DockerTarget(name="warden/test", attach_spec_label=False)
+
+        result = target.lookup_cache(hash=_SPEC_HASH_16, client=client)
+
+        assert (result is not None) is expected_hit
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is expected_hit
+
+    def test_detached_target_treats_non_mapping_labels_as_no_self_label(self) -> None:
+        client = _client_returning(
+            FakeDockerImage(id="sha256:img", labels=cast(dict[str, str], "not-a-mapping"))
+        )
+        target = DockerTarget(name="warden/test", attach_spec_label=False)
+
+        result = target.lookup_cache(hash=_SPEC_HASH_16, client=client)
+
+        assert result == BuiltImage(
+            tag=f"warden/test:sha-{_SPEC_HASH_16}",
+            digest="sha256:img",
+            cached=True,
+        )
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is True
+
+    def test_exists_true_when_image_in_daemon(self) -> None:
+        tag = f"warden/test:sha-{_SPEC_HASH_16}"
+        client = FakeDockerClient(
+            local_images={tag: "sha256:img"},
+            local_image_labels={tag: {SPEC_LABEL: _SPEC_JSON}},
+        )
+        target = DockerTarget(name="warden/test")
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is True
 
     def test_exists_false_when_not_found(self) -> None:
         client = FakeDockerClient()
@@ -372,19 +555,21 @@ class TestDockerTarget:
             target.exists(hash="abc123", client=client)
 
     def test_lookup_cache_returns_built_image_in_one_lookup(self) -> None:
+        tag = f"warden/test:sha-{_SPEC_HASH_16}"
         client = FakeDockerClient(
-            local_images={"warden/test:sha-abc123def4567890": "sha256:local-image-id"}
+            local_images={tag: "sha256:local-image-id"},
+            local_image_labels={tag: {SPEC_LABEL: _SPEC_JSON}},
         )
         target = DockerTarget(name="warden/test")
 
-        result = target.lookup_cache(hash="abc123def4567890", client=client)
+        result = target.lookup_cache(hash=_SPEC_HASH_16, client=client)
 
         assert result == BuiltImage(
-            tag="warden/test:sha-abc123def4567890",
+            tag=tag,
             digest="sha256:local-image-id",
             cached=True,
         )
-        assert client.images.get_calls == ["warden/test:sha-abc123def4567890"]
+        assert client.images.get_calls == [tag]
 
     def test_lookup_cache_returns_none_on_miss_or_no_client(self) -> None:
         client = FakeDockerClient()
@@ -571,6 +756,46 @@ class TestDockerTarget:
             ("containerspec.image_spec", '{"base": {}}'),
         ]
         assert result.cached is False
+
+    @pytest.mark.asyncio
+    async def test_export_omits_the_spec_label_when_detached(self) -> None:
+        backend = LegacyShapeBackend()
+        target = DockerTarget(
+            name="warden/test",
+            labels={"z.example": "last", "a.example": "first"},
+            attach_spec_label=False,
+        )
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+        )
+
+        assert list(backend.calls[0]["labels"].items()) == [
+            ("a.example", "first"),
+            ("z.example", "last"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_export_without_runtime_labels_or_the_spec_label_sends_no_labels(
+        self,
+    ) -> None:
+        backend = FakeBackend()
+
+        await DockerTarget(name="warden/test", attach_spec_label=False).export(
+            dockerfile="FROM base\n",
+            tag="warden/test:sha-abc123def4567890",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert backend.calls[0]["labels"] == {}
 
     @pytest.mark.asyncio
     async def test_export_redacts_sensitive_runtime_labels_from_command_logs(

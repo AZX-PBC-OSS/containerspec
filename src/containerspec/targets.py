@@ -11,7 +11,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args, runtime_checkable
 
@@ -608,50 +608,134 @@ def _invocation_options(
     return options
 
 
+def _freeze_runtime_labels(labels: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    """Validate, sort, and freeze runtime labels, normalizing an empty set to ``None``."""
+    if labels is None:
+        return None
+    validated = validate_label_mapping(labels, allow_empty=True)
+    return frozen_mapping(validated) if validated else None
+
+
+def _resolve_image_tag(name: str, tag: str | None, hash_16: str) -> str:
+    """Return ``{name}:{tag}`` when a tag is explicit, else ``{name}:sha-{hash_16}``."""
+    suffix = tag if tag is not None else f"sha-{hash_16}"
+    return f"{name}:{suffix}"
+
+
+def _build_export_labels(
+    runtime_labels: Mapping[str, str] | None,
+    *,
+    attach_spec_label: bool,
+    canonical_json: str,
+) -> dict[str, str]:
+    """Merge runtime labels with the canonical spec label attached last.
+
+    Runtime labels keep their validated sorted order and are written first, so an
+    attached ``SPEC_LABEL`` cannot be overridden. Omitting it exports only the
+    caller's runtime labels and leaves labels inherited from a parent image in
+    place.
+    """
+    labels = dict(runtime_labels or {})
+    if attach_spec_label:
+        labels[SPEC_LABEL] = canonical_json
+    return labels
+
+
+def _image_carries_matching_spec_label(image: Any, hash_16: str) -> bool:
+    """Return whether ``image`` declares a ``SPEC_LABEL`` for this build's content hash.
+
+    A label inherited from a parent image names that parent's content hash, so it
+    never matches this build's own label. Missing, non-string, or non-mapping
+    label data is treated as absent rather than trusted.
+    """
+    labels = getattr(image, "labels", None)
+    if not isinstance(labels, Mapping):
+        return False
+    spec_label = cast(Mapping[object, object], labels).get(SPEC_LABEL)
+    if not isinstance(spec_label, str):
+        return False
+    return hash_canonical_json(spec_label)[:16] == hash_16
+
+
 @dataclass(frozen=True)
 class DockerTarget:
     """Build and load into a Docker daemon.
 
+    ``name`` is an untagged repository name. With ``tag=None`` the local image is
+    tagged ``sha-<content hash prefix>`` and reused from the local cache when it
+    already exists; an explicit ``tag`` is a mutable reference the caller owns, so
+    every build exports fresh and never reads or writes that cache.
+
     ``labels`` attach runtime-only image labels such as CI metadata. They are
     applied when an image is exported but never enter ``content_hash()`` or
     ``tag()``, so changing them alone reuses the cached image without relabeling
-    it. The canonical spec label is always merged last and cannot be overridden.
+    it. ``attach_spec_label`` decides whether the canonical spec label is merged
+    last and made unoverridable; ``False`` exports only ``labels``.
+
+    The local cache fails closed on this target's label policy: a content-hashed
+    image is a hit only when its own ``SPEC_LABEL`` matches what this build would
+    attach. Switching ``attach_spec_label`` therefore exports exactly once
+    instead of reusing an image with the wrong label state.
     """
 
     name: str
     labels: Mapping[str, str] | None = None
+    _: KW_ONLY
+    tag: str | None = None
+    attach_spec_label: bool = True
 
     def __post_init__(self) -> None:
         validate_repo_name(self.name, field="DockerTarget name")
-        if self.labels is not None:
-            validated = validate_label_mapping(self.labels, allow_empty=True)
-            object.__setattr__(self, "labels", frozen_mapping(validated) if validated else None)
+        if self.tag is not None:
+            validate_image_tag(self.tag, field="DockerTarget tag")
+        validate_bool(self.attach_spec_label, field="DockerTarget attach_spec_label")
+        object.__setattr__(self, "labels", _freeze_runtime_labels(self.labels))
 
     def __hash__(self) -> int:
-        # Preserve the original one-field dataclass hash when labels are absent.
-        if self.labels is None:
-            return hash((self.name,))
-        # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
-        return hash((self.name, tuple(self.labels.items())))
+        # Preserve the original dataclass hash shapes for the legacy default state.
+        if self.tag is None and self.attach_spec_label:
+            if self.labels is None:
+                return hash((self.name,))
+            # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
+            return hash((self.name, tuple(self.labels.items())))
+        labels = () if self.labels is None else tuple(self.labels.items())
+        return hash((self.name, labels, self.tag, self.attach_spec_label))
 
     @property
     def needs_client(self) -> bool:
         return True
 
+    def resolve_tag(self, hash_16: str) -> str:
+        """Return the local image reference for content-hash prefix ``hash_16``.
+
+        An explicit ``tag`` always wins; otherwise the tag follows the
+        ``sha-<hash>`` convention shared with ``RegistryTarget``.
+        """
+        return _resolve_image_tag(self.name, self.tag, hash_16)
+
     def lookup_cache(self, *, hash: str, client: Any | None) -> BuiltImage | None:
-        """Check whether ``hash`` exists in the daemon and return its ``BuiltImage`` in one lookup.
+        """Check whether ``hash`` is cached locally and return its ``BuiltImage`` in one lookup.
+
+        An explicit ``tag`` is never served from the local cache and performs no
+        daemon I/O. With a content-hashed tag the cached image's own ``SPEC_LABEL``
+        decides the hit: ``attach_spec_label=True`` requires the label this build
+        would attach, and ``attach_spec_label=False`` requires its absence, so
+        switching the option exports once instead of reusing an image whose label
+        state contradicts the target.
 
         Returns ``None`` on a cache miss (``ImageNotFound`` or no client). Other
         daemon or transport errors propagate instead of masquerading as a miss.
         """
-        if client is None:
+        if self.tag is not None or client is None:
             return None
         from docker.errors import ImageNotFound
 
-        tag = f"{self.name}:sha-{hash}"
+        tag = self.resolve_tag(hash)
         try:
             image = client.images.get(tag)
         except ImageNotFound:
+            return None
+        if _image_carries_matching_spec_label(image, hash) != self.attach_spec_label:
             return None
         return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True)
 
@@ -679,8 +763,11 @@ class DockerTarget:
             "tag": tag,
             "output_type": "docker",
             "output_path": None,
-            # Runtime labels first: the canonical spec label is always last and wins.
-            "labels": {**(self.labels or {}), SPEC_LABEL: canonical_json},
+            "labels": _build_export_labels(
+                self.labels,
+                attach_spec_label=self.attach_spec_label,
+                canonical_json=canonical_json,
+            ),
             "pull": pull,
             "context_path": context_path,
             **_invocation_options(
@@ -706,8 +793,16 @@ class DockerTarget:
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
-        """Describe the cached image for ``hash``, inspecting the daemon for its ID."""
-        tag = f"{self.name}:sha-{hash}"
+        """Describe the cached image for ``hash``, inspecting the daemon for its ID.
+
+        An explicit ``tag`` is never served from the local cache, so it raises
+        ``RuntimeError`` even when no client is available.
+        """
+        if self.tag is not None:
+            raise RuntimeError(
+                "DockerTarget with an explicit tag does not support local cache lookup"
+            )
+        tag = self.resolve_tag(hash)
         if client is None:
             return BuiltImage(tag=tag, digest=None, cached=True)
         image = client.images.get(tag)
@@ -803,9 +898,7 @@ class RegistryTarget:
         if self.oci_mediatypes is not None:
             validate_bool(self.oci_mediatypes, field="RegistryTarget oci_mediatypes")
         validate_bool(self.attach_spec_label, field="RegistryTarget attach_spec_label")
-        if self.labels is not None:
-            validated = validate_label_mapping(self.labels, allow_empty=True)
-            object.__setattr__(self, "labels", frozen_mapping(validated) if validated else None)
+        object.__setattr__(self, "labels", _freeze_runtime_labels(self.labels))
 
     def __hash__(self) -> int:
         # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
@@ -822,8 +915,7 @@ class RegistryTarget:
         An explicit ``tag`` always wins; otherwise the tag follows the same
         ``sha-<hash>`` convention as ``DockerTarget``.
         """
-        suffix = self.tag if self.tag is not None else f"sha-{hash_16}"
-        return f"{self.name}:{suffix}"
+        return _resolve_image_tag(self.name, self.tag, hash_16)
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return False
@@ -848,10 +940,11 @@ class RegistryTarget:
         no_cache_filter: Sequence[str] = (),
     ) -> PushedImage:
         ensure_single_manifest_compatibility(backend, oci_mediatypes=self.oci_mediatypes)
-        # Runtime labels first: the canonical spec label is always last and wins.
-        labels = dict(self.labels or {})
-        if self.attach_spec_label:
-            labels[SPEC_LABEL] = canonical_json
+        labels = _build_export_labels(
+            self.labels,
+            attach_spec_label=self.attach_spec_label,
+            canonical_json=canonical_json,
+        )
         export_options: dict[str, Any] = {"push": True}
         if self.oci_mediatypes is not None:
             export_options["oci_mediatypes"] = self.oci_mediatypes

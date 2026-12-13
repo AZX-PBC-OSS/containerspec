@@ -267,6 +267,17 @@ class TestPublicApi:
             ),
             pytest.param(lambda: containerspec.DockerTarget("app:latest"), id="target"),
             pytest.param(
+                lambda: containerspec.DockerTarget("app", tag="not a tag"),
+                id="target-tag",
+            ),
+            pytest.param(
+                lambda: containerspec.DockerTarget(
+                    "app",
+                    attach_spec_label=1,  # type: ignore[arg-type]  # runtime type boundary
+                ),
+                id="target-attach-spec-label",
+            ),
+            pytest.param(
                 lambda: ImageSpec.from_registry("base").stopsignal("SIGSIGTERM"),
                 id="stopsignal",
             ),

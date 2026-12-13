@@ -19,6 +19,7 @@ import pytest
 from docker.errors import APIError
 
 from containerspec import (
+    SPEC_LABEL,
     AtomicCacheTarget,
     BindMount,
     BuildahBackend,
@@ -48,8 +49,10 @@ from tests.conftest import (
     FakeDockerImage,
     _sha256_digest,
     cleanup_build_context,
+    docker_cache_hit_client,
     log_records,
     make_proc,
+    record_local_image,
     write_artifact_sidecar,
     write_ext4_image,
     write_oci_archive,
@@ -86,7 +89,7 @@ class TestBuildStringShortcut:
             .user(uid=1000, gid=1000, name="app")
         )
         hash_16 = spec.content_hash(client=None)[:16]
-        client = FakeDockerClient(local_images={f"warden/test:sha-{hash_16}": "sha256:cached"})
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
         backend = FakeBackend()
 
         result = await spec.build("warden/test", client=client, backend=backend)
@@ -115,6 +118,87 @@ class TestBuildStringShortcut:
         assert kwargs["output_path"] is None
         assert kwargs["tag"] == f"warden/test:sha-{hash_16}"
         assert kwargs["pull"] is True
+
+
+class TestBuildDockerTargetSpecLabelCache:
+    """The local target cache honours the target's spec-label policy in both directions."""
+
+    @pytest.mark.asyncio
+    async def test_attaching_target_reuses_an_image_carrying_its_own_label(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
+        backend = FakeBackend()
+
+        result = await spec.build(DockerTarget("warden/test"), client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert backend.calls == []
+
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            pytest.param({}, id="unlabeled"),
+            pytest.param(
+                {SPEC_LABEL: '{"base": {"ref": "parent:1"}}'},
+                id="inherited-parent-label",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_attaching_target_rebuilds_without_its_own_label(
+        self, labels: dict[str, str]
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        tag = spec.tag("warden/test", client=None)
+        client = FakeDockerClient(
+            local_images={tag: "sha256:stale"}, local_image_labels={tag: labels}
+        )
+        backend = FakeBackend()
+
+        result = await spec.build(DockerTarget("warden/test"), client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        assert len(backend.calls) == 1
+        assert backend.calls[0]["labels"] == {SPEC_LABEL: spec._canonical_json(client=None)}
+
+    @pytest.mark.asyncio
+    async def test_detached_target_reuses_an_unlabeled_cache_entry(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+
+        async def record_export(**call: object) -> None:
+            record_local_image(client, call)
+
+        backend = FakeBackend(on_export=record_export)
+        target = DockerTarget("warden/test", attach_spec_label=False)
+
+        first = await spec.build(target, client=client, backend=backend)
+        second = await spec.build(target, client=client, backend=backend)
+
+        assert isinstance(first, BuiltImage)
+        assert isinstance(second, BuiltImage)
+        assert first.cached is False
+        assert second.cached is True
+        assert first.tag == second.tag == spec.tag("warden/test", client=client)
+        assert len(backend.calls) == 1
+        assert backend.calls[0]["labels"] == {}
+
+    @pytest.mark.asyncio
+    async def test_switching_to_a_detached_target_rebuilds_an_attached_image(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = docker_cache_hit_client(spec)
+        backend = FakeBackend()
+
+        result = await spec.build(
+            DockerTarget("warden/test", attach_spec_label=False), client=client, backend=backend
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is False
+        assert len(backend.calls) == 1
+        assert backend.calls[0]["labels"] == {}
 
 
 class TestBuildStagedContextHandoff:
@@ -248,8 +332,8 @@ class TestBuildCopyCacheKey:
             )
         client = FakeDockerClient()
 
-        async def record_built_image(**kwargs: object) -> None:
-            client.images.local_images[str(kwargs["tag"])] = "sha256:built-image"
+        async def record_built_image(**call: object) -> None:
+            record_local_image(client, call, image_id="sha256:built-image")
 
         backend = FakeBackend(on_export=record_built_image)
 
@@ -1109,8 +1193,7 @@ class TestBuildClientLifetime:
     @pytest.mark.asyncio
     async def test_self_created_client_closes_after_a_cache_hit(self) -> None:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
-        tag = spec.tag("warden/test", client=None)
-        client = FakeDockerClient(local_images={tag: "sha256:cached"})
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
         fake_docker = MagicMock()
         fake_docker.from_env.return_value = client
 
@@ -1667,7 +1750,7 @@ class TestBuildMetadataEnrichment:
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
         tag = spec.tag("warden/test", client=None)
         if cache_hit:
-            client = FakeDockerClient(local_images={tag: "sha256:local-image-id"})
+            client = docker_cache_hit_client(spec, image_id="sha256:local-image-id")
             backend = FakeBackend()
         else:
             client = FakeDockerClient()
@@ -1693,8 +1776,7 @@ class TestBuildMetadataEnrichment:
             ImageSpec.from_registry("python:3.12", pin_digest=False),
             ImageSpec.from_registry("python:3.12", pin_digest=False).env({"PATH": "/usr/bin"}),
         ):
-            tag = spec.tag("warden/test", client=None)
-            hit_client = FakeDockerClient(local_images={tag: "sha256:hit"})
+            hit_client = docker_cache_hit_client(spec, image_id="sha256:hit")
             hit = await spec.build("warden/test", client=hit_client, backend=FakeBackend())
             assert isinstance(hit, BuiltImage)
             assert hit.hf_home == "/root/.cache/huggingface"
@@ -1733,8 +1815,7 @@ class TestBuildMetadataEnrichment:
             (spec_multi_user, 2000, "/home/svc/.cache/huggingface"),
             (spec_expanded_hf_home, 1000, None),
         ):
-            tag = spec.tag("warden/test", client=None)
-            hit_client = FakeDockerClient(local_images={tag: "sha256:hit"})
+            hit_client = docker_cache_hit_client(spec, image_id="sha256:hit")
             hit = await spec.build("warden/test", client=hit_client, backend=FakeBackend())
             assert isinstance(hit, BuiltImage)
             assert hit.hf_home == expected_hf_home

@@ -36,8 +36,10 @@ from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
     _sha256_digest,
+    docker_cache_hit_client,
     log_records,
     make_proc,
+    record_local_image,
     write_artifact_sidecar,
     write_oci_archive,
 )
@@ -114,8 +116,8 @@ class TestBuildInvocationIdentity:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
         client = FakeDockerClient()
 
-        async def record_image(**kwargs: object) -> None:
-            client.images.local_images[str(kwargs["tag"])] = "sha256:built-image"
+        async def record_image(**call: object) -> None:
+            record_local_image(client, call, image_id="sha256:built-image")
 
         backend = FakeBackend(on_export=record_image)
         first = await spec.build(
@@ -585,8 +587,11 @@ class TestTargetStageBuild:
     @pytest.mark.asyncio
     async def test_targeted_cache_hit_enriches_from_the_selected_stage(self) -> None:
         spec = _multi_stage_spec()
-        tag = spec.tag("warden/test", target_stage="builder")
-        client = FakeDockerClient(local_images={tag: "sha256:targeted-image"})
+        client = docker_cache_hit_client(
+            spec,
+            image_id="sha256:targeted-image",
+            target_stage="builder",
+        )
         backend = FakeBackend()
 
         result = await spec.build(
@@ -715,6 +720,85 @@ class TestBuildCacheBypass:
         assert getattr(bypassed, "reason", None) == reason
         assert log_records(caplog, "containerspec.build.cache_hit") == []
         assert log_records(caplog, "containerspec.build.cache_miss") == []
+
+    @pytest.mark.parametrize("attach_spec_label", [True, False])
+    @pytest.mark.asyncio
+    async def test_explicit_docker_tag_bypasses_the_local_target_cache(
+        self, caplog: pytest.LogCaptureFixture, attach_spec_label: bool
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient(
+            local_images={"warden/test:dev": "sha256:stale-image"},
+            local_image_labels={"warden/test:dev": {SPEC_LABEL: spec._canonical_json(client=None)}},
+        )
+        backend = FakeBackend()
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch.object(
+                DockerTarget,
+                "lookup_cache",
+                autospec=True,
+                side_effect=AssertionError("an explicit tag must not consult the cache"),
+            ) as lookup_cache,
+        ):
+            result = await spec.build(
+                DockerTarget("warden/test", tag="dev", attach_spec_label=attach_spec_label),
+                client=client,
+                backend=backend,
+            )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == "warden/test:dev"
+        assert result.tag != spec.tag("warden/test", client=client)
+        assert result.cached is False
+        assert backend.calls[0]["tag"] == "warden/test:dev"
+        lookup_cache.assert_not_called()
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == "explicit_tag"
+        assert log_records(caplog, "containerspec.build.cache_hit") == []
+        # The only daemon read is the advisory post-export digest lookup.
+        assert client.images.get_calls == ["warden/test:dev"]
+
+    @pytest.mark.asyncio
+    async def test_no_cache_with_an_explicit_tag_reports_both_bypass_reasons(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        backend = FakeBackend()
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build(
+                DockerTarget("warden/test", tag="dev"),
+                client=client,
+                backend=backend,
+                no_cache=True,
+            )
+
+        (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
+        assert getattr(bypassed, "reason", None) == "no_cache+explicit_tag"
+        assert backend.calls[0]["no_cache"] is True
+
+    @pytest.mark.asyncio
+    async def test_explicit_tag_exports_fresh_on_every_build(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+
+        async def record_export(**call: object) -> None:
+            record_local_image(client, call, image_id="sha256:fresh-image")
+
+        backend = FakeBackend(on_export=record_export)
+        target = DockerTarget("warden/test", tag="dev")
+
+        first = await spec.build(target, client=client, backend=backend)
+        second = await spec.build(target, client=client, backend=backend)
+
+        assert isinstance(first, BuiltImage)
+        assert isinstance(second, BuiltImage)
+        assert first.cached is False
+        assert second.cached is False
+        assert [call["tag"] for call in backend.calls] == ["warden/test:dev", "warden/test:dev"]
 
     @pytest.mark.asyncio
     async def test_no_cache_replaces_a_warm_file_artifact_without_reading_its_cache(
@@ -925,7 +1009,7 @@ class TestAttestationCacheBypass:
         ):
             if target_kind == "docker":
                 tag = spec.tag("warden/test")
-                client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+                client = docker_cache_hit_client(spec, image_id="sha256:warm-image")
                 result: object = await spec.build("warden/test", client=client, backend=backend)
                 assert isinstance(result, BuiltImage)
                 assert result.cached is True
@@ -944,8 +1028,7 @@ class TestAttestationCacheBypass:
     @pytest.mark.asyncio
     async def test_unset_attestations_keep_the_local_target_cache(self) -> None:
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
-        tag = spec.tag("warden/test")
-        client = FakeDockerClient(local_images={tag: "sha256:warm-image"})
+        client = docker_cache_hit_client(spec, image_id="sha256:warm-image")
 
         with patch(
             "containerspec.backends.asyncio.create_subprocess_exec",

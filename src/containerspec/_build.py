@@ -1004,7 +1004,13 @@ async def execute_build(
     A ``RegistryTarget`` build resolves its tag through ``resolve_tag()`` so an
     explicit registry tag wins, and rejects a built-in backend that cannot push
     before staging. The single-manifest rule (``oci_mediatypes=False`` requires
-    disabled attestations) is checked in the same pre-staging window.
+    disabled attestations) is checked in the same pre-staging window. A
+    ``DockerTarget`` build also resolves its tag through ``resolve_tag()``; an
+    explicit local tag bypasses the local target cache for the same reason,
+    because a cached image under a mutable reference would not describe this
+    build. A content-hashed ``DockerTarget`` stays cacheable, and its cache lookup
+    fails closed when the cached image's ``SPEC_LABEL`` does not match the
+    target's ``attach_spec_label`` policy.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
@@ -1039,6 +1045,11 @@ async def execute_build(
         cache_bypass_reasons.append("no_cache")
     elif validated_no_cache_filter:
         cache_bypass_reasons.append("no_cache_filter")
+    if isinstance(resolved_target, DockerTarget) and resolved_target.tag is not None:
+        # An explicit tag names a mutable reference the caller owns. Consulting the
+        # local cache would return an image built for a different request, so every
+        # explicit-tag build exports fresh.
+        cache_bypass_reasons.append("explicit_tag")
     if backend is not None:
         # Fail before any Docker I/O when the caller named a backend that cannot
         # honour per-stage cache bypass, a registry push, or enabled attestations.
@@ -1152,7 +1163,7 @@ async def execute_build(
             hash_16 = hash_str[:16]
             tag = (
                 resolved_target.resolve_tag(hash_16)
-                if isinstance(resolved_target, RegistryTarget)
+                if isinstance(resolved_target, DockerTarget | RegistryTarget)
                 else f"{resolved_target.name}:sha-{hash_16}"
             )
             target_name = type(resolved_target).__name__

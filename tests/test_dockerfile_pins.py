@@ -313,11 +313,152 @@ class TestParseDockerfilePins:
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
 
     @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("echo $((1 << 2))", id="unspaced-dollar-arithmetic"),
+            pytest.param("x=$(( 1 << 4 )) && echo $x", id="spaced-assignment"),
+            pytest.param("echo $(( 1<<2 ))", id="spaced-shift-alone"),
+            pytest.param("echo $(( (1 + 1) << 2 ))", id="nested-parentheses"),
+            pytest.param("echo $(( $(echo 1) << 2 ))", id="command-substitution"),
+            pytest.param("(( x = 1 << 4 )) && echo $x", id="statement-arithmetic"),
+            pytest.param(
+                "for (( i = 0; i < (1 << 4); i++ )); do echo $i; done",
+                id="for-loop-arithmetic",
+            ),
+        ],
+    )
+    def test_reads_pins_after_shell_arithmetic_bitshifts(self, command: str) -> None:
+        text = f"RUN {command}\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_reads_pins_after_shell_arithmetic_inside_onbuild_run(self) -> None:
+        text = f"ONBUILD RUN echo $((1 << 2))\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_reads_pins_after_a_run_command_with_an_unmatched_closing_parenthesis(
+        self,
+    ) -> None:
+        text = f"RUN case $x in a) echo hi;; esac\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("(( x = (1 + 1) << 2 )) && cat <<EOF", id="after-arithmetic"),
+            pytest.param("((cat <<EOF); echo hi)", id="inside-nested-subshell"),
+        ],
+    )
+    def test_skips_real_heredoc_bodies_around_arithmetic_and_subshells(self, command: str) -> None:
+        text = f"RUN {command}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        ("marker", "delimiter"),
+        [
+            pytest.param("<<4", "4", id="numeric"),
+            pytest.param("<<file.txt", "file.txt", id="filename"),
+            pytest.param("<<$EOF", "$EOF", id="unquoted-variable"),
+            pytest.param("<<'2))'", "2))", id="quoted-parentheses"),
+        ],
+    )
+    def test_reads_non_identifier_heredoc_delimiters(self, marker: str, delimiter: str) -> None:
+        text = (
+            f"RUN cat {marker}\nFROM evil:1@{_EVIL}\n{delimiter}\nFROM python:3.12-slim@{_BASE}\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize("delimiter", ["$((1))", "$(echo)"])
+    def test_preserves_expansions_in_heredoc_delimiters(self, delimiter: str) -> None:
+        text = (
+            f"RUN cat <<{delimiter}\n"
+            f"FROM evil:1@{_EVIL}\n"
+            f"{delimiter}\n"
+            f"FROM python:3.12-slim@{_BASE}\n"
+        )
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("cat <<EOF; echo hi", id="semicolon"),
+            pytest.param("cat <<EOF>/tmp/out", id="redirection"),
+            pytest.param("x=$(cat <<EOF)", id="command-substitution"),
+        ],
+    )
+    def test_skips_heredoc_bodies_ended_by_a_shell_delimiter(self, command: str) -> None:
+        text = f"RUN {command}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param("RUN echo hi # <<EOF", id="space-before-comment"),
+            pytest.param("RUN echo hi #<<EOF", id="comment-without-space"),
+            pytest.param("RUN echo hi;#<<EOF", id="after-semicolon"),
+            pytest.param("ONBUILD RUN echo hi # <<EOF", id="onbuild-run"),
+        ],
+    )
+    def test_ignores_trailing_shell_comments_that_mention_a_heredoc(self, instruction: str) -> None:
+        text = f"{instruction}\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_ignores_a_second_marker_inside_a_trailing_comment(self) -> None:
+        text = f"RUN cat <<EOF # <<FAKE\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("echo foo#bar <<EOF", id="mid-word-hash"),
+            pytest.param("echo $# <<EOF", id="argument-count"),
+            pytest.param("echo ${#x} <<EOF", id="parameter-length"),
+            pytest.param("echo ${x:- #} <<EOF", id="parameter-default"),
+            pytest.param("echo '#' <<EOF", id="single-quoted"),
+            pytest.param('echo "#" <<EOF', id="double-quoted"),
+            pytest.param("echo \\# <<EOF", id="escaped"),
+            pytest.param("echo $((1 << 2))#foo <<EOF", id="after-arithmetic"),
+            pytest.param("echo $(echo hi)#foo <<EOF", id="after-command-substitution"),
+            pytest.param("echo >#file <<EOF", id="after-redirection"),
+        ],
+    )
+    def test_opens_heredocs_that_follow_non_comment_hash_tokens(self, command: str) -> None:
+        text = f"RUN {command}\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    def test_copy_keeps_a_leading_hash_as_a_filename(self) -> None:
+        text = f"COPY #file <<EOF /dst\nFROM evil:1@{_EVIL}\nEOF\nFROM python:3.12-slim@{_BASE}\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("RUN cat <<; echo hi\n", id="before-semicolon"),
+            pytest.param("RUN cat << ((1))\n", id="before-arithmetic"),
+        ],
+    )
+    def test_fails_closed_when_a_marker_has_no_delimiter_word(self, text: str) -> None:
+        with pytest.raises(SpecValidationError, match="missing its delimiter word"):
+            parse_dockerfile_pins(text)
+
+    @pytest.mark.parametrize(
         "line",
         [
             pytest.param('RUN cat <<< "from evil:1"', id="herestring"),
             pytest.param('RUN echo "<<EOF"', id="quoted-marker"),
             pytest.param('RUN ["sh", "-c", "cat <<EOF"]', id="json-exec-form"),
+            pytest.param('RUN ["sh", "-c", "echo $((1 << 2))"]', id="json-exec-form-arithmetic"),
+            pytest.param('COPY ["<<EOF", "/dst"]', id="json-exec-form-copy"),
         ],
     )
     def test_does_not_open_a_heredoc_for_herestrings_quoted_markers_or_exec_form(
@@ -510,6 +651,15 @@ class TestParseDockerfilePins:
 
 
 class TestLoadDockerfilePins:
+    def test_reads_pins_after_shell_arithmetic_and_a_trailing_comment(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text(
+            f"RUN x=$(( 1 << 4 )) && echo $x # <<EOF\nFROM python:3.12-slim@{_BASE}\n",
+            encoding="utf-8",
+        )
+
+        assert load_dockerfile_pins(path) == {"python:3.12-slim": _BASE}
+
     @pytest.mark.parametrize("path_kind", ["str", "path"])
     def test_reads_pins_from_a_str_or_path_object(self, tmp_path: Path, path_kind: str) -> None:
         path = tmp_path / "Dockerfile"

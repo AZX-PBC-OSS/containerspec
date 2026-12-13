@@ -52,6 +52,15 @@ _HEREDOC_INSTRUCTIONS: Final[frozenset[str]] = frozenset({"RUN", "COPY", "ADD"})
 # ``secret``, ``ssh``, and ``tmpfs`` mounts carry no external image reference.
 _MOUNT_TYPES_WITH_SOURCE: Final[frozenset[str]] = frozenset({"bind", "cache"})
 
+# Shell characters that end a word and let the next token start a command: after
+# them an unquoted ``#`` begins a comment. ``(`` is here because a command
+# substitution or subshell hands its contents a fresh command position.
+_SHELL_SEPARATORS: Final[frozenset[str]] = frozenset({";", "&", "|", "("})
+
+# Shell characters that end a word without starting a command: ``#`` after them
+# belongs to a filename or argument (``>#file``), not to a comment.
+_SHELL_TERMINATORS: Final[frozenset[str]] = frozenset({")", ">"})
+
 
 def parse_dockerfile_pins(text: str) -> dict[str, str]:
     """Extract the digest pins from Dockerfile text into a ``resolved_digests`` mapping.
@@ -308,7 +317,8 @@ def _heredocs(instruction: _Instruction) -> tuple[_Heredoc, ...]:
         args = nested[1] if len(nested) > 1 else ""
     if keyword not in _HEREDOC_INSTRUCTIONS or _is_json_exec_form(args):
         return ()
-    return _heredoc_markers(_shell_words(args), instruction.line)
+    words = _run_heredoc_words(args) if keyword == "RUN" else _shell_words(args)
+    return _heredoc_markers(words, instruction.line)
 
 
 def _is_json_exec_form(args: str) -> bool:
@@ -356,7 +366,7 @@ def _heredoc_markers(words: Sequence[str], line: int) -> tuple[_Heredoc, ...]:
             continue
         if not word:
             index += 1
-            if index >= len(words):
+            if index >= len(words) or not words[index]:
                 raise _line_error(line, "a heredoc marker is missing its delimiter word")
             word = words[index]
         delimiter = _unquote_shell_word(word, line, "a heredoc delimiter")
@@ -637,12 +647,185 @@ def _record_pin(pins: dict[str, _Pin], reference: str, line: int) -> None:
         )
 
 
+def _run_heredoc_words(text: str) -> list[str]:
+    """Split shell-form ``RUN`` arguments into words the way the shell reads them.
+
+    Unlike :func:`_shell_words`, this tokenizer understands the shell grammar
+    that surrounds a heredoc marker: it elides shell arithmetic so a bitshift
+    ``<<`` never looks like a marker, splits words at shell operators and
+    redirections, and stops at a token-start ``#`` so a trailing comment cannot
+    open a heredoc. An elided arithmetic block keeps its original text between
+    its neighbours, so ``$((1))#`` stays one word and a delimiter containing an
+    arithmetic expansion still matches its closing line literally. Balanced
+    command substitutions also stay intact in a delimiter, but are scanned
+    elsewhere so heredocs nested in them remain visible. A hash inside a
+    parameter expansion is word content rather than the start of a comment.
+    """
+    matches = _match_shell_parens(text)
+    words: list[str] = []
+    current: list[str] = []
+    index = 0
+    length = len(text)
+    at_word_start = True
+    parameter_depth = 0
+    current_has_heredoc_marker: bool | None = None
+
+    def flush_word() -> None:
+        nonlocal current_has_heredoc_marker
+        if current:
+            words.append("".join(current))
+            current.clear()
+        current_has_heredoc_marker = None
+
+    while index < length:
+        character = text[index]
+        if character in " \t":
+            flush_word()
+            at_word_start = True
+            index += 1
+            continue
+        if at_word_start and character == "#" and parameter_depth == 0:
+            break
+        if character == "$" and text.startswith("{", index + 1):
+            parameter_depth += 1
+            current.append("${")
+            index += 2
+            at_word_start = False
+            continue
+        if character == "}" and parameter_depth > 0:
+            parameter_depth -= 1
+            current.append(character)
+            index += 1
+            at_word_start = False
+            continue
+        if character == "$" and text.startswith("((", index + 1):
+            end = _arithmetic_end(matches, index + 1)
+            if end is not None:
+                current.append(text[index:end])
+                index = end
+                at_word_start = False
+                continue
+        if character == "$" and text.startswith("(", index + 1):
+            if current_has_heredoc_marker is None:
+                match = _HEREDOC_MARKER_RE.match("".join(current))
+                current_has_heredoc_marker = match is not None and not match.group(
+                    "word"
+                ).startswith("<")
+            close = matches.get(index + 1)
+            if current_has_heredoc_marker and close is not None:
+                current.append(text[index : close + 1])
+                index = close + 1
+                at_word_start = False
+                continue
+        if at_word_start and character == "(" and text.startswith("((", index):
+            end = _arithmetic_end(matches, index)
+            if end is not None:
+                flush_word()
+                words.append("")
+                index = end
+                at_word_start = True
+                continue
+        if character in "'\"":
+            end = _skip_quoted(text, index)
+            current.append(text[index:end])
+            index = end
+            at_word_start = False
+            continue
+        if character == "\\":
+            end = min(index + 2, length)
+            current.append(text[index:end])
+            index = end
+            at_word_start = False
+            continue
+        if character in _SHELL_SEPARATORS:
+            flush_word()
+            words.append("")
+            at_word_start = True
+            index += 1
+            continue
+        if character in _SHELL_TERMINATORS:
+            flush_word()
+            words.append("")
+            at_word_start = False
+            index += 1
+            continue
+        current.append(character)
+        at_word_start = False
+        index += 1
+    flush_word()
+    return words
+
+
+def _match_shell_parens(text: str) -> dict[int, int]:
+    """Map every unquoted ``(`` in ``text`` to the index of the ``)`` closing it.
+
+    Quotes, escapes, and shell comments are skipped so parentheses inside a
+    string or comment never pair, and an unmatched ``)`` (as in ``case a)``) is
+    ignored instead of ending the scan.
+    """
+    matches: dict[int, int] = {}
+    open_parens: list[int] = []
+    index = 0
+    length = len(text)
+    at_comment_start = True
+    parameter_depth = 0
+    while index < length:
+        character = text[index]
+        if character == "$" and text.startswith("{", index + 1):
+            parameter_depth += 1
+            at_comment_start = False
+            index += 2
+        elif character == "}" and parameter_depth > 0:
+            parameter_depth -= 1
+            at_comment_start = False
+            index += 1
+        elif character in "'\"":
+            index = _skip_quoted(text, index)
+            at_comment_start = False
+        elif character == "\\":
+            index = min(index + 2, length)
+            at_comment_start = False
+        elif at_comment_start and character == "#" and parameter_depth == 0:
+            break
+        elif character == "(":
+            open_parens.append(index)
+            at_comment_start = True
+            index += 1
+        elif character == ")":
+            if open_parens:
+                matches[open_parens.pop()] = index
+            at_comment_start = False
+            index += 1
+        else:
+            at_comment_start = character in " \t" or character in _SHELL_SEPARATORS
+            index += 1
+    return matches
+
+
+def _arithmetic_end(matches: dict[int, int], open_outer: int) -> int | None:
+    """Return the index after a balanced ``((...))`` block, or ``None`` if it is not one.
+
+    ``$((...))`` and a statement-start ``((...))`` are arithmetic only when the
+    two opening parentheses are adjacent and so are their closing parentheses.
+    A nested subshell such as ``((cat <<EOF); echo hi)`` reuses the double
+    parenthesis but closes the two levels separately, so the ``<<EOF`` in it
+    stays a real heredoc marker.
+    """
+    open_inner = open_outer + 1
+    outer_close = matches.get(open_outer)
+    inner_close = matches.get(open_inner)
+    if outer_close is None or inner_close is None or outer_close != inner_close + 1:
+        return None
+    return outer_close + 1
+
+
 def _shell_words(text: str) -> list[str]:
     """Split ``text`` into shell-like words, keeping quotes and escapes as written.
 
     Quoted spans stay inside their word, so a quoted ``"<<EOF"`` is one word that
     cannot be mistaken for a heredoc marker. This tokenizer only needs word
-    boundaries; interpreting the words is the caller's job.
+    boundaries; interpreting the words is the caller's job. It also serves
+    ``COPY`` and ``ADD``, whose arguments are filenames rather than shell code.
     """
     words: list[str] = []
     index = 0

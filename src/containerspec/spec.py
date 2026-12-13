@@ -703,6 +703,12 @@ class ImageSpec:
         return self._with(SystemUpdate(manager="apt"))
 
     def apk_install(self, *packages: str) -> ImageSpec:
+        """Install Alpine packages with ``apk add``, sorted within the layer.
+
+        With BuildKit, apk caches indexes and ``.apk`` files in a
+        ``/var/cache/apk`` mount via ``--cache-dir /var/cache/apk --update-cache``;
+        portable rendering passes ``--no-cache`` instead.
+        """
         return self._with_packages(ApkInstall, packages)
 
     def dnf_install(self, *packages: str) -> ImageSpec:

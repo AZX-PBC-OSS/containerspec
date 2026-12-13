@@ -127,7 +127,7 @@ package operands are never echoed in the error message.
 |--------|---------|-------|
 | `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted and passed as positional argv. One atomic `RUN` running `apt-get update && apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive` scoped to that layer and `/var/cache/apt` + `/var/lib/apt` cache mounts; while mounted it also removes APT's `docker-clean` hook so the mount is not emptied, and when unmounted it chains a same-layer `apt-get clean && rm -rf /var/lib/apt/lists/*`. |
 | `apt_update()` | `ImageSpec` | Debian/Ubuntu. One atomic `RUN` running `apt-get update && apt-get upgrade -y --no-install-recommends` with layer-scoped `DEBIAN_FRONTEND=noninteractive` and the same apt cache mounts (same mounted `docker-clean` removal, same-layer clean when unmounted). |
-| `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
+| `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted and passed as positional argv. One exec-form `RUN` running `apk add`, with a `/var/cache/apk` cache mount; while mounted it passes `--cache-dir /var/cache/apk --update-cache` so apk caches indexes and `.apk` files in the mount instead of writing nothing (`--no-cache` bypasses the cache entirely), and when unmounted it passes `--no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted and passed as positional argv. One atomic `RUN` running `dnf install -y` with a `/var/cache/dnf` cache mount; while mounted it passes `--setopt=keepcache=True` (DNF otherwise deletes downloaded RPMs even inside the mount), and when unmounted it chains a same-layer `dnf clean all`. |
 | `dnf_update()` | `ImageSpec` | RPM distros. One atomic `RUN` running `dnf upgrade -y` with the same dnf cache mount (`--setopt=keepcache=True` while mounted, same-layer `dnf clean all` when unmounted). |
 | `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted and passed as positional argv. One atomic `RUN` running `pacman -Syu --needed --noconfirm` with a `/var/cache/pacman/pkg` cache mount that drops `package-cleanup.hook` (same-layer `pacman -Scc --noconfirm` when unmounted). `-Syu` (not `-Sy`) because a partial upgrade against refreshed sync databases is unsupported on Arch. |
@@ -2000,7 +2000,7 @@ The rendered Dockerfile:
 FROM alpine:3.20
 
 # apk_install("openrc", "util-linux")
-RUN --mount=type=cache,target=/var/cache/apk,sharing=locked ["apk", "add", "--no-cache", "openrc", "util-linux"]
+RUN --mount=type=cache,target=/var/cache/apk,sharing=locked ["apk", "add", "--cache-dir", "/var/cache/apk", "--update-cache", "openrc", "util-linux"]
 
 # run_commands("ln -s agetty /etc/init.d/agetty.ttyS0")
 RUN ln -s agetty /etc/init.d/agetty.ttyS0
@@ -2015,6 +2015,16 @@ USER 1000:1000
 # entrypoint([])
 ENTRYPOINT []
 ```
+
+While the BuildKit cache mount is active, `apk_install()` renders
+`apk add --cache-dir /var/cache/apk --update-cache` so apk fills that mount with
+repository indexes and `.apk` files. The previous `apk add --no-cache` form sets
+`APK_OPENF_NO_CACHE` and writes nothing, so the mount stayed empty. The mounted
+directory never reaches the image layer, and `/etc/apk/cache` is not created.
+Because the rendered `RUN` line changed, BuildKit specs using `apk_install()`
+recalculate their `content_hash()` and `:sha-...` tag and rebuild once; portable
+(`buildkit=False`) output and hashes are unchanged, so `DockerBackend` caches
+stay valid.
 
 ## Custom registries
 

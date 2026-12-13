@@ -1930,6 +1930,53 @@ class TestAlpineBuild:
         result2 = _docker_run(tag, "curl", "--version", timeout=30)
         assert result2.returncode == 0, result2.stderr.decode()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("base", ["alpine:3.20", "alpine:3.23"])
+    async def test_apk_install_populates_and_reuses_the_buildkit_cache(
+        self, base: str, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """The mounted apk cache installs packages, stays out of the image, and serves later builds."""
+        from containerspec import BuildKitBackend, CacheMount, ImageSpec
+
+        pinned_base = _pin_e2e_image(base)
+        name = docker_tag_factory("containerspec-test-apk-cache")
+        offline_name = docker_tag_factory("containerspec-test-apk-cache-offline")
+        syntax = _pin_e2e_syntax()
+        with _temporary_buildx_container_builder() as builder:
+            backend = BuildKitBackend(builder=builder)
+            installed = await (
+                ImageSpec.from_registry(pinned_base).apk_install("jq").entrypoint([])
+            ).build(name, backend=backend, syntax=syntax)
+
+            version = _docker_run(installed.tag, "jq", "--version", timeout=30)
+            assert version.returncode == 0, version.stderr.decode(errors="replace")
+
+            # The mounted /var/cache/apk never reaches the image layer, and apk's
+            # own cache symlink stays absent.
+            image_cache = _docker_run(
+                installed.tag,
+                "sh",
+                "-c",
+                "test ! -e /etc/apk/cache && test ! -L /etc/apk/cache && "
+                'test -d /var/cache/apk && test -z "$(ls -A /var/cache/apk)"',
+                timeout=30,
+            )
+            assert image_cache.returncode == 0, image_cache.stderr.decode(errors="replace")
+
+            # A distinct spec with networking disabled can only succeed if the
+            # first build left jq and its index in the shared cache mount.
+            offline = await (
+                ImageSpec.from_registry(pinned_base)
+                .run_commands(
+                    "apk add --cache-dir /var/cache/apk --no-network jq",
+                    mounts=[CacheMount("/var/cache/apk")],
+                )
+                .entrypoint([])
+            ).build(offline_name, backend=backend, syntax=syntax)
+
+            offline_version = _docker_run(offline.tag, "jq", "--version", timeout=30)
+            assert offline_version.returncode == 0, offline_version.stderr.decode(errors="replace")
+
 
 class TestCacheConsistency:
     @pytest.mark.asyncio

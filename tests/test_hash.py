@@ -118,6 +118,18 @@ class TestImageSpecHash:
         b = ImageSpec.from_registry("base", pin_digest=False).apk_install("pkg")
         assert a.content_hash(client=None) != b.content_hash(client=None)
 
+    def test_apk_install_keeps_the_released_portable_hash_and_rehashes_buildkit(self) -> None:
+        """Portable apk output is byte-identical to the previous release; BuildKit moved."""
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).apk_install("jq")
+        # Portable (``buildkit=False``) renders the same RUN line as before, so its
+        # hash is pinned to keep existing DockerBackend build caches valid.
+        released_portable = "3bd3f556084a20813b445ba25b656c99d2d586b8018d3ad76b745a05df82da30"
+        assert spec.content_hash(client=None, buildkit=False) == released_portable
+        # BuildKit now passes cache flags to apk, so its identity is expected to
+        # differ from the released render that left the cache mount inert.
+        released_buildkit = "087465dca6f1b27b78a7aa7e7863fe48a79a96a8b9e9d78fe3d50954df25c7be"
+        assert spec.content_hash(client=None) != released_buildkit
+
     def test_different_base_different_hash(self) -> None:
         a = ImageSpec.from_registry("base-a", pin_digest=False)
         b = ImageSpec.from_registry("base-b", pin_digest=False)
@@ -2049,12 +2061,12 @@ class TestGoldenHash:
         '"stage_name": "runtime", '
         '"stages": ['
         '{"hash": "08d7a22411b0b02d709de32f4538e6fcde9ff2fe84274525b7b8477520216294", "name": "base"}, '
-        '{"hash": "97ea0f229ae19ae431a09455145314c25c9fde6c405128d993e342a5175fd281", "name": "tools"}, '
-        '{"hash": "ae02a391da5e98bf63e4d79a2b5a4456887512e3de0f56eef37da083d983f416", "name": "builder"}'
+        '{"hash": "7429e0a3bb096de5707fc68577e702fe651e5242bf261967715099d10c64cb6a", "name": "tools"}, '
+        '{"hash": "acd3b8d867a54d2ed738aab9de8ce7a21c839a6687788e898fb3ded161cdb2d1", "name": "builder"}'
         "]}"
     )
 
-    _MULTISTAGE_GOLDEN_HASH = "1db964d697b07dc5"
+    _MULTISTAGE_GOLDEN_HASH = "a56b0ec01885bfcd"
 
     _MULTISTAGE_RESOLVED_DIGESTS: ClassVar[dict[str, str]] = {
         "alpine:3.20": _sha256_digest("11"),
@@ -2073,12 +2085,12 @@ class TestGoldenHash:
         '"stage_name": "runtime", '
         '"stages": ['
         '{"hash": "687190dec510ed6cd0852ec4e5361aef469216cc7762e603e218707dde787dd9", "name": "base"}, '
-        '{"hash": "351cb48ac40c7f0c63bf1830546288472fc7cdcdd365dead6aab605e1298bb49", "name": "tools"}, '
-        '{"hash": "f505c183859392733fdd75e27a91ae2b3af96ef0819ac646d1160da9296fcd29", "name": "builder"}'
+        '{"hash": "b4d092780d963c8f3c96c4b91bb698c67f73a711383c486a0f17756d53b3148b", "name": "tools"}, '
+        '{"hash": "e94ece916a61ce823cd2adc4796302ce31c5f8310c08d22d96f1a7ae462023a9", "name": "builder"}'
         "]}"
     )
 
-    _MULTISTAGE_PINNED_GOLDEN_HASH = "f74f0f18774f5e56"
+    _MULTISTAGE_PINNED_GOLDEN_HASH = "321a92107b530cd8"
 
     def test_golden_canonical_payload(self) -> None:
         actual = self._GOLDEN_SPEC._canonical_json(client=None)

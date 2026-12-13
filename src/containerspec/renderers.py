@@ -1338,12 +1338,17 @@ def _render_system_update(layer: SystemUpdate, ctx: RenderContext) -> list[str]:
 
 def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
     pkgs_repr = ", ".join(f'"{p}"' for p in layer.packages)
+    cache_mount = _cache_mount("/var/cache/apk", ctx, root_only=True)
+    # ``apk add --no-cache`` sets APK_OPENF_NO_CACHE, which writes nothing to
+    # /var/cache/apk and leaves the cache mount empty forever. Pointing apk at the
+    # mount and letting it refresh its indexes fills the mount with indexes and
+    # .apk files without adding them to the image layer.
+    cache_args = (
+        ["--cache-dir", "/var/cache/apk", "--update-cache"] if cache_mount else ["--no-cache"]
+    )
     return [
         f"# apk_install({pkgs_repr})",
-        _exec_run(
-            [_cache_mount("/var/cache/apk", ctx, root_only=True)],
-            ["apk", "add", "--no-cache", *layer.packages],
-        ),
+        _exec_run([cache_mount], ["apk", "add", *cache_args, *layer.packages]),
     ]
 
 

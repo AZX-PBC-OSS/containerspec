@@ -941,11 +941,21 @@ class TestDockerfile:
         # No shell-form "brew install jq yq" with the user packages.
         assert "brew install jq yq" not in df
 
-    def test_apk_install_renders_exec_form(self) -> None:
-        spec = ImageSpec.from_registry("base", pin_digest=False).apk_install("curl", "git")
+    def test_apk_install_fills_the_buildkit_cache_mount(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).apk_install("git", "curl")
         df = spec.to_dockerfile()
-        assert '["apk", "add", "--no-cache", "curl", "git"]' in df
-        assert "apk add --no-cache curl git" not in df
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/apk,sharing=locked "
+            '["apk", "add", "--cache-dir", "/var/cache/apk", "--update-cache", "curl", "git"]'
+        ) in df
+        assert '["apk", "add", "--no-cache"' not in df
+
+    def test_apk_install_portable_output_stays_uncached(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).apk_install("git", "curl")
+        df = spec.to_dockerfile(buildkit=False)
+        assert 'RUN ["apk", "add", "--no-cache", "curl", "git"]' in df
+        assert "--cache-dir" not in df
+        assert "--mount=type=cache" not in df
 
     def test_gem_install_renders_sorted_exec_form(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).gem_install("rubocop", "bundler")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -10,7 +11,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from containerspec import BindMount, CacheMount, ImageSpec, SecretMount, SpecValidationError
+from containerspec import (
+    BindMount,
+    CacheMount,
+    ImageSpec,
+    SecretMount,
+    SpecValidationError,
+    StageSpec,
+)
 from containerspec.layers import (
     AnyLayer,
     Chown,
@@ -1662,10 +1670,20 @@ class TestRootInvocationIdentity:
 
 
 class TestTargetStageIdentity:
-    """Selecting a named stage adds one root identity entry and nothing else."""
+    """A targeted identity is exactly the selected stage's standalone identity."""
 
     @staticmethod
-    def _multistage() -> ImageSpec:
+    def _runtime(*, builder: StageSpec, worker: StageSpec) -> ImageSpec:
+        return (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, stage_name="runtime")
+            .copy_from_stage(builder, "/build/app", "/app/app")
+            .copy_from_stage(worker, "/worker", "/worker")
+            .workdir("/app")
+        )
+
+    @classmethod
+    def _pipeline(cls) -> tuple[ImageSpec, StageSpec, StageSpec, StageSpec]:
+        """A runtime image plus its ``tools``, ``builder``, and sibling ``worker`` stages."""
         tools = (
             ImageSpec.from_registry("alpine:3.20", pin_digest=False)
             .apk_install("curl")
@@ -1676,13 +1694,18 @@ class TestTargetStageIdentity:
             .copy_from_stage(tools, "/usr/bin/curl", "/usr/local/bin/curl")
             .with_stage("builder")
         )
-        return (
-            ImageSpec.from_registry("python:3.12-slim", pin_digest=False, stage_name="runtime")
-            .copy_from_stage(builder, "/build/app", "/app/app")
-            .workdir("/app")
+        worker = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .apk_install("bash")
+            .with_stage("worker")
         )
+        return cls._runtime(builder=builder, worker=worker), tools, builder, worker
 
-    def test_default_target_stage_keeps_payload_hash_and_tag_byte_identical(self) -> None:
+    @classmethod
+    def _multistage(cls) -> ImageSpec:
+        return cls._pipeline()[0]
+
+    def test_untargeted_identity_is_unchanged_by_the_target_surface(self) -> None:
         spec = self._multistage()
 
         assert spec._canonical_payload(client=None, target_stage=None) == (
@@ -1692,24 +1715,73 @@ class TestTargetStageIdentity:
         assert spec.content_hash(client=None, target_stage=None) == spec.content_hash(client=None)
         assert spec.tag("app", client=None, target_stage=None) == spec.tag("app", client=None)
 
-    def test_target_stage_adds_only_a_root_payload_entry(self) -> None:
+    def test_targeting_a_stage_matches_hashing_that_stage_standalone(self) -> None:
+        spec, tools, builder, _ = self._pipeline()
+
+        assert spec._canonical_payload(client=None, target_stage="builder") == (
+            builder.spec._canonical_payload(client=None)
+        )
+        assert spec.content_hash(client=None, target_stage="builder") == builder.spec.content_hash(
+            client=None
+        )
+        assert spec.tag("app", client=None, target_stage="builder") == builder.spec.tag(
+            "app", client=None
+        )
+        assert spec.content_hash(client=None, target_stage="tools") == tools.spec.content_hash(
+            client=None
+        )
+
+    def test_targeting_the_root_stage_name_matches_the_untargeted_build(self) -> None:
         spec = self._multistage()
-        baseline = spec._canonical_payload(client=None)
 
-        targeted = spec._canonical_payload(client=None, target_stage="builder")
+        assert spec._canonical_payload(client=None, target_stage="runtime") == (
+            spec._canonical_payload(client=None)
+        )
+        assert spec.content_hash(client=None, target_stage="runtime") == spec.content_hash(
+            client=None
+        )
+        assert spec.tag("app", client=None, target_stage="runtime") == spec.tag("app", client=None)
 
-        assert targeted.pop("target_stage") == "builder"
-        assert targeted == baseline
+    def test_downstream_and_sibling_edits_leave_an_upstream_target_unchanged(self) -> None:
+        _, _, builder, worker = self._pipeline()
+        baseline = self._runtime(builder=builder, worker=worker)
+        expected_hash = baseline.content_hash(client=None, target_stage="builder")
+        expected_tag = baseline.tag("app", client=None, target_stage="builder")
 
-    def test_every_selectable_stage_and_the_untargeted_build_hash_distinctly(self) -> None:
-        spec = self._multistage()
+        downstream_edit = baseline.workdir("/srv")
+        sibling_edit = self._runtime(
+            builder=builder, worker=worker.spec.apk_install("git").with_stage("worker")
+        )
 
-        hashes = {
-            stage: spec.content_hash(client=None, target_stage=stage)
-            for stage in (None, "tools", "builder", "runtime")
-        }
+        assert downstream_edit.content_hash(client=None, target_stage="builder") == expected_hash
+        assert downstream_edit.tag("app", client=None, target_stage="builder") == expected_tag
+        assert sibling_edit.content_hash(client=None, target_stage="builder") == expected_hash
+        assert sibling_edit.tag("app", client=None, target_stage="builder") == expected_tag
 
-        assert len(set(hashes.values())) == len(hashes)
+    def test_upstream_edits_change_a_downstream_target_identity(self) -> None:
+        _, tools, builder, worker = self._pipeline()
+        baseline = self._runtime(builder=builder, worker=worker).content_hash(
+            client=None, target_stage="builder"
+        )
+
+        edited_stage = self._runtime(
+            builder=builder.spec.apk_install("git").with_stage("builder"), worker=worker
+        )
+        edited_ancestor = self._runtime(
+            builder=(
+                ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+                .copy_from_stage(
+                    tools.spec.apk_install("wget").with_stage("tools"),
+                    "/usr/bin/curl",
+                    "/usr/local/bin/curl",
+                )
+                .with_stage("builder")
+            ),
+            worker=worker,
+        )
+
+        assert edited_stage.content_hash(client=None, target_stage="builder") != baseline
+        assert edited_ancestor.content_hash(client=None, target_stage="builder") != baseline
 
     @pytest.mark.parametrize(
         ("stage", "spelling"),
@@ -1728,28 +1800,39 @@ class TestTargetStageIdentity:
             assert spec.content_hash(client=None, target_stage=variant) == declared
             assert spec.tag("app", client=None, target_stage=variant) == expected_tag
 
-    def test_payload_keeps_a_mixed_case_declared_stage_name(self) -> None:
-        spec_registry = ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-        builder = spec_registry.with_stage("Builder")
-        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy_from_stage(
-            builder, "/build", "/build"
-        )
-        declared_json = spec._canonical_json(client=None, target_stage="Builder")
-        expected_hash = hashlib.sha256(declared_json.encode()).hexdigest()
+    def test_suppressed_inner_stage_name_is_excluded_from_the_target_identity(self) -> None:
+        inner = ImageSpec.from_registry(
+            "python:3.12-slim", pin_digest=False, stage_name="internal"
+        ).workdir("/build")
+        builder = inner.with_stage("builder")
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, stage_name="runtime"
+        ).copy_from_stage(builder, "/build", "/build")
 
-        assert spec.content_hash(client=None, target_stage="BUILDER") == expected_hash
-        assert spec.content_hash(client=None, target_stage="Builder") == expected_hash
-        assert (
-            spec._canonical_payload(client=None, target_stage="Builder")["target_stage"]
-            == "Builder"
-        )
-
-    def test_targeting_the_root_stage_name_differs_from_the_untargeted_build(self) -> None:
-        spec = self._multistage()
-
-        assert spec.content_hash(client=None, target_stage="runtime") != spec.content_hash(
+        assert "stage_name" not in spec._canonical_payload(client=None, target_stage="builder")
+        assert spec.content_hash(client=None, target_stage="builder") == replace(
+            inner, stage_name=None
+        ).content_hash(client=None)
+        assert spec.content_hash(client=None, target_stage="builder") != inner.content_hash(
             client=None
         )
+
+    def test_suppressed_inner_stage_name_does_not_conflict_with_an_ancestor(self) -> None:
+        ancestor = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("internal")
+        inner = ImageSpec(
+            base="python:3.12-slim",
+            pin_digest=False,
+            stages=(ancestor,),
+            stage_name="internal",
+        )
+        builder = inner.with_stage("builder")
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, stage_name="runtime"
+        ).copy_from_stage(builder, "/build", "/build")
+
+        assert spec.content_hash(client=None, target_stage="builder") == replace(
+            inner, stage_name=None
+        ).content_hash(client=None)
 
     def test_tag_uses_the_selected_stage_hash(self) -> None:
         spec = self._multistage()
@@ -1765,7 +1848,9 @@ class TestTargetStageIdentity:
 
         with pytest.raises(
             SpecValidationError,
-            match="Unknown target_stage 'missing'; available stages: builder, runtime, tools",
+            match=(
+                "Unknown target_stage 'missing'; available stages: builder, runtime, tools, worker"
+            ),
         ):
             spec.content_hash(client=None, target_stage="missing")
         with pytest.raises(SpecValidationError, match="Unknown target_stage 'missing'"):
@@ -1782,6 +1867,100 @@ class TestTargetStageIdentity:
 
         with pytest.raises(SpecValidationError, match="Invalid target_stage"):
             spec.content_hash(client=None, target_stage="1builder")
+
+    def test_reachable_copy_parents_promotes_the_targets_syntax(self) -> None:
+        assets = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy("assets/app.js", "/dist/", content_hash="sha256:abc", parents=True)
+            .with_stage("assets")
+        )
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy_from_stage(assets, "/dist", "/dist")
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, stage_name="runtime"
+        ).copy_from_stage(builder, "/out", "/out")
+
+        targeted = spec.content_hash(client=None, target_stage="builder")
+
+        assert targeted == spec.content_hash(
+            client=None, target_stage="builder", syntax="docker/dockerfile:1.20"
+        )
+        assert targeted != spec.content_hash(
+            client=None, target_stage="builder", syntax="docker/dockerfile:1.7"
+        )
+
+    def test_unreachable_copy_parents_does_not_promote_the_targets_syntax(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .workdir("/build")
+            .with_stage("builder")
+        )
+        worker = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .copy("assets/app.js", "/dist/", content_hash="sha256:abc", parents=True)
+            .with_stage("worker")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="runtime")
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+
+        targeted = spec.content_hash(client=None, target_stage="builder")
+
+        assert targeted == spec.content_hash(
+            client=None, target_stage="builder", syntax="docker/dockerfile:1.7"
+        )
+        assert targeted != spec.content_hash(
+            client=None, target_stage="builder", syntax="docker/dockerfile:1.20"
+        )
+
+    def test_portable_target_identity_ignores_unreachable_buildkit_only_layers(self) -> None:
+        builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        worker = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .copy("assets/app.js", "/dist/", content_hash="sha256:abc", parents=True)
+            .with_stage("worker")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+
+        assert spec.content_hash(
+            client=None, buildkit=False, target_stage="builder"
+        ) == builder.spec.content_hash(client=None, buildkit=False)
+        assert spec.tag(
+            "app", client=None, buildkit=False, target_stage="builder"
+        ) == builder.spec.tag("app", client=None, buildkit=False)
+        with pytest.raises(SpecValidationError, match="COPY --parents requires BuildKit"):
+            spec.content_hash(client=None, buildkit=False)
+        with pytest.raises(SpecValidationError, match="COPY --parents requires BuildKit"):
+            spec.content_hash(client=None, buildkit=False, target_stage="worker")
+
+    def test_conflicting_full_graph_fails_closed_while_targeting_an_unrelated_stage(self) -> None:
+        first = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("curl")
+            .with_stage("shared")
+        )
+        second = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "shared"
+        )
+        target = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("target")
+        spec = replace(
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False),
+            stages=(first, second, target),
+        )
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name 'shared'"):
+            spec.content_hash(client=None, target_stage="target")
 
     def test_cache_controls_are_not_content_inputs(self) -> None:
         spec = self._multistage()

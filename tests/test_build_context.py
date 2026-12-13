@@ -710,6 +710,105 @@ class TestBindMountStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_target_stage_stages_reachable_copy_sources(self, tmp_path: Path) -> None:
+        sources = {}
+        for name in ("ancestor", "selected"):
+            source = tmp_path / f"{name}.txt"
+            source.write_text(f"{name}\n")
+            sources[name] = source
+        ancestor = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy(str(sources["ancestor"]), "/ancestor.txt")
+            .with_stage("base")
+        )
+        builder = (
+            ImageSpec.from_stage(ancestor)
+            .copy(str(sources["selected"]), "/selected.txt")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder, "/out", "/out")
+            .copy(
+                str(tmp_path / "unreachable.txt"),
+                "/unreachable.txt",
+                content_hash="sha256:unreachable",
+            )
+        )
+
+        context_dir, dockerfile = runtime._prepare_build_context(target_stage="builder")
+        try:
+            copies = _copy_targets(dockerfile)
+            assert set(copies) == {"/ancestor.txt", "/selected.txt"}
+            assert len(_staged_file_entries(context_dir)) == 2
+            for name in ("ancestor", "selected"):
+                staged_source = copies[f"/{name}.txt"]
+                assert (Path(context_dir) / staged_source).read_text() == f"{name}\n"
+            assert "unreachable" not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_target_stage_stages_only_reachable_sources(self, tmp_path: Path) -> None:
+        ancestor_lock = tmp_path / "ancestor.lock"
+        ancestor_lock.write_text("ancestor\n")
+        selected_lock = tmp_path / "selected.lock"
+        selected_lock.write_text("selected\n")
+        unreachable_lock = tmp_path / "unreachable.lock"
+        unreachable_lock.write_text("unreachable\n")
+        ancestor = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .run_commands(
+                "cat /build/ancestor.lock",
+                mounts=[BindMount("/build/ancestor.lock", source=str(ancestor_lock))],
+            )
+            .with_stage("base")
+        )
+        builder = (
+            ImageSpec.from_stage(ancestor)
+            .run_commands(
+                "cat /build/selected.lock",
+                mounts=[BindMount("/build/selected.lock", source=str(selected_lock))],
+            )
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder, "/app", "/app")
+            .run_commands(
+                "cat /build/unreachable.lock",
+                mounts=[BindMount("/build/unreachable.lock", source=str(unreachable_lock))],
+            )
+        )
+
+        context_dir, dockerfile = runtime._prepare_build_context(target_stage="builder")
+        try:
+            staged = _staged_file_entries(context_dir)
+            assert len(staged) == 2
+            for target, expected in (
+                ("/build/ancestor.lock", "ancestor\n"),
+                ("/build/selected.lock", "selected\n"),
+            ):
+                mount = next(line for line in dockerfile.splitlines() if f"target={target}" in line)
+                source = re.search(r"--mount=type=bind,source=([^,]+)", mount)
+                assert source is not None
+                assert source.group(1) in staged
+                assert (Path(context_dir) / source.group(1)).read_text() == expected
+            assert "unreachable.lock" not in dockerfile
+            from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+            assert from_lines == [
+                "FROM python:3.12-slim AS base",
+                "FROM base AS builder",
+            ]
+        finally:
+            cleanup_build_context(context_dir)
+
+        untargeted_dir, _ = runtime._prepare_build_context()
+        try:
+            # The runtime source is staged once the runtime stage is reachable.
+            assert len(_staged_file_entries(untargeted_dir)) == 3
+        finally:
+            cleanup_build_context(untargeted_dir)
+
 
 class TestStagedContextCleanup:
     @pytest.mark.asyncio

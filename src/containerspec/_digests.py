@@ -1,22 +1,26 @@
 """Unpinned image-reference discovery, validation, and registry digest resolution.
 
-Collects every unique unpinned image reference across a spec's transitive build
-stages, validates caller-supplied digest mappings, and resolves manifest digests
-through a Docker client or a sync/async resolver. The deterministic rendering and
-hashing identity that consumes these digests lives in ``_graph``.
+Collects every unique unpinned image reference across the specs a build emits,
+validates caller-supplied digest mappings, and resolves manifest digests through
+a Docker client or a sync/async resolver. Every function here can scope its work
+to one selected target stage and its transitive upstream stages, so an
+unreachable stage's references are never resolved or required. The deterministic
+rendering and hashing identity that consumes these digests lives in ``_graph``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from containerspec._graph import (
-    collect_stages,
+    ResolvedTarget,
+    collected_specs,
     is_stage_base,
     pinned_from_ref,
+    resolve_target_stage,
     unpinned_image_refs,
 )
 from containerspec.layers import require_buildkit_for_layer
@@ -34,15 +38,13 @@ def _validate_resolved_provider_digest(ref: str, digest: object) -> str:
         raise RuntimeError(f"Digest resolution failed for {ref!r}: {err}") from err
 
 
-def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]:
-    """Collect deduplicated unpinned image refs eligible for digest pinning.
+def collect_unpinned_refs(specs: Sequence[ImageSpec], *, buildkit: bool) -> tuple[str, ...]:
+    """Collect deduplicated unpinned image refs across an emitted spec sequence.
 
-    Validates ``buildkit=False`` compatibility for every layer across all
-    collected stages and ``spec`` before returning, so a spec that portable
-    rendering cannot express fails before any registry work.
+    Validates ``buildkit=False`` compatibility for every layer in the sequence
+    before returning, so a layer that portable rendering cannot express fails
+    before any registry work.
     """
-    stages = collect_stages(spec)
-    specs = (*(s.spec for s in stages), spec)
     if not buildkit:
         # A layer that portable rendering cannot express is already known to be
         # invalid. Reject it before registry work so a registry failure cannot
@@ -59,16 +61,12 @@ def collect_unpinned_refs(spec: ImageSpec, *, buildkit: bool) -> tuple[str, ...]
             seen.add(ref)
             ordered.append(ref)
 
-    def _collect_from_spec(candidate: ImageSpec) -> None:
+    for candidate in specs:
         if not is_stage_base(candidate):
             _add(candidate.base, eligible=candidate.pin_digest)
         for layer in candidate.layers:
             for ref in unpinned_image_refs(layer, buildkit=buildkit):
                 _add(ref, eligible=candidate.pin_digest)
-
-    for stage in stages:
-        _collect_from_spec(stage.spec)
-    _collect_from_spec(spec)
 
     return tuple(ordered)
 
@@ -101,14 +99,11 @@ def validate_resolved_digest_entries(resolved_digests: object) -> dict[str, str]
     return validated
 
 
-def require_complete_resolved_digests(
-    spec: ImageSpec,
-    resolved_digests: Mapping[str, str],
-    *,
-    buildkit: bool,
+def require_complete_digests(
+    specs: Sequence[ImageSpec], resolved_digests: Mapping[str, str], *, buildkit: bool
 ) -> None:
-    """Require a validated mapping to cover every eligible unpinned image ref."""
-    required_refs = collect_unpinned_refs(spec, buildkit=buildkit)
+    """Require a validated mapping to cover every eligible unpinned ref in ``specs``."""
+    required_refs = collect_unpinned_refs(specs, buildkit=buildkit)
     missing = [ref for ref in required_refs if ref not in resolved_digests]
     if missing:
         missing_str = ", ".join(repr(ref) for ref in missing)
@@ -117,26 +112,61 @@ def require_complete_resolved_digests(
         )
 
 
-def validate_resolved_digests(
-    spec: ImageSpec,
+def require_complete_resolved_digests(
+    resolved: ResolvedTarget,
+    resolved_digests: Mapping[str, str],
+    *,
+    buildkit: bool,
+) -> None:
+    """Require a validated mapping to cover every eligible ref reachable from the target.
+
+    Extra valid entries are accepted and inert, so a caller may share one pin
+    mapping across several build targets.
+    """
+    require_complete_digests(collected_specs(resolved.spec), resolved_digests, buildkit=buildkit)
+
+
+def validate_spec_digests(
+    specs: Sequence[ImageSpec],
     resolved_digests: object,
     *,
     buildkit: bool,
 ) -> dict[str, str]:
-    """Validate caller-supplied ``resolved_digests`` and verify completeness."""
+    """Validate caller-supplied ``resolved_digests`` against an emitted spec sequence.
+
+    A malformed mapping fails eagerly, and completeness is required only for
+    refs in ``specs``, so a caller sharing one mapping across several targets may
+    leave another target's pins out. Extra valid entries are accepted and inert.
+    """
     validated = validate_resolved_digest_entries(resolved_digests)
-    require_complete_resolved_digests(spec, validated, buildkit=buildkit)
+    require_complete_digests(specs, validated, buildkit=buildkit)
     return validated
 
 
-async def resolve_digests(
-    spec: ImageSpec,
+def validate_resolved_digests(
+    resolved: ResolvedTarget,
+    resolved_digests: object,
+    *,
+    buildkit: bool,
+) -> dict[str, str]:
+    """Validate caller-supplied ``resolved_digests`` and verify reachable completeness.
+
+    A malformed mapping fails eagerly, and completeness is required only for
+    refs reachable from the resolved target.
+    """
+    return validate_spec_digests(
+        collected_specs(resolved.spec), resolved_digests, buildkit=buildkit
+    )
+
+
+async def resolve_spec_digests(
+    specs: Sequence[ImageSpec],
     *,
     client: Any = None,
     resolver: Callable[[str], str | Awaitable[str]] | None = None,
     buildkit: bool = True,
 ) -> dict[str, str]:
-    """Resolve manifest digests for all eligible unpinned image references."""
+    """Resolve manifest digests for every eligible unpinned ref in ``specs``."""
     if (client is None) == (resolver is None):
         raise SpecValidationError(
             "resolve_digests() requires exactly one of 'client' or 'resolver'"
@@ -146,7 +176,7 @@ async def resolve_digests(
             f"resolve_digests() resolver must be callable, got {type(resolver).__name__}"
         )
 
-    refs = collect_unpinned_refs(spec, buildkit=buildkit)
+    refs = collect_unpinned_refs(specs, buildkit=buildkit)
     if not refs:
         return {}
 
@@ -171,34 +201,54 @@ async def resolve_digests(
     return resolved
 
 
-def resolve_all_digests(spec: ImageSpec, *, client: Any, buildkit: bool) -> dict[str, str]:
-    """Resolve registry digests once for all unique pinned image refs across stages and spec."""
+async def resolve_digests(
+    spec: ImageSpec,
+    *,
+    client: Any = None,
+    resolver: Callable[[str], str | Awaitable[str]] | None = None,
+    buildkit: bool = True,
+    target_stage: str | None = None,
+) -> dict[str, str]:
+    """Resolve manifest digests for the unpinned image references of one build target."""
+    resolved_target = resolve_target_stage(spec, target_stage)
+    return await resolve_spec_digests(
+        collected_specs(resolved_target.spec),
+        client=client,
+        resolver=resolver,
+        buildkit=buildkit,
+    )
+
+
+def resolve_all_digests(resolved: ResolvedTarget, *, client: Any, buildkit: bool) -> dict[str, str]:
+    """Resolve registry digests once for every unique pinned ref of one build target."""
     if client is None:
         return {}
-    refs = collect_unpinned_refs(spec, buildkit=buildkit)
-    resolved: dict[str, str] = {}
+    refs = collect_unpinned_refs(collected_specs(resolved.spec), buildkit=buildkit)
+    resolved_digests: dict[str, str] = {}
     for ref in refs:
         registry_data = client.images.get_registry_data(ref)
         raw_digest: object = getattr(registry_data, "id", None)
-        resolved[ref] = _validate_resolved_provider_digest(ref, raw_digest)
-    return resolved
+        resolved_digests[ref] = _validate_resolved_provider_digest(ref, raw_digest)
+    return resolved_digests
 
 
 def has_unpinned_external_refs(
-    spec: ImageSpec,
+    resolved: ResolvedTarget,
     *,
     resolved_digests: Mapping[str, str] | None,
     buildkit: bool,
 ) -> bool:
-    """Whether the rendered Dockerfile carries a tag-only external image reference.
+    """Whether the build carries a tag-only external image reference.
 
-    Derived from the references rendering actually emits rather than from the
-    caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
+    Derived from the references the build resolves and renders rather than from
+    the caller's ``pin_digest`` intent, so it never diverges from the Dockerfile:
     a daemonless build resolves no digests, leaving a floating tag tag-only,
-    while an already-pinned parent stage leaves nothing to refresh.
+    while an already-pinned parent stage leaves nothing to refresh. Scoped to the
+    resolved target's reachable subgraph, so an unreachable stage never requests
+    a pull.
     """
     digests = resolved_digests or {}
-    for candidate in (*(stage.spec for stage in collect_stages(spec)), spec):
+    for candidate in collected_specs(resolved.spec):
         if not is_stage_base(candidate) and "@" not in pinned_from_ref(candidate, digests):
             return True
         for layer in candidate.layers:

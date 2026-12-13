@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import posixpath
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, assert_never, cast, get_args
 
 if TYPE_CHECKING:
@@ -1526,6 +1526,15 @@ def layer_mounts(layer: AnyLayer) -> tuple[RunMount, ...]:
             return layer.mounts
         case _:
             return ()
+
+
+def replace_layer_mounts(layer: AnyLayer, mounts: tuple[RunMount, ...]) -> AnyLayer:
+    """Return ``layer`` with its BuildKit ``mounts`` replaced."""
+    match layer:
+        case RunCommands() | RunScript() | UvSync() | PnpmInstallLockfile():
+            return replace(layer, mounts=mounts)
+        case _:
+            return layer
 
 
 def _require_buildkit_for_secret_mounts(method: str, mounts: tuple[RunMount, ...]) -> None:

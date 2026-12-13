@@ -68,6 +68,7 @@ from containerspec.validation import (
     SpecValidationError,
     validate_bool,
     validate_context_dir,
+    validate_dockerfile_header,
     validate_env_mapping,
     validate_image_ref,
     validate_int,
@@ -81,7 +82,6 @@ from containerspec.validation import (
     validate_stage_name,
     validate_stopsignal,
     validate_str,
-    validate_target_stage,
     validate_tuple,
     validate_volume_path,
 )
@@ -107,10 +107,13 @@ def _require_image_spec(spec: object) -> None:
         raise TypeError(f"stage spec must be an ImageSpec, got {type(spec).__name__}")
 
 
-def _require_stage_spec(stage: object) -> StageSpec:
+def _require_stage_spec(stage: object, *, field: str = "stage") -> StageSpec:
     """Reject a non-``StageSpec`` argument at the construction boundary."""
     if not isinstance(stage, StageSpec):
-        raise TypeError(f"stage must be a StageSpec, got {type(stage).__name__}")
+        raise TypeError(
+            f"{field} must be a StageSpec, got {type(stage).__name__}; "
+            "create one with ImageSpec.with_stage(name)"
+        )
     return stage
 
 
@@ -128,6 +131,214 @@ class StageSpec(_StageHandle):
     def __post_init__(self) -> None:
         validate_stage_name(self.name, field="stage name")
         _require_image_spec(self.spec)
+
+
+@dataclass(frozen=True)
+class DockerfileSpec:
+    """A multi-target Dockerfile composed from named build stages.
+
+    Each :attr:`targets` entry is one ``--target`` the rendered file can build:
+    a ``StageSpec`` such as ``spec.with_stage("api")``. Targets may share
+    upstream stages, so sibling images that differ only in their final stage are
+    built from one deterministic, digest-pinned Dockerfile::
+
+        import asyncio
+        from pathlib import Path
+
+        import docker
+
+        from containerspec import DockerfileSpec, ImageSpec
+
+        base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
+        builder = (
+            ImageSpec.from_stage(base)
+            .run_commands("mkdir -p /app && touch /app/artifact.txt")
+            .with_stage("builder")
+        )
+        api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
+        worker = (
+            ImageSpec.from_stage(builder)
+            .cmd(["python", "-m", "app.worker"])
+            .with_stage("worker")
+        )
+
+        df = DockerfileSpec.from_stages(api, worker)
+        pins = asyncio.run(df.resolve_digests(client=docker.from_env()))
+        Path("Dockerfile").write_text(df.to_dockerfile(resolved_digests=pins))
+
+    The union graph is validated when the Dockerfile spec is constructed, so a
+    duplicate, shadowed, or conflicting stage name fails there instead of
+    rendering a file a builder would resolve differently. Construction also
+    strips any suppressed inner ``ImageSpec.stage_name`` recursively across
+    :attr:`targets`, :attr:`stages`, :meth:`stage`, and nested stages, so every
+    handle in the composed file shares the emitted block's identity (matching
+    direct standalone hashing for the standard ``stage_name=None``
+    ``.with_stage(...)`` idiom, while differing if a nested spec carried its own
+    ``stage_name``). ``DockerfileSpec`` renders the file and resolves its
+    digests only: :class:`ImageSpec` stays the owner of ``build()``,
+    ``content_hash()``, and ``tag()``, so a team builds and tags one target with
+    ``await df.stage("api").spec.build(...)``.
+    """
+
+    targets: tuple[StageSpec, ...]
+
+    def __post_init__(self) -> None:
+        validate_tuple(self.targets, field="targets")
+        if not self.targets:
+            raise SpecValidationError("DockerfileSpec requires at least one target stage")
+        declared: dict[str, str] = {}
+        for target in self.targets:
+            validated = _require_stage_spec(target, field="DockerfileSpec target")
+            # Two identical targets collapse to the same name, so the duplicate
+            # check catches them before the union graph deduplicates them silently.
+            key = validated.name.lower()
+            existing = declared.get(key)
+            if existing is not None:
+                raise SpecValidationError(
+                    f"Duplicate DockerfileSpec target {validated.name!r} "
+                    f"(already targeting {existing!r}); target stage names must be distinct "
+                    "when compared case-insensitively"
+                )
+            declared[key] = validated.name
+        _graph.collect_target_stages(self.targets)
+        object.__setattr__(self, "targets", _graph.normalize_emitted_stages(self.targets))
+
+    @classmethod
+    def from_stages(cls, *stages: StageSpec) -> DockerfileSpec:
+        """Compose several named stages as the build targets of one Dockerfile."""
+        return cls(targets=stages)
+
+    @property
+    def stages(self) -> tuple[StageSpec, ...]:
+        """Every stage the Dockerfile emits, in deterministic topological order.
+
+        Depth-first post-order over :attr:`targets` in caller order, deduplicated
+        case-insensitively: a stage several targets share is emitted once, before
+        its first consumer, and sibling leaf targets emit in the order the caller
+        listed them, so ``from_stages(api, worker)`` emits ``base, builder, api,
+        worker``. Returned specs have any suppressed inner ``ImageSpec.stage_name``
+        removed recursively, matching :attr:`targets` and :meth:`stage`.
+        """
+        return _graph.collect_target_stages(self.targets)
+
+    def stage(self, name: str) -> StageSpec:
+        """Return one emitted stage by name, matched case-insensitively.
+
+        The returned stage shares the normalized emitted identity stored in
+        :attr:`targets` and :attr:`stages`: any suppressed inner
+        ``ImageSpec.stage_name`` is removed recursively across its spec and
+        nested stages.
+
+        Raises:
+            ValueError: If ``name`` falls outside BuildKit's stage-name grammar or
+                the Dockerfile defines no stage of that name.
+        """
+        return _graph.resolve_dockerfile_target(self.stages, name)
+
+    def to_dockerfile(
+        self,
+        *,
+        buildkit: bool = True,
+        syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
+        resolved_digests: Mapping[str, str] | None = None,
+        header: str | Sequence[str] | None = None,
+        comments: bool = True,
+    ) -> str:
+        """Render this multi-target Dockerfile. Pure: no Docker or network I/O.
+
+        Every stage in :attr:`stages` is emitted exactly once, in that order, so
+        each ``StageSpec.name`` is the ``--target`` a builder selects. The
+        ``syntax``, ``buildkit``, ``resolved_digests``, ``header``, and
+        ``comments`` arguments behave exactly as they do for
+        :meth:`ImageSpec.to_dockerfile`, except that an omitted ``syntax=`` is
+        promoted to ``docker/dockerfile:1.20`` while any emitted stage uses
+        ``copy(..., parents=True)``. ``resolved_digests`` must cover every
+        eligible unpinned reference in the whole file (extra valid entries are
+        allowed), so the mapping :meth:`resolve_digests` returns pins the whole
+        file a team commits for Dependabot to refresh.
+
+        Raises:
+            ValueError: If ``syntax`` or ``header`` is malformed, if
+                ``resolved_digests`` is malformed or misses a reference the file
+                emits, or if ``buildkit=False`` is incompatible with a layer in
+                any emitted stage.
+        """
+        if syntax is not None:
+            validate_image_ref(syntax, field="syntax")
+        header_lines = validate_dockerfile_header(header)
+        include_comments = validate_bool(comments, field="comments")
+        stages = self.stages
+        digests = (
+            _digests.validate_spec_digests(
+                tuple(stage.spec for stage in stages), resolved_digests, buildkit=buildkit
+            )
+            if resolved_digests is not None
+            else None
+        )
+        return _graph.render_stage_sequence(
+            tuple((stage.spec, stage.name) for stage in stages),
+            buildkit=buildkit,
+            syntax=syntax,
+            resolved_digests=digests or {},
+            header_lines=header_lines,
+            comments=include_comments,
+        )
+
+    async def resolve_digests(
+        self,
+        *,
+        client: Any = None,
+        resolver: Callable[[str], str | Awaitable[str]] | None = None,
+        buildkit: bool = True,
+        target_stage: str | None = None,
+    ) -> dict[str, str]:
+        """Resolve manifest digests for this Dockerfile's unpinned image references.
+
+        Collects every unique eligible unpinned reference across the emitted
+        stages (base images, ``copy_from_image()`` references,
+        ``BindMount(from_image=...)`` references, and custom
+        ``add_python(uv_version=...)`` images when ``buildkit=True``) and resolves
+        each one once, so the returned mapping pins the whole file.
+
+        Args:
+            client: A Docker SDK client exposing ``client.images.get_registry_data(ref)``.
+                Blocking lookups are offloaded via ``asyncio.to_thread``. Mutually
+                exclusive with ``resolver``.
+            resolver: A sync or async callable accepting an image reference ``str``
+                and returning an OCI digest string. Sync callables are offloaded via
+                ``asyncio.to_thread``. Mutually exclusive with ``client``.
+            buildkit: Whether to resolve for BuildKit rendering (``True``) or portable
+                rendering (``False``). A layer portable rendering cannot express in
+                the resolved scope raises ``ValueError`` before any I/O.
+            target_stage: Resolve only the references reachable from one emitted
+                stage and its transitive upstream stages, so a targeted pin mapping
+                never resolves a sibling target's references. The scope is exactly
+                the stages the file emits for that target. A ``target_stage=`` pin
+                map only covers that target's reachable stages and may be incomplete
+                for whole-file :meth:`to_dockerfile`, which requires pins for every
+                emitted stage. Names are matched case-insensitively; an invalid or
+                unknown name raises ``ValueError`` before any I/O.
+
+        Returns:
+            A fresh ``dict[str, str]`` mapping each resolved image reference to its
+            validated OCI digest.
+
+        Raises:
+            ValueError: If neither or both of ``client`` and ``resolver`` are given,
+                if ``buildkit=False`` is incompatible with a reachable layer, or if
+                ``target_stage`` is invalid or unknown.
+            TypeError: If ``resolver`` is not callable.
+            RuntimeError: If the client or resolver returns a malformed digest.
+        """
+        stages = self.stages
+        if target_stage is None:
+            specs = tuple(stage.spec for stage in stages)
+        else:
+            target = _graph.resolve_dockerfile_target(stages, target_stage)
+            specs = tuple(stage.spec for stage in _graph.collect_target_stages((target,)))
+        return await _digests.resolve_spec_digests(
+            specs, client=client, resolver=resolver, buildkit=buildkit
+        )
 
 
 def _normalize_copy_src(src: object) -> str | tuple[str, ...]:
@@ -885,9 +1096,9 @@ class ImageSpec:
                 Bind mounts require BuildKit, so portable rendering raises
                 ``ValueError`` rather than silently dropping the mount.
                 :meth:`build` does not forward build secrets and raises
-                ``ValueError`` for any spec containing a :class:`SecretMount`;
-                render with :meth:`to_dockerfile` and pass the secret externally
-                with ``docker buildx build --secret id=<id>,src=<file>`` or
+                ``ValueError`` when any stage it reaches contains a
+                :class:`SecretMount`; render with :meth:`to_dockerfile` and pass
+                the secret externally with ``docker buildx build --secret id=<id>,src=<file>`` or
                 ``buildah build --secret id=<id>,src=<file>``. Cache and secret
                 mounts inherit the active non-root user's ownership when its
                 numeric identity is known, unless ``uid``/``gid`` is set
@@ -1647,34 +1858,29 @@ class ImageSpec:
         """Collect transitive stages in dependency order and validate the stage graph."""
         return _graph.collect_stages(self)
 
-    def _validate_resolved_digests(
-        self,
-        resolved_digests: object,
-        *,
-        buildkit: bool,
-    ) -> dict[str, str]:
-        """Validate caller-supplied ``resolved_digests`` and verify completeness."""
-        return _digests.validate_resolved_digests(self, resolved_digests, buildkit=buildkit)
-
     async def resolve_digests(
         self,
         *,
         client: Any = None,
         resolver: Callable[[str], str | Awaitable[str]] | None = None,
         buildkit: bool = True,
+        target_stage: str | None = None,
     ) -> dict[str, str]:
-        """Resolve manifest digests for all eligible unpinned image references.
+        """Resolve manifest digests for the eligible unpinned image references.
 
-        Collects every unique unpinned image reference across all transitive build
-        stages and this spec (base images, ``copy_from_image()`` references,
-        ``BindMount(from_image=...)`` references, and custom
-        ``add_python(uv_version=...)`` images when ``buildkit=True`` for specs with
-        ``pin_digest=True``) and resolves each unique reference once.
+        Collects every unique unpinned image reference across the specs emitted for
+        the selected target (the full graph by default), including base images,
+        ``copy_from_image()`` references, ``BindMount(from_image=...)`` references,
+        and custom ``add_python(uv_version=...)`` images when ``buildkit=True`` for
+        specs with ``pin_digest=True``, and resolves each unique reference once.
 
         Pass the returned mapping into :meth:`to_dockerfile`, :meth:`content_hash`,
-        or :meth:`tag` via ``resolved_digests=`` to render digest-pinned Dockerfiles
-        and compute matching content hashes for external builders without coupling
-        rendering to network I/O.
+        :meth:`tag`, or :meth:`build` via ``resolved_digests=`` to render digest-pinned
+        Dockerfiles and compute matching content hashes without coupling rendering to
+        network I/O. When ``target_stage`` is set, pass that same target to
+        :meth:`content_hash`, :meth:`tag`, or :meth:`build`; a scoped mapping may not
+        be complete for :meth:`to_dockerfile`, which always renders and requires pins
+        for the full stage graph.
 
         Args:
             client: A Docker SDK client exposing ``client.images.get_registry_data(ref)``.
@@ -1692,6 +1898,11 @@ class ImageSpec:
                 body with a leading ``#!``
                 shebang, ``COPY --chmod``, or ``COPY --parents``) requires
                 ``buildkit=True`` and raises ``ValueError`` before any I/O.
+            target_stage: Resolve only the references reachable from one named stage
+                of a multi-stage spec and its transitive upstream stages. Names are
+                matched case-insensitively and canonicalized to their declared
+                spelling. An invalid or unknown name raises ``ValueError`` before
+                any I/O, and the full stage graph is still validated.
 
         Returns:
             A fresh ``dict[str, str]`` mapping each resolved image reference to its
@@ -1699,7 +1910,8 @@ class ImageSpec:
 
         Raises:
             ValueError: If neither or both of ``client`` and ``resolver`` are given,
-                or if ``buildkit=False`` is incompatible with a layer in the spec.
+                if ``buildkit=False`` is incompatible with a reachable layer, or if
+                ``target_stage`` is invalid or unknown.
             TypeError: If ``resolver`` is not callable.
             RuntimeError: If the client or resolver returns ``None``, an empty string,
                 a non-string, or a malformed OCI digest (``sha256``, ``sha512``, and
@@ -1707,12 +1919,20 @@ class ImageSpec:
                 exceptions propagate unchanged.
         """
         return await _digests.resolve_digests(
-            self, client=client, resolver=resolver, buildkit=buildkit
+            self,
+            client=client,
+            resolver=resolver,
+            buildkit=buildkit,
+            target_stage=target_stage,
         )
 
-    def _resolve_all_digests(self, *, client: Any, buildkit: bool) -> dict[str, str]:
-        """Resolve registry digests once for all unique pinned image refs across stages and self."""
-        return _digests.resolve_all_digests(self, client=client, buildkit=buildkit)
+    def _resolve_all_digests(
+        self, *, client: Any, buildkit: bool, target_stage: str | None = None
+    ) -> dict[str, str]:
+        """Resolve registry digests once for the pinned refs of one build target."""
+        return _digests.resolve_all_digests(
+            _graph.resolve_target_stage(self, target_stage), client=client, buildkit=buildkit
+        )
 
     def _canonical_payload(
         self,
@@ -1728,7 +1948,9 @@ class ImageSpec:
         digests: Mapping[str, str] = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client, buildkit=buildkit)
+            else self._resolve_all_digests(
+                client=client, buildkit=buildkit, target_stage=target_stage
+            )
         )
         return _graph.canonical_payload(
             self,
@@ -1755,7 +1977,9 @@ class ImageSpec:
         digests: Mapping[str, str] = (
             resolved_digests
             if resolved_digests is not None
-            else self._resolve_all_digests(client=client, buildkit=buildkit)
+            else self._resolve_all_digests(
+                client=client, buildkit=buildkit, target_stage=target_stage
+            )
         )
         return _graph.canonical_json(
             self,
@@ -1837,11 +2061,20 @@ class ImageSpec:
         hash matches the Dockerfile the same inputs render. An explicit
         ``syntax=`` (including ``1.7``) and ``syntax=None`` stay verbatim.
 
-        ``target_stage`` selects one named stage of a multi-stage spec for the
-        identity: the declared stage name (canonicalized case-insensitively) joins
-        the root identity, so each stage and the untargeted full build get distinct
-        hashes. The full stage graph still renders, so nested stage hashes stay
-        target-independent. Invalid or unknown stage names raise ``ValueError``.
+        ``target_stage`` selects one named stage of a multi-stage spec (matched
+        case-insensitively and canonicalized to its declared spelling) and hashes
+        only that stage and its transitive upstream stages. The identity equals
+        hashing that stage's spec with any suppressed inner ``stage_name``
+        removed, so ``runtime.content_hash(target_stage="builder")`` equals
+        ``builder.spec.content_hash()`` for the standard ``stage_name=None``
+        ``.with_stage(...)`` idiom (while differing if a nested spec carries its
+        own ``stage_name``). No extra identity entry is recorded: targeting the
+        spec's own root stage equals the untargeted hash, and editing a
+        downstream or sibling stage never changes an upstream stage's hash or
+        tag. Registry digest resolution, syntax promotion, and portable-rendering
+        checks are scoped to the same reachable stages. Invalid or unknown stage
+        names raise ``ValueError``, and the full stage graph is still validated
+        first, so a conflicting graph fails closed.
 
         A layer portable rendering cannot express (an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
@@ -1860,18 +2093,14 @@ class ImageSpec:
             raise SpecValidationError(
                 "content_hash() accepts either 'client' or 'resolved_digests', not both"
             )
+        resolved_target = _graph.resolve_target_stage(self, target_stage)
         digests = (
-            self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
+            _digests.validate_resolved_digests(resolved_target, resolved_digests, buildkit=buildkit)
             if resolved_digests is not None
             else None
         )
         validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
             build_args=build_args, platform=platform, syntax=syntax
-        )
-        validated_target = (
-            None
-            if target_stage is None
-            else validate_target_stage(target_stage, available=_graph.selectable_stage_names(self))
         )
         return self._content_hash(
             client=client,
@@ -1880,7 +2109,7 @@ class ImageSpec:
             build_args=validated_build_args,
             platform=validated_platform,
             syntax=validated_syntax,
-            target_stage=validated_target,
+            target_stage=resolved_target.declared_name,
         )
 
     def tag(
@@ -1905,7 +2134,12 @@ class ImageSpec:
         ``DockerTarget`` or ``RegistryTarget`` tag takes precedence instead. ``name``
         must be an untagged repository
         name (``distribution/reference`` grammar), so a tag or digest suffix
-        raises ``ValueError``.
+        raises ``ValueError``. The ``target_stage`` identity follows
+        :meth:`content_hash`: the selected stage and its transitive upstream stages
+        hash with any suppressed inner ``stage_name`` removed (matching direct
+        standalone hashing for the standard ``stage_name=None``
+        ``.with_stage(...)`` idiom, while differing if a nested spec carries its
+        own ``stage_name``), and ignore downstream or sibling edits.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(
@@ -2005,7 +2239,9 @@ class ImageSpec:
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")
         digests = (
-            self._validate_resolved_digests(resolved_digests, buildkit=buildkit)
+            _digests.validate_resolved_digests(
+                _graph.resolve_target_stage(self, None), resolved_digests, buildkit=buildkit
+            )
             if resolved_digests is not None
             else None
         )
@@ -2044,8 +2280,13 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         embed_dockerfile: bool = True,
+        target_stage: str | None = None,
     ) -> tuple[str, str]:
         """Stage local copy and host bind sources and render the build Dockerfile.
+
+        ``target_stage`` stages and renders only the selected stage and its
+        transitive upstream stages, so the emitted Dockerfile's final stage is
+        ``FROM ... AS <selected stage>``; ``None`` builds the whole graph.
 
         ``embed_dockerfile=False`` leaves the generated Dockerfile out of the
         staged context, for a backend that receives it separately.
@@ -2058,25 +2299,22 @@ class ImageSpec:
             syntax=syntax,
             resolved_digests=resolved_digests,
             embed_dockerfile=embed_dockerfile,
+            target_stage=target_stage,
         )
 
     def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
         """Attach the built image's metadata, resolved from the stage this build targeted.
 
         Applies to both local (``BuiltImage``) and registry (``PushedImage``)
-        results. ``target_stage`` is the caller's spelling of an already-validated
-        selectable stage; a targeted build reports the metadata of the stage it
-        built rather than the final runtime stage's.
+        results. ``target_stage`` is resolved through the shared target projection,
+        so a targeted build reports the metadata of the stage it built rather than
+        the final runtime stage's.
         """
         from containerspec.targets import BuiltImage, PushedImage
 
         if not isinstance(result, BuiltImage | PushedImage):
             return result
-        source = (
-            self
-            if target_stage is None
-            else _graph.selectable_stages(self)[target_stage.lower()][1]
-        )
+        source = _graph.resolve_target_stage(self, target_stage).spec
         return cast(
             T,
             replace(
@@ -2225,8 +2463,9 @@ class ImageSpec:
         digests instead of falling back to tag strings.
 
         ``pull`` governs ``--pull`` when a build runs (on cache misses),
-        overriding the default policy of pulling only when the rendered
-        Dockerfile still carries a tag-only external image reference. Pass
+        overriding the default policy of pulling only when the build still
+        carries a tag-only external image reference (for a targeted build, only
+        references reachable from ``target_stage`` count). Pass
         ``True`` to refresh a mutable tag during export and ``False`` to reuse
         local layers. Because ``pull`` never affects the content hash, cache
         hits still return the existing artifact; use ``pin_digest=True`` (or
@@ -2236,11 +2475,23 @@ class ImageSpec:
         ``target_stage`` builds one named stage of a multi-stage spec, forwarding
         ``--target`` (or the backend's equivalent) and enriching the returned
         ``BuiltImage`` from that stage's own spec instead of the final runtime
-        stage. It joins the root identity exactly as in :meth:`tag`, so a
-        content-hashed target's returned tag matches ``tag(name, target_stage=...)``:
-        the full stage
-        graph is still rendered and staged, because the builder receives the
-        whole Dockerfile and selects the stage itself.
+        stage. It joins the identity exactly as in :meth:`tag` (the selected stage
+        and its transitive upstream stages, with any suppressed inner
+        ``stage_name`` removed), so a content-hashed target's returned tag
+        matches ``tag(name, target_stage=...)`` and matches a standalone build of
+        that stage for the standard ``stage_name=None`` ``.with_stage(...)``
+        idiom (while differing if a nested spec carries its own ``stage_name``).
+        The build then works only on that reachable subgraph: it stages and
+        renders just those stages, so the emitted Dockerfile's final stage is
+        ``FROM ... AS <selected stage>``, and evaluates ``--pull``,
+        ``resolved_digests`` completeness, secret mounts, ``COPY --parents``
+        support, output redactions, and the reported ``base`` the same way. A
+        downstream or sibling stage's local sources are never read, so
+        ``build(target_stage="builder")`` succeeds even when an unreachable
+        stage's ``copy()`` or host ``bind_mount()`` source does not exist on disk,
+        and an unreachable ``SecretMount`` or BuildKit-only layer never fails it.
+        The full stage graph is still validated first, so a conflicting graph
+        fails closed even when targeting an unrelated stage.
 
         ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` ignores
         cached layers for each named stage; both bypass ContainerSpec's local
@@ -2250,7 +2501,10 @@ class ImageSpec:
         ``SpecValidationError`` rather than silently rebuilding less or more than
         requested: ``BuildahBackend`` does not enable ``--layers`` and
         ``DockerBackend``'s classic builder has no per-stage equivalent, so both
-        fail closed; ``BuildKitBackend`` supports it.
+        fail closed; ``BuildKitBackend`` supports it. Every filtered stage must be
+        reachable from ``target_stage``, so a filter naming a stage this build will
+        not build raises ``SpecValidationError`` before any daemon, registry, or
+        staging work rather than being forwarded to a builder that never sees it.
 
         A ``RegistryTarget`` pushes one image to an OCI registry instead of
         loading it locally and returns a ``PushedImage`` whose ``digest`` was
@@ -2294,9 +2548,10 @@ class ImageSpec:
         for builders that accept ``--platform``.
 
         A spec containing a ``SecretMount`` raises ``ValueError`` immediately
-        (on any backend, including in transitive stages) because ``build()``
-        does not forward build secrets; render with :meth:`to_dockerfile` and
-        build externally with ``docker buildx build --secret ...`` or
+        (on any backend, including in the stages a targeted build reaches)
+        because ``build()`` does not forward build secrets; render with
+        :meth:`to_dockerfile` and build externally with
+        ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
         ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
         ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
@@ -2304,7 +2559,9 @@ class ImageSpec:
         ``#!`` shebang and no explicit interpreter, ``COPY --chmod``, or
         ``COPY --parents`` requires a BuildKit-capable backend and raises
         ``ValueError`` before staging or backend execution
-        otherwise. Invalid ``build_args``, ``platform``,
+        otherwise. A targeted build checks those reachable features only, so an
+        unreachable stage's BuildKit-only layer neither fails a portable build nor
+        promotes an omitted ``syntax=``. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
         Docker client is opened or a backend is detected.
 

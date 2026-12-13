@@ -6,9 +6,10 @@ import logging
 import re
 import threading
 from collections.abc import Awaitable
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -684,6 +685,224 @@ class TestResolvedDigestsRenderingAndHashing:
         assert log_records(caplog, "containerspec.hash.pin_digest_skipped") == []
 
 
+class TestTargetStageDigestScope:
+    """Digest work follows the selected target's reachable subgraph."""
+
+    _DIGESTS: ClassVar[dict[str, str]] = {
+        "alpine:3.20": _sha256_digest("11"),
+        "python:3.12-slim": _sha256_digest("22"),
+        "node:22-slim": _sha256_digest("33"),
+        "golang:1.23": _sha256_digest("44"),
+    }
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        """A runtime image whose sibling and own base refs are unreachable from ``builder``."""
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .apk_install("git")
+            .with_stage("builder")
+        )
+        worker = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("worker")
+        return (
+            ImageSpec.from_registry("golang:1.23", pin_digest=True, stage_name="final")
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+
+    @pytest.mark.asyncio
+    async def test_resolve_digests_scopes_to_the_targets_reachable_refs(self) -> None:
+        spec = self._spec()
+        client = FakeDockerClient(registry_digests=self._DIGESTS)
+
+        resolved = await spec.resolve_digests(client=client, target_stage="Builder")
+
+        assert resolved == {"python:3.12-slim": _sha256_digest("22")}
+        assert client.images.registry_calls == ["python:3.12-slim"]
+
+    @pytest.mark.asyncio
+    async def test_scoped_resolution_includes_ancestors_and_reachable_layer_refs(self) -> None:
+        base = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=True)
+            .add_python("3.12", uv_version="0.14.0")
+            .with_stage("base")
+        )
+        builder = (
+            ImageSpec.from_stage(base)
+            .copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool")
+            .run_commands(
+                "ls /assets",
+                mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")],
+            )
+            .with_stage("builder")
+        )
+        worker = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=True)
+            .copy_from_image("ghcr.io/acme/sibling:1", "/bin/tool", "/usr/local/bin/tool")
+            .with_stage("worker")
+        )
+        spec = (
+            ImageSpec.from_registry("golang:1.23", pin_digest=True)
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+            .copy_from_image("ghcr.io/acme/runtime:2", "/lib/ext.so", "/usr/lib/ext.so")
+        )
+        digests = {
+            "alpine:3.20": _sha256_digest("11"),
+            "ghcr.io/astral-sh/uv:0.14.0": _sha256_digest("22"),
+            "ghcr.io/acme/tools:1.2": _sha256_digest("33"),
+            "ghcr.io/acme/assets:1": _sha256_digest("44"),
+        }
+        client = FakeDockerClient(registry_digests=digests)
+
+        resolved = await spec.resolve_digests(client=client, target_stage="builder")
+
+        assert resolved == digests
+        assert client.images.registry_calls == list(digests)
+
+    @pytest.mark.asyncio
+    async def test_scoped_pins_match_client_identity_without_unreachable_lookups(self) -> None:
+        spec = self._spec()
+        client = FakeDockerClient(registry_digests=self._DIGESTS)
+
+        resolved = await spec.resolve_digests(client=client, target_stage="builder")
+        expected_hash = spec.content_hash(client=client, target_stage="builder")
+
+        assert (
+            spec.content_hash(client=None, target_stage="builder", resolved_digests=resolved)
+            == expected_hash
+        )
+        assert spec.tag(
+            "app", client=None, target_stage="builder", resolved_digests=resolved
+        ) == spec.tag("app", client=client, target_stage="builder")
+        # Neither the runtime base nor the sibling target is queried for a scoped hash.
+        assert set(client.images.registry_calls) == {"python:3.12-slim"}
+
+    @pytest.mark.asyncio
+    async def test_superset_pins_are_accepted_and_stay_inert(self) -> None:
+        spec = self._spec()
+        exact = await spec.resolve_digests(client=FakeDockerClient(registry_digests=self._DIGESTS))
+
+        assert spec.content_hash(
+            client=None, target_stage="builder", resolved_digests=self._DIGESTS
+        ) == spec.content_hash(client=None, target_stage="builder", resolved_digests=exact)
+        assert spec.tag(
+            "app", client=None, target_stage="builder", resolved_digests=self._DIGESTS
+        ) == spec.tag("app", client=None, target_stage="builder", resolved_digests=exact)
+
+    @pytest.mark.asyncio
+    async def test_unreachable_refs_are_not_required_by_a_targeted_hash(self) -> None:
+        spec = self._spec()
+        scoped = await spec.resolve_digests(
+            client=FakeDockerClient(registry_digests=self._DIGESTS), target_stage="builder"
+        )
+
+        assert "golang:1.23" not in scoped
+        assert "node:22-slim" not in scoped
+        spec.content_hash(client=None, target_stage="builder", resolved_digests=scoped)
+
+        with pytest.raises(ValueError, match=re.escape("python:3.12-slim")):
+            spec.content_hash(
+                client=None,
+                target_stage="builder",
+                resolved_digests={"alpine:3.20": _sha256_digest("11")},
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "target_stage",
+        [
+            pytest.param("missing", id="unknown-stage"),
+            pytest.param("1builder", id="invalid-syntax"),
+        ],
+    )
+    async def test_invalid_targets_fail_before_registry_io(self, target_stage: str) -> None:
+        spec = self._spec()
+        client = FakeDockerClient(
+            registry_digests=self._DIGESTS,
+            registry_error=_CustomRegistryError("registry must not be consulted"),
+        )
+
+        with pytest.raises(SpecValidationError, match="target_stage"):
+            await spec.resolve_digests(client=client, target_stage=target_stage)
+
+        assert client.images.registry_calls == []
+
+    @pytest.mark.asyncio
+    async def test_portable_checks_ignore_unreachable_buildkit_only_layers(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=True)
+            .apk_install("git")
+            .with_stage("builder")
+        )
+        worker = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=True)
+            .copy("assets/app.js", "/dist/", content_hash=_sha256_digest("ab"), parents=True)
+            .with_stage("worker")
+        )
+        spec = (
+            ImageSpec.from_registry("golang:1.23", pin_digest=True, stage_name="final")
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+        client = FakeDockerClient(registry_digests=self._DIGESTS)
+
+        resolved = await spec.resolve_digests(client=client, buildkit=False, target_stage="builder")
+
+        assert resolved == {"python:3.12-slim": _sha256_digest("22")}
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            await spec.resolve_digests(client=client, buildkit=False)
+        with pytest.raises(ValueError, match="COPY --parents requires BuildKit"):
+            await spec.resolve_digests(client=client, buildkit=False, target_stage="worker")
+
+    @pytest.mark.asyncio
+    async def test_conflicting_full_graph_fails_before_registry_io(self) -> None:
+        first = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=True)
+            .apk_install("curl")
+            .with_stage("shared")
+        )
+        second = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=True).with_stage(
+            "shared"
+        )
+        target = ImageSpec.from_registry("alpine:3.20", pin_digest=True).with_stage("target")
+        spec = replace(
+            ImageSpec.from_registry("alpine:3.20", pin_digest=True),
+            stages=(first, second, target),
+        )
+        client = FakeDockerClient(
+            registry_digests=self._DIGESTS,
+            registry_error=_CustomRegistryError("registry must not be consulted"),
+        )
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name 'shared'"):
+            await spec.resolve_digests(client=client, target_stage="target")
+
+        assert client.images.registry_calls == []
+
+    def test_malformed_pins_are_rejected_for_a_targeted_hash(self) -> None:
+        spec = self._spec()
+        non_mapping: Any = [("a", "b")]
+
+        with pytest.raises(ValueError, match="resolved_digests must be a mapping"):
+            spec.content_hash(client=None, target_stage="builder", resolved_digests=non_mapping)
+        with pytest.raises(ValueError, match="resolved_digests digest"):
+            spec.content_hash(
+                client=None,
+                target_stage="builder",
+                resolved_digests={"python:3.12-slim": "not-a-digest"},
+            )
+        with pytest.raises(ValueError, match="node:22-slim"):
+            spec.content_hash(
+                client=None,
+                target_stage="builder",
+                resolved_digests={
+                    "python:3.12-slim": _sha256_digest("22"),
+                    "node:22-slim": "not-a-digest",
+                },
+            )
+
+
 class TestBindMountImageDigests:
     def _spec(self) -> ImageSpec:
         base = ImageSpec.from_registry(f"base@{_sha256_digest('aa')}", pin_digest=False).with_stage(
@@ -712,13 +931,15 @@ class TestBindMountImageDigests:
 
     def test_unpinned_bind_image_requests_a_pull(self) -> None:
         from containerspec._digests import has_unpinned_external_refs
+        from containerspec._graph import resolve_target_stage
 
         spec = self._spec()
+        resolved = resolve_target_stage(spec, None)
 
-        assert has_unpinned_external_refs(spec, resolved_digests=None, buildkit=True) is True
+        assert has_unpinned_external_refs(resolved, resolved_digests=None, buildkit=True) is True
         assert (
             has_unpinned_external_refs(
-                spec,
+                resolved,
                 resolved_digests={"ghcr.io/acme/assets:1": _sha256_digest("bc")},
                 buildkit=True,
             )

@@ -209,6 +209,86 @@ class TestBuildSecretRedaction:
             assert 'LABEL org.opencontainers.image.token="' not in text
 
     @pytest.mark.asyncio
+    async def test_targeted_build_redacts_reachable_stage_secrets_and_build_args(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stage_secret = "reachable-stage-secret-112233"
+        build_arg_secret = "targeted-build-arg-secret-445566"
+
+        builder = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"STAGE_TOKEN": stage_secret})
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/out", "/out"
+        )
+        echoed_stderr = (
+            f"ENV STAGE_TOKEN={stage_secret}\nechoed {build_arg_secret}\n"
+            "process exited with exit code 1 on linux/amd64"
+        ).encode()
+        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(
+                "myapp",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(),
+                build_args={"API_TOKEN": build_arg_secret},
+                target_stage="builder",
+            )
+
+        outer = exc_info.value
+        assert outer.stderr is not None
+        assert "ENV STAGE_TOKEN=<redacted>" in outer.stderr
+        for text in (outer.stderr, str(outer), " ".join(outer.cmd or [])):
+            assert stage_secret not in text
+            assert build_arg_secret not in text
+        assert_no_secret_in_logs(caplog, (stage_secret, build_arg_secret))
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_does_not_redact_unreachable_stage_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stage_secret = "reachable-stage-secret-556677"
+        builder = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .env({"STAGE_TOKEN": stage_secret})
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder, "/out", "/out")
+            .env({"RUNTIME_TOKEN": "runtime"})
+        )
+        echoed_stderr = f"ENV STAGE_TOKEN={stage_secret}\nruntime export failed\n".encode()
+        proc_fail = make_proc(returncode=1, stderr=echoed_stderr)
+
+        with (
+            caplog.at_level(logging.ERROR, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(
+                "myapp",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(),
+                target_stage="builder",
+            )
+
+        outer = exc_info.value
+        assert outer.stderr is not None
+        assert stage_secret not in outer.stderr
+        assert "runtime export failed" in outer.stderr
+        assert_no_secret_in_logs(caplog, (stage_secret,))
+        (failed_log,) = log_records(caplog, "containerspec.build.failed")
+        assert getattr(failed_log, "stderr", None) == outer.stderr
+
+    @pytest.mark.asyncio
     async def test_docker_backend_redacts_echoed_secrets_across_worker_thread(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:

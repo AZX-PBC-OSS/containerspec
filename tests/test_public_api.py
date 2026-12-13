@@ -1,15 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import FrozenInstanceError
+from typing import cast
 
 import pytest
 
 import containerspec
-from containerspec import ImageSpec, SecretMount, SpecValidationError
+from containerspec import (
+    DEFAULT_UV_PIN,
+    ImageSpec,
+    SecretMount,
+    SpecValidationError,
+    UvPin,
+    parse_dockerfile_pins,
+)
 
 _PUBLIC_EXPORTS = frozenset(
     {
         "SPEC_LABEL",
+        "DEFAULT_UV_PIN",
+        "UvPin",
         "SpecValidationError",
         "ImageSpec",
         "Layer",
@@ -324,3 +335,199 @@ class TestPublicApi:
                 client=object(),
                 backend=containerspec.DockerBackend(client=object()),
             )
+
+
+class TestBuiltInUvPin:
+    def test_matches_buildkit_add_python_rendering(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).add_python("3.12")
+
+        dockerfile = spec.to_dockerfile(buildkit=True)
+
+        assert f"COPY --from={DEFAULT_UV_PIN.pinned_image} /uv /uvx /bin/" in dockerfile
+        assert (
+            parse_dockerfile_pins(dockerfile)[DEFAULT_UV_PIN.image_ref]
+            == DEFAULT_UV_PIN.image_digest
+        )
+
+    def test_matches_portable_add_python_rendering(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).add_python("3.12")
+
+        dockerfile = spec.to_dockerfile(buildkit=False)
+
+        assert (
+            f"https://github.com/astral-sh/uv/releases/download/{DEFAULT_UV_PIN.version}"
+            f"/uv-${{target}}.tar.gz"
+        ) in dockerfile
+        required_targets = {
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        }
+        assert required_targets <= DEFAULT_UV_PIN.tarball_sha256.keys()
+        for target, checksum in DEFAULT_UV_PIN.tarball_sha256.items():
+            assert f'{target}) sha="{checksum}"' in dockerfile
+
+    def test_compatibility_aliases_match_builtin_metadata(self) -> None:
+        from containerspec import layers, renderers
+
+        expected_ref = f"ghcr.io/astral-sh/uv:{DEFAULT_UV_PIN.version}"
+        assert layers.uv_image_ref(DEFAULT_UV_PIN.version) == expected_ref
+        assert DEFAULT_UV_PIN.image_ref == expected_ref
+        assert DEFAULT_UV_PIN.version == renderers.UV_VERSION
+        assert DEFAULT_UV_PIN.image_digest == renderers.UV_IMAGE_DIGEST
+        assert DEFAULT_UV_PIN.tarball_sha256 == renderers.UV_SHA256
+        assert DEFAULT_UV_PIN.pinned_image == renderers.UV_IMAGE
+
+    def test_parses_a_valid_uv_pin_document(self) -> None:
+        from containerspec._uv_pins import _parse_uv_pin_document
+
+        pin = _parse_uv_pin_document(
+            {
+                "version": "1.2.3",
+                "image_digest": "sha256:" + "a" * 64,
+                "tarball_sha256": {"x86_64-unknown-linux-gnu": "b" * 64},
+            }
+        )
+
+        assert pin == UvPin(
+            version="1.2.3",
+            image_digest="sha256:" + "a" * 64,
+            tarball_sha256={"x86_64-unknown-linux-gnu": "b" * 64},
+        )
+        assert pin.image_ref == "ghcr.io/astral-sh/uv:1.2.3"
+        assert pin.pinned_image == f"ghcr.io/astral-sh/uv:1.2.3@sha256:{'a' * 64}"
+
+    @pytest.mark.parametrize(
+        ("document", "expected_field"),
+        [
+            pytest.param(["not", "an", "object"], "document", id="non-object-document"),
+            pytest.param(None, "document", id="null-document"),
+            pytest.param({1: "value"}, "document", id="non-string-document-key"),
+            pytest.param(
+                {
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "version",
+                id="missing-version",
+            ),
+            pytest.param(
+                {
+                    "version": 123,
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "version",
+                id="non-string-version",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "image_digest",
+                id="missing-image-digest",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": ["sha256:" + "0" * 64],
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "image_digest",
+                id="non-string-image-digest",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                },
+                "tarball_sha256",
+                id="missing-tarball-sha256",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": ["0" * 64],
+                },
+                "tarball_sha256",
+                id="non-object-tarball-sha256",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {1: "0" * 64},
+                },
+                "tarball_sha256",
+                id="non-string-tarball-sha256-key",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": 123},
+                },
+                r"tarball_sha256\['x86_64-unknown-linux-gnu'\]",
+                id="non-string-tarball-sha256-value",
+            ),
+        ],
+    )
+    def test_rejects_malformed_uv_pin_documents_naming_the_offending_field(
+        self, document: object, expected_field: str
+    ) -> None:
+        from containerspec._uv_pins import _parse_uv_pin_document
+
+        with pytest.raises(ValueError, match=expected_field):
+            _parse_uv_pin_document(document)
+
+    def test_constructor_requires_keyword_arguments(self) -> None:
+        with pytest.raises(TypeError):
+            UvPin(
+                "0.0.0",  # pyright: ignore[reportCallIssue]  # keyword-only contract under test
+                "sha256:" + "0" * 64,
+                {"x86_64-unknown-linux-gnu": "0" * 64},
+            )
+
+    def test_is_frozen_and_its_checksum_mapping_is_read_only(self) -> None:
+        pin = UvPin(
+            version="0.0.0",
+            image_digest="sha256:" + "0" * 64,
+            tarball_sha256={"x86_64-unknown-linux-gnu": "0" * 64},
+        )
+
+        with pytest.raises(FrozenInstanceError):
+            pin.version = "0.0.1"  # pyright: ignore[reportAttributeAccessIssue]  # frozen contract under test
+        with pytest.raises(TypeError):
+            cast(dict[str, str], pin.tarball_sha256)["x86_64-unknown-linux-gnu"] = "1" * 64
+
+    def test_freezes_a_copy_of_the_caller_checksum_mapping(self) -> None:
+        checksums = {"x86_64-unknown-linux-gnu": "0" * 64}
+
+        pin = UvPin(version="0.0.0", image_digest="sha256:" + "0" * 64, tarball_sha256=checksums)
+        checksums["x86_64-unknown-linux-gnu"] = "1" * 64
+
+        assert pin.tarball_sha256["x86_64-unknown-linux-gnu"] == "0" * 64
+
+    def test_equality_and_hash_ignore_checksum_insertion_order(self) -> None:
+        first = UvPin(
+            version="0.0.0",
+            image_digest="sha256:" + "0" * 64,
+            tarball_sha256={
+                "x86_64-unknown-linux-gnu": "0" * 64,
+                "aarch64-unknown-linux-gnu": "1" * 64,
+            },
+        )
+        second = UvPin(
+            version="0.0.0",
+            image_digest="sha256:" + "0" * 64,
+            tarball_sha256={
+                "aarch64-unknown-linux-gnu": "1" * 64,
+                "x86_64-unknown-linux-gnu": "0" * 64,
+            },
+        )
+
+        assert first == second
+        assert hash(first) == hash(second)

@@ -4,6 +4,7 @@ import hashlib
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
@@ -357,7 +358,11 @@ class TestImageSpecHash:
         spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).add_python("3.12")
         before = spec.content_hash(client=None, buildkit=False)
 
-        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+        monkeypatch.setattr(
+            renderers,
+            "UV_SHA256",
+            MappingProxyType({**renderers.UV_SHA256, "x86_64-unknown-linux-gnu": "0" * 64}),
+        )
 
         assert spec.content_hash(client=None, buildkit=False) != before
 
@@ -376,7 +381,11 @@ class TestImageSpecHash:
         )
         before = spec.content_hash(client=None, buildkit=False)
 
-        monkeypatch.setitem(renderers.UV_SHA256, "x86_64-unknown-linux-gnu", "0" * 64)
+        monkeypatch.setattr(
+            renderers,
+            "UV_SHA256",
+            MappingProxyType({**renderers.UV_SHA256, "x86_64-unknown-linux-gnu": "0" * 64}),
+        )
 
         assert spec.content_hash(client=None, buildkit=False) != before
 

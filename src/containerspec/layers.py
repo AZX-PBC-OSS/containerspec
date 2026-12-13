@@ -5,6 +5,10 @@ The closed ``AnyLayer`` union collects every layer kind. ``CacheMount``,
 that runs a command, and ``layer_mounts`` is the single seam that reports which
 mounts a layer carries. They are kept here so payload serialization and
 rendering share one definition.
+
+``uv_image_ref`` is re-exported from ``containerspec._uv_pins``, which owns the
+registry reference format, so existing ``containerspec.layers.uv_image_ref``
+callers keep working.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from containerspec._staging import (
     compile_glob_pattern,
     normalize_ignore_patterns,
 )
+from containerspec._uv_pins import uv_image_ref as uv_image_ref
 from containerspec.validation import (
     MAX_UID_GID,
     SpecValidationError,
@@ -68,15 +73,6 @@ from containerspec.validation import (
     validate_version,
     validate_volume_path,
 )
-
-# Registry image that provides the uv/uvx binaries; a custom ``uv_version``
-# renders ``<repository>:<version>`` so the reference format lives in one place.
-_UV_IMAGE_REPOSITORY = "ghcr.io/astral-sh/uv"
-
-
-def uv_image_ref(version: str) -> str:
-    """Return the tag-only OCI reference for a uv release version."""
-    return f"{_UV_IMAGE_REPOSITORY}:{version}"
 
 
 @dataclass(frozen=True)

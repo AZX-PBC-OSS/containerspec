@@ -7,14 +7,14 @@ so each layer renders with correct paths, cache mounts, and user switches.
 
 from __future__ import annotations
 
-import importlib.resources
 import json
 import posixpath
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, assert_never, cast
+from typing import TYPE_CHECKING, NamedTuple, assert_never
 
+from containerspec._uv_pins import DEFAULT_UV_PIN, uv_image_ref
 from containerspec.distros import (
     DistroProfile,
     UserCreationCommands,
@@ -75,7 +75,6 @@ from containerspec.layers import (
     YarnInstall,
     ZypperInstall,
     require_buildkit_for_layer,
-    uv_image_ref,
 )
 from containerspec.validation import (
     MAX_UID_GID,
@@ -99,34 +98,11 @@ def _nvm_install_script() -> str:
     return f"https://raw.githubusercontent.com/nvm-sh/nvm/v{NVM_VERSION}/install.sh"
 
 
-def _load_uv_pins() -> tuple[str, str, dict[str, str]]:
-    """Load the built-in uv release version, OCI digest, and tarball checksums."""
-    package = __package__ or "containerspec"
-    raw: object = json.loads(
-        importlib.resources.files(package).joinpath("uv_pins.json").read_text(encoding="utf-8")
-    )
-    if not isinstance(raw, dict):
-        raise ValueError("uv_pins.json must contain a JSON object")
-    data = cast(dict[str, object], raw)
-    version = data.get("version")
-    image_digest = data.get("image_digest")
-    raw_sha = data.get("tarball_sha256")
-    if (
-        not isinstance(version, str)
-        or not isinstance(image_digest, str)
-        or not isinstance(raw_sha, dict)
-    ):
-        raise ValueError("uv_pins.json has an invalid schema")
-    sha_map: dict[str, str] = {}
-    for target, digest in cast(dict[object, object], raw_sha).items():
-        if not isinstance(target, str) or not isinstance(digest, str):
-            raise ValueError("uv_pins.json tarball_sha256 entries must be str -> str")
-        sha_map[target] = digest
-    return version, image_digest, sha_map
-
-
-UV_VERSION, UV_IMAGE_DIGEST, UV_SHA256 = _load_uv_pins()
-UV_IMAGE = f"{uv_image_ref(UV_VERSION)}@{UV_IMAGE_DIGEST}"
+# Backward-compatible aliases derived from the single built-in pin in ``_uv_pins``.
+UV_VERSION: str = DEFAULT_UV_PIN.version
+UV_IMAGE_DIGEST: str = DEFAULT_UV_PIN.image_digest
+UV_SHA256: Mapping[str, str] = DEFAULT_UV_PIN.tarball_sha256
+UV_IMAGE: str = DEFAULT_UV_PIN.pinned_image
 
 
 def _curl_installer(distro: str) -> str:

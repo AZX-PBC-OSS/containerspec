@@ -779,6 +779,12 @@ line numbers. `ONBUILD` instructions are ignored by contract. A file larger
 than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
 also fail closed.
 
+When a BuildKit Dockerfile uses `add_python()` with the built-in `uv` pin,
+`DEFAULT_UV_PIN` exposes that release as a frozen `UvPin` (`version`,
+`image_digest`, `image_ref`, `pinned_image`, and `tarball_sha256`), so you can
+cross-check `pins[DEFAULT_UV_PIN.image_ref]` against `DEFAULT_UV_PIN.image_digest`
+without importing internal modules.
+
 Dependabot does not refresh every location this loader reads. Current
 `dependabot-core` updates `FROM` pins natively, `COPY --from` support is tracked
 upstream, and `RUN --mount=...,from=` is unsupported. The loader therefore reads

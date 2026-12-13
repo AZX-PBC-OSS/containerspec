@@ -339,6 +339,27 @@ class TestBindMountStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_bind_directory_rejects_a_symlink_assisted_escape_and_reenter(
+        self, tmp_path: Path
+    ) -> None:
+        """A staged bind directory gets the same containment check as ``copy()``."""
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "app.py").write_text("x = 1\n")
+        (root / "web" / "a").symlink_to(".")
+        (root / "web" / "link").symlink_to("a/../web/app.py")
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=root
+        ).run_commands(
+            "ls /src", mounts=[BindMount("/src", source="web", content_hash="sha256:abc")]
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
     def test_equivalent_relative_spellings_share_staging_between_copy_and_bind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -988,6 +1009,159 @@ class TestStagedContextDuplicateSources:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_identical_content_sources_sharing_a_basename_get_distinct_stable_names(
+        self, tmp_path: Path
+    ) -> None:
+        """Duplicate-content fallbacks stay distinct and independent of their host parents."""
+
+        def make_spec(root: Path) -> ImageSpec:
+            sources: list[str] = []
+            for number in range(12):
+                payload = root / f"copy-{number:02d}" / "payload.txt"
+                payload.parent.mkdir(parents=True)
+                payload.write_text("same-bytes\n", encoding="utf-8")
+                os.chmod(payload, 0o644)
+                sources.append(str(payload))
+            return ImageSpec.from_registry("python:3.12", pin_digest=False).copy(sources, "/app/")
+
+        first_spec = make_spec(tmp_path / "first")
+        second_spec = make_spec(tmp_path / "second")
+        first_context, first_dockerfile = first_spec._prepare_build_context()
+        second_context, second_dockerfile = second_spec._prepare_build_context()
+        try:
+            targets = _copy_targets(first_dockerfile)["/app/"].split(" ")
+            assert len(targets) == 12
+            assert len(set(targets)) == 12
+            for target in targets:
+                assert target.endswith("/payload.txt")
+                assert (Path(first_context) / target).read_text(encoding="utf-8") == (
+                    "same-bytes\n"
+                )
+            assert [line for line in first_dockerfile.splitlines() if line.startswith("COPY ")] == [
+                line for line in second_dockerfile.splitlines() if line.startswith("COPY ")
+            ]
+        finally:
+            cleanup_build_context(first_context)
+            cleanup_build_context(second_context)
+
+    def test_duplicate_content_across_multi_source_layers_keeps_name_work_linear(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A layer's combined digest does not restart a shared payload's duplicate cursor.
+
+        An auto-hashed source names itself by its own digest, so identical
+        payloads in different multi-source layers share one name sequence even
+        though each layer hashes to a different combined digest. A cursor split by
+        that combined digest would rescan every earlier index per layer, spending
+        ``1 + 2 + ... + layer_count`` candidate hashes on ``layer_count`` payloads.
+        """
+        from containerspec import _build
+        from containerspec._staging import staged_name
+        from containerspec.layers import Copy
+
+        name_calls: MagicMock = MagicMock(wraps=_build.staged_name)
+        monkeypatch.setattr(_build, "staged_name", name_calls)
+        layer_count = 8
+        source_count = 2 * layer_count
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        for index in range(layer_count):
+            layer_dir = tmp_path / f"layer-{index}"
+            layer_dir.mkdir()
+            payload = layer_dir / "payload.txt"
+            payload.write_text("same\n", encoding="utf-8")
+            sibling = layer_dir / "sibling.txt"
+            sibling.write_text(f"sibling {index}\n", encoding="utf-8")
+            spec = spec.copy([str(payload), str(sibling)], f"/layer-{index}/")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            payload_targets = [
+                targets[f"/layer-{index}/"].split()[0] for index in range(layer_count)
+            ]
+            expected_payload_targets = []
+            for index in range(layer_count):
+                layer = spec.layers[index]
+                assert isinstance(layer, Copy)
+                expected_payload_targets.append(
+                    staged_name(
+                        str(tmp_path / f"layer-{index}" / "payload.txt"),
+                        basename="payload.txt",
+                        src_hash=layer.src_hashes[0],
+                        content_hash=layer.content_hash,
+                        duplicate_index=index,
+                    )
+                )
+            assert payload_targets == expected_payload_targets
+            for target in payload_targets:
+                assert target.endswith("/payload.txt")
+                assert (Path(context_dir) / target).read_text(encoding="utf-8") == "same\n"
+            # Emitted names are unchanged by the cursor, so the resumption only
+            # shows up as work: one candidate per source plus at most one fresh
+            # candidate when resuming a shared payload.
+            assert name_calls.call_count >= source_count
+            assert name_calls.call_count <= 2 * source_count
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_interleaved_fallback_sources_keep_deterministic_duplicate_names(
+        self, tmp_path: Path
+    ) -> None:
+        """Interleaving source identities does not change each identity's duplicate sequence."""
+        from containerspec._staging import staged_name
+        from containerspec.layers import Copy
+
+        root = tmp_path / "sources"
+
+        def write_source(relative: str, *, directory: bool = False, payload: str = "same\n") -> str:
+            path = root / relative
+            if directory:
+                path.mkdir(parents=True)
+                (path / "payload.txt").write_text(payload, encoding="utf-8")
+                (path / "ignored.pyc").write_text("ignored\n", encoding="utf-8")
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(payload, encoding="utf-8")
+            return str(path)
+
+        requests = [
+            (write_source("one/payload.txt"), None, (), 0),
+            (write_source("four/other.txt"), None, (), 0),
+            (write_source("two/payload.txt"), None, (), 1),
+            (write_source("one/pkg", directory=True), None, (), 0),
+            (write_source("explicit-one/payload.txt"), "sha256:explicit", (), 0),
+            (write_source("three/payload.txt"), None, (), 2),
+            (write_source("two/other", directory=True), None, (), 1),
+            (write_source("explicit-two/payload.txt"), "sha256:explicit", (), 1),
+            (write_source("ignored-one/pkg", directory=True), None, ("*.pyc",), 0),
+            (write_source("ignored-two/other", directory=True), None, ("*.pyc",), 1),
+            (write_source("five/payload.txt", payload="different\n"), None, (), 0),
+        ]
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        for index, (source, content_hash, ignore, _duplicate_index) in enumerate(requests):
+            spec = spec.copy(source, f"/{index:02d}/", content_hash=content_hash, ignore=ignore)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert len(spec.layers) == len(requests)
+            for index, (request, layer) in enumerate(zip(requests, spec.layers, strict=True)):
+                source, _content_hash, _ignore, duplicate_index = request
+                assert isinstance(layer, Copy)
+                expected = staged_name(
+                    source,
+                    basename=Path(source).name,
+                    is_dir=Path(source).is_dir(),
+                    src_hash=layer.src_hashes[0] if layer.auto_hashed else None,
+                    content_hash=layer.content_hash,
+                    ignore=layer.ignore,
+                    duplicate_index=duplicate_index,
+                )
+                assert targets[f"/{index:02d}/"] == expected
+                assert (Path(context_dir) / expected).exists()
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_trailing_separator_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
         """``copy("pkg/", ...)`` stages directly at ``ctx_<sha256>`` just like ``copy("pkg", ...)``."""
         src = tmp_path / "pkg"
@@ -1100,12 +1274,16 @@ class TestStagedContextLiteralGlobSource:
 
 class TestStagedContextSymlinksAndIntegrity:
     def test_intra_tree_symlinks_are_staged_verbatim(self, tmp_path: Path) -> None:
-        """Intra-tree relative links stay links: sibling, parent, cycle, dangling, loop."""
+        """Intra-tree relative links stay links, including through directory aliases."""
         root = tmp_path / "tree"
         (root / "sub").mkdir(parents=True)
         (root / "target.txt").write_text("hello\n")
+        (root / "sub" / "nested.txt").write_text("nested\n")
         (root / "link.txt").symlink_to("target.txt")
         (root / "sub" / "up.txt").symlink_to("../target.txt")
+        (root / "alias").symlink_to("sub")
+        (root / "through-alias.txt").symlink_to("alias/nested.txt")
+        (root / "alias-parent.txt").symlink_to("alias/../target.txt")
         (root / "loop").symlink_to(".")
         (root / "dangling.txt").symlink_to("missing.txt")
         (root / "ping").symlink_to("pong")
@@ -1117,6 +1295,8 @@ class TestStagedContextSymlinksAndIntegrity:
             staged_root = Path(context_dir) / _copy_targets(dockerfile)["/app"]
             assert os.readlink(staged_root / "link.txt") == "target.txt"
             assert os.readlink(staged_root / "sub" / "up.txt") == "../target.txt"
+            assert os.readlink(staged_root / "through-alias.txt") == "alias/nested.txt"
+            assert os.readlink(staged_root / "alias-parent.txt") == "alias/../target.txt"
             assert os.readlink(staged_root / "loop") == "."
             assert os.readlink(staged_root / "dangling.txt") == "missing.txt"
             assert os.readlink(staged_root / "ping") == "pong"
@@ -1280,20 +1460,32 @@ class TestStagedContextSymlinksAndIntegrity:
         assert _leaked_context_dirs() == before
 
     @pytest.mark.parametrize(
-        ("link_rel", "target"),
+        ("links", "link_rel", "target"),
         [
-            pytest.param("link.txt", "/etc/hostname", id="absolute-target"),
-            pytest.param("link.txt", "../outside.txt", id="parent-escape"),
-            pytest.param("sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+            pytest.param({}, "link.txt", "/etc/hostname", id="absolute-target"),
+            pytest.param({}, "link.txt", "../outside.txt", id="parent-escape"),
+            pytest.param({}, "sub/link.txt", "../../sub/target.txt", id="escape-and-reenter"),
+            pytest.param(
+                {"a": "."}, "link.txt", "a/../tree/target.txt", id="dot-symlink-walks-above"
+            ),
+            pytest.param(
+                {"sub/a": ".."},
+                "sub/link.txt",
+                "a/../tree/target.txt",
+                id="nested-parent-symlink-walks-above",
+            ),
         ],
     )
     def test_escaping_symlink_rejected_at_staging(
-        self, tmp_path: Path, link_rel: str, target: str
+        self, tmp_path: Path, links: dict[str, str], link_rel: str, target: str
     ) -> None:
         """content_hash= skips construction-time hashing, never containment validation."""
         tree = tmp_path / "tree"
         (tree / "sub").mkdir(parents=True)
+        (tree / "target.txt").write_text("inside\n")
         (tmp_path / "outside.txt").write_text("outside\n")
+        for relative, link_target in links.items():
+            (tree / relative).symlink_to(link_target)
         (tree / link_rel).symlink_to(target)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
             str(tree), "/app", content_hash="sha256:abc"
@@ -2652,6 +2844,46 @@ class TestRepoRelativeContextStaging:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_repo_relative_source_rejects_a_symlink_materialized_during_staging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Post-copy validation resolves every intermediate directory of a staged link.
+
+        ``a/../web/logo.png`` resolves back inside the staged ``web`` tree, so the
+        re-entry is only visible once the intermediate directory above it is resolved.
+        """
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n")
+        (root / "web" / "logo.png").write_bytes(b"logo")
+        (root / "web" / "a").symlink_to(".")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "web", "/srv/web", content_hash="sha256:abc"
+        )
+        real_copytree = shutil.copytree
+
+        def copytree_after_replacement(
+            src: Path,
+            dst: Path,
+            *,
+            symlinks: bool,
+            ignore: Callable[[str, list[str]], set[str]],
+            dirs_exist_ok: bool = False,
+        ) -> Path:
+            (root / "web" / "index.html").unlink()
+            (root / "web" / "index.html").symlink_to(f"a/../{Path(dst).name}/logo.png")
+            return real_copytree(
+                src, dst, symlinks=symlinks, ignore=ignore, dirs_exist_ok=dirs_exist_ok
+            )
+
+        monkeypatch.setattr(shutil, "copytree", copytree_after_replacement)
+        before = _leaked_context_dirs()
+
+        with pytest.raises(SpecValidationError, match="walks above the copied directory"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
     def test_lockfile_layer_host_binds_keep_their_repository_paths(self, tmp_path: Path) -> None:
         root = tmp_path / "repo"
         (root / "backend").mkdir(parents=True)
@@ -3443,6 +3675,32 @@ class TestCopyParentsStaging:
             ) == "[project]\nname = 'b'\n"
             # Repository-relative placement never adds a synthetic wrapper.
             assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_large_monorepo_parents_copy_stages_every_manifest(self, tmp_path: Path) -> None:
+        """Many parents-preserving sources sharing one directory stay repository-relative."""
+        root = self._monorepo(tmp_path)
+        count = 48
+        sources: list[str] = []
+        for number in range(count):
+            package = root / "packages" / f"pkg{number:04d}"
+            package.mkdir()
+            (package / "pyproject.toml").write_text(
+                f"[project]\nname = 'pkg{number:04d}'\n", encoding="utf-8"
+            )
+            sources.append(f"packages/pkg{number:04d}/pyproject.toml")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            sources, "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == sources
+            staged = Path(context_dir)
+            assert (staged / "packages" / "pkg0000" / "pyproject.toml").is_file()
+            assert (staged / f"packages/pkg{count - 1:04d}" / "pyproject.toml").is_file()
+            assert not [entry for entry in staged.iterdir() if entry.name.startswith("ctx_")]
         finally:
             cleanup_build_context(context_dir)
 

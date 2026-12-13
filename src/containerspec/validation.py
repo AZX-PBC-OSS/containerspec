@@ -543,17 +543,15 @@ def validate_python_names(value: object, *, field: str) -> tuple[str, ...]:
     content hash. Caller spellings stay exact rather than PEP 503-normalized,
     matching the group and extra canonicalisation contract. Workspace package
     spellings therefore remain hash-significant even when uv resolves them to
-    the same member. A bare ``str`` is a one-name list; ``bytes`` and other
-    non-sequences are container-shape errors, matching the other list-shaped options.
+    the same member. A bare ``str`` is a one-name list; binary and non-sequence
+    containers are container-shape errors, matching the other list-shaped options.
     """
     if value is None:
         return ()
     if isinstance(value, str):
         names: tuple[object, ...] = (value,)
-    elif isinstance(value, bytes | bytearray) or not isinstance(value, Sequence):
-        raise TypeError(f"{field} must be a str or a sequence of str, got {type(value).__name__}")
     else:
-        names = tuple(cast(Sequence[object], value))
+        names = validate_sequence(value, requirement=f"{field} must be a str or a sequence of str")
     return tuple(sorted({validate_python_name(name, field=field) for name in names}))
 
 
@@ -562,6 +560,29 @@ def validate_str(value: object, *, field: str) -> str:
     if not isinstance(value, str):
         raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}: {value!r}")
     return value
+
+
+def validate_sequence(value: object, *, requirement: str) -> tuple[object, ...]:
+    """Require a ``Sequence`` that is not text or binary, materialized once into a tuple.
+
+    Every public option that takes a list of values shares this container-shape
+    check, so ``"a"``, ``b"a"``, ``bytearray(b"a")``, ``memoryview(b"a")``, a
+    set, a mapping, and a one-shot generator are all rejected with ``TypeError``
+    instead of being iterated into per-character or per-element errors. A caller
+    that intentionally accepts one text value handles it before calling here.
+
+    ``requirement`` names the accepting caller and its shape, for example
+    ``"entrypoint() expects a sequence of command arguments"``, so the message
+    stays specific to the boundary. Returns a tuple so a caller's own list cannot
+    mutate the value afterwards; element values are the caller's to validate.
+    """
+    # Captured before narrowing: pyright cannot name a narrowed ``memoryview[Unknown]``.
+    value_type = type(value)
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
+        raise TypeError(f"{requirement}, not a bare {value_type.__name__}")
+    if not isinstance(value, Sequence):
+        raise TypeError(f"{requirement}, got {value_type.__name__}")
+    return tuple(cast(Sequence[object], value))
 
 
 def validate_tuple(value: object, *, field: str) -> None:
@@ -1024,15 +1045,13 @@ def validate_image_tags(value: object, *, field: str = "extra_tags") -> tuple[st
 
     The container shape matters as much as the entries: a bare string is a
     common way to pass one tag, but iterating it would silently accept
-    per-character tags as the sequence type, so strings, bytes, and other
+    per-character tags as the sequence type, so text, binary, and other
     non-sequence containers are rejected with ``TypeError``. Tags are validated
     individually and deduplicated case-sensitively in first-seen caller order,
     which keeps deterministic alias application and isolates the target from a
     caller mutating its own list afterwards.
     """
-    if isinstance(value, str | bytes | bytearray) or not isinstance(value, Sequence):
-        raise TypeError(f"{field} must be a sequence of image tags, got {type(value).__name__}")
-    entries = cast(Sequence[object], value)
+    entries = validate_sequence(value, requirement=f"{field} must be a sequence of image tags")
     return tuple(
         dict.fromkeys(validate_image_tag(element, field=f"{field} entry") for element in entries)
     )
@@ -1197,17 +1216,17 @@ def validate_no_cache_filter(
     must name a selectable stage and is canonicalized. ``available=None`` checks
     syntax only, for direct target or backend calls that have no ``ImageSpec``.
 
-    A wrong container shape (``None``, a bare ``str``/``bytes``/``bytearray``, or
-    any non-``Sequence``) raises :class:`TypeError`; invalid element types or
-    syntax and unknown stages raise :class:`SpecValidationError`.
+    A wrong container shape (``None``, text or binary such as a bare
+    ``str``/``bytes``/``bytearray``/``memoryview``, or any non-``Sequence``) raises
+    :class:`TypeError`; invalid element types or syntax and unknown stages raise
+    :class:`SpecValidationError`.
     """
-    if isinstance(value, str | bytes | bytearray) or not isinstance(value, Sequence):
-        raise TypeError(
-            f"no_cache_filter must be a sequence of stage names, got {type(value).__name__}"
-        )
+    entries = validate_sequence(
+        value, requirement="no_cache_filter must be a sequence of stage names"
+    )
     validated: list[str] = []
     seen: set[str] = set()
-    for element in cast(Sequence[object], value):
+    for element in entries:
         stage_name = (
             validate_stage_name(element, field="no_cache_filter stage")
             if available is None
@@ -1569,17 +1588,11 @@ def validate_shell_commands(value: object) -> tuple[str, ...]:
     ``SHELL`` renders as a JSON exec-form array, so element content is inert;
     the boundary still rejects the shapes that would corrupt the Dockerfile (an
     empty argv, non-``str`` elements, a blank executable, control characters,
-    Unicode line separators, and lone surrogates). A bare
-    ``str``/``bytes``/``bytearray`` is a container-shape error rather than a
+    Unicode line separators, and lone surrogates). A bare ``str``, binary value,
+    or non-sequence container is a container-shape error rather than a
     one-argument shell.
     """
-    if isinstance(value, str | bytes | bytearray):
-        raise TypeError(
-            f"shell commands must be a sequence of str, not a bare {type(value).__name__}"
-        )
-    if not isinstance(value, Sequence):
-        raise TypeError(f"shell commands must be a sequence of str, got {type(value).__name__}")
-    commands = tuple(cast(Sequence[object], value))
+    commands = validate_sequence(value, requirement="shell commands must be a sequence of str")
     if not commands:
         raise SpecValidationError("shell requires at least one command")
     validated: list[str] = []
@@ -1653,18 +1666,12 @@ def validate_run_script_shell(value: object) -> tuple[str, ...] | None:
         return None
     if isinstance(value, str):
         argv = (value,)
-    elif isinstance(value, bytes | bytearray):
-        raise TypeError(
-            f"run_script shell must be a str or sequence of str, not a bare {type(value).__name__}"
+    else:
+        argv = validate_sequence(
+            value, requirement="run_script shell must be a str or sequence of str"
         )
-    elif isinstance(value, Sequence):
-        argv = tuple(cast(Sequence[object], value))
         if not argv:
             raise SpecValidationError("run_script shell requires at least one command")
-    else:
-        raise TypeError(
-            f"run_script shell must be a str or sequence of str, got {type(value).__name__}"
-        )
     validated: list[str] = []
     for index, argument in enumerate(argv):
         if not isinstance(argument, str):
@@ -1704,25 +1711,20 @@ def validate_dockerfile_header(header: object) -> tuple[str, ...]:
     """
     if header is None:
         return ()
-    if isinstance(header, bytes | bytearray):
-        raise TypeError(
-            f"header must be a str or sequence of str, not a bare {type(header).__name__}"
-        )
     if isinstance(header, str):
         if not header.strip():
             raise SpecValidationError(
                 "header cannot be empty or whitespace-only; pass header=None to omit it"
             )
-        raw_lines: Sequence[object] = (header[:-1] if header.endswith("\n") else header).split("\n")
-    elif isinstance(header, Sequence):
-        raw_lines = cast(Sequence[object], header)
+        raw_lines: tuple[object, ...] = tuple(
+            (header[:-1] if header.endswith("\n") else header).split("\n")
+        )
+    else:
+        raw_lines = validate_sequence(header, requirement="header must be a str or sequence of str")
         if not raw_lines:
             raise SpecValidationError(
                 "header cannot be an empty sequence; pass header=None to omit it"
             )
-    else:
-        raise TypeError(f"header must be a str or sequence of str, got {type(header).__name__}")
-
     normalized: list[str] = []
     for index, raw in enumerate(raw_lines):
         if not isinstance(raw, str):

@@ -127,7 +127,7 @@ package operands are never echoed in the error message.
 |--------|---------|-------|
 | `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted and passed as positional argv. One atomic `RUN` running `apt-get update && apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive` scoped to that layer and `/var/cache/apt` + `/var/lib/apt` cache mounts; while mounted it also removes APT's `docker-clean` hook so the mount is not emptied, and when unmounted it chains a same-layer `apt-get clean && rm -rf /var/lib/apt/lists/*`. |
 | `apt_update()` | `ImageSpec` | Debian/Ubuntu. One atomic `RUN` running `apt-get update && apt-get upgrade -y --no-install-recommends` with layer-scoped `DEBIAN_FRONTEND=noninteractive` and the same apt cache mounts (same mounted `docker-clean` removal, same-layer clean when unmounted). |
-| `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted. `apk add --no-cache`. |
+| `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted and passed as positional argv. One exec-form `RUN` running `apk add`, with a `/var/cache/apk` cache mount; while mounted it passes `--cache-dir /var/cache/apk --update-cache` so apk caches indexes and `.apk` files in the mount instead of writing nothing (`--no-cache` bypasses the cache entirely), and when unmounted it passes `--no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted and passed as positional argv. One atomic `RUN` running `dnf install -y` with a `/var/cache/dnf` cache mount; while mounted it passes `--setopt=keepcache=True` (DNF otherwise deletes downloaded RPMs even inside the mount), and when unmounted it chains a same-layer `dnf clean all`. |
 | `dnf_update()` | `ImageSpec` | RPM distros. One atomic `RUN` running `dnf upgrade -y` with the same dnf cache mount (`--setopt=keepcache=True` while mounted, same-layer `dnf clean all` when unmounted). |
 | `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted and passed as positional argv. One atomic `RUN` running `pacman -Syu --needed --noconfirm` with a `/var/cache/pacman/pkg` cache mount that drops `package-cleanup.hook` (same-layer `pacman -Scc --noconfirm` when unmounted). `-Syu` (not `-Sy`) because a partial upgrade against refreshed sync databases is unsupported on Arch. |
@@ -242,7 +242,7 @@ CLI on its own and `pnpm_install_lockfile()` installs the lockfile (see
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
 | `stopsignal(signal)` | `ImageSpec` | `STOPSIGNAL`. Accepts a Linux signal name (`"SIGTERM"`, `"term"`, optional single `SIG` prefix, case-insensitive) or an integer `1..64`; names and numbers are never cross-mapped (use the spelling the runtime expects). Rejects `bool`, `0`, `"09"`, `"SIGSIGTERM"`, `RTMIN+16`, Unicode digits, and control characters at construction. |
 | `shell(commands)` | `ImageSpec` | `SHELL` as an exec-form JSON argv, applied to later shell-form `RUN` steps; its final argument must consume the command string (such as `"-c"` or `"/C"`). Built-in POSIX layers (`add_python()`, `chown()`, `user()`) are insulated from `Shell` layers declared in the spec or an ancestor stage: once one is active they render as an explicit `["/bin/sh", "-c", ...]` exec form, so a non-POSIX shell never breaks account creation or ownership fixes (base-image `Config.Shell` is not inspected). |
-| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
+| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
 | `copy_from_stage(stage, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. Raises `TypeError` if `stage` is not a `StageSpec`; a `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -1254,9 +1254,13 @@ relative target that stays inside the copied tree (`link -> target.txt`,
 
 Absolute targets, targets that escape the tree such as `../outside.txt`, and
 symlinked copy sources raise `ValueError`: the staged context would otherwise
-link outside itself. Pass the resolved target path (or its parent directory)
-instead of a symlink source. `ignore=` is applied first, so a link inside a
-pruned excluded subtree is never validated or staged.
+link outside itself. So do targets that leave the tree on the way and re-enter
+it by name, such as `a -> .` with `link -> a/../<copied dir name>/file.txt` (or
+the nested `sub/a -> ..` equivalent): every intermediate directory is resolved
+before the target as a whole and must stay inside the copied tree. Pass the
+resolved target path (or its parent directory) instead of a symlink source.
+`ignore=` is applied first, so a link inside a pruned excluded subtree is never
+validated or staged.
 
 ## Context-aware rendering
 
@@ -1996,7 +2000,7 @@ The rendered Dockerfile:
 FROM alpine:3.20
 
 # apk_install("openrc", "util-linux")
-RUN --mount=type=cache,target=/var/cache/apk,sharing=locked ["apk", "add", "--no-cache", "openrc", "util-linux"]
+RUN --mount=type=cache,target=/var/cache/apk,sharing=locked ["apk", "add", "--cache-dir", "/var/cache/apk", "--update-cache", "openrc", "util-linux"]
 
 # run_commands("ln -s agetty /etc/init.d/agetty.ttyS0")
 RUN ln -s agetty /etc/init.d/agetty.ttyS0
@@ -2011,6 +2015,17 @@ USER 1000:1000
 # entrypoint([])
 ENTRYPOINT []
 ```
+
+While the BuildKit cache mount is active, `apk_install()` renders
+`apk add --cache-dir /var/cache/apk --update-cache` so apk fills that mount with
+repository indexes and `.apk` files. The previous `apk add --no-cache` form
+bypasses the package cache completely and writes nothing, so the mount stayed
+empty. The mounted
+directory never reaches the image layer, and `/etc/apk/cache` is not created.
+Because the rendered `RUN` line changed, BuildKit specs using `apk_install()`
+recalculate their `content_hash()` and `:sha-...` tag and rebuild once; portable
+(`buildkit=False`) output and hashes are unchanged, so `DockerBackend` caches
+stay valid.
 
 ## Custom registries
 
@@ -2114,6 +2129,14 @@ validation — raises `SpecValidationError`, exported from `containerspec` and a
 `ValueError` so existing `except ValueError` handlers keep working. Host/runtime failures
 (`BuildError`, `MissingToolError`, `OSError`), artifact-integrity failures, and wrong container
 shapes (`TypeError`) keep their own types.
+
+When upgrading from `0.8.0` or earlier, note that `copy(ignore=...)` and
+`BindMount(ignore=...)` now raise `TypeError` when given a bare string, `bytes`,
+`bytearray`, `memoryview`, or any non-sequence container (such as a `set`,
+`dict`, or generator). Previously, passing a bare string raised
+`SpecValidationError` (`ValueError`), so callers catching `ValueError` around
+dynamic `ignore` inputs should update their handlers to catch `TypeError` as
+well.
 
 `ImageSpec.build()` wraps post-staging/post-lookup build and export failures as
 `BuildError`, including a concise failure reason in the exception message

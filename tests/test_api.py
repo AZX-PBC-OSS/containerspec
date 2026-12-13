@@ -42,6 +42,7 @@ from containerspec import (
     YarnInstall,
 )
 from containerspec.validation import MAX_UID_GID
+from tests.conftest import rejected_sequence_shapes
 
 
 class TestImageSpecFluentApi:
@@ -115,21 +116,15 @@ class TestImageSpecFluentApi:
 
     @pytest.mark.parametrize("installer", ["pip_install", "uv_pip_install"])
     @pytest.mark.parametrize("option", ["extra_index_url", "find_links"])
-    @pytest.mark.parametrize(
-        "value",
-        [
-            pytest.param(b"https://a/simple", id="bytes"),
-            pytest.param(bytearray(b"https://a/simple"), id="bytearray"),
-            pytest.param(3, id="non-sequence"),
-        ],
-    )
+    @pytest.mark.parametrize("value", [*rejected_sequence_shapes(), pytest.param(3, id="int")])
     def test_install_options_reject_invalid_containers(
         self, installer: str, option: str, value: object
     ) -> None:
-        install = getattr(ImageSpec.from_registry("base"), installer)
+        base = ImageSpec.from_registry("base")
 
         with pytest.raises(TypeError, match=rf"{option} must be a str or a sequence"):
-            install("httpx", **{option: value})
+            getattr(base, installer)("httpx", **{option: value})
+        assert base.layers == ()
 
     def test_env_sorted_by_key(self) -> None:
         spec = ImageSpec.from_registry("base").env({"B": "2", "A": "1"})
@@ -801,6 +796,16 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="cannot be empty"):
             base.healthcheck([])
 
+    @pytest.mark.parametrize("cmd", rejected_sequence_shapes())
+    def test_healthcheck_rejects_a_non_sequence_cmd(self, cmd: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(
+            TypeError, match=r"healthcheck\(\) cmd must be a str or a sequence of str"
+        ):
+            base.healthcheck(cmd)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
     def test_copy_ignore_normalization_and_validation(self, tmp_path) -> None:
         src = tmp_path / "pkg"
         src.mkdir()
@@ -828,8 +833,23 @@ class TestInputValidation:
             base.copy(str(src), "/app", ignore=[""])
         with pytest.raises(ValueError, match="empty or whitespace-only"):
             base.copy(str(src), "/app", ignore=["*.pyc", "   "])
-        with pytest.raises(ValueError, match="not a bare str"):
-            base.copy(str(src), "/app", ignore="*.pyc")
+
+    @pytest.mark.parametrize(
+        "ignore",
+        [pytest.param("*.pyc", id="str"), *rejected_sequence_shapes()],
+    )
+    def test_copy_ignore_rejects_text_binary_and_non_sequence_containers(
+        self, ignore: object, tmp_path
+    ) -> None:
+        src = tmp_path / "pkg"
+        src.mkdir()
+
+        with pytest.raises(TypeError, match=r"copy\(\) ignore must be a sequence of patterns"):
+            ImageSpec.from_registry("base", pin_digest=False).copy(
+                str(src),
+                "/app",
+                ignore=ignore,  # type: ignore[arg-type]  # runtime type boundary
+            )
 
     def test_newly_registered_distro_profile_is_accepted_automatically(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1079,11 +1099,17 @@ class TestImageSpecConstructionValidation:
 
 class TestFluentEagerValidation:
     @pytest.mark.parametrize("method", ["entrypoint", "cmd"], ids=["entrypoint", "cmd"])
-    @pytest.mark.parametrize("commands", ["sh -c", b"sh -c"], ids=["str", "bytes"])
-    def test_command_methods_reject_a_bare_string(self, method: str, commands: str | bytes) -> None:
+    @pytest.mark.parametrize(
+        "commands",
+        [pytest.param("sh -c", id="str"), *rejected_sequence_shapes()],
+    )
+    def test_command_methods_reject_a_non_sequence_container(
+        self, method: str, commands: object
+    ) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(TypeError, match="expects a sequence of command arguments"):
             getattr(base, method)(commands)
+        assert base.layers == ()
 
     def test_env_rejects_a_non_mapping(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -1116,6 +1142,27 @@ class TestFluentEagerValidation:
         base = ImageSpec.from_registry("base", pin_digest=False)
         with pytest.raises(ValueError, match="package must be a str"):
             getattr(base, installer)("httpx", 1)
+
+    @pytest.mark.parametrize(
+        "method", ["run_commands", "run_script"], ids=["run-commands", "run-script"]
+    )
+    @pytest.mark.parametrize(
+        "mounts",
+        [
+            pytest.param("--mount=type=cache", id="str"),
+            *rejected_sequence_shapes(),
+            pytest.param(42, id="int"),
+        ],
+    )
+    def test_run_mounts_reject_a_non_sequence_container(self, method: str, mounts: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(TypeError, match=rf"{method}\(\) mounts must be a sequence"):
+            if method == "run_commands":
+                base.run_commands("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
+            else:
+                base.run_script("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
 
     def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
@@ -1192,10 +1239,24 @@ class TestFluentEagerValidation:
         with pytest.raises(ValueError, match="copy chown"):
             base.copy("missing.py", "/app/app.py", chown="root; evil")
 
-    def test_copy_rejects_a_non_str_non_sequence_source(self) -> None:
+    @pytest.mark.parametrize(
+        "method",
+        ["copy", "copy_from_stage", "copy_from_image"],
+        ids=["copy", "copy-from-stage", "copy-from-image"],
+    )
+    @pytest.mark.parametrize("src", [*rejected_sequence_shapes(), pytest.param(1, id="int")])
+    def test_copy_methods_reject_a_non_sequence_source(self, method: str, src: object) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
-        with pytest.raises(TypeError, match="copy\\(\\) src must be a str or sequence of str"):
-            base.copy(1, "/app/app.py")  # type: ignore[arg-type]  # runtime type boundary
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+
+        with pytest.raises(TypeError, match=rf"{method}\(\) src must be a str or sequence of str"):
+            if method == "copy":
+                base.copy(src, "/app/app.py")  # type: ignore[arg-type]  # runtime type boundary
+            elif method == "copy_from_stage":
+                base.copy_from_stage(stage, src, "/app/app.py")  # type: ignore[arg-type]  # runtime type boundary
+            else:
+                base.copy_from_image("img:latest", src, "/app/app.py")  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
 
     @pytest.mark.parametrize(
         "method",

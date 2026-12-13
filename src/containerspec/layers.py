@@ -467,8 +467,8 @@ class BindMount:
             incorrectly, a path or field is invalid, or a host source has no hash
             when required. Portable (``buildkit=False``) rendering also raises
             because silently dropping a bind would change what the command reads.
-        TypeError: If ``from_stage`` is not a :class:`StageSpec`, or
-            ``context_dir`` is not a text path.
+        TypeError: If ``from_stage`` is not a :class:`StageSpec`, ``context_dir``
+            is not a text path, or ``ignore`` has the wrong container shape.
     """
 
     target: str
@@ -521,12 +521,11 @@ class BindMount:
         if from_stage is not None or self.from_image is not None:
             if from_stage is not None:
                 validate_stage_name(from_stage.name, field="bind mount from_stage name")
-            self._reject_host_only_options(context_dir)
-            object.__setattr__(
-                self,
-                "ignore",
-                normalize_ignore_patterns(self.ignore, label="bind mount", field="bind mount"),
+            normalized_ignore = normalize_ignore_patterns(
+                self.ignore, label="bind mount", field="bind mount"
             )
+            self._reject_host_only_options(context_dir)
+            object.__setattr__(self, "ignore", normalized_ignore)
             source = self.source
             object.__setattr__(
                 self,

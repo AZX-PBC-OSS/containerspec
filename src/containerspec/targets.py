@@ -936,10 +936,12 @@ class DockerTarget:
         """Export the image and then apply any additional local aliases.
 
         ``extra_tags`` are applied after ``backend.solve_and_export`` through one
-        leased daemon lookup, so backends stay unaware of them. Without effective
-        extras that lookup stays advisory: a daemon that cannot report the image
-        ID yields ``digest=None`` instead of failing a completed build. With
-        extras it is part of the export contract and fails closed.
+        leased daemon lookup, so backends stay unaware of them. When ``client``
+        is ``None`` and ``backend`` is a ``DockerBackend``, ``export()`` uses
+        ``backend.client`` for alias tagging and advisory local-digest lookup.
+        Without effective extras that lookup stays advisory: a daemon that cannot
+        report the image ID yields ``digest=None`` instead of failing a completed
+        build. With extras it is part of the export contract and fails closed.
         """
         from containerspec.backends import DockerBackend, docker_client_lease
 
@@ -947,7 +949,8 @@ class DockerTarget:
         effective_client = client
         if effective_client is None and isinstance(backend, DockerBackend):
             # The fallback backend may hold the only daemon connection this call
-            # can use, so alias tagging must not report a missing client for it.
+            # can use, so both alias tagging and the advisory digest lookup must
+            # not report a missing client for it.
             effective_client = backend.client
         if effective_extra_tags and effective_client is None:
             raise DockerAliasError(
@@ -991,8 +994,8 @@ class DockerTarget:
             )
         else:
             digest = await run_with_lease(
-                docker_client_lease(client),
-                functools.partial(_resolve_local_image_digest, client, tag),
+                docker_client_lease(effective_client),
+                functools.partial(_resolve_local_image_digest, effective_client, tag),
                 abandoned_extra={"operation": "resolve_local_digest"},
             )
         return BuiltImage(tag=tag, digest=digest)

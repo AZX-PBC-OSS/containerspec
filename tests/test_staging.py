@@ -1,4 +1,4 @@
-"""Unit tests for artifact hashing, tree removal, and staging context leases."""
+"""Unit tests for artifact hashing, tree removal, context layout planning, and staging leases."""
 
 from __future__ import annotations
 
@@ -9,14 +9,91 @@ import os
 import shutil
 import stat
 import threading
+from itertools import chain, product
 from pathlib import Path
 
 import pytest
 
 from containerspec import _staging
-from containerspec._staging import file_sha256, remove_tree, validate_and_hash_artifact
+from containerspec._staging import (
+    FALLBACK_IGNORE_CONFLICT,
+    FALLBACK_MISSING_CONTEXT_DIR,
+    FALLBACK_PATH_CONFLICT,
+    FALLBACK_ROOT_EXCLUSIVITY,
+    ContextFallbackReason,
+    ContextLayout,
+    ContextSource,
+    PreservedAncestor,
+    file_sha256,
+    iter_tree_entries,
+    plan_context_layout,
+    preserved_ancestors,
+    remove_tree,
+    validate_and_hash_artifact,
+)
 from containerspec.validation import SpecValidationError
 from tests.conftest import FakeClock, log_records
+
+
+def _layout_source(
+    root: Path,
+    relative: str = "",
+    *,
+    parents: bool = False,
+    ignore: tuple[str, ...] = (),
+    has_context_root: bool = True,
+) -> ContextSource:
+    """Build one layout input the way build staging does, from a real tree on disk."""
+    host = root if not relative else root / relative
+    st = os.lstat(host)
+    is_dir = stat.S_ISDIR(st.st_mode)
+    return ContextSource(
+        real_path=os.path.realpath(host),
+        context_root=os.path.realpath(root) if has_context_root else None,
+        relative_path=relative if has_context_root else "",
+        is_dir=is_dir,
+        entries=tuple(iter_tree_entries(host, ignore)) if is_dir else (),
+        ancestors=preserved_ancestors(host, relative) if parents else (),
+    )
+
+
+def _reasons(layout: ContextLayout) -> list[ContextFallbackReason | None]:
+    return [placement.fallback_reason for placement in layout.placements]
+
+
+def _pairwise_conflicts(
+    sources: list[ContextSource],
+) -> list[tuple[str | None, ContextFallbackReason | None]]:
+    """Compute destinations and first-conflict reasons with an all-pairs scan."""
+    selections = tuple(
+        _staging._SelectionIndex(frozenset(relative for relative, _path, _stat in source.entries))
+        for source in sources
+    )
+    destinations: list[str | None] = [
+        source.relative_path if source.context_root is not None else None for source in sources
+    ]
+    reasons: list[ContextFallbackReason | None] = [
+        None if source.context_root is not None else FALLBACK_MISSING_CONTEXT_DIR
+        for source in sources
+    ]
+    relative = [index for index, destination in enumerate(destinations) if destination is not None]
+    for position, left in enumerate(relative):
+        for right in relative[position + 1 :]:
+            reason = _staging._context_conflict(
+                sources[left], selections[left], sources[right], selections[right]
+            )
+            if reason is None:
+                continue
+            for index in (left, right):
+                if reasons[index] is None:
+                    destinations[index] = None
+                    reasons[index] = reason
+    if any(reason is not None for reason in reasons):
+        for index, source in enumerate(sources):
+            if reasons[index] is None and source.relative_path == "":
+                destinations[index] = None
+                reasons[index] = FALLBACK_ROOT_EXCLUSIVITY
+    return list(zip(destinations, reasons, strict=True))
 
 
 class TestValidateAndHashArtifact:
@@ -62,6 +139,281 @@ class TestFileSha256:
         payload = bytes(range(256)) * 1024  # 256 KiB (> 64 KiB chunk size)
         artifact.write_bytes(payload)
         assert file_sha256(artifact) == hashlib.sha256(payload).hexdigest()
+
+
+class TestPlanContextLayout:
+    """Repository-relative placement, fallback reasons, and subtree coverage."""
+
+    @pytest.mark.parametrize(
+        ("order", "expected"),
+        [
+            ((0, 1, 2), ("ignore_conflict", "ignore_conflict", "path_conflict")),
+            ((0, 2, 1), ("path_conflict", "path_conflict", "ignore_conflict")),
+        ],
+        ids=["selection-mismatch-first", "root-mismatch-first"],
+    )
+    def test_first_conflicting_pair_decides_each_source_reason(
+        self, tmp_path: Path, order: tuple[int, int, int], expected: tuple[str, ...]
+    ) -> None:
+        """A source keeps the reason of its earliest conflicting pair, not a later one."""
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root in (first, second):
+            (root / "web").mkdir(parents=True)
+            (root / "web" / "index.html").write_text(f"{root.name}\n", encoding="utf-8")
+        sources = [
+            _layout_source(first, "web"),
+            _layout_source(first, "web", ignore=("index.html",)),
+            _layout_source(second, "web"),
+        ]
+
+        layout = plan_context_layout([sources[index] for index in order], embed_dockerfile=False)
+
+        assert tuple(_reasons(layout)) == expected
+        assert layout.fallback_source_count == 3
+
+    def test_ancestor_directory_covers_a_selected_descendant_without_rewriting(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "web" / "sub").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n", encoding="utf-8")
+        (root / "web" / "sub" / "app.js").write_text("run()\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [_layout_source(root, "web/sub/app.js"), _layout_source(root, "web")],
+            embed_dockerfile=False,
+        )
+
+        assert [
+            (placement.destination, placement.writes_content, placement.fallback_reason)
+            for placement in layout.placements
+        ] == [("web/sub/app.js", False, None), ("web", True, None)]
+
+    def test_ancestor_that_ignores_a_descendant_falls_back_for_both(self, tmp_path: Path) -> None:
+        root = tmp_path / "repo"
+        (root / "web" / "sub").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n", encoding="utf-8")
+        (root / "web" / "sub" / "app.js").write_text("run()\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [
+                _layout_source(root, "web", ignore=("sub",)),
+                _layout_source(root, "web/sub/app.js"),
+            ],
+            embed_dockerfile=False,
+        )
+
+        assert _reasons(layout) == [FALLBACK_IGNORE_CONFLICT, FALLBACK_IGNORE_CONFLICT]
+
+    def test_identical_file_sources_with_empty_selections_share_their_path(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "data").mkdir(parents=True)
+        (root / "data" / "a.txt").write_text("same\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [_layout_source(root, "data/a.txt"), _layout_source(root, "data/a.txt")],
+            embed_dockerfile=False,
+        )
+
+        assert [placement.destination for placement in layout.placements] == [
+            "data/a.txt",
+            "data/a.txt",
+        ]
+        assert [placement.writes_content for placement in layout.placements] == [True, False]
+
+    def test_case_folded_unicode_paths_fall_back_as_one_destination(self, tmp_path: Path) -> None:
+        """``"ß"`` and ``"SS"`` share one case-folded destination but stay distinct paths."""
+        eszett_root = tmp_path / "eszett"
+        sharp_s_root = tmp_path / "sharp-s"
+        (eszett_root / "ß").mkdir(parents=True)
+        (eszett_root / "ß" / "data.txt").write_text("eszett\n", encoding="utf-8")
+        (sharp_s_root / "SS").mkdir(parents=True)
+        (sharp_s_root / "SS" / "file.txt").write_text("sharp-s\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [_layout_source(eszett_root, "ß"), _layout_source(sharp_s_root, "SS/file.txt")],
+            embed_dockerfile=False,
+        )
+
+        assert _reasons(layout) == [FALLBACK_PATH_CONFLICT, FALLBACK_PATH_CONFLICT]
+
+    def test_agreeing_preserved_ancestor_modes_keep_both_paths(self, tmp_path: Path) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, package in ((first, "one"), (second, "two")):
+            (root / "packages" / package).mkdir(parents=True)
+            (root / "packages").chmod(0o755)
+            (root / "packages" / package / "pyproject.toml").write_text(
+                f"{package}\n", encoding="utf-8"
+            )
+
+        layout = plan_context_layout(
+            [
+                _layout_source(first, "packages/one/pyproject.toml", parents=True),
+                _layout_source(second, "packages/two/pyproject.toml", parents=True),
+            ],
+            embed_dockerfile=False,
+        )
+
+        assert [placement.destination for placement in layout.placements] == [
+            "packages/one/pyproject.toml",
+            "packages/two/pyproject.toml",
+        ]
+        assert _reasons(layout) == [None, None]
+
+    def test_disagreeing_preserved_ancestor_modes_fall_back_for_both(self, tmp_path: Path) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        for root, package, mode in ((first, "one", 0o701), (second, "two", 0o755)):
+            (root / "packages" / package).mkdir(parents=True)
+            (root / "packages").chmod(mode)
+            (root / "packages" / package / "pyproject.toml").write_text(
+                f"{package}\n", encoding="utf-8"
+            )
+
+        layout = plan_context_layout(
+            [
+                _layout_source(first, "packages/one/pyproject.toml", parents=True),
+                _layout_source(second, "packages/two/pyproject.toml", parents=True),
+            ],
+            embed_dockerfile=False,
+        )
+
+        assert _reasons(layout) == [FALLBACK_PATH_CONFLICT, FALLBACK_PATH_CONFLICT]
+
+    def test_ancestors_separate_sources_that_share_a_destination(self, tmp_path: Path) -> None:
+        """A flat copy of a file is unaffected by a sibling parents copy's ancestor modes."""
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        (first / "packages" / "a").mkdir(parents=True)
+        (first / "packages").chmod(0o701)
+        (first / "packages" / "a" / "tool.toml").write_text("tool\n", encoding="utf-8")
+        (second / "packages" / "b").mkdir(parents=True)
+        (second / "packages").chmod(0o755)
+        (second / "packages" / "b" / "other.toml").write_text("other\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [
+                _layout_source(first, "packages/a/tool.toml", parents=True),
+                _layout_source(first, "packages/a/tool.toml"),
+                _layout_source(second, "packages/b/other.toml", parents=True),
+            ],
+            embed_dockerfile=False,
+        )
+
+        assert _reasons(layout) == [FALLBACK_PATH_CONFLICT, None, FALLBACK_PATH_CONFLICT]
+
+    def test_context_root_falls_back_when_a_sibling_has_no_context_root(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "web").mkdir(parents=True)
+        (root / "web" / "index.html").write_text("<h1>web</h1>\n", encoding="utf-8")
+
+        layout = plan_context_layout(
+            [_layout_source(root), _layout_source(root, "web", has_context_root=False)],
+            embed_dockerfile=False,
+        )
+
+        assert _reasons(layout) == [FALLBACK_ROOT_EXCLUSIVITY, FALLBACK_MISSING_CONTEXT_DIR]
+
+    def test_layout_matches_pairwise_conflict_precedence(self, tmp_path: Path) -> None:
+        """Candidate pruning matches an all-pairs scan across sampled permuted layouts."""
+        first_root = tmp_path / "first"
+        second_root = tmp_path / "second"
+        entry_stat = os.lstat(tmp_path)
+
+        def source(
+            relative: str,
+            *,
+            root: Path = first_root,
+            is_dir: bool = False,
+            selection: tuple[str, ...] = (),
+            ancestors: tuple[PreservedAncestor, ...] = (),
+            has_context_root: bool = True,
+        ) -> ContextSource:
+            host = root / relative
+            return ContextSource(
+                real_path=os.path.realpath(host),
+                context_root=os.path.realpath(root) if has_context_root else None,
+                relative_path=relative if has_context_root else "",
+                is_dir=is_dir,
+                entries=(
+                    tuple((entry, Path(entry), entry_stat) for entry in selection) if is_dir else ()
+                ),
+                ancestors=ancestors,
+            )
+
+        ancestor = PreservedAncestor
+        templates = [
+            source("", is_dir=True, selection=("web", "web/index.html")),
+            source("web", is_dir=True, selection=("index.html", "sub", "sub/app.js")),
+            source("web", is_dir=True, selection=("index.html",)),
+            source("web", root=second_root, is_dir=True, selection=("index.html",)),
+            source("web/sub", is_dir=True, selection=("app.js",)),
+            source("web/sub/app.js"),
+            source("WEB"),
+            source("ß", is_dir=True, selection=("data.txt",)),
+            source("SS/file.txt"),
+            source(
+                "packages/a/pyproject.toml",
+                ancestors=(ancestor("packages", 0o701), ancestor("packages/a", 0o755)),
+            ),
+            source(
+                "packages/b/pyproject.toml",
+                root=second_root,
+                ancestors=(ancestor("packages", 0o755), ancestor("packages/b", 0o755)),
+            ),
+            source(
+                "packages/c/pyproject.toml",
+                ancestors=(ancestor("packages", 0o700), ancestor("packages/c", 0o755)),
+            ),
+            source("web", has_context_root=False),
+        ]
+
+        four_source_mode_sequences = [
+            (9, 10, 11, 10),
+            (10, 11, 9, 11),
+            (11, 10, 9, 10),
+        ]
+        for indices in chain(product(range(len(templates)), repeat=3), four_source_mode_sequences):
+            sources = [templates[index] for index in indices]
+
+            layout = plan_context_layout(sources, embed_dockerfile=False)
+            actual = [
+                (placement.destination, placement.fallback_reason)
+                for placement in layout.placements
+            ]
+            expected = _pairwise_conflicts(sources)
+
+            assert actual == expected, f"source template indices: {indices}"
+
+    def test_large_monorepo_layout_keeps_every_preserved_path(self, tmp_path: Path) -> None:
+        """Many parents-preserving sources sharing one directory stay relative."""
+        root = tmp_path / "repo"
+        count = 64
+        for number in range(count):
+            package = root / "packages" / f"pkg{number:04d}"
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = 'pkg{number:04d}'\n", encoding="utf-8")
+        (root / "packages").chmod(0o755)
+        sources = [
+            _layout_source(root, f"packages/pkg{number:04d}/pyproject.toml", parents=True)
+            for number in range(count)
+        ]
+        # Repeated references to already-offered sources must not pair with themselves.
+        sources.extend(sources[:8])
+
+        layout = plan_context_layout(sources, embed_dockerfile=False)
+
+        assert layout.fallback_source_count == 0
+        assert layout.relative_source_count == len(sources)
+        assert [placement.destination for placement in layout.placements] == [
+            source.relative_path for source in sources
+        ]
 
 
 class TestRemoveTreeAndContextLease:

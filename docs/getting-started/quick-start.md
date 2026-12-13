@@ -513,8 +513,10 @@ does not exist and no `content_hash` is provided, `copy()` raises
 
 Symlinks inside a copied directory are staged verbatim and must use a relative
 target that stays inside the copied tree (`link -> target.txt`). Absolute
-targets, targets that escape the tree, and symlinked copy sources raise
-`ValueError`; pass the resolved target path instead of a symlink.
+targets, targets that escape the tree, targets that leave it on the way and
+re-enter it by name (`a -> .` with `link -> a/../<copied dir name>/file.txt`),
+and symlinked copy sources raise `ValueError`; pass the resolved target path
+instead of a symlink.
 
 ### Host-path-independent source identity
 
@@ -1528,6 +1530,14 @@ assert built2.tag == built1.tag
 bypass](#stage-targeting-and-cache-bypass).
 
 ## Error handling
+
+Invalid caller input raises `SpecValidationError` (a `ValueError` subclass),
+while wrong container shapes raise `TypeError`. When upgrading from `0.8.0` or
+earlier, note that `copy(ignore=...)` and `BindMount(ignore=...)` now raise
+`TypeError` (previously `SpecValidationError`/`ValueError` for bare strings)
+when given a bare string, `bytes`, `bytearray`, `memoryview`, or any
+non-sequence container; update `except ValueError` handlers around dynamic
+`ignore` inputs accordingly.
 
 `ImageSpec.build()` wraps build and export failures in `BuildError`, including a
 concise failure reason in the exception message alongside `.dockerfile_path`

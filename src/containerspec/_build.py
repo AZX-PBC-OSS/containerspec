@@ -48,7 +48,6 @@ from containerspec._staging import (
     ContextSource,
     StagingHandoff,
     bind_staging_handoff,
-    context_paths_overlap,
     context_relative_path,
     hash_staged_copy_sources,
     iter_tree_entries,
@@ -61,6 +60,7 @@ from containerspec._staging import (
     run_with_lease,
     stage_directory_tree,
     staged_name,
+    strict_prefixes,
     symlinked_source_error,
     validate_tree_selection,
 )
@@ -199,15 +199,30 @@ class _StagedSources:
     generated prefix, so the image never receives the ``ctx_<sha256>`` wrapper.
     """
 
-    __slots__ = ("_root_by_placement", "_taken", "context_dir")
+    __slots__ = (
+        "_next_duplicate_index",
+        "_root_by_placement",
+        "_taken_paths",
+        "_taken_prefixes",
+        "context_dir",
+    )
 
     def __init__(self, context_dir: str, *, reserved: Sequence[str] = ()) -> None:
         self.context_dir = context_dir
         self._root_by_placement: dict[_StagedPlacementKey, str] = {}
-        # Every context-relative name in use: the repository paths this build
-        # reserves plus each generated name handed out below. Generated names
-        # avoid all of them, so a synthetic root can never shadow a real path.
-        self._taken: set[str] = {name for name in reserved if name}
+        # Every context-relative name in use, case-folded: the repository paths
+        # this build reserves plus each generated name handed out below. Generated
+        # names avoid all of them, so a synthetic root can never shadow a real path.
+        # Keeping each in-use name's strict prefixes as well makes an ancestor or
+        # descendant collision one lookup per path segment.
+        self._taken_paths: set[str] = set()
+        self._taken_prefixes: set[str] = set()
+        # Where to resume the duplicate counter, keyed by the index-0 name each
+        # source generates. Names only ever become taken, so an index already
+        # handed out stays taken and resuming there never skips an available slot.
+        self._next_duplicate_index: dict[str, int] = {}
+        for name in reserved:
+            self._take(name)
 
     def __len__(self) -> int:
         return len(self._root_by_placement)
@@ -249,7 +264,7 @@ class _StagedSources:
         entry = _staged_entry(request, placement, preserved, root)
         self._root_by_placement[key] = root
         if entry.disk_path:
-            self._taken.add(entry.disk_path)
+            self._take(entry.disk_path)
         if not placement.writes_content:
             if is_dir:
                 # Reusing an ancestor's bytes must not widen this source's own
@@ -277,29 +292,78 @@ class _StagedSources:
             shutil.copy2(request.host_path, destination)
         return entry
 
+    def _take(self, path: str) -> None:
+        """Record a context-relative name, case-folded, as in use."""
+        folded = path.casefold()
+        if not folded:
+            return
+        self._taken_paths.add(folded)
+        self._taken_prefixes.update(strict_prefixes(folded))
+
+    def _path_is_free(self, candidate: str) -> bool:
+        """Whether a context-relative name overlaps nothing already in use."""
+        folded = candidate.casefold()
+        if folded in self._taken_paths or folded in self._taken_prefixes:
+            return False
+        return not any(prefix in self._taken_paths for prefix in strict_prefixes(folded))
+
     def _allocate(self, request: _StagingRequest, *, parents_path: str | None) -> str:
         """Allocate a deterministic synthetic name that collides with nothing in use."""
-        for duplicate_index in range(len(self._taken) + 1):
-            candidate = staged_name(
-                request.source,
-                # A ``COPY --parents`` fallback nests the preserved path under a
-                # single deterministic prefix rather than a basename.
-                basename="" if parents_path is not None else request.host_path.name,
-                is_dir=request.context.is_dir,
-                src_hash=request.source_hash,
-                content_hash=request.content_hash,
-                ignore=request.ignore,
-                duplicate_index=duplicate_index,
-                parents_path=parents_path,
+        # A ``COPY --parents`` fallback nests the preserved path under a single
+        # deterministic prefix rather than a basename.
+        basename = "" if parents_path is not None else request.host_path.name
+        # The generated name hashes the canonical source identity, not the host
+        # path, so equal content from different host parents resumes at the same
+        # counter instead of rescanning names already handed out. A directory
+        # names only its digest, so its host basename must not split the counter.
+        # The index-0 name doubles as the counter key because it is derived from
+        # exactly the inputs ``staged_name`` hashes: an auto-hashed source names
+        # itself by its per-source digest alone, so its layer's combined digest
+        # (which moves with every unrelated sibling) must not split the counter.
+        base_name = _staged_candidate(
+            request, basename=basename, parents_path=parents_path, duplicate_index=0
+        )
+        start = self._next_duplicate_index.get(base_name, 0)
+        # One more candidate than names in use leaves a free slot: every earlier
+        # index for this base name is already taken, and each other taken name can
+        # block at most one candidate name.
+        for duplicate_index in range(start, start + len(self._taken_paths) + 1):
+            candidate = (
+                base_name
+                if duplicate_index == 0
+                else _staged_candidate(
+                    request,
+                    basename=basename,
+                    parents_path=parents_path,
+                    duplicate_index=duplicate_index,
+                )
             )
-            if not any(
-                context_paths_overlap(candidate.casefold(), taken.casefold())
-                for taken in self._taken
-            ):
+            if self._path_is_free(candidate):
+                self._next_duplicate_index[base_name] = duplicate_index + 1
                 return candidate
         raise RuntimeError(  # pragma: no cover - pigeonhole bound guarantees a slot
             f"Failed to allocate staged path for {request.source!r}"
         )
+
+
+def _staged_candidate(
+    request: _StagingRequest,
+    *,
+    basename: str,
+    parents_path: str | None,
+    duplicate_index: int,
+) -> str:
+    """The staged name ``request`` generates at one duplicate index."""
+    return staged_name(
+        request.source,
+        basename=basename,
+        is_dir=request.context.is_dir,
+        src_hash=request.source_hash,
+        content_hash=request.content_hash,
+        ignore=request.ignore,
+        duplicate_index=duplicate_index,
+        parents_path=parents_path,
+    )
 
 
 def _staged_entry(

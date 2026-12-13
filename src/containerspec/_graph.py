@@ -258,11 +258,6 @@ def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
     return selectable
 
 
-def selectable_stage_names(spec: ImageSpec) -> dict[str, str]:
-    """Map case-folded stage names to their declared spelling for validation."""
-    return {key: declared for key, (declared, _) in selectable_stages(spec).items()}
-
-
 def collected_specs(spec: ImageSpec) -> tuple[ImageSpec, ...]:
     """Every spec a full render of ``spec`` emits: transitive stages, then ``spec``.
 
@@ -314,6 +309,21 @@ def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedT
         include_stage_name=is_root_stage,
         stage_as=declared,
     )
+
+
+def reachable_stage_names(resolved: ResolvedTarget) -> dict[str, str]:
+    """Map case-folded stage names to their declared spelling across a target's reachable stages.
+
+    The reachable universe is the selected spec's transitive upstream stages plus
+    the stage the build stops at (``stage_as``), which is not part of its own
+    upstream graph. Build-time validation that names stages, such as
+    ``no_cache_filter``, uses this mapping so a downstream or sibling stage fails
+    closed instead of being forwarded to a builder that never sees it.
+    """
+    names = {stage.name.lower(): stage.name for stage in collect_stages(resolved.spec)}
+    if resolved.stage_as is not None:
+        names[resolved.stage_as.lower()] = resolved.stage_as
+    return names
 
 
 def pinned_from_ref(spec: ImageSpec, resolved_digests: Mapping[str, str]) -> str:
@@ -440,6 +450,7 @@ def _render_stage_sequence(
 def render_dockerfile(
     spec: ImageSpec,
     *,
+    target_stage: str | None = None,
     buildkit: bool = True,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
@@ -448,7 +459,13 @@ def render_dockerfile(
     header: str | Sequence[str] | None = None,
     comments: bool = True,
 ) -> str:
-    """Render the full multi-stage Dockerfile for ``spec`` and its collected stages.
+    """Render the multi-stage Dockerfile for ``spec`` and its collected stages.
+
+    ``target_stage`` renders only the subgraph a targeted build stops in: the
+    selected stage's transitive upstream stages, then that stage under its
+    declared name, so the emitted file never mentions a downstream or sibling
+    stage the builder will not build. An untargeted render emits the whole graph
+    and the root spec's own ``stage_name``.
 
     ``header`` and ``comments`` are presentation-only: they are validated and
     consumed here, and the canonical payload deliberately renders through
@@ -457,9 +474,10 @@ def render_dockerfile(
     """
     header_lines = validate_dockerfile_header(header)
     include_comments = validate_bool(comments, field="comments")
+    resolved = resolve_target_stage(spec, target_stage)
     stages = (
-        *((stage.spec, stage.name) for stage in collect_stages(spec)),
-        (spec, spec.stage_name),
+        *((stage.spec, stage.name) for stage in collect_stages(resolved.spec)),
+        (resolved.spec, resolved.stage_as),
     )
     return _render_stage_sequence(
         stages,

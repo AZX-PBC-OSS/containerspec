@@ -523,10 +523,12 @@ def collect_output_redactions(
     """Collect build-scoped output redaction rules from the spec and its invocation.
 
     Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
-    its transitive stages, every ``build_args`` value, sensitive runtime target
-    ``labels`` (``DockerTarget`` and ``RegistryTarget``), and credential-shaped
-    values in the Buildx CSV values this build passes: external cache
-    specifications and string ``provenance`` / ``sbom`` attestation attributes.
+    its transitive stages (a targeted build passes the selected stage's spec, so
+    only stages it can render contribute), every ``build_args`` value, sensitive
+    runtime target ``labels`` (``DockerTarget`` and ``RegistryTarget``), and
+    credential-shaped values in the Buildx CSV values this build passes: external
+    cache specifications and string ``provenance`` / ``sbom`` attestation
+    attributes.
 
     Diagnostics are redacted through both recognized directive/flag forms and
     the bare value where the key is credential-shaped or the value is long
@@ -755,15 +757,23 @@ def prepare_build_context(
     syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
     resolved_digests: Mapping[str, str] | None = None,
     embed_dockerfile: bool = True,
+    target_stage: str | None = None,
 ) -> tuple[str, str]:
     """Stage local copy and host bind sources and render the build Dockerfile.
 
-    Collects ``Copy`` layers and host ``BindMount`` mounts from all transitive
-    stage specs and the main spec, copies their local sources into one temp
-    context directory (preserving intra-tree symlinks so staged bytes match what
-    was hashed), verifies auto-hashed sources have not changed since spec
-    construction, and renders the build Dockerfile directly from the domain model
-    with those staged context-relative source paths.
+    Collects ``Copy`` layers and host ``BindMount`` mounts from the specs this
+    build emits, copies their local sources into one temp context directory
+    (preserving intra-tree symlinks so staged bytes match what was hashed),
+    verifies auto-hashed sources have not changed since spec construction, and
+    renders the build Dockerfile directly from the domain model with those staged
+    context-relative source paths.
+
+    ``target_stage`` selects one named stage of a multi-stage spec. Only that
+    stage and its transitive upstream stages are staged and rendered: their
+    ``Copy`` sources must exist on disk and are verified, while a downstream or
+    sibling stage's sources are never read. The rendered Dockerfile's final stage
+    is ``FROM ... AS <selected stage>``, so the emitted file is self-contained for
+    the ``--target`` the caller forwards separately.
 
     A source given an explicit ``context_dir`` keeps its repository-relative path
     inside the staged context whenever every other source in the build agrees on
@@ -797,8 +807,8 @@ def prepare_build_context(
 
     Returns ``(context_path, effective_dockerfile)``.
     """
-    collected_stages = _graph.collect_stages(spec)
-    all_specs = (*(stage.spec for stage in collected_stages), spec)
+    resolved = _graph.resolve_target_stage(spec, target_stage)
+    all_specs = _graph.collected_specs(resolved.spec)
     copy_entries: list[tuple[int, int, Copy]] = [
         (spec_idx, layer_idx, layer)
         for spec_idx, candidate in enumerate(all_specs)
@@ -823,6 +833,7 @@ def prepare_build_context(
         # and ``.`` would expose all of them to BuildKit/Buildah.
         dockerfile = _graph.render_dockerfile(
             spec,
+            target_stage=target_stage,
             buildkit=buildkit,
             syntax=syntax,
             resolved_digests=resolved_digests,
@@ -931,6 +942,7 @@ def prepare_build_context(
 
         dockerfile = _graph.render_dockerfile(
             spec,
+            target_stage=target_stage,
             buildkit=buildkit,
             syntax=syntax,
             resolved_digests=resolved_digests,
@@ -999,6 +1011,17 @@ async def execute_build(
     checked once the backend's rendering mode is known because the required
     reference set depends on it.
 
+    A targeted build works strictly on the selected stage and its transitive
+    upstream stages. Secret-mount, ``Copy(parents=True)``, digest completeness,
+    registered-digest lookup, output-redaction, ``--pull``, staging, rendering,
+    and result metadata all follow that projection, so a downstream or sibling
+    stage's sources, references, and features are never read. ``no_cache_filter``
+    is validated against the same reachable stage names: a filter naming a stage
+    this build will not build fails closed before any I/O instead of being
+    forwarded to a builder that never sees it. The full stage graph is still
+    validated first, so a conflicting graph fails closed even when the selected
+    stage is unrelated to the conflict.
+
     ``no_cache`` and ``no_cache_filter`` bypass ContainerSpec's local target
     cache and force a fresh export. A non-empty ``no_cache_filter`` also fails
     closed on a backend that cannot honour per-stage cache bypass, both before
@@ -1043,21 +1066,24 @@ async def execute_build(
     ``client`` plus ``DockerBackend(client=...)`` raises ``ValueError``.
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
-    _reject_secret_mounts_in_build(spec)
-    copy_parents = _graph.has_copy_parents(_graph.collected_specs(spec))
+    # Resolve the selected stage first: it validates the full stage graph and
+    # projects the reachable subgraph every later preflight reads.
+    resolved_stage = _graph.resolve_target_stage(spec, target_stage)
+    # The selected name is already validated and canonicalized. Re-supplying it
+    # only asserts the projection contains the stage it stops at; the filter is
+    # what gets validated against the reachable names.
+    _, validated_no_cache, validated_no_cache_filter = validate_build_cache_controls(
+        target_stage=resolved_stage.declared_name,
+        no_cache=no_cache,
+        no_cache_filter=no_cache_filter,
+        available=_graph.reachable_stage_names(resolved_stage),
+    )
+    _reject_secret_mounts_in_build(resolved_stage.spec)
+    copy_parents = _graph.has_copy_parents(_graph.collected_specs(resolved_stage.spec))
     validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
         build_args=build_args, platform=platform, syntax=syntax
     )
-    validated_target_stage, validated_no_cache, validated_no_cache_filter = (
-        validate_build_cache_controls(
-            target_stage=target_stage,
-            no_cache=no_cache,
-            no_cache_filter=no_cache_filter,
-            available=_graph.selectable_stage_names(spec),
-        )
-    )
     validated_pull = validate_bool(pull, field="pull") if pull is not None else None
-    resolved_stage = _graph.resolve_target_stage(spec, validated_target_stage)
     cache_bypass_reasons: list[str] = []
     if validated_no_cache:
         cache_bypass_reasons.append("no_cache")
@@ -1087,8 +1113,8 @@ async def execute_build(
         invocation_options["build_args"] = validated_build_args
     if validated_platform is not None:
         invocation_options["platform"] = validated_platform
-    if validated_target_stage is not None:
-        invocation_options["target_stage"] = validated_target_stage
+    if resolved_stage.declared_name is not None:
+        invocation_options["target_stage"] = resolved_stage.declared_name
     if validated_no_cache:
         invocation_options["no_cache"] = True
     if validated_no_cache_filter:
@@ -1110,7 +1136,7 @@ async def execute_build(
     # diagnostics are scrubbed like every other build message.
     with bind_output_redaction(
         collect_output_redactions(
-            spec,
+            resolved_stage.spec,
             build_args=validated_build_args,
             runtime_labels=runtime_labels,
             buildx_csv_values=buildx_csv_values,
@@ -1178,7 +1204,7 @@ async def execute_build(
                 build_args=validated_build_args,
                 platform=validated_platform,
                 syntax=validated_syntax,
-                target_stage=validated_target_stage,
+                target_stage=resolved_stage.declared_name,
             )
             hash_str = _graph.hash_canonical_json(canonical)
             hash_16 = hash_str[:16]
@@ -1201,13 +1227,13 @@ async def execute_build(
                 extra={
                     "target": target_name,
                     "hash": hash_16,
-                    "base": spec.base,
+                    "base": resolved_stage.spec.base,
                     "backend": type(backend).__name__,
                     "buildkit": use_buildkit,
                     **({"platform": validated_platform} if validated_platform else {}),
                     **(
-                        {"target_stage": validated_target_stage}
-                        if validated_target_stage is not None
+                        {"target_stage": resolved_stage.declared_name}
+                        if resolved_stage.declared_name is not None
                         else {}
                     ),
                 },
@@ -1249,8 +1275,8 @@ async def execute_build(
                     "target": target_name,
                     "error": summary,
                 }
-                if validated_target_stage is not None:
-                    error_extra["target_stage"] = validated_target_stage
+                if resolved_stage.declared_name is not None:
+                    error_extra["target_stage"] = resolved_stage.declared_name
                 if dockerfile_debug_path is not None:
                     error_extra["dockerfile"] = redact_text(dockerfile_debug_path)
                 if cmd is not None:
@@ -1439,6 +1465,15 @@ async def execute_build(
                                 # path would needlessly cost a context-root ``COPY .``.
                                 embed_dockerfile=not isinstance(
                                     backend, BuildKitBackend | BuildahBackend
+                                ),
+                                # A targeted build stages and renders only the reachable
+                                # subgraph. An untargeted build omits the option so a
+                                # staged hook that predates stage targeting keeps its
+                                # signature.
+                                **(
+                                    {"target_stage": resolved_stage.declared_name}
+                                    if resolved_stage.declared_name is not None
+                                    else {}
                                 ),
                             ),
                         ),

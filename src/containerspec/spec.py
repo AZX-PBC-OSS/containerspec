@@ -2065,8 +2065,13 @@ class ImageSpec:
         syntax: str | None = _graph.DEFAULT_DOCKERFILE_SYNTAX,
         resolved_digests: Mapping[str, str] | None = None,
         embed_dockerfile: bool = True,
+        target_stage: str | None = None,
     ) -> tuple[str, str]:
         """Stage local copy and host bind sources and render the build Dockerfile.
+
+        ``target_stage`` stages and renders only the selected stage and its
+        transitive upstream stages, so the emitted Dockerfile's final stage is
+        ``FROM ... AS <selected stage>``; ``None`` builds the whole graph.
 
         ``embed_dockerfile=False`` leaves the generated Dockerfile out of the
         staged context, for a backend that receives it separately.
@@ -2079,6 +2084,7 @@ class ImageSpec:
             syntax=syntax,
             resolved_digests=resolved_digests,
             embed_dockerfile=embed_dockerfile,
+            target_stage=target_stage,
         )
 
     def _enrich_result[T](self, result: T, *, target_stage: str | None = None) -> T:
@@ -2257,8 +2263,17 @@ class ImageSpec:
         stage. It joins the identity exactly as in :meth:`tag` (the selected stage
         and its transitive upstream stages), so a content-hashed target's returned
         tag matches ``tag(name, target_stage=...)`` and equals a standalone build
-        of that stage; the full stage graph is still rendered and staged, because
-        the builder receives the whole Dockerfile and selects the stage itself.
+        of that stage. The build then works only on that reachable subgraph: it
+        stages and renders just those stages, so the emitted Dockerfile's final
+        stage is ``FROM ... AS <selected stage>``, and evaluates ``--pull``,
+        ``resolved_digests`` completeness, secret mounts, ``COPY --parents``
+        support, output redactions, and the reported ``base`` the same way. A
+        downstream or sibling stage's local sources are never read, so
+        ``build(target_stage="builder")`` succeeds even when an unreachable
+        stage's ``copy()`` or host ``bind_mount()`` source does not exist on disk,
+        and an unreachable ``SecretMount`` or BuildKit-only layer never fails it.
+        The full stage graph is still validated first, so a conflicting graph
+        fails closed even when targeting an unrelated stage.
 
         ``no_cache`` forces a whole-build rebuild and ``no_cache_filter`` ignores
         cached layers for each named stage; both bypass ContainerSpec's local
@@ -2268,7 +2283,10 @@ class ImageSpec:
         ``SpecValidationError`` rather than silently rebuilding less or more than
         requested: ``BuildahBackend`` does not enable ``--layers`` and
         ``DockerBackend``'s classic builder has no per-stage equivalent, so both
-        fail closed; ``BuildKitBackend`` supports it.
+        fail closed; ``BuildKitBackend`` supports it. Every filtered stage must be
+        reachable from ``target_stage``, so a filter naming a stage this build will
+        not build raises ``SpecValidationError`` before any daemon, registry, or
+        staging work rather than being forwarded to a builder that never sees it.
 
         A ``RegistryTarget`` pushes one image to an OCI registry instead of
         loading it locally and returns a ``PushedImage`` whose ``digest`` was
@@ -2312,9 +2330,10 @@ class ImageSpec:
         for builders that accept ``--platform``.
 
         A spec containing a ``SecretMount`` raises ``ValueError`` immediately
-        (on any backend, including in transitive stages) because ``build()``
-        does not forward build secrets; render with :meth:`to_dockerfile` and
-        build externally with ``docker buildx build --secret ...`` or
+        (on any backend, including in the stages a targeted build reaches)
+        because ``build()`` does not forward build secrets; render with
+        :meth:`to_dockerfile` and build externally with
+        ``docker buildx build --secret ...`` or
         ``buildah build --secret ...``. A spec with an explicit
         ``add_python(uv_version=...)``, a ``BindMount`` on ``run_commands()``,
         ``run_script()``, ``uv_sync()``, or ``pnpm_install_lockfile()``, a
@@ -2322,7 +2341,9 @@ class ImageSpec:
         ``#!`` shebang and no explicit interpreter, ``COPY --chmod``, or
         ``COPY --parents`` requires a BuildKit-capable backend and raises
         ``ValueError`` before staging or backend execution
-        otherwise. Invalid ``build_args``, ``platform``,
+        otherwise. A targeted build checks those reachable features only, so an
+        unreachable stage's BuildKit-only layer neither fails a portable build nor
+        promotes an omitted ``syntax=``. Invalid ``build_args``, ``platform``,
         ``syntax``, ``pull``, or malformed ``resolved_digests`` raise before a
         Docker client is opened or a backend is detected.
 

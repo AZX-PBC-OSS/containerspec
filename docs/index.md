@@ -21,7 +21,8 @@ reuse the same configuration without rebuilding from scratch.
   `copy_from_image()` for external registry images); stage changes bust the
   runtime cache. `build(..., target_stage=...)` builds a single named stage
   instead (matched case-insensitively; its tag is the selected stage's own
-  standalone identity, and `BuiltImage.uid`/`hf_home` come from that stage).
+  standalone identity, `BuiltImage.uid`/`hf_home` come from that stage, and only
+  that stage's reachable subgraph is staged and rendered).
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax,
   cache mounts, and bind mount flags by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
@@ -56,7 +57,9 @@ reuse the same configuration without rebuilding from scratch.
   `no_cache` rebuilds every layer and `no_cache_filter` ignores cached layers
   for the named stages while preserving unlisted upstream caches; both bypass
   ContainerSpec's target cache, return `cached=False`, and leave the tag
-  unchanged. They are build-wide controls: a layer-level
+  unchanged. Every filtered stage must be reachable from `target_stage`, so an
+  unreachable or misspelled stage fails closed before any daemon, registry, or
+  staging work. They are build-wide controls: a layer-level
   `uv_sync(no_cache=True)` is unrelated, bypassing only uv's package cache for
   that one sync and entering the content hash like any other layer option.
   BuildKit supports all three; `BuildahBackend` and
@@ -179,7 +182,9 @@ reuse the same configuration without rebuilding from scratch.
   selected backend whereas `tag()`/`content_hash()` default to `buildkit=True`.
   A selected `target_stage` hashes just that stage and its transitive upstream
   stages, so its tag equals a standalone build of the stage and ignores
-  downstream or sibling edits. Pass the same `client` (or `resolved_digests`),
+  downstream or sibling edits, and a targeted build stages and renders only that
+  reachable subgraph, so unreachable sources and references are never read.
+  Pass the same `client` (or `resolved_digests`),
   `buildkit` mode, `build_args`, `platform`, `target_stage`, and `syntax` as
   `build()`, or read `BuiltImage.tag` directly, for an exact tag match. Build-level `no_cache`/`no_cache_filter`
   never enter the hash, so a forced rebuild keeps the tag and replaces the

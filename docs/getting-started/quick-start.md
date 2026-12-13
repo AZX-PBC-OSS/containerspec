@@ -197,11 +197,16 @@ assert rebuilt.cached is False
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
   and equals a standalone build of the stage; the returned
   `BuiltImage.uid`/`hf_home` come from the selected stage rather than the final
-  runtime stage.
+  runtime stage. The build also stages and renders only that reachable subgraph,
+  whose final stage is `FROM ... AS <selected stage>`, so a downstream or
+  sibling stage's `copy()` sources, host bind mounts, digest requirements, and
+  BuildKit-only layers are never read.
 - **`no_cache=True`** rebuilds every layer, and **`no_cache_filter=(...)`**
   ignores cached layers for the named stages (using the same case-insensitive
   lookup and declared-spelling canonicalization as `target_stage`), while
-  unlisted upstream stages keep their cached layers. Both bypass ContainerSpec's
+  unlisted upstream stages keep their cached layers. Every named stage must be
+  reachable from `target_stage`, so an unreachable or misspelled stage fails
+  closed before any daemon, registry, or staging work. Both bypass ContainerSpec's
   target cache: no cache lookup runs, the artifact is exported fresh,
   `BuiltImage.cached` is `False`, and
   `containerspec.build.cache_bypassed` is logged with the reason (`"no_cache"`,

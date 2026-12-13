@@ -7,7 +7,9 @@ import csv
 import hashlib
 import json
 import logging
+import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -16,6 +18,7 @@ import pytest
 
 from containerspec import (
     SPEC_LABEL,
+    BindMount,
     BuildahBackend,
     BuildError,
     BuildKitBackend,
@@ -29,6 +32,7 @@ from containerspec import (
     OciTarget,
     PushedImage,
     RegistryTarget,
+    SecretMount,
     SpecValidationError,
 )
 from tests.conftest import (
@@ -74,6 +78,64 @@ def _copy_parents_stage_spec() -> ImageSpec:
     return ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
         assets, "/app", "/app"
     )
+
+
+def _spec_with_unreachable_local_sources(tmp_path: Path) -> ImageSpec:
+    """A ``builder`` stage plus a runtime stage whose local sources are absent from disk."""
+    builder = (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        .workdir("/build")
+        .with_stage("builder")
+    )
+    return (
+        ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        .copy_from_stage(builder, "/out", "/out")
+        .copy(str(tmp_path / "missing-artifact.txt"), "/app/", content_hash=_sha256_digest("ab"))
+        .run_commands(
+            "make install",
+            mounts=[
+                BindMount(
+                    "/mnt/deps",
+                    source=str(tmp_path / "missing-deps"),
+                    content_hash=_sha256_digest("cd"),
+                )
+            ],
+        )
+    )
+
+
+def _spec_with_unreachable_copy_parents() -> ImageSpec:
+    """A ``builder`` stage plus a runtime stage whose parent-preserving copy is downstream."""
+    builder = (
+        ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+        .workdir("/build")
+        .with_stage("builder")
+    )
+    return (
+        ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        .copy_from_stage(builder, "/out", "/out")
+        .copy("packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True)
+    )
+
+
+def _buildah_recording(observed: list[tuple[tuple[str, ...], str | None]]) -> Any:
+    """A subprocess double that records each argv, its staged Dockerfile, and writes the archive.
+
+    Buildah receives the Dockerfile as its own ``-f`` file rather than from the
+    context, so the recorded text is what the backend actually builds.
+    """
+
+    def run(*cmd: str, **_kwargs: Any) -> Any:
+        dockerfile = (
+            Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8") if "bud" in cmd else None
+        )
+        if "push" in cmd:
+            destination = next(arg for arg in cmd if arg.startswith("oci-archive:"))
+            Path(destination.removeprefix("oci-archive:")).write_bytes(b"oci-tar")
+        observed.append((cmd, dockerfile))
+        return make_proc()
+
+    return run
 
 
 _PUSH_DIGEST = _sha256_digest("cd")
@@ -491,10 +553,13 @@ class TestTargetStageBuild:
         assert isinstance(result, BuiltImage)
         assert result.tag == expected_tag
         assert result.tag != spec.tag("warden/test", client=client)
-        # The backend receives the declared spelling, not the caller's casing, and the
-        # whole stage graph still renders because the builder selects the stage itself.
+        # The backend receives the declared spelling, not the caller's casing, and
+        # only the reachable subgraph renders: the runtime stage is never emitted.
         assert backend.calls[0]["target_stage"] == "builder"
-        assert "FROM python:3.12-slim AS builder" in backend.calls[0]["dockerfile"]
+        from_lines = [
+            line for line in backend.calls[0]["dockerfile"].splitlines() if line.startswith("FROM ")
+        ]
+        assert from_lines == ["FROM python:3.12-slim AS builder"]
 
     @pytest.mark.asyncio
     async def test_targeted_build_accepts_pins_scoped_to_reachable_refs(self) -> None:
@@ -551,6 +616,13 @@ class TestTargetStageBuild:
         assert result.tag == spec.tag(
             "warden/test", client=None, target_stage="builder", resolved_digests=pins
         )
+        from_lines = [
+            line for line in backend.calls[0]["dockerfile"].splitlines() if line.startswith("FROM ")
+        ]
+        assert from_lines == [
+            f"FROM alpine:3.20@{pins['alpine:3.20']} AS base",
+            "FROM base AS builder",
+        ]
 
     @pytest.mark.asyncio
     async def test_targeted_build_scopes_pull_to_reachable_external_refs(self) -> None:
@@ -578,7 +650,11 @@ class TestTargetStageBuild:
 
     @pytest.mark.asyncio
     async def test_targeted_filtered_build_reaches_the_buildx_argv(self) -> None:
-        spec = _multi_stage_spec()
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("Base")
+        builder = ImageSpec.from_stage(base).with_stage("Builder")
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/out", "/out"
+        )
 
         with patch(
             "containerspec.backends.asyncio.create_subprocess_exec",
@@ -589,14 +665,15 @@ class TestTargetStageBuild:
                 client=FakeDockerClient(),
                 backend=BuildKitBackend(),
                 target_stage="builder",
-                no_cache_filter=("builder",),
+                no_cache_filter=("BASE", "builder"),
             )
 
         (call,) = execute.call_args_list
         cmd = list(call.args)
         assert cmd[:3] == ["docker", "buildx", "build"]
-        assert cmd[cmd.index("--target") + 1] == "builder"
-        assert cmd[cmd.index("--no-cache-filter") + 1] == "builder"
+        assert cmd[cmd.index("--target") + 1] == "Builder"
+        filter_indices = [index for index, arg in enumerate(cmd) if arg == "--no-cache-filter"]
+        assert [cmd[index + 1] for index in filter_indices] == ["Base", "Builder"]
         assert "--no-cache" not in cmd
 
     @pytest.mark.asyncio
@@ -736,6 +813,8 @@ class TestTargetStageBuild:
 
         (start,) = log_records(caplog, "containerspec.build.start")
         assert getattr(start, "target_stage", None) == "builder"
+        # The reported base is the built stage's, not the runtime stage's.
+        assert getattr(start, "base", None) == "python:3.12-slim"
 
     @pytest.mark.asyncio
     async def test_target_stage_is_reported_on_build_failure(
@@ -756,6 +835,246 @@ class TestTargetStageBuild:
 
         (failed,) = log_records(caplog, "containerspec.build.failed")
         assert getattr(failed, "target_stage", None) == "builder"
+
+    @pytest.mark.asyncio
+    async def test_target_stage_is_forwarded_to_staging_only_when_selected(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _multi_stage_spec()
+        staging_calls: list[dict[str, Any]] = []
+
+        def stage(*_args: Any, **kwargs: Any) -> tuple[str, str]:
+            staging_calls.append(kwargs)
+            context_dir = tempfile.mkdtemp(prefix="containerspec-context-", dir=tmp_path)
+            return context_dir, "FROM alpine:3.20\n"
+
+        with patch.object(ImageSpec, "_prepare_build_context", autospec=True, side_effect=stage):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(),
+                target_stage="BUILDER",
+            )
+
+        untargeted_call, targeted_call = staging_calls
+        # The option is omitted at its default, so a staging hook written before
+        # stage targeting keeps its signature on untargeted builds.
+        assert "target_stage" not in untargeted_call
+        assert targeted_call["target_stage"] == "builder"
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_skips_unreachable_local_sources(self, tmp_path: Path) -> None:
+        spec = _spec_with_unreachable_local_sources(tmp_path)
+
+        result = await spec.build(
+            "warden/test",
+            client=FakeDockerClient(),
+            backend=FakeBackend(),
+            target_stage="builder",
+        )
+
+        assert isinstance(result, BuiltImage)
+        # The same sources are read, and fail, when the runtime stage is reachable.
+        with pytest.raises(FileNotFoundError, match=r"missing-artifact\.txt"):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+
+    @pytest.mark.asyncio
+    async def test_unreachable_secret_mount_does_not_fail_a_targeted_build(self) -> None:
+        builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy_from_stage(builder, "/out", "/out")
+            .run_commands("cat /run/secrets/token", mounts=[SecretMount("token")])
+        )
+
+        result = await spec.build(
+            "warden/test",
+            client=FakeDockerClient(),
+            backend=FakeBackend(),
+            target_stage="builder",
+        )
+
+        assert isinstance(result, BuiltImage)
+        with pytest.raises(SpecValidationError, match="SecretMount"):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+
+    @pytest.mark.asyncio
+    async def test_unreachable_copy_parents_does_not_promote_the_targeted_syntax(self) -> None:
+        spec = _spec_with_unreachable_copy_parents()
+        backend = FakeBackend()
+
+        await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=backend, target_stage="builder"
+        )
+
+        # Promotion follows the emitted stages, and the parents copy renders none of them.
+        assert "# syntax=docker/dockerfile:1.7" in backend.calls[0]["dockerfile"]
+        assert "docker/dockerfile:1.20" not in backend.calls[0]["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_unreachable_copy_parents_does_not_fail_a_targeted_docker_build(self) -> None:
+        spec = _spec_with_unreachable_copy_parents()
+        client = FakeDockerClient()
+
+        # A portable backend would reject the runtime stage's ``COPY --parents`` if
+        # the unreachable stage were still part of the build.
+        result = await spec.build(
+            "warden/test",
+            client=client,
+            backend=DockerBackend(client=client),
+            target_stage="builder",
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert client.images.build_calls[0]["target"] == "builder"
+
+    @pytest.mark.asyncio
+    async def test_portable_targeting_ignores_only_unreachable_buildkit_mounts(self) -> None:
+        builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).with_stage(
+            "builder"
+        )
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, stage_name="runtime")
+            .copy_from_stage(builder, "/out", "/out")
+            .run_commands(
+                "cat /assets",
+                mounts=[BindMount("/assets", from_image="ghcr.io/acme/assets:1")],
+            )
+        )
+        client = FakeDockerClient()
+        backend = DockerBackend(client=client)
+
+        result = await spec.build(
+            "warden/test", client=client, backend=backend, target_stage="builder"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert client.images.build_calls[0]["target"] == "builder"
+        with pytest.raises(SpecValidationError, match=r"BindMount.*requires BuildKit"):
+            await spec.build("warden/test", client=client, backend=backend, target_stage="runtime")
+        assert len(client.images.build_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_unreachable_copy_parents_does_not_fail_a_targeted_buildah_build(
+        self, tmp_path: Path
+    ) -> None:
+        spec = _spec_with_unreachable_copy_parents()
+        observed: list[tuple[tuple[str, ...], str | None]] = []
+
+        with (
+            patch(
+                "containerspec.backends.asyncio.create_subprocess_exec",
+                side_effect=_buildah_recording(observed),
+            ),
+            patch("containerspec.rootfs.shutil.which", return_value="/usr/bin/buildah"),
+        ):
+            await spec.build(
+                OciTarget(path=str(tmp_path / "builder.oci.tar")),
+                backend=BuildahBackend(),
+                target_stage="builder",
+            )
+
+        (bud_cmd, dockerfile) = observed[0]
+        assert bud_cmd[bud_cmd.index("--target") + 1] == "builder"
+        assert dockerfile is not None
+        from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+        assert from_lines == ["FROM python:3.12-slim AS builder"]
+
+        # The same spec fails closed on Buildah once the parent-preserving copy is reachable.
+        with pytest.raises(SpecValidationError, match=r"Copy\(parents=True\)"):
+            await spec.build(
+                OciTarget(path=str(tmp_path / "runtime.oci.tar")), backend=BuildahBackend()
+            )
+
+    @pytest.mark.asyncio
+    async def test_unreachable_no_cache_filter_stage_fails_before_any_io(self) -> None:
+        spec = _multi_stage_spec()
+        client = FakeDockerClient(
+            registry_error=AssertionError("digest resolution must not run"),
+        )
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(
+                SpecValidationError,
+                match=("Unknown no_cache_filter stage 'runtime'; available stages: builder"),
+            ),
+        ):
+            await spec.build(
+                "warden/test",
+                client=None,
+                backend=BuildKitBackend(),
+                target_stage="builder",
+                no_cache_filter=("runtime",),
+            )
+
+        open_client.assert_not_called()
+        assert client.images.registry_calls == []
+        assert client.images.get_calls == []
+
+    @pytest.mark.asyncio
+    async def test_cache_filter_validation_precedes_reachable_secret_rejection(self) -> None:
+        builder = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .run_commands("cat /run/secrets/token", mounts=[SecretMount("token")])
+            .with_stage("builder")
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            builder, "/out", "/out"
+        )
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="Unknown no_cache_filter stage 'runtime'"),
+        ):
+            await spec.build(
+                "warden/test",
+                backend=BuildKitBackend(),
+                target_stage="builder",
+                no_cache_filter=("runtime",),
+            )
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_rejects_a_conflicting_full_graph_before_io(self) -> None:
+        shared_a = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .apk_install("curl")
+            .with_stage("shared")
+        )
+        shared_b = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).with_stage(
+            "shared"
+        )
+        target = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("target")
+        spec = replace(
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False),
+            stages=(shared_a, shared_b, target),
+        )
+        client = FakeDockerClient(
+            registry_error=AssertionError("digest resolution must not run"),
+        )
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
+            await spec.build(
+                "warden/test", client=client, backend=FakeBackend(), target_stage="target"
+            )
+
+        assert client.images.registry_calls == []
 
 
 class TestBuildCacheBypass:

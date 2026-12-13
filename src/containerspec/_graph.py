@@ -13,7 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from containerspec.layers import (
     AddPython,
@@ -31,6 +31,7 @@ from containerspec.validation import (
     validate_bool,
     validate_dockerfile_header,
     validate_image_ref,
+    validate_target_stage,
 )
 
 if TYPE_CHECKING:
@@ -60,21 +61,17 @@ DEFAULT_DOCKERFILE_SYNTAX: Final[str] = _DefaultSyntax("docker/dockerfile:1.7")
 COPY_PARENTS_DOCKERFILE_SYNTAX: Final[str] = "docker/dockerfile:1.20"
 
 
-def has_copy_parents(spec: ImageSpec, *, stages: Sequence[StageSpec] = ()) -> bool:
-    """Whether ``spec`` or any of ``stages`` copies sources with ``COPY --parents``."""
-    return any(
-        isinstance(layer, Copy) and layer.parents
-        for candidate in (*(stage.spec for stage in stages), spec)
-        for layer in candidate.layers
-    )
+def has_copy_parents(specs: Sequence[ImageSpec]) -> bool:
+    """Whether any of the emitted ``specs`` copies sources with ``COPY --parents``."""
+    return any(isinstance(layer, Copy) and layer.parents for spec in specs for layer in spec.layers)
 
 
-def resolve_dockerfile_syntax(
-    spec: ImageSpec, syntax: str | None, *, stages: Sequence[StageSpec] = ()
-) -> str | None:
+def resolve_dockerfile_syntax(specs: Sequence[ImageSpec], syntax: str | None) -> str | None:
     """Promote an omitted ``syntax=`` to the frontend ``COPY --parents`` requires.
 
-    Only the omitted-argument sentinel is promoted; a caller's explicit
+    ``specs`` is every spec the Dockerfile emits, so promotion follows what the
+    rendered output actually contains and never an unreachable stage. Only the
+    omitted-argument sentinel is promoted; a caller's explicit
     ``syntax="docker/dockerfile:1.7"``, a custom or digest-pinned reference, and
     ``syntax=None`` pass through unchanged, because choosing the frontend stays
     the caller's decision.
@@ -82,7 +79,7 @@ def resolve_dockerfile_syntax(
     # Identity, not equality: an explicit 1.7 is the caller's choice, not a default.
     if syntax is not DEFAULT_DOCKERFILE_SYNTAX:
         return syntax
-    if has_copy_parents(spec, stages=stages):
+    if has_copy_parents(specs):
         return COPY_PARENTS_DOCKERFILE_SYNTAX
     return DEFAULT_DOCKERFILE_SYNTAX
 
@@ -266,6 +263,59 @@ def selectable_stage_names(spec: ImageSpec) -> dict[str, str]:
     return {key: declared for key, (declared, _) in selectable_stages(spec).items()}
 
 
+def collected_specs(spec: ImageSpec) -> tuple[ImageSpec, ...]:
+    """Every spec a full render of ``spec`` emits: transitive stages, then ``spec``.
+
+    This is the sequence a Dockerfile, a digest sweep, and a capability preflight
+    all have to agree on, so callers derive it instead of rebuilding the same
+    ``stages + spec`` tuple in each place.
+    """
+    return (*(stage.spec for stage in collect_stages(spec)), spec)
+
+
+class ResolvedTarget(NamedTuple):
+    """One selected build target projected onto its reachable subgraph.
+
+    ``declared_name`` is the canonical declared spelling of the selected stage,
+    or ``None`` for an untargeted build. ``spec`` is the root of the projection:
+    the selected stage's spec, or ``spec`` itself when the selected stage is its
+    own root stage name. ``include_stage_name`` is true only for that root spec,
+    whose own ``stage_name`` is the name its Dockerfile body emits. ``stage_as``
+    is the stage name a rendered build Dockerfile emits on its final stage.
+    """
+
+    declared_name: str | None
+    spec: ImageSpec
+    include_stage_name: bool
+    stage_as: str | None
+
+
+def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedTarget:
+    """Project ``target_stage`` onto the subgraph reachable from it.
+
+    Hashing, digest resolution, and capability checks follow the projection, so a
+    targeted build shares its cache key with building that stage standalone and
+    never depends on a downstream or sibling stage. The full stage graph is always
+    validated first, so a spec with conflicting or shadowing stages fails closed
+    even when the selected stage is unrelated. Names are matched
+    case-insensitively and reported in their declared spelling; an invalid or
+    unknown name raises :class:`SpecValidationError` before any I/O.
+    """
+    selectable = selectable_stages(spec)
+    declared = validate_target_stage(
+        target_stage, available={key: name for key, (name, _) in selectable.items()}
+    )
+    if declared is None:
+        return ResolvedTarget(None, spec, True, spec.stage_name)
+    is_root_stage = spec.stage_name is not None and declared.lower() == spec.stage_name.lower()
+    return ResolvedTarget(
+        declared_name=declared,
+        spec=selectable[declared.lower()][1],
+        include_stage_name=is_root_stage,
+        stage_as=declared,
+    )
+
+
 def pinned_from_ref(spec: ImageSpec, resolved_digests: Mapping[str, str]) -> str:
     """Return ``spec.base`` pinned to its resolved digest when it is eligible for pinning."""
     if (
@@ -338,6 +388,55 @@ def _render_stage_body(
     return lines
 
 
+def _render_stage_sequence(
+    stages: Sequence[tuple[ImageSpec, str | None]],
+    *,
+    buildkit: bool,
+    syntax: str | None,
+    resolved_digests: Mapping[str, str],
+    staged_copy_sources: Sequence[Mapping[int, Sequence[str]]] | None = None,
+    staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
+    header_lines: Sequence[str] = (),
+    comments: bool = True,
+) -> str:
+    """Render ordered ``(spec, stage_as)`` pairs as one Dockerfile body sequence.
+
+    Each pair contributes one emitted stage: its ``FROM`` base, its ``AS`` name
+    when ``stage_as`` is not ``None``, and its layers. The first pair owns the
+    single ``# syntax=`` directive and the caller's presentation-only header.
+    Every other pair starts after a blank separator, so a single-stage render and
+    a multi-stage render share exactly one layout path.
+
+    ``staged_copy_sources`` and ``staged_bind_sources`` are indexed by emitted
+    position, in the same order as ``stages``.
+    """
+    resolved_syntax = resolve_dockerfile_syntax(tuple(spec for spec, _ in stages), syntax)
+    lines: list[str] = []
+    for index, (spec, stage_as) in enumerate(stages):
+        lines.extend(
+            _render_stage_body(
+                spec,
+                from_ref=pinned_from_ref(spec, resolved_digests),
+                buildkit=buildkit,
+                include_header=index == 0,
+                stage_as=stage_as,
+                resolved_digests=resolved_digests,
+                syntax=resolved_syntax,
+                staged_copy_sources=(
+                    staged_copy_sources[index] if staged_copy_sources is not None else None
+                ),
+                staged_bind_sources=(
+                    staged_bind_sources[index] if staged_bind_sources is not None else None
+                ),
+                header_lines=header_lines,
+                comments=comments,
+            )
+        )
+        if index != len(stages) - 1:
+            lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 def render_dockerfile(
     spec: ImageSpec,
     *,
@@ -358,79 +457,20 @@ def render_dockerfile(
     """
     header_lines = validate_dockerfile_header(header)
     include_comments = validate_bool(comments, field="comments")
-    digests: Mapping[str, str] = resolved_digests or {}
-    collected_stages = collect_stages(spec)
-    # One directive heads the whole file, so the full transitive graph decides it.
-    resolved_syntax = resolve_dockerfile_syntax(spec, syntax, stages=collected_stages)
-    from_ref = pinned_from_ref(spec, digests)
-
-    if not collected_stages:
-        final_staged = staged_copy_sources[0] if staged_copy_sources is not None else None
-        final_bind_staged = staged_bind_sources[0] if staged_bind_sources is not None else None
-        lines = _render_stage_body(
-            spec,
-            from_ref=from_ref,
-            buildkit=buildkit,
-            include_header=True,
-            stage_as=spec.stage_name,
-            resolved_digests=digests,
-            syntax=resolved_syntax,
-            staged_copy_sources=final_staged,
-            staged_bind_sources=final_bind_staged,
-            header_lines=header_lines,
-            comments=include_comments,
-        )
-        return "\n".join(lines) + "\n"
-
-    lines: list[str] = []
-    for stage_idx, stage in enumerate(collected_stages):
-        stage_from = pinned_from_ref(stage.spec, digests)
-        stage_staged = staged_copy_sources[stage_idx] if staged_copy_sources is not None else None
-        stage_bind_staged = (
-            staged_bind_sources[stage_idx] if staged_bind_sources is not None else None
-        )
-        lines.extend(
-            _render_stage_body(
-                stage.spec,
-                from_ref=stage_from,
-                buildkit=buildkit,
-                # The first stage carries the (single) syntax directive and any
-                # caller header, so both are emitted through the same path as
-                # single-stage specs.
-                include_header=stage_idx == 0,
-                stage_as=stage.name,
-                resolved_digests=digests,
-                syntax=resolved_syntax,
-                staged_copy_sources=stage_staged,
-                staged_bind_sources=stage_bind_staged,
-                header_lines=header_lines,
-                comments=include_comments,
-            )
-        )
-        lines.append("")
-
-    final_staged = (
-        staged_copy_sources[len(collected_stages)] if staged_copy_sources is not None else None
+    stages = (
+        *((stage.spec, stage.name) for stage in collect_stages(spec)),
+        (spec, spec.stage_name),
     )
-    final_bind_staged = (
-        staged_bind_sources[len(collected_stages)] if staged_bind_sources is not None else None
+    return _render_stage_sequence(
+        stages,
+        buildkit=buildkit,
+        syntax=syntax,
+        resolved_digests=resolved_digests or {},
+        staged_copy_sources=staged_copy_sources,
+        staged_bind_sources=staged_bind_sources,
+        header_lines=header_lines,
+        comments=include_comments,
     )
-    lines.extend(
-        _render_stage_body(
-            spec,
-            from_ref=from_ref,
-            buildkit=buildkit,
-            include_header=False,
-            stage_as=spec.stage_name,
-            resolved_digests=digests,
-            syntax=resolved_syntax,
-            staged_copy_sources=final_staged,
-            staged_bind_sources=final_bind_staged,
-            header_lines=header_lines,
-            comments=include_comments,
-        )
-    )
-    return "\n".join(lines) + "\n"
 
 
 def _build_args_fingerprints(build_args: Mapping[str, str] | None) -> dict[str, str] | None:
@@ -460,7 +500,6 @@ def _build_canonical_payload(
     build_args: Mapping[str, str] | None = None,
     platform: str | None = None,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
-    target_stage: str | None = None,
 ) -> dict[str, Any]:
     """Build the canonical payload, including the rendered identity of this stage.
 
@@ -525,7 +564,7 @@ def _build_canonical_payload(
         stage_as=effective_stage_name,
         resolved_digests=resolved_digests,
         syntax=resolve_dockerfile_syntax(
-            spec, syntax, stages=tuple(stage for stage, _ in stages_with_hashes)
+            (*(stage.spec for stage, _ in stages_with_hashes), spec), syntax
         ),
         # Copy sources render canonically so this identity survives a fresh
         # scratch parent per run; every other directive renders verbatim.
@@ -550,8 +589,6 @@ def _build_canonical_payload(
         payload["distro"] = spec.distro
     if effective_stage_name:
         payload["stage_name"] = effective_stage_name
-    if target_stage is not None:
-        payload["target_stage"] = target_stage
     if stages_with_hashes:
         payload["stages"] = [
             {"name": s.name, "hash": stage_hash} for s, stage_hash in stages_with_hashes
@@ -606,30 +643,37 @@ def canonical_payload(
 ) -> dict[str, Any]:
     """Build the canonical hashing payload from already-resolved registry digests.
 
-    ``build_args``, ``platform``, ``syntax``, and ``target_stage`` describe the
-    build invocation rather than the spec, so they affect only the root payload:
-    nested stage hashes stay invocation-independent and identical across callers.
-    ``target_stage`` must already be canonicalized to its declared spelling.
+    ``build_args``, ``platform``, and ``syntax`` describe the build invocation
+    rather than the spec, so they affect only the root payload: nested stage hashes
+    stay invocation-independent and identical across callers.
+
+    ``target_stage`` names one stage of a multi-stage spec in any casing. The
+    payload then describes only that stage and its transitive upstream stages,
+    exactly as if the stage's spec were hashed on its own, so a targeted build
+    shares its cache key with building that stage standalone. No extra identity
+    entry is recorded, and an untargeted payload is unchanged. The full stage
+    graph is still validated, so a conflicting graph fails closed.
     """
+    resolved = resolve_target_stage(spec, target_stage)
     warned_pin = [False]
     stages_with_hashes = _hash_collected_stages(
-        spec,
+        resolved.spec,
         client_present=client_present,
         resolved_digests=resolved_digests,
         buildkit=buildkit,
         warned_pin=warned_pin,
     )
     return _build_canonical_payload(
-        spec,
+        resolved.spec,
         client_present=client_present,
         resolved_digests=resolved_digests,
         buildkit=buildkit,
         stages_with_hashes=stages_with_hashes,
         warned_pin=warned_pin,
+        include_stage_name=resolved.include_stage_name,
         build_args=build_args,
         platform=platform,
         syntax=syntax,
-        target_stage=target_stage,
     )
 
 

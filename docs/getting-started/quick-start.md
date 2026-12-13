@@ -32,7 +32,7 @@ digest via the Docker client (unlike daemonless file targets or a bare
 derives `buildkit` from the selected backend (`DockerBackend` sets
 `buildkit=False`) whereas `tag()` and `content_hash()` default to
 `buildkit=True`. `build_args`, `platform`, `syntax`, and `target_stage` also
-shape the root identity in all three methods. When you need an exact tag match,
+shape the identity in all three methods. When you need an exact tag match,
 pass the same `client`, `buildkit` mode, `build_args`, `platform`, `syntax`, and
 `target_stage` as `build()`, or read `BuiltImage.tag` directly.
 
@@ -192,10 +192,12 @@ assert rebuilt.cached is False
   `with_stage()` and `copy_from_stage()` / `from_stage()` references
   (transitively), plus the root spec's own `stage_name`. Names match
   case-insensitively and are canonicalized to their declared spelling. The
-  stage joins the root identity, so a targeted build's tag matches
+  selected stage and its transitive upstream stages form the identity, exactly
+  as that stage's own spec does, so a targeted build's tag matches
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
-  and differs from the untargeted tag; the returned `BuiltImage.uid`/`hf_home`
-  come from the selected stage rather than the final runtime stage.
+  and equals a standalone build of the stage; the returned
+  `BuiltImage.uid`/`hf_home` come from the selected stage rather than the final
+  runtime stage.
 - **`no_cache=True`** rebuilds every layer, and **`no_cache_filter=(...)`**
   ignores cached layers for the named stages (using the same case-insensitive
   lookup and declared-spelling canonicalization as `target_stage`), while
@@ -756,6 +758,12 @@ pinned_tag = spec.tag("myapp", resolved_digests=digests)
 Every entry in `resolved_digests` is validated as a safe image reference and
 OCI digest, and every eligible unpinned reference in the spec must be present
 (extra valid entries are allowed so related specs can share one resolved map).
+Pass `target_stage=` to `resolve_digests()`, `content_hash()`, `tag()`, or
+`build()` to scope that work to one named stage and its transitive upstream
+stages; a targeted pin mapping then only has to cover reachable references.
+Pass the same target when consuming that mapping. A scoped mapping may not be
+complete for `to_dockerfile()`, which always renders and requires pins for the
+full graph.
 
 #### Reading digest pins from a Dockerfile
 
@@ -960,9 +968,10 @@ Key portable rendering and user-switching behaviors:
   both raises `ValueError`), and omitting both hashes the tag string (matching
   daemonless targets); `buildkit=True` is the default, while `buildkit=False`
   produces a distinct content hash and tag matching `DockerBackend`
-  (`supports_buildkit=False`). `build_args`, `platform`, `syntax`, and
-  `target_stage` shape the root identity exactly as `build()` forwards them
-  (nested stage hashes stay invocation-independent). `build()` automatically passes the backend's
+  (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
+  root identity exactly as `build()` forwards them, while `target_stage` hashes
+  just the selected stage and its transitive upstream stages, identical to that
+  stage's standalone hash (nested stage hashes stay invocation-independent). `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read
@@ -1085,8 +1094,9 @@ assert built.tag == spec.tag(
   `--platform`-capable builders, and recorded in the `containerspec.build.start`
   log.
 - `pull=True`/`False` governs `--pull` when a build runs (on cache misses),
-  overriding the default policy of pulling only when the rendered Dockerfile
-  still carries a tag-only external reference. `pull=None` keeps that policy.
+  overriding the default policy of pulling only when the build still carries a
+  tag-only external reference (scoped to `target_stage`'s reachable references
+  when one is selected). `pull=None` keeps that policy.
   Because `pull` never changes the content hash, cache hits still return the
   existing artifact — use `pin_digest=True` (or `resolved_digests`) to
   invalidate caches when a moving base tag updates.
@@ -1601,6 +1611,13 @@ in the README):
   expanded `ENV HOME` or `create_home=False` without an opt-in leaves the home
   unresolvable; they do not render mountless output in those cases. Default
   `uv_sync()` hashes remain unchanged.
+- **`target_stage` hash and tag recalculation:** a targeted hash now describes
+  exactly the selected stage and its transitive upstream stages, with no separate
+  `target_stage` entry in the canonical payload. `content_hash(...,
+  target_stage="builder")` therefore equals `builder.spec.content_hash()`, and
+  explicitly targeting a spec's own root stage equals its untargeted hash, so
+  specs that pass `target_stage=` recalculate their `:sha-...` tags and rebuild
+  once. Untargeted hashes and tags are unchanged.
 
 ## Upgrading from 0.6.x to 0.7.0
 

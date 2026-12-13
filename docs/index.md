@@ -20,8 +20,8 @@ reuse the same configuration without rebuilding from scratch.
   `copy_from_stage()` compose build stages into a runtime image (with
   `copy_from_image()` for external registry images); stage changes bust the
   runtime cache. `build(..., target_stage=...)` builds a single named stage
-  instead (matched case-insensitively, part of the tag, and sourcing
-  `BuiltImage.uid`/`hf_home` from that stage).
+  instead (matched case-insensitively; its tag is the selected stage's own
+  standalone identity, and `BuiltImage.uid`/`hf_home` come from that stage).
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax,
   cache mounts, and bind mount flags by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
@@ -176,10 +176,12 @@ reuse the same configuration without rebuilding from scratch.
   syntax-neutral). With default `pin_digest=True`, `DockerTarget` resolves base
   digests via the Docker client unlike daemonless file targets or a bare
   `spec.tag()` without `client`, and `build()` derives `buildkit` from the
-  selected backend whereas `tag()`/`content_hash()` default to `buildkit=True` —
-  pass the same `client` (or `resolved_digests`), `buildkit` mode, `build_args`,
-  `platform`, `target_stage`, and `syntax` as `build()`, or read `BuiltImage.tag`
-  directly, for an exact tag match. Build-level `no_cache`/`no_cache_filter`
+  selected backend whereas `tag()`/`content_hash()` default to `buildkit=True`.
+  A selected `target_stage` hashes just that stage and its transitive upstream
+  stages, so its tag equals a standalone build of the stage and ignores
+  downstream or sibling edits. Pass the same `client` (or `resolved_digests`),
+  `buildkit` mode, `build_args`, `platform`, `target_stage`, and `syntax` as
+  `build()`, or read `BuiltImage.tag` directly, for an exact tag match. Build-level `no_cache`/`no_cache_filter`
   never enter the hash, so a forced rebuild keeps the tag and replaces the
   artifact behind it.
 - **Error diagnostics** — `ImageSpec.build()` wraps build and export failures in

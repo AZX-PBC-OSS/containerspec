@@ -497,6 +497,86 @@ class TestTargetStageBuild:
         assert "FROM python:3.12-slim AS builder" in backend.calls[0]["dockerfile"]
 
     @pytest.mark.asyncio
+    async def test_targeted_build_accepts_pins_scoped_to_reachable_refs(self) -> None:
+        builder = ImageSpec.from_registry("python:3.12-slim", pin_digest=True).with_stage("builder")
+        worker = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("worker")
+        spec = (
+            ImageSpec.from_registry("golang:1.23", pin_digest=True, stage_name="runtime")
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+        pins = {"python:3.12-slim": _sha256_digest("11")}
+
+        result = await spec.build(
+            "warden/test",
+            client=FakeDockerClient(),
+            backend=FakeBackend(),
+            target_stage="builder",
+            resolved_digests=pins,
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == spec.tag(
+            "warden/test", client=None, target_stage="builder", resolved_digests=pins
+        )
+        # The same mapping is incomplete for the untargeted full graph.
+        with pytest.raises(SpecValidationError, match="missing digest"):
+            await spec.build(
+                "warden/test",
+                client=FakeDockerClient(),
+                backend=FakeBackend(),
+                resolved_digests=pins,
+            )
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_resolves_reachable_ancestor_refs_only(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=True).with_stage("base")
+        builder = ImageSpec.from_stage(base).with_stage("builder")
+        worker = ImageSpec.from_registry("node:22-slim", pin_digest=True).with_stage("worker")
+        spec = (
+            ImageSpec.from_registry("golang:1.23", pin_digest=True)
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+        pins = {"alpine:3.20": _sha256_digest("11")}
+        client = FakeDockerClient(registry_digests=pins)
+        backend = FakeBackend()
+
+        result = await spec.build(
+            "warden/test", client=client, backend=backend, target_stage="builder"
+        )
+
+        assert isinstance(result, BuiltImage)
+        assert client.images.registry_calls == ["alpine:3.20"]
+        assert result.tag == spec.tag(
+            "warden/test", client=None, target_stage="builder", resolved_digests=pins
+        )
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_scopes_pull_to_reachable_external_refs(self) -> None:
+        builder = ImageSpec.from_registry(
+            f"python:3.12-slim@{_sha256_digest('ab')}", pin_digest=False
+        ).with_stage("builder")
+        worker = ImageSpec.from_registry("node:22-slim", pin_digest=False).with_stage("worker")
+        spec = (
+            ImageSpec.from_registry(
+                f"alpine:3.20@{_sha256_digest('cd')}", pin_digest=False, stage_name="runtime"
+            )
+            .copy_from_stage(builder, "/out", "/out")
+            .copy_from_stage(worker, "/dist", "/dist")
+        )
+
+        targeted = FakeBackend()
+        await spec.build(
+            "warden/test", client=FakeDockerClient(), backend=targeted, target_stage="builder"
+        )
+        untargeted = FakeBackend()
+        await spec.build("warden/test", client=FakeDockerClient(), backend=untargeted)
+
+        assert targeted.calls[0]["pull"] is False
+        assert untargeted.calls[0]["pull"] is True
+
+    @pytest.mark.asyncio
     async def test_targeted_filtered_build_reaches_the_buildx_argv(self) -> None:
         spec = _multi_stage_spec()
 

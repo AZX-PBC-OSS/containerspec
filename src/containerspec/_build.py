@@ -1044,7 +1044,7 @@ async def execute_build(
     """
     resolved_target: BuildTarget = DockerTarget(name=target) if isinstance(target, str) else target
     _reject_secret_mounts_in_build(spec)
-    copy_parents = _graph.has_copy_parents(spec, stages=_graph.collect_stages(spec))
+    copy_parents = _graph.has_copy_parents(_graph.collected_specs(spec))
     validated_build_args, validated_platform, validated_syntax = validate_invocation_identity(
         build_args=build_args, platform=platform, syntax=syntax
     )
@@ -1057,6 +1057,7 @@ async def execute_build(
         )
     )
     validated_pull = validate_bool(pull, field="pull") if pull is not None else None
+    resolved_stage = _graph.resolve_target_stage(spec, validated_target_stage)
     cache_bypass_reasons: list[str] = []
     if validated_no_cache:
         cache_bypass_reasons.append("no_cache")
@@ -1151,7 +1152,7 @@ async def execute_build(
             use_buildkit = bool(getattr(backend, "supports_buildkit", True))
             if prevalidated_digests is not None:
                 _digests.require_complete_resolved_digests(
-                    spec, prevalidated_digests, buildkit=use_buildkit
+                    resolved_stage, prevalidated_digests, buildkit=use_buildkit
                 )
                 effective_digests: dict[str, str] | None = prevalidated_digests
             else:
@@ -1159,7 +1160,10 @@ async def execute_build(
                     await run_with_lease(
                         client_owner,
                         functools.partial(
-                            _digests.resolve_all_digests, spec, client=client, buildkit=use_buildkit
+                            _digests.resolve_all_digests,
+                            resolved_stage,
+                            client=client,
+                            buildkit=use_buildkit,
                         ),
                         abandoned_extra={"operation": "resolve_digests"},
                     )
@@ -1411,7 +1415,7 @@ async def execute_build(
                     validated_pull
                     if validated_pull is not None
                     else _digests.has_unpinned_external_refs(
-                        spec, resolved_digests=effective_digests, buildkit=use_buildkit
+                        resolved_stage, resolved_digests=effective_digests, buildkit=use_buildkit
                     )
                 )
 

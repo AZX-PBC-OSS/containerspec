@@ -1009,6 +1009,41 @@ class TestStagedContextDuplicateSources:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_identical_content_sources_sharing_a_basename_get_distinct_stable_names(
+        self, tmp_path: Path
+    ) -> None:
+        """Duplicate-content fallbacks stay distinct and independent of their host parents."""
+
+        def make_spec(root: Path) -> ImageSpec:
+            sources: list[str] = []
+            for number in range(12):
+                payload = root / f"copy-{number:02d}" / "payload.txt"
+                payload.parent.mkdir(parents=True)
+                payload.write_text("same-bytes\n", encoding="utf-8")
+                os.chmod(payload, 0o644)
+                sources.append(str(payload))
+            return ImageSpec.from_registry("python:3.12", pin_digest=False).copy(sources, "/app/")
+
+        first_spec = make_spec(tmp_path / "first")
+        second_spec = make_spec(tmp_path / "second")
+        first_context, first_dockerfile = first_spec._prepare_build_context()
+        second_context, second_dockerfile = second_spec._prepare_build_context()
+        try:
+            targets = _copy_targets(first_dockerfile)["/app/"].split(" ")
+            assert len(targets) == 12
+            assert len(set(targets)) == 12
+            for target in targets:
+                assert target.endswith("/payload.txt")
+                assert (Path(first_context) / target).read_text(encoding="utf-8") == (
+                    "same-bytes\n"
+                )
+            assert [line for line in first_dockerfile.splitlines() if line.startswith("COPY ")] == [
+                line for line in second_dockerfile.splitlines() if line.startswith("COPY ")
+            ]
+        finally:
+            cleanup_build_context(first_context)
+            cleanup_build_context(second_context)
+
     def test_trailing_separator_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
         """``copy("pkg/", ...)`` stages directly at ``ctx_<sha256>`` just like ``copy("pkg", ...)``."""
         src = tmp_path / "pkg"
@@ -3522,6 +3557,32 @@ class TestCopyParentsStaging:
             ) == "[project]\nname = 'b'\n"
             # Repository-relative placement never adds a synthetic wrapper.
             assert not [entry.name for entry in staged.iterdir() if entry.name.startswith("ctx_")]
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_large_monorepo_parents_copy_stages_every_manifest(self, tmp_path: Path) -> None:
+        """Hundreds of parents-preserving sources sharing one directory stay repository-relative."""
+        root = self._monorepo(tmp_path)
+        count = 512
+        sources: list[str] = []
+        for number in range(count):
+            package = root / "packages" / f"pkg{number:04d}"
+            package.mkdir()
+            (package / "pyproject.toml").write_text(
+                f"[project]\nname = 'pkg{number:04d}'\n", encoding="utf-8"
+            )
+            sources.append(f"packages/pkg{number:04d}/pyproject.toml")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            sources, "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == sources
+            staged = Path(context_dir)
+            assert (staged / "packages" / "pkg0000" / "pyproject.toml").is_file()
+            assert (staged / f"packages/pkg{count - 1:04d}" / "pyproject.toml").is_file()
+            assert not [entry for entry in staged.iterdir() if entry.name.startswith("ctx_")]
         finally:
             cleanup_build_context(context_dir)
 

@@ -12,6 +12,7 @@ import shutil
 import stat
 import struct
 import threading
+from bisect import bisect_left
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1179,6 +1180,58 @@ class ContextLayout:
         )
 
 
+def strict_prefixes(path: str) -> tuple[str, ...]:
+    """Every strict whole-segment prefix of a normalized relative path, shallowest first.
+
+    The context root (``""``) precedes every non-empty path and a path is never
+    its own prefix: ``"" -> ()``, ``"a" -> ("",)``,
+    ``"a/b/c" -> ("", "a", "a/b")``.
+    """
+    if not path:
+        return ()
+    segments = path.split("/")
+    return tuple("/".join(segments[:depth]) for depth in range(len(segments)))
+
+
+class _SelectionIndex:
+    """One source's selected tree entries, ordered only when a coverage check asks.
+
+    Coverage checks compare an ancestor's subtree with a descendant's selection.
+    Sorting on first use keeps builds whose sources never nest from paying for an
+    order they never query, and turns each later directory check into a binary
+    search plus a scan of just the subtree being compared.
+    """
+
+    __slots__ = ("_ordered", "entries")
+
+    def __init__(self, entries: frozenset[str]) -> None:
+        self.entries = entries
+        self._ordered: tuple[str, ...] | None = None
+
+    def subtree_equals(self, subpath: str, other: _SelectionIndex) -> bool:
+        """Whether the entries below ``subpath`` are exactly ``other``'s, rebased onto it.
+
+        Callers check that ``subpath`` is one of this source's own entries first.
+        Entries below it are contiguous once sorted, so the comparison starts at
+        the first entry at or after ``subpath/`` and stops at the first one that
+        leaves that subtree.
+        """
+        if self._ordered is None:
+            self._ordered = tuple(sorted(self.entries))
+        prefix = f"{subpath}/"
+        position = bisect_left(self._ordered, prefix)
+        matched = 0
+        while position < len(self._ordered):
+            entry = self._ordered[position]
+            if not entry.startswith(prefix):
+                break
+            if entry[len(prefix) :] not in other.entries:
+                return False
+            matched += 1
+            position += 1
+        return matched == len(other.entries)
+
+
 def plan_context_layout(
     sources: Sequence[ContextSource], *, embed_dockerfile: bool
 ) -> ContextLayout:
@@ -1209,7 +1262,8 @@ def plan_context_layout(
         One placement per source, parallel to ``sources``.
     """
     selections = tuple(
-        frozenset(relative for relative, _path, _stat in source.entries) for source in sources
+        _SelectionIndex(frozenset(relative for relative, _path, _stat in source.entries))
+        for source in sources
     )
     destinations: list[str | None] = []
     reasons: list[ContextFallbackReason | None] = []
@@ -1225,19 +1279,11 @@ def plan_context_layout(
             reasons.append(None)
 
     relative = [index for index, destination in enumerate(destinations) if destination is not None]
-    for position, left in enumerate(relative):
-        for right in relative[position + 1 :]:
-            reason = _context_conflict(
-                sources[left], selections[left], sources[right], selections[right]
-            )
-            if reason is None:
-                continue
-            # A conflict is symmetric: each side stages its own synthetic copy
-            # rather than guessing what the other side meant.
-            for index in (left, right):
-                if reasons[index] is None:
-                    destinations[index] = None
-                    reasons[index] = reason
+    for index, reason in _first_conflict_per_source(sources, selections, relative).items():
+        # A conflict is symmetric: each side stages its own synthetic copy rather
+        # than guessing what the other side meant.
+        destinations[index] = None
+        reasons[index] = reason
 
     if any(reason is not None for reason in reasons):
         # ``COPY .`` must never capture a synthetic sibling, so the context root
@@ -1260,17 +1306,167 @@ def plan_context_layout(
     )
 
 
+type _DestinationKey = tuple[str, str | None, bool, frozenset[str]]
+type _SourceSignature = tuple[str, str | None, bool, frozenset[str], tuple[PreservedAncestor, ...]]
+
+
+@dataclass(slots=True)
+class _AncestorModes:
+    """The earliest mode one case-folded preserved-ancestor path carries, and its first rival.
+
+    ``first_group`` is the earliest source at this path and ``second_group`` the
+    earliest source carrying a different mode. A third distinct mode never offers
+    an earlier disagreement than these two slots hold, so every later source can
+    find its earliest mode-disagreeing partner from them alone.
+    """
+
+    first_mode: int
+    first_group: int
+    second_group: int | None = None
+
+
+def _first_conflict_per_source(
+    sources: Sequence[ContextSource],
+    selections: Sequence[_SelectionIndex],
+    relative: Sequence[int],
+) -> dict[int, ContextFallbackReason]:
+    """Name the first conflicting pair that makes each repository-relative source fall back.
+
+    Only three relationships can conflict: two paths equal or nesting once
+    case-folded, and two sources whose shared preserved ancestor carries a
+    different mode. Indexing those relationships makes the work proportional to
+    the conflicts present rather than to the square of the source count, and the
+    earliest witnessing pair per source keeps the reason precedence the pair
+    scan produced.
+
+    Sources with the same signature are interchangeable for conflict analysis and
+    are collapsed first, so repeated copies of one source never produce pairs of
+    their own.
+    """
+    groups: dict[_SourceSignature, int] = {}
+    members: list[list[int]] = []
+    captains: list[int] = []
+    destination_ids: dict[_DestinationKey, int] = {}
+    # Groups that share a destination key differ only in preserved ancestors,
+    # which the same-path branch of the conflict check never consults.
+    groups_by_destination: list[list[int]] = []
+    for index in relative:
+        source = sources[index]
+        destination_key: _DestinationKey = (
+            source.relative_path,
+            source.context_root,
+            source.is_dir,
+            selections[index].entries,
+        )
+        destination_id = destination_ids.get(destination_key)
+        if destination_id is None:
+            destination_id = len(groups_by_destination)
+            destination_ids[destination_key] = destination_id
+            groups_by_destination.append([])
+        signature = (*destination_key, source.ancestors)
+        group = groups.get(signature)
+        if group is None:
+            group = len(members)
+            groups[signature] = group
+            members.append([])
+            # Sources arrive in layer order, so the first member is the group's
+            # earliest index and the one pair ordering is measured from.
+            captains.append(index)
+            groups_by_destination[destination_id].append(group)
+        members[group].append(index)
+
+    by_folded_path: dict[str, list[int]] = {}
+    for destination_id, group_ids in enumerate(groups_by_destination):
+        folded = sources[captains[group_ids[0]]].relative_path.casefold()
+        by_folded_path.setdefault(folded, []).append(destination_id)
+
+    candidates: set[tuple[int, int]] = set()
+
+    def add_candidate(left: int, right: int) -> None:
+        if left != right:
+            candidates.add((left, right) if left < right else (right, left))
+
+    # Every group in one case-folded bucket conflicts with every group outside
+    # its own destination key, so each group needs only its earliest such partner.
+    for bucket in by_folded_path.values():
+        if len(bucket) < 2:
+            continue
+        first = bucket[0]
+        for destination_id in bucket:
+            partner_id = bucket[1] if destination_id == first else first
+            partner = groups_by_destination[partner_id][0]
+            for group in groups_by_destination[destination_id]:
+                add_candidate(group, partner)
+
+    # A strict folded prefix covers both real nesting and case-folded spellings
+    # such as ``"ß"`` and ``"SS/file"``.
+    for group, captain in enumerate(captains):
+        folded = sources[captain].relative_path.casefold()
+        for prefix in strict_prefixes(folded):
+            for destination_id in by_folded_path.get(prefix, ()):
+                for ancestor in groups_by_destination[destination_id]:
+                    add_candidate(ancestor, group)
+
+    modes: dict[str, _AncestorModes] = {}
+    for group, captain in enumerate(captains):
+        for ancestor in sources[captain].ancestors:
+            key = ancestor.relative_path.casefold()
+            slot = modes.get(key)
+            if slot is None:
+                modes[key] = _AncestorModes(ancestor.mode, group)
+            elif ancestor.mode == slot.first_mode:
+                continue
+            elif slot.second_group is None:
+                slot.second_group = group
+
+    for group, captain in enumerate(captains):
+        for ancestor in sources[captain].ancestors:
+            slot = modes[ancestor.relative_path.casefold()]
+            partner = slot.second_group if ancestor.mode == slot.first_mode else slot.first_group
+            if partner is not None:
+                add_candidate(group, partner)
+
+    best: dict[int, tuple[tuple[int, int], ContextFallbackReason]] = {}
+    for left, right in candidates:
+        left_captain, right_captain = captains[left], captains[right]
+        reason = _context_conflict(
+            sources[left_captain],
+            selections[left_captain],
+            sources[right_captain],
+            selections[right_captain],
+        )
+        if reason is None:
+            continue
+        witness = (
+            (left_captain, right_captain)
+            if left_captain < right_captain
+            else (right_captain, left_captain)
+        )
+        for group in (left, right):
+            current = best.get(group)
+            if current is None or witness < current[0]:
+                best[group] = (witness, reason)
+
+    fallbacks: dict[int, ContextFallbackReason] = {}
+    for group, (_witness, reason) in best.items():
+        for index in members[group]:
+            fallbacks[index] = reason
+    return fallbacks
+
+
 def _context_conflict(
     left: ContextSource,
-    left_selection: frozenset[str],
+    left_selection: _SelectionIndex,
     right: ContextSource,
-    right_selection: frozenset[str],
+    right_selection: _SelectionIndex,
 ) -> ContextFallbackReason | None:
     """Return why two repository-relative sources cannot share a context, if they cannot."""
     if left.relative_path == right.relative_path:
         if left.context_root != right.context_root or left.is_dir != right.is_dir:
             return FALLBACK_PATH_CONFLICT
-        return None if left_selection == right_selection else FALLBACK_IGNORE_CONFLICT
+        return (
+            None if left_selection.entries == right_selection.entries else FALLBACK_IGNORE_CONFLICT
+        )
 
     if _strict_subpath(left.relative_path, right.relative_path) is not None:
         ancestor, ancestor_selection = left, left_selection
@@ -1311,24 +1507,24 @@ def _ancestor_metadata_conflict(left: ContextSource, right: ContextSource) -> bo
 
 def _covers(
     ancestor: ContextSource,
-    ancestor_selection: frozenset[str],
+    ancestor_selection: _SelectionIndex,
     descendant: ContextSource,
-    descendant_selection: frozenset[str],
+    descendant_selection: _SelectionIndex,
 ) -> bool:
     """Whether ``ancestor``'s staged tree already holds exactly ``descendant``'s selection."""
     if not ancestor.is_dir:
         return False
     subpath = _strict_subpath(ancestor.relative_path, descendant.relative_path)
-    if subpath is None or subpath not in ancestor_selection:
+    if subpath is None or subpath not in ancestor_selection.entries:
         return False
     if not descendant.is_dir:
         return True
-    return _subtree(ancestor_selection, subpath) == descendant_selection
+    return ancestor_selection.subtree_equals(subpath, descendant_selection)
 
 
 def _context_writers(
     sources: Sequence[ContextSource],
-    selections: Sequence[frozenset[str]],
+    selections: Sequence[_SelectionIndex],
     destinations: Sequence[str | None],
 ) -> list[bool]:
     """Mark which placements must write, so identical and covered selections stage once."""
@@ -1343,10 +1539,17 @@ def _context_writers(
         key=lambda entry: (_context_depth(entry[1]), entry[1]),
     )
     for index, destination in order:
-        covered = destination in staged or any(
-            _covers(sources[ancestor], selections[ancestor], sources[index], selections[index])
-            for ancestor in staged.values()
-        )
+        covered = destination in staged
+        if not covered:
+            # A covering source must itself sit at a strict ancestor path, so only
+            # those destinations can already hold this selection.
+            for prefix in strict_prefixes(destination):
+                ancestor = staged.get(prefix)
+                if ancestor is not None and _covers(
+                    sources[ancestor], selections[ancestor], sources[index], selections[index]
+                ):
+                    covered = True
+                    break
         writes[index] = not covered
         staged[destination] = index
     return writes
@@ -1377,14 +1580,6 @@ def _strict_subpath(ancestor: str, descendant: str) -> str | None:
     if descendant.startswith(f"{ancestor}/"):
         return descendant[len(ancestor) + 1 :]
     return None
-
-
-def _subtree(selection: frozenset[str], subpath: str) -> frozenset[str]:
-    """The part of a source's selection below ``subpath``, rebased onto it."""
-    prefix = f"{subpath}/"
-    return frozenset(
-        relative[len(prefix) :] for relative in selection if relative.startswith(prefix)
-    )
 
 
 def _case_fold_collides(left: str, right: str) -> bool:

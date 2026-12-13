@@ -1879,6 +1879,23 @@ line numbers. `ONBUILD` instructions are ignored by contract. A file larger
 than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
 also fail closed.
 
+For a BuildKit Dockerfile rendered from a spec using `add_python()` with the
+built-in uv pin, `DEFAULT_UV_PIN` exposes that release as a frozen `UvPin`, so
+the same metadata can be read without importing internals. `image_ref` matches
+the key `parse_dockerfile_pins()` records, `pinned_image` matches the rendered
+`COPY --from=`, and `tarball_sha256` holds the portable mode checksums per
+Linux target:
+
+```python
+from containerspec import DEFAULT_UV_PIN, load_dockerfile_pins
+
+pins = load_dockerfile_pins("Dockerfile")
+assert pins[DEFAULT_UV_PIN.image_ref] == DEFAULT_UV_PIN.image_digest
+print(DEFAULT_UV_PIN.version)  # the built-in uv release
+print(DEFAULT_UV_PIN.pinned_image)  # ghcr.io/astral-sh/uv:<version>@sha256:...
+print(DEFAULT_UV_PIN.tarball_sha256["x86_64-unknown-linux-gnu"])
+```
+
 Dependabot does not refresh every location this loader reads. Current
 `dependabot-core` updates `FROM` pins natively, `COPY --from` support is tracked
 upstream, and `RUN --mount=...,from=` is unsupported. The loader therefore reads

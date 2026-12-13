@@ -80,15 +80,6 @@ def _run_with_seed(src: str, seed: str) -> str:
     return result.stdout
 
 
-@pytest.fixture(autouse=True)
-def _isolate_tempdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Scope ``tempfile.gettempdir()`` to a per-test directory for xdist isolation."""
-    isolated = tmp_path / "_tmp"
-    isolated.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(isolated))
-    return isolated
-
-
 def _leaked_context_dirs() -> set[Path]:
     return set(Path(tempfile.gettempdir()).glob(f"{_CONTEXT_PREFIX}*"))
 
@@ -2664,6 +2655,20 @@ class TestHostPathIndependentStaging:
 
 
 class TestZeroCopyContext:
+    def test_tempdir_isolation_reaches_subprocesses(self, _isolate_tempdir: Path) -> None:
+        assert Path(tempfile.gettempdir()) == _isolate_tempdir
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            assert os.environ[name] == str(_isolate_tempdir)
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        assert Path(result.stdout.strip()) == _isolate_tempdir
+
     def test_render_failure_leaves_no_temporary_context(self, _isolate_tempdir: Path) -> None:
         spec = ImageSpec.from_registry("python:3.12").add_python("3.12", uv_version="0.14.0")
 

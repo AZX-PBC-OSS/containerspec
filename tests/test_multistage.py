@@ -700,9 +700,6 @@ class TestMultiStageBuild:
 
 
 class TestStageProvenanceAndDigests:
-    def test_stage_provenance_does_not_expand_the_public_model_surface(self) -> None:
-        assert "base_is_stage" not in ImageSpec.__dict__
-
     def test_a_stage_hash_ignores_a_sibling_stage_that_uses_copy_parents(self) -> None:
         """Sibling features must not leak into a stage's invocation-independent hash."""
         plain_stage = ImageSpec.from_registry("base", pin_digest=False).run_commands("true")

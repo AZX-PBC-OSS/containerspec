@@ -4,10 +4,11 @@
 # ///
 """Smoke-check an installed containerspec artifact in an environment without ``docker``.
 
-Run by ``make build-check`` inside the isolated wheel and sdist install
-environments. Proves that a core (no ``build`` extra) install keeps ``docker``
-out of the environment while the pure APIs — ``to_dockerfile()``,
-``content_hash()``, and ``tag()`` — still execute, since ``docker`` is only a
+Run by ``scripts/verify_dist.py`` inside the isolated wheel and sdist install
+environments it creates, for both local ``make build-check`` builds and release
+artifact verification. Proves that a core (no ``build`` extra) install keeps
+``docker`` out of the environment while the pure APIs (``to_dockerfile()``,
+``content_hash()``, and ``tag()``) still execute, since ``docker`` is only a
 lazy import inside ``build()``.
 """
 

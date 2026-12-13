@@ -89,15 +89,19 @@ make security
 ### Running integration tests
 
 `make test` excludes the real Docker and Buildah E2E suites in
-`tests/test_integration.py` by default.
+`tests/integration/` by default.
 
 #### Docker E2E (`BuildKitBackend` + `DockerBackend`)
 
 ```bash
 make e2e
 # equivalent to:
-CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" -n 0 -o timeout=300 --fail-on-skip -v -rs
+CONTAINERSPEC_E2E=1 uv run --locked pytest tests/integration/ -m "not buildah_e2e" -n 2 --dist=loadfile --max-worker-restart=0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 ```
+
+Docker modules are independent of each other, so `--dist=loadfile` splits them
+across two workers. Buildah stays strictly serial (see below) because those
+tests inspect global Buildah container, image, and mount inventories.
 
 Prerequisites for `make e2e`:
 
@@ -114,7 +118,7 @@ Prerequisites for `make e2e`:
 make e2e-buildah
 # equivalent to:
 CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
-  uv run --locked pytest tests/test_integration.py -m buildah_e2e -n 0 -o timeout=300 --fail-on-skip -v -rs
+  uv run --locked pytest tests/integration/test_buildah.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 ```
 
 Prerequisites for `make e2e-buildah`:

@@ -59,31 +59,7 @@ jobs:
       - name: Build sdist and wheel
         run: uv build
       - name: Verify package contents and smoke-test wheel and sdist
-        env:
-          DIST_NAME: containerspec
-        run: |
-          set -euo pipefail
-          sdist_listing="$(uv run --no-project python -m tarfile -l dist/*.tar.gz)"
-          printf "%s\n" "$sdist_listing"
-          grep -q "containerspec/py.typed" <<< "$sdist_listing"
-          grep -q "containerspec/uv_pins.json" <<< "$sdist_listing"
-          wheel_listing="$(uv run --no-project python -m zipfile -l dist/*.whl)"
-          printf "%s\n" "$wheel_listing"
-          grep -q "containerspec/py.typed" <<< "$wheel_listing"
-          grep -q "containerspec/uv_pins.json" <<< "$wheel_listing"
-
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-          wheel_path="$(realpath dist/*.whl)"
-          sdist_path="$(realpath dist/*.tar.gz)"
-
-          uv venv "$tmpdir/wheel-env"
-          uv pip install --python "$tmpdir/wheel-env/bin/python" "$wheel_path"
-          (cd "$tmpdir" && "$tmpdir/wheel-env/bin/python" -c 'import importlib.metadata, os, containerspec; assert containerspec.__version__ == importlib.metadata.version(os.environ["DIST_NAME"])')
-
-          uv venv "$tmpdir/sdist-env"
-          uv pip install --python "$tmpdir/sdist-env/bin/python" "$sdist_path"
-          (cd "$tmpdir" && "$tmpdir/sdist-env/bin/python" -c 'import importlib.metadata, os, containerspec; assert containerspec.__version__ == importlib.metadata.version(os.environ["DIST_NAME"])')
+        run: uv run --no-project python scripts/verify_dist.py --dist-dir dist
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -26,10 +26,10 @@ test:
 	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" -rs
 
 e2e:
-	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
+	CONTAINERSPEC_E2E=1 uv run --locked pytest tests/integration/ -m "not buildah_e2e" -n 2 --dist=loadfile --max-worker-restart=0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
 e2e-buildah:
-	CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=$${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=$${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/test_integration.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
+	CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=$${STORAGE_DRIVER:-vfs} BUILDAH_ISOLATION=$${BUILDAH_ISOLATION:-chroot} uv run --locked pytest tests/integration/test_buildah.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
 mutate:
 	uv run --locked pytest tests/ -m "not e2e and not buildah_e2e" -n 0 --gremlins --gremlin-executor=subprocess
@@ -55,33 +55,7 @@ docs-check:
 	'
 
 build-check:
-	@bash -euo pipefail -c ' \
-		tmpdir="$$(mktemp -d)"; \
-		trap '\''rm -rf "$$tmpdir"'\'' EXIT; \
-		repo="$$(pwd)"; \
-		uv build --out-dir "$$tmpdir"; \
-		sdist_listing="$$(uv run --no-project python -m tarfile -l "$$tmpdir"/*.tar.gz)"; \
-		printf "%s\n" "$$sdist_listing"; \
-		grep -q "containerspec/py.typed" <<< "$$sdist_listing"; \
-		grep -q "containerspec/uv_pins.json" <<< "$$sdist_listing"; \
-		wheel_listing="$$(uv run --no-project python -m zipfile -l "$$tmpdir"/*.whl)"; \
-		printf "%s\n" "$$wheel_listing"; \
-		grep -q "containerspec/py.typed" <<< "$$wheel_listing"; \
-		grep -q "containerspec/uv_pins.json" <<< "$$wheel_listing"; \
-		uv run --no-project python -m zipfile -e "$$tmpdir"/*.whl "$$tmpdir/wheel-extract"; \
-		wheel_metadata="$$(echo "$$tmpdir"/wheel-extract/containerspec-*.dist-info/METADATA)"; \
-		grep -q "^Requires-Dist: docker.*; extra == '\''build'\''" "$$wheel_metadata"; \
-		if grep "^Requires-Dist: docker" "$$wheel_metadata" | grep -qv "extra == '\''build'\''"; then \
-			echo "wheel METADATA requires docker outside the 'build' extra" >&2; \
-			exit 1; \
-		fi; \
-		uv venv "$$tmpdir/wheel-env"; \
-		uv pip install --python "$$tmpdir/wheel-env/bin/python" "$$tmpdir"/*.whl; \
-		(cd "$$tmpdir" && "$$tmpdir/wheel-env/bin/python" "$$repo/scripts/build_check_smoke.py"); \
-		uv venv "$$tmpdir/sdist-env"; \
-		uv pip install --python "$$tmpdir/sdist-env/bin/python" "$$tmpdir"/*.tar.gz; \
-		(cd "$$tmpdir" && "$$tmpdir/sdist-env/bin/python" "$$repo/scripts/build_check_smoke.py"); \
-	'
+	uv run --no-project python scripts/verify_dist.py --build
 
 security: lock-check
 	uv run --locked --all-extras pip-audit
@@ -103,7 +77,6 @@ clean:
 	rm -rf *.egg-info
 	rm -rf .pytest_cache
 	rm -rf .ruff_cache
-	rm -rf htmlcov
 	find src tests scripts -type d -name __pycache__ -exec rm -rf {} +
 	find src tests scripts -type f -name "*.pyc" -delete
 

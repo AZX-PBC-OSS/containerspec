@@ -126,8 +126,11 @@ jobs:
       - name: Set up Python
         run: uv python install 3.14
 
-      - name: Verify package build and isolated installs
-        run: make build-check
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify package contents and smoke-test wheel and sdist
+        run: uv run --no-project python scripts/verify_dist.py --dist-dir dist
 
   integration:
     runs-on: ubuntu-latest
@@ -181,11 +184,12 @@ jobs:
       - name: Run Docker integration tests
         env:
           CONTAINERSPEC_E2E: "1"
-        run: uv run --no-sync pytest tests/test_integration.py -m "not buildah_e2e" -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
+          BUILDX_BUILDER: containerspec-ci
+        run: uv run --no-sync pytest tests/integration/ -m "not buildah_e2e" -n 2 --dist=loadfile --max-worker-restart=0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
 
       - name: Run Buildah integration tests
         env:
           CONTAINERSPEC_BUILDAH_E2E: "1"
           STORAGE_DRIVER: "vfs"
           BUILDAH_ISOLATION: "chroot"
-        run: uv run --no-sync pytest tests/test_integration.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs
+        run: uv run --no-sync pytest tests/integration/test_buildah.py -m buildah_e2e -n 0 --timeout=300 -o faulthandler_timeout=240 --fail-on-skip -v -rs

@@ -63,7 +63,6 @@ dev = [
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
-    "pytest-cov>=7.1.0",
     "pytest-gremlins>=1.15.1",
     "pytest-randomly>=5.1.0",
     "pytest-timeout>=2.4.0",
@@ -79,7 +78,7 @@ line-length = 100
 src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "RUF", "S", "ASYNC"]
+select = ["E", "W", "F", "I", "N", "PGH", "UP", "B", "C4", "SIM", "RUF", "S", "ASYNC"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -136,20 +135,3 @@ paths = ["src/containerspec"]
 operators = ["comparison", "boundary", "boolean", "arithmetic", "return"]
 report = ["console"]
 cache = true
-
-[tool.coverage.run]
-source = ["containerspec"]
-branch = true
-omit = ["tests/*", "**/__pycache__/*"]
-
-[tool.coverage.report]
-precision = 2
-exclude_lines = [
-    "pragma: no cover",
-    "def __repr__",
-    "raise AssertionError",
-    "raise NotImplementedError",
-    "if __name__ == .__main__.:",
-    "if TYPE_CHECKING:",
-    "@abstractmethod",
-]

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.7.0...v0.8.0) (2026-12-13)
+
+
+### Features
+
+* **layers,renderers:** add no_cache option to uv_sync() ([#111](https://github.com/AZX-PBC-OSS/containerspec/issues/111)) ([8eb914f](https://github.com/AZX-PBC-OSS/containerspec/commit/8eb914f7f387e70e14863f78a8e0e08d4646a09a))
+* **layers,staging,renderers:** support COPY --parents for parent-preserving copies ([#115](https://github.com/AZX-PBC-OSS/containerspec/issues/115)) ([4910f32](https://github.com/AZX-PBC-OSS/containerspec/commit/4910f32db083f2971edcc706e50e16e9b8b24c66))
+* **packages,renderers:** support uv_sync workspace selection and mount BuildKit .npm cache ([#114](https://github.com/AZX-PBC-OSS/containerspec/issues/114)) ([70e5b02](https://github.com/AZX-PBC-OSS/containerspec/commit/70e5b02add9a10f4f890dfeb7402a158b34c550f))
+* **spec,graph:** add DockerfileSpec multi-target composition and reachable-stage target_stage scoping ([#118](https://github.com/AZX-PBC-OSS/containerspec/issues/118)) ([14704f2](https://github.com/AZX-PBC-OSS/containerspec/commit/14704f245c9aaf83d5d18c21115fd0345108d105))
+* **targets,build:** add tag, extra_tags, and attach_spec_label parity to DockerTarget ([#117](https://github.com/AZX-PBC-OSS/containerspec/issues/117)) ([5e73271](https://github.com/AZX-PBC-OSS/containerspec/commit/5e732719473ff36ee1548c773aeb118b6bd49440))
+
+
+### Bug Fixes
+
+* **validation:** reject URLs with embedded credentials in validate_package() ([#113](https://github.com/AZX-PBC-OSS/containerspec/issues/113)) ([c4d2619](https://github.com/AZX-PBC-OSS/containerspec/commit/c4d26198c256bf41508fb53aedfa2cb3b1cff58b))
+
 ## [0.7.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.6.0...v0.7.0) (2026-12-12)
 
 

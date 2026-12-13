@@ -1073,9 +1073,9 @@ class ImageSpec:
                 Bind mounts require BuildKit, so portable rendering raises
                 ``ValueError`` rather than silently dropping the mount.
                 :meth:`build` does not forward build secrets and raises
-                ``ValueError`` for any spec containing a :class:`SecretMount`;
-                render with :meth:`to_dockerfile` and pass the secret externally
-                with ``docker buildx build --secret id=<id>,src=<file>`` or
+                ``ValueError`` when any stage it reaches contains a
+                :class:`SecretMount`; render with :meth:`to_dockerfile` and pass
+                the secret externally with ``docker buildx build --secret id=<id>,src=<file>`` or
                 ``buildah build --secret id=<id>,src=<file>``. Cache and secret
                 mounts inherit the active non-root user's ownership when its
                 numeric identity is known, unless ``uid``/``gid`` is set

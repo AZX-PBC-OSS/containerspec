@@ -1021,6 +1021,32 @@ class TestTargetStageBuild:
         assert client.images.get_calls == []
 
     @pytest.mark.asyncio
+    async def test_unreachable_no_cache_filter_stage_fails_before_backend_detection(self) -> None:
+        spec = _multi_stage_spec()
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                side_effect=AssertionError("backend detection must not run"),
+            ),
+            patch.object(
+                ImageSpec,
+                "_prepare_build_context",
+                side_effect=AssertionError("staging must not run"),
+            ),
+            pytest.raises(SpecValidationError, match="Unknown no_cache_filter stage 'runtime'"),
+        ):
+            await spec.build(
+                "warden/test",
+                target_stage="builder",
+                no_cache_filter=("runtime",),
+            )
+
+    @pytest.mark.asyncio
     async def test_cache_filter_validation_precedes_reachable_secret_rejection(self) -> None:
         builder = (
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)

@@ -173,9 +173,11 @@ import docker
 from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
 
 base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-builder = ImageSpec.from_stage(base).run_commands(
-    "mkdir -p /app && touch /app/artifact.txt"
-).with_stage("builder")
+builder = (
+    ImageSpec.from_stage(base)
+    .run_commands("mkdir -p /app && touch /app/artifact.txt")
+    .with_stage("builder")
+)
 api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
 worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
 
@@ -297,9 +299,9 @@ raise `ValueError` unless a world-readable `mode=` such as `"0444"` is set).
 Under `buildkit=False` a cache mount is omitted (without cross-build
 persistence); a secret mount instead raises `ValueError`, because the classic
 builder has no way to pass it. `ImageSpec.build()` does not forward build
-secrets and raises `ValueError` for any spec containing a `SecretMount` (on any
-backend, including in transitive stages) — render with `to_dockerfile()` and
-pass secrets to the builder yourself:
+secrets and raises `ValueError` when any stage the build reaches contains a
+`SecretMount` (on any backend; an untargeted build reaches every transitive
+stage) — render with `to_dockerfile()` and pass secrets to the builder yourself:
 
 ```bash
 docker buildx build --secret id=build_token,src=./build_token.txt -f Dockerfile .

@@ -817,9 +817,11 @@ from pathlib import Path
 from containerspec import DockerfileSpec, ImageSpec, load_dockerfile_pins
 
 base = ImageSpec.from_registry("python:3.12-slim").with_stage("base")
-builder = ImageSpec.from_stage(base).run_commands(
-    "mkdir -p /app && touch /app/artifact.txt"
-).with_stage("builder")
+builder = (
+    ImageSpec.from_stage(base)
+    .run_commands("mkdir -p /app && touch /app/artifact.txt")
+    .with_stage("builder")
+)
 api = ImageSpec.from_stage(builder).cmd(["uvicorn", "app.main:app"]).with_stage("api")
 worker = ImageSpec.from_stage(builder).cmd(["python", "-m", "app.worker"]).with_stage("worker")
 
@@ -1478,9 +1480,10 @@ registry or staging I/O.
 target=None, required=False, mode=None, uid=None, gid=None)` renders
 `--mount=type=secret,id=<id>`; BuildKit mounts the secret at
 `/run/secrets/<id>` (or `target=`). ContainerSpec deliberately does not forward
-secrets through `build()`: `build()` raises `ValueError` for any spec containing
-a `SecretMount` (on any backend, including in transitive stages). Render with
-`to_dockerfile()` and pass secrets to the builder yourself with `--secret`, so
+secrets through `build()`: `build()` raises `ValueError` when any stage it
+reaches contains a `SecretMount` (on any backend; an untargeted build reaches
+every transitive stage). Render with `to_dockerfile()` and pass secrets to the
+builder yourself with `--secret`, so
 ContainerSpec never receives or hashes the value. The secret is mounted only for
 that `RUN`; the command must still avoid printing it or copying it into the
 image:

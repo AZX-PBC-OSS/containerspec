@@ -548,43 +548,44 @@ class TestBuildkitCopyChmodAndMounts:
 class TestStagedCopies:
     """Staged copies: literal glob filenames, dockerignore, and multi-source chown."""
 
+    # Live filenames carrying Docker glob metacharacters, each with its own
+    # payload so a mis-copied file cannot pass on content alone.
+    _LITERAL_GLOB_FILES: ClassVar[Mapping[str, bytes]] = {
+        "artifact[1].whl": b"literal-bracket\n",
+        "wheel*.whl": b"literal-star\n",
+        "package?.whl": b"literal-question-mark\n",
+        "weird[*]?.txt": b"literal-mixed\n",
+    }
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("backend_name", ["buildkit", "docker"])
-    @pytest.mark.parametrize(
-        ("filename", "content"),
-        [
-            pytest.param("artifact[1].whl", b"literal-bracket\n", id="bracket"),
-            pytest.param("wheel*.whl", b"literal-star\n", id="star"),
-            pytest.param("package?.whl", b"literal-question-mark\n", id="question-mark"),
-            pytest.param("weird[*]?.txt", b"literal-mixed\n", id="mixed"),
-        ],
-    )
     async def test_staged_literal_glob_filename_is_copied_verbatim(
         self,
         tmp_path: Path,
         backend_name: str,
-        filename: str,
-        content: bytes,
         docker_tag_factory: Callable[[str], str],
     ) -> None:
-        """A real file named with glob syntax must arrive under that exact name.
+        """Real files named with glob syntax must arrive under those exact names.
 
         Staging gives every ``copy()`` source its own ``ctx_<hash>/`` directory,
-        so no decoy can sit beside the source inside the build context and a
-        glob that over-matches has nothing else to select. The load-bearing
-        assertion is therefore that the image holds exactly the literal file,
-        under its literal name, with its exact bytes: an unresolvable escape
-        fails the BuildKit build outright, while the exact-content assertion
-        catches any classic-builder mismatch. Both builders accept the emitted
-        spelling.
+        so no decoy can sit beside a source inside the build context and a glob
+        that over-matches has nothing else to select. The load-bearing
+        assertions are therefore that the image holds exactly these literal
+        files, under their literal names, with their exact bytes: an
+        unresolvable escape fails the BuildKit build outright, while the
+        exact-content assertion catches any classic-builder mismatch. Both
+        builders accept the emitted spelling.
         """
         from containerspec import BuildError, ImageSpec
 
-        source = tmp_path / filename
-        source.write_bytes(content)
+        sources = []
+        for filename, content in self._LITERAL_GLOB_FILES.items():
+            source = tmp_path / filename
+            source.write_bytes(content)
+            sources.append(str(source))
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
-            .copy(str(source), "/app/")
+            .copy(sources, "/app/")
             .entrypoint([])
         )
         saved_path: str | None = None
@@ -602,11 +603,12 @@ class TestStagedCopies:
 
             listing = _docker_run(tag, "ls", "-A", "/app", timeout=30)
             assert listing.returncode == 0, listing.stderr.decode()
-            assert listing.stdout.decode().splitlines() == [filename]
+            assert sorted(listing.stdout.decode().splitlines()) == sorted(self._LITERAL_GLOB_FILES)
 
-            result = _docker_run(tag, "cat", f"/app/{filename}", timeout=30)
-            assert result.returncode == 0, result.stderr.decode()
-            assert result.stdout == content
+            for filename, content in self._LITERAL_GLOB_FILES.items():
+                result = _docker_run(tag, "cat", f"/app/{filename}", timeout=30)
+                assert result.returncode == 0, f"{filename}: {result.stderr.decode()}"
+                assert result.stdout == content, filename
         finally:
             _unlink_if_present(saved_path)
 

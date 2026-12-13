@@ -150,26 +150,49 @@ class TestRootlessToolInstalls:
         assert result_ts.returncode == 0, result_ts.stderr.decode()
 
     @pytest.mark.asyncio
-    async def test_rust_cargo_runs_as_non_root_when_installed_before_user(
+    async def test_cargo_install_builds_and_runs_for_non_root_and_root(
         self, docker_tag_factory: Callable[[str], str]
     ) -> None:
+        """One cargo build stays runnable for the default non-root user and root.
+
+        ``rust_install()`` and ``cargo_install()`` run as root, so the cargo home
+        and its binaries live under ``/opt``; the assertions prove the ``PATH``
+        they export still resolves the crate after a non-root ``.user()`` switch
+        and for an explicit root invocation. The crate is pinned and
+        dependency-free, so the build stays fast while still exercising the real
+        download, compile, and install path.
+        """
         from containerspec import ImageSpec
 
+        binary = "/opt/cargo/bin/hello-world-in-rust"
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
             .apt_install("curl", "ca-certificates", "build-essential")
             .rust_install()
-            .cargo_install("ripgrep")
+            .cargo_install("hello-world-in-rust@0.1.1")
             .user(uid=1000, gid=1000, name="app")
             .entrypoint([])
         )
-        built = await spec.build(
-            docker_tag_factory("containerspec-test-rust-rootless"),
-            syntax=_pin_e2e_syntax(),
-        )
-        result = _docker_run(built.tag, "/opt/cargo/bin/rg", "--version", timeout=180)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"ripgrep" in result.stdout
+        name = docker_tag_factory("containerspec-test-cargo-rootless")
+        built = await spec.build(name, syntax=_pin_e2e_syntax())
+        assert built.tag.startswith(f"{name}:sha-")
+
+        uid = _docker_run(built.tag, "id", "-u", timeout=30)
+        assert uid.returncode == 0, uid.stderr.decode()
+        assert uid.stdout.decode().strip() == "1000"
+
+        # ``user=None`` runs as the image's default (non-root) account.
+        for user in (None, "0"):
+            context = "the default non-root user" if user is None else "root"
+            resolved = _docker_run(
+                built.tag, "sh", "-c", "command -v hello-world-in-rust", timeout=30, user=user
+            )
+            assert resolved.returncode == 0, f"{context}: {resolved.stderr.decode()}"
+            assert resolved.stdout.decode().strip() == binary, context
+
+            greeting = _docker_run(built.tag, "hello-world-in-rust", timeout=60, user=user)
+            assert greeting.returncode == 0, f"{context}: {greeting.stderr.decode()}"
+            assert greeting.stdout.decode() == "hello world!!\n", context
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("pnpm_version", [None, "9.12.3"], ids=["unpinned", "pinned"])
@@ -184,11 +207,11 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
-            .apt_install("curl", "ca-certificates")
-            .nvm_install("22")
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
             .pnpm_install("cowsay", pnpm_version=pnpm_version)
-            .user(uid=1000, gid=1000, name="app")
+            # node:22-slim already ships node and npm, and its bundled ``node``
+            # account owns UID/GID 1000, so the non-root switch needs a new id.
+            .user(uid=1001, gid=1001, name="app")
             .entrypoint([])
         )
         built = await spec.build(
@@ -262,9 +285,13 @@ class TestRootlessToolInstalls:
         from containerspec import ImageSpec
 
         spec = (
-            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
-            .apt_install("curl", "ca-certificates")
-            .nvm_install("22")
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+            # node:22-slim pre-bundles Yarn Classic, so npm's global install of
+            # yarn would fail with EEXIST; strip it so the bootstrap below is
+            # what provides yarn and the assertions stay deletion-sensitive.
+            .run_commands(
+                "rm -rf /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn* && ! command -v yarn"
+            )
             .yarn_install("cowsay", yarn_version=yarn_version)
             .entrypoint([])
         )
@@ -360,7 +387,7 @@ class TestAlpineBuild:
 
 
 class TestToolInstalls:
-    """Root installs through pip, uv, nvm, and cargo."""
+    """Root installs through pip, uv, and nvm."""
 
     @pytest.mark.asyncio
     async def test_python_pip_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:
@@ -492,25 +519,6 @@ class TestToolInstalls:
 
         result_ts = _docker_run(built.tag, "tsc", "--version", timeout=60)
         assert result_ts.returncode == 0, result_ts.stderr.decode()
-
-    @pytest.mark.asyncio
-    async def test_rust_cargo_build_and_run(self, docker_tag_factory: Callable[[str], str]) -> None:
-        from containerspec import ImageSpec
-
-        spec = (
-            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
-            .apt_install("curl", "ca-certificates", "build-essential")
-            .rust_install()
-            .cargo_install("ripgrep")
-            .entrypoint([])
-        )
-        name = docker_tag_factory("containerspec-test-rust")
-        built = await spec.build(name, syntax=_pin_e2e_syntax())
-        assert built.tag.startswith(f"{name}:sha-")
-
-        result = _docker_run(built.tag, "rg", "--version", timeout=180)
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"ripgrep" in result.stdout
 
 
 class TestAddPython:

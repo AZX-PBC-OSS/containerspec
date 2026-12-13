@@ -1097,8 +1097,8 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
-# RUN ["npm", "install", "-g", "yarn@1.22.22"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "yarn@1.22.22"]
 ```
 
 Only an exact SemVer 2.0.0 release is accepted. Dist-tags (`latest`), ranges
@@ -1116,7 +1116,9 @@ hash unchanged.
 dependencies a project has already pinned in its lockfile. Every layer renders
 exec-form `RUN` instructions, so an active `SHELL` cannot change the command.
 The two install layers also keep the package manager's cache in a BuildKit cache
-mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI.
+mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI, and
+the `npm install -g` bootstrap it renders keeps npm's `_cacache` in the same
+`$HOME/.npm` cache mount.
 
 ### Python: `uv_sync()`
 
@@ -1163,8 +1165,8 @@ redirect uv into an image layer. `no_dev`, `no_install_project`,
 `uv sync` flag, while `group`, `only_group`, `no_group`, and `extra` accept a
 name or a sequence and are validated, sorted, and deduplicated so equivalent
 requests hash the same. uv's own conflicts (`locked=True` with `frozen`, `group`
-with `only_group`, `extra` with `all_extras`) are rejected when the layer is
-built.
+with `only_group`, `extra` with `all_extras`, `package` with `all_packages`) are
+rejected when the layer is built.
 
 The bind mounts keep both manifests out of the final image while `uv sync` still
 reads them, and their host bytes are hashed into the spec, so editing either
@@ -1190,19 +1192,33 @@ spec = (
 # RUN ["uv", "sync", "--no-cache", "--locked", "--no-dev", "--no-editable"]
 ```
 
-For a uv workspace, use `no_install_workspace=True` on the first sync and copy
-every member manifest before it. `--no-cache` bypasses uv's persistent cache
-rather than forcing a reinstall: dependencies the first sync installed stay in
-`.venv`, only the project's build steps run again, and those steps cannot reuse
-cached artifacts. Build-backend setup is uncached too: unless uv bundles the
-backend (as it does `uv_build`), each local-package build may need to download
-the backend again. Layer-level `no_cache` changes the content hash and tag
-without bypassing Docker's layer cache. It is unrelated to
-`build(no_cache=True)`, which rebuilds every Docker layer and never changes the
-tag. A caller `CacheMount` on the active user's uv cache directory
-(`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises `ValueError`,
-because `--no-cache` would leave the mount unused; other mounts stay attached in
-caller order.
+A uv workspace installs the root project by default, so name what to install:
+`package="member-a"` (or a sequence of members) syncs for those members alone
+(`--package`) and `all_packages=True` syncs every workspace package
+(`--all-packages`). A virtual workspace root has no project of its own, so uv
+installs every member by default; `package=` narrows that set and
+`all_packages=True` states it explicitly:
+
+```python
+.workdir("/app")
+.uv_sync(no_install_workspace=True, package="member-a")  # dependencies only
+.copy("member-a/src", "/app/member-a/src")
+.uv_sync(no_editable=True, no_cache=True, package="member-a")  # member wheel
+```
+
+Copy every member manifest the lockfile resolves before the first sync, and use
+`no_install_workspace=True` there so only dependencies land in that layer.
+`--no-cache` bypasses uv's persistent cache rather than forcing a reinstall: the
+dependencies the first sync installed stay in `.venv`, only the project's build
+steps run again, and those steps cannot reuse cached artifacts. Build-backend
+setup is uncached too: unless uv bundles the backend (as it does `uv_build`),
+each local-package build may need to download the backend again. Layer-level
+`no_cache` changes the content hash and tag without bypassing Docker's layer
+cache. It is unrelated to `build(no_cache=True)`, which rebuilds every Docker
+layer and never changes the tag. A caller `CacheMount` on the active user's uv
+cache directory (`$HOME/.cache/uv`) conflicts with `no_cache=True` and raises
+`ValueError`, because `--no-cache` would leave the mount unused; other mounts
+stay attached in caller order.
 
 Use `active=True` to sync into an environment that `VIRTUAL_ENV` already names,
 such as `add_python()`'s `/opt/venv`, instead of creating a project `.venv`:
@@ -1237,7 +1253,7 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
@@ -1271,7 +1287,7 @@ spec = (
         ],
     )
 )
-# RUN ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
@@ -1280,10 +1296,11 @@ spec = (
 ```
 
 A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
-`--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`.
-The `mkdir -p` guard creates the directory that holds the cache mount before it
-is mounted, because BuildKit would otherwise create that parent as root and
-leave it unwritable for the active user.
+`--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`,
+and its `npm install -g` bootstrap mounts `{home}/.npm` so npm's `_cacache`
+stays out of the image layer. The `mkdir -p` guard creates the directory that
+holds the cache mount before it is mounted, because BuildKit would otherwise
+create that parent as root and leave it unwritable for the active user.
 
 ### Without a cache mount
 
@@ -1453,6 +1470,31 @@ Local development is standardized on [mise](https://mise.jdx.dev/) with Python
 implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
+
+## Upgrading from 0.7.x to 0.8.0
+
+If you are upgrading from `0.7.x`, the `npm install -g` bootstrap rendered by
+`pnpm_setup()`, `pnpm_install()`, and `yarn_install()` now mounts BuildKit's
+npm cache (see also
+[Upgrading from 0.7.x to 0.8.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-07x-to-080)
+in the README):
+
+- **BuildKit hash and tag recalculation:** when BuildKit is enabled and the
+  active user's home and numeric ownership are statically known, the bootstrap
+  `RUN` gains
+  `--mount=type=cache,target=<home>/.npm,sharing=locked[,uid=...,gid=...]`.
+  Because `render_sha256` hashes the canonical rendered output, specs using
+  `pnpm_setup()`, `pnpm_install()`, or `yarn_install()` recalculate their
+  `:sha-...` image tags and rebuild once, keeping npm's `_cacache` out of the
+  image layer by default (matching `npm_install()`) and letting later JS
+  bootstraps reuse the cache.
+  `buildkit=False` output and hashes are unchanged. So is mountless BuildKit
+  output where rendering was already supported, such as `yarn_install()` with
+  an unresolved home or pnpm with a known home but an unknown numeric owner.
+  Non-root `pnpm_setup()` and `pnpm_install()` still fail closed when an
+  expanded `ENV HOME` or `create_home=False` without an opt-in leaves the home
+  unresolvable; they do not render mountless output in those cases. Default
+  `uv_sync()` hashes remain unchanged.
 
 ## Upgrading from 0.6.x to 0.7.0
 

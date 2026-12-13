@@ -119,19 +119,23 @@ reuse the same configuration without rebuilding from scratch.
   rustup/cargo (Rust), gem (Ruby), go (Go), and uvx (Python tools).
   Lockfile-driven dependency layers install what the project already pins:
   `uv_sync()` from `pyproject.toml` + `uv.lock` (including `active=True` into
-  `add_python()`'s `/opt/venv`), and `pnpm_setup()` + `pnpm_install_lockfile()`
-  from `package.json` + `pnpm-lock.yaml`. The two install layers keep the
-  package-manager cache in a BuildKit cache mount by default (naming
-  `--cache-dir` / `--store-dir` explicitly so environment overrides cannot
-  redirect it into an image layer); `uv_sync(no_cache=True)` opts out on a
-  non-editable sync that installs a local project after its source changed,
-  bypassing uv's persistent cache with `--no-cache` so a stale cached wheel
-  cannot be reused.
+  `add_python()`'s `/opt/venv`, and `package=` / `all_packages=True` to name the
+  workspace members a sync installs), and `pnpm_setup()` +
+  `pnpm_install_lockfile()` from `package.json` + `pnpm-lock.yaml`. The two
+  install layers keep the package-manager cache in a BuildKit cache mount by
+  default (naming `--cache-dir` / `--store-dir` explicitly so environment
+  overrides cannot redirect it into an image layer); `uv_sync(no_cache=True)`
+  opts out on a non-editable sync that installs a local project after its
+  source changed, bypassing uv's persistent cache with `--no-cache` so a stale
+  cached wheel cannot be reused.
   They name their lockfile mode explicitly (including negative flags
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
   `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
-  user.
+  user, and every JS installer's `npm install -g` bootstrap
+  (`npm_install()`, `pnpm_setup()`, `pnpm_install()`, `yarn_install()`) mounts
+  `$HOME/.npm` as a cache whenever BuildKit can safely derive the active user's
+  home and numeric ownership, so npm's `_cacache` stays out of the image layer.
 - **Context-aware rendering** — cache mounts follow the active `USER`, including
   a custom `user(home=...)` service directory; `chown` gets a `USER root`
   sandwich under non-root users.

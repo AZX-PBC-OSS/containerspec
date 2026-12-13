@@ -1504,12 +1504,14 @@ class TestRootlessToolInstalls:
         else:
             assert reported
         # Neither PNPM_HOME nor /root's store path may remain baked into the
-        # image; run as uid 0 so /root's 0700 mode cannot mask a leaked store.
+        # image, and npm's bootstrap cache must stay in its BuildKit cache mount;
+        # run as uid 0 so /root's 0700 mode cannot mask a leaked path.
         leftover = _docker_run(
             built.tag,
             "sh",
             "-c",
-            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store",
+            "test ! -e /opt/pnpm/store && test ! -e /root/.local/share/pnpm/store && "
+            "test ! -e /root/.npm/_cacache",
             user="0",
         )
         assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
@@ -1541,6 +1543,10 @@ class TestRootlessToolInstalls:
         version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
         assert version.returncode == 0, version.stderr.decode()
         assert version.stdout.decode().strip() == pinned_pnpm
+        # The npm bootstrap cache stays in its BuildKit cache mount rather than
+        # the active user's home layer.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /home/app/.npm/_cacache")
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("yarn_version", [None, "1.22.22"], ids=["unpinned", "pinned"])
@@ -1574,6 +1580,9 @@ class TestRootlessToolInstalls:
             assert reported == yarn_version
         else:
             assert reported
+        # npm's bootstrap cache stays in its BuildKit cache mount, not /root.
+        leftover = _docker_run(built.tag, "sh", "-c", "test ! -e /root/.npm/_cacache", user="0")
+        assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
 
 class TestAlpineBuild:
@@ -4451,11 +4460,69 @@ snapshots:
 }
 
 
+_UV_WORKSPACE_MEMBER_PYPROJECT = """\
+[project]
+name = "{name}"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[build-system]
+# uv 0.13.13 embeds this backend, so a non-editable workspace install builds
+# each member without downloading a build backend from the index.
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+"""
+
+_UV_WORKSPACE_PROJECT_FILES: dict[str, str] = {
+    # A virtual workspace root carries no project of its own; uv installs every
+    # member by default, so the selections below narrow that set.
+    "pyproject.toml": """\
+[tool.uv.workspace]
+members = ["member-a", "member-b"]
+""",
+    "uv.lock": """\
+version = 1
+revision = 5
+requires-python = ">=3.12"
+
+[manifest]
+members = [
+    "member-a",
+    "member-b",
+]
+
+[[package]]
+name = "member-a"
+version = "0.1.0"
+source = { editable = "member-a" }
+
+[[package]]
+name = "member-b"
+version = "0.1.0"
+source = { editable = "member-b" }
+""",
+    "member-a/pyproject.toml": _UV_WORKSPACE_MEMBER_PYPROJECT.format(name="member-a"),
+    "member-b/pyproject.toml": _UV_WORKSPACE_MEMBER_PYPROJECT.format(name="member-b"),
+}
+
+
+def _write_uv_workspace_project(root: Path) -> Path:
+    """Write an offline two-member virtual workspace with one module per member."""
+    _write_project_files(root, _UV_WORKSPACE_PROJECT_FILES)
+    for member, value in (("member-a", "a"), ("member-b", "b")):
+        module = root / member / "src" / member.replace("-", "_") / "__init__.py"
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text(f'VALUE = "{value}"\n', encoding="utf-8")
+    return root
+
+
 def _write_project_files(root: Path, files: Mapping[str, str]) -> Path:
     """Write a project's lockfile inputs into ``root`` and return it."""
     root.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
-        (root / name).write_text(content, encoding="utf-8")
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
     return root
 
 
@@ -4481,12 +4548,14 @@ def _assert_pnpm_lockfile_install(built_tag: str, *, home: str) -> None:
     assert version.stdout.decode().strip() == "9.12.3"
 
     # The store lives only in the BuildKit cache mount, never under PNPM_HOME or
-    # the active home, and the bind-mounted project files never enter the image.
+    # the active home, npm's bootstrap cache stays in its own mount, and the
+    # bind-mounted project files never enter the image.
     leftover = _docker_run(
         built_tag,
         "sh",
         "-c",
         f"test ! -e {home}/.local/share/pnpm/store && test ! -e /opt/pnpm/store && "
+        f"test ! -e {home}/.npm/_cacache && "
         "test ! -e /app/package.json && test ! -e /app/pnpm-lock.yaml",
     )
     assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
@@ -4741,6 +4810,95 @@ class TestLockfileDependencyLayers:
         assert any("--cache-dir" in line for line in rebuilt_syncs[1:])
         uncached = _docker_run(rebuilt.tag, "sh", "-c", "test ! -e /root/.cache/uv")
         _require_docker_ok(uncached, action=f"verify /root/.cache/uv absent in {rebuilt.tag}")
+
+    @pytest.mark.asyncio
+    async def test_uv_sync_workspace_selection_installs_only_the_selected_members(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        """``package=`` narrows a virtual-root workspace sync to one member; ``all_packages=True`` installs every member."""
+        from containerspec import ImageSpec
+
+        project = _write_uv_workspace_project(tmp_path / "project")
+
+        def workspace_spec(*, all_packages: bool) -> ImageSpec:
+            package = None if all_packages else "member-a"
+            return (
+                ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
+                .copy_from_image(
+                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.13"),
+                    "/uv",
+                    "/usr/local/bin/uv",
+                )
+                .env({"UV_PYTHON_DOWNLOADS": "never", "UV_OFFLINE": "1"})
+                .copy(("pyproject.toml", "uv.lock"), "/app/", context_dir=str(project))
+                .copy(
+                    "member-a/pyproject.toml",
+                    "/app/member-a/pyproject.toml",
+                    context_dir=str(project),
+                )
+                .copy(
+                    "member-b/pyproject.toml",
+                    "/app/member-b/pyproject.toml",
+                    context_dir=str(project),
+                )
+                .workdir("/app")
+                # Dependency-only sync: no workspace member is installed yet.
+                .uv_sync(
+                    no_dev=True,
+                    no_install_workspace=True,
+                    package=package,
+                    all_packages=all_packages,
+                )
+                .copy("member-a/src", "/app/member-a/src", context_dir=str(project))
+                .copy("member-b/src", "/app/member-b/src", context_dir=str(project))
+                # Non-editable sync: build wheels for the selected members only.
+                .uv_sync(
+                    no_dev=True,
+                    no_editable=True,
+                    no_cache=True,
+                    package=package,
+                    all_packages=all_packages,
+                )
+                .entrypoint([])
+            )
+
+        def import_member(tag: str, module: str) -> subprocess.CompletedProcess[bytes]:
+            # /tmp keeps the copied source trees off sys.path; reporting __file__
+            # distinguishes a wheel in the venv from an editable source install.
+            return _docker_run(
+                tag,
+                "sh",
+                "-c",
+                f"cd /tmp && /app/.venv/bin/python -c "
+                f"'import {module}; print({module}.VALUE, {module}.__file__)'",
+                timeout=60,
+            )
+
+        selected = await workspace_spec(all_packages=False).build(
+            docker_tag_factory("containerspec-test-uv-sync-workspace-package"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+        chosen = import_member(selected.tag, "member_a")
+        _require_docker_ok(chosen, action=f"import member_a from {selected.tag}")
+        chosen_value, chosen_location = chosen.stdout.decode().split()
+        assert chosen_value == "a"
+        assert chosen_location.startswith("/app/.venv/")
+        unselected = import_member(selected.tag, "member_b")
+        assert unselected.returncode != 0
+        assert "No module named 'member_b'" in unselected.stderr.decode(errors="replace")
+
+        every = await workspace_spec(all_packages=True).build(
+            docker_tag_factory("containerspec-test-uv-sync-workspace-all-packages"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+        for module, value in (("member_a", "a"), ("member_b", "b")):
+            installed = import_member(every.tag, module)
+            _require_docker_ok(installed, action=f"import {module} from {every.tag}")
+            installed_value, installed_location = installed.stdout.decode().split()
+            assert installed_value == value
+            assert installed_location.startswith("/app/.venv/")
 
     @pytest.mark.asyncio
     async def test_pnpm_setup_and_pnpm_install_lockfile_install_prod_dependencies_as_root(

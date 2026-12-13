@@ -536,12 +536,15 @@ def validate_python_name(value: object, *, field: str = "python name") -> str:
 
 
 def validate_python_names(value: object, *, field: str) -> tuple[str, ...]:
-    """Validate a dependency group or extra option into a canonical tuple.
+    """Validate dependency group, extra, or workspace package names into a canonical tuple.
 
-    ``uv sync`` treats groups and extras as sets, so duplicate and reordered
-    inputs must reach one deterministic argv and one content hash. A bare ``str``
-    is a one-name list; ``bytes`` and other non-sequences are container-shape
-    errors, matching the other list-shaped options.
+    ``uv sync`` treats groups, extras, and workspace package selections as sets,
+    so duplicate and reordered inputs must reach one deterministic argv and one
+    content hash. Caller spellings stay exact rather than PEP 503-normalized,
+    matching the group and extra canonicalisation contract. Workspace package
+    spellings therefore remain hash-significant even when uv resolves them to
+    the same member. A bare ``str`` is a one-name list; ``bytes`` and other
+    non-sequences are container-shape errors, matching the other list-shaped options.
     """
     if value is None:
         return ()

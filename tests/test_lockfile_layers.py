@@ -14,7 +14,7 @@ from containerspec import (
     SpecValidationError,
 )
 from containerspec.layers import RunMount
-from tests.conftest import single_run
+from tests.conftest import exec_run_argv, single_run
 
 
 class TestUvSyncRendering:
@@ -97,6 +97,39 @@ class TestUvSyncRendering:
             "--all-extras",
         ]
         assert '# uv_sync(locked=False, only_group=["docs"], all_extras=True)' in df
+
+    def test_workspace_packages_render_after_all_extras(self) -> None:
+        df = self._spec().uv_sync(all_extras=True, package=("member-b", "member-a")).to_dockerfile()
+
+        assert single_run(df)[-5:] == [
+            "--all-extras",
+            "--package",
+            "member-a",
+            "--package",
+            "member-b",
+        ]
+        assert '# uv_sync(all_extras=True, package=["member-a", "member-b"])' in df
+
+    def test_all_packages_selects_every_workspace_member(self) -> None:
+        df = self._spec().uv_sync(all_extras=True, all_packages=True).to_dockerfile()
+
+        assert single_run(df)[-2:] == ["--all-extras", "--all-packages"]
+        assert "# uv_sync(all_extras=True, all_packages=True)" in df
+
+    def test_a_two_stage_workspace_build_selects_the_member_in_both_syncs(self) -> None:
+        df = (
+            self._spec()
+            .workdir("/app")
+            .uv_sync(no_install_workspace=True, package="member-a")
+            .uv_sync(no_editable=True, no_cache=True, package="member-a")
+            .to_dockerfile()
+        )
+
+        runs = [exec_run_argv(line) for line in df.splitlines() if line.startswith("RUN ")]
+        assert runs[0][-3:] == ["--no-install-workspace", "--package", "member-a"]
+        assert runs[1][-3:] == ["--no-editable", "--package", "member-a"]
+        assert '# uv_sync(no_install_workspace=True, package=["member-a"])' in df
+        assert '# uv_sync(no_editable=True, no_cache=True, package=["member-a"])' in df
 
     def test_never_sets_the_link_mode_as_an_environment_variable(self) -> None:
         df = self._spec().uv_sync().to_dockerfile()
@@ -529,19 +562,28 @@ class TestPnpmSetupRendering:
         df = self._spec().pnpm_setup().to_dockerfile()
 
         assert "# pnpm_setup()" in df
-        assert 'RUN ["npm", "install", "-g", "pnpm"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "pnpm"]'
+        ) in df
         assert "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH" in df
 
     def test_pins_the_bootstrap_release(self) -> None:
         df = self._spec().pnpm_setup("9.12.3").to_dockerfile()
 
-        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+            '["npm", "install", "-g", "pnpm@9.12.3"]'
+        ) in df
         assert '# pnpm_setup("9.12.3")' in df
 
     def test_non_root_installs_under_its_own_home(self) -> None:
         df = self._spec().user(uid=1000, gid=1001, name="app").pnpm_setup().to_dockerfile()
 
-        assert 'RUN ["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/home/app/.npm,sharing=locked,uid=1000,gid=1001 "
+            '["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]'
+        ) in df
         assert (
             "ENV PNPM_HOME=/home/app/.local/share/pnpm\n"
             "ENV PATH=/home/app/.local/share/pnpm/bin:/home/app/.local/share/pnpm:"
@@ -557,7 +599,10 @@ class TestPnpmSetupRendering:
             .to_dockerfile()
         )
 
-        assert 'RUN ["npm", "install", "-g", "--prefix", "/srv/app/.local", "pnpm"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/srv/app/.npm,sharing=locked,uid=1000,gid=1000 "
+            '["npm", "install", "-g", "--prefix", "/srv/app/.local", "pnpm"]'
+        ) in df
         assert "ENV PNPM_HOME=/srv/app/.local/share/pnpm" in df
         assert (
             "ENV PATH=/srv/app/.local/share/pnpm/bin:/srv/app/.local/share/pnpm:"
@@ -573,7 +618,10 @@ class TestPnpmSetupRendering:
             .to_dockerfile()
         )
 
-        assert '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/var/lib/app/.npm,sharing=locked,uid=1000,gid=1000 "
+            '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]'
+        ) in df
         assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
 
     def test_create_home_false_accepts_a_provisioned_home_opt_in(self) -> None:
@@ -586,12 +634,60 @@ class TestPnpmSetupRendering:
             .to_dockerfile()
         )
 
-        assert '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]' in df
+        assert (
+            "RUN --mount=type=cache,target=/var/lib/app/.npm,sharing=locked,uid=1000,gid=1000 "
+            '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]'
+        ) in df
         assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
 
     @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
-    def test_renders_without_buildkit(self, buildkit: bool) -> None:
+    def test_renders_the_npm_mount_only_when_buildkit_is_enabled(self, buildkit: bool) -> None:
         df = self._spec().pnpm_setup().to_dockerfile(buildkit=buildkit)
+
+        if buildkit:
+            assert (
+                "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
+                '["npm", "install", "-g", "pnpm"]'
+            ) in df
+        else:
+            assert df == (
+                "FROM node:22-slim\n\n"
+                "# pnpm_setup()\n"
+                'RUN ["npm", "install", "-g", "pnpm"]\n'
+                "ENV PNPM_HOME=/opt/pnpm\n"
+                "ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH\n"
+            )
+
+    @pytest.mark.parametrize(
+        "configure",
+        [
+            pytest.param(lambda spec: spec.switch_user("nobody"), id="unknown-user"),
+            pytest.param(
+                lambda spec: spec.switch_user("nobody", home="/home/nobody"),
+                id="unknown-owner-known-home",
+            ),
+        ],
+    )
+    def test_omits_the_npm_mount_when_the_owner_is_not_statically_known(
+        self, configure: Callable[[ImageSpec], ImageSpec]
+    ) -> None:
+        df = configure(self._spec()).pnpm_setup().to_dockerfile()
+
+        assert 'RUN ["npm", "install", "-g", "--prefix", "/home/nobody/.local", "pnpm"]' in df
+        assert "--mount" not in df
+
+    def test_numeric_non_root_user_with_a_known_home_mounts_the_npm_cache(self) -> None:
+        df = self._spec().switch_user("1000:1000", home="/home/app").pnpm_setup().to_dockerfile()
+
+        assert (
+            "RUN --mount=type=cache,target=/home/app/.npm,sharing=locked,uid=1000,gid=1000 "
+            '["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]'
+        ) in df
+
+    def test_omits_the_npm_mount_when_env_home_expansion_is_unresolved(self) -> None:
+        # Root installs into the npm global prefix without reading the home, so
+        # only the optional npm cache mount depends on the expanded ENV HOME.
+        df = self._spec().env({"HOME": "$CUSTOM"}, expand=True).pnpm_setup().to_dockerfile()
 
         assert 'RUN ["npm", "install", "-g", "pnpm"]' in df
         assert "--mount" not in df

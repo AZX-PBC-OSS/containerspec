@@ -1016,6 +1016,43 @@ class TestUvSyncHash:
 
         assert reordered.content_hash(client=None) == canonical.content_hash(client=None)
 
+    def test_workspace_package_order_and_duplicates_share_one_identity(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        reordered = base.uv_sync(package=("member-b", "member-a", "member-b"))
+        canonical = base.uv_sync(package=("member-a", "member-b"))
+
+        assert reordered.content_hash(client=None) == canonical.content_hash(client=None)
+        assert reordered.to_dockerfile() == canonical.to_dockerfile()
+
+    def test_workspace_selection_changes_the_identity(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        hashes = {
+            base.uv_sync().content_hash(client=None),
+            base.uv_sync(package="member-a").content_hash(client=None),
+            base.uv_sync(package=("member-a", "member-b")).content_hash(client=None),
+            base.uv_sync(all_packages=True).content_hash(client=None),
+        }
+
+        assert len(hashes) == 4
+
+    def test_the_default_workspace_selection_keeps_the_released_hashes(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        assert (
+            base.uv_sync(package=None, all_packages=False).content_hash(client=None)
+            == self._BASELINE_HASH
+        )
+        assert (
+            base.uv_sync(package=[], all_packages=False).content_hash(client=None)
+            == self._BASELINE_HASH
+        )
+        assert (
+            base.uv_sync(package=(), all_packages=False).content_hash(client=None, buildkit=False)
+            == self._BASELINE_PORTABLE_HASH
+        )
+
     def test_the_lockfile_states_are_distinct_images(self) -> None:
         base = ImageSpec.from_registry("base", pin_digest=False)
 

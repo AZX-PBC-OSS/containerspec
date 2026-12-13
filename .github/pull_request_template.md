@@ -30,7 +30,7 @@ rootfs builds, also run the real integration suites:
 
   ```bash
   make e2e
-  # or: CONTAINERSPEC_E2E=1 uv run --locked pytest tests/test_integration.py -m "not buildah_e2e" --fail-on-skip -v -rs
+  # or: CONTAINERSPEC_E2E=1 uv run --locked pytest tests/integration/ -m "not buildah_e2e" --fail-on-skip -v -rs
   ```
 
 - Buildah E2E (`BuildahBackend`; requires Linux with `buildah`, `uidmap` /
@@ -40,7 +40,7 @@ rootfs builds, also run the real integration suites:
   ```bash
   make e2e-buildah
   # or: CONTAINERSPEC_BUILDAH_E2E=1 STORAGE_DRIVER=vfs BUILDAH_ISOLATION=chroot \
-  #   uv run --locked pytest tests/test_integration.py -m buildah_e2e --fail-on-skip -v -rs
+  #   uv run --locked pytest tests/integration/test_buildah.py -m buildah_e2e --fail-on-skip -v -rs
   ```
 
 ## Related Issues

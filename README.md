@@ -627,11 +627,13 @@ runtime stage, sources `BuiltImage.uid` and `BuiltImage.hf_home`.
 `no_cache=True` rebuilds every layer. `no_cache_filter=(...)` ignores cached
 layers for the named stages, using the same case-insensitive lookup and
 declared-spelling canonicalization as `target_stage`; unlisted upstream stages
-keep their cached layers. Both bypass ContainerSpec's local target cache — no
+keep their cached layers. Both bypass ContainerSpec's local target cache: no
 cache lookup runs, the artifact is exported fresh, `BuiltImage.cached` is
-`False`, and `containerspec.build.cache_bypassed` is logged with the reason. Neither enters
-the content hash or tag. They are mutually exclusive, matching buildx, which
-rejects whole-build and per-stage cache bypass together.
+`False`, and `containerspec.build.cache_bypassed` is logged with the reason
+(`"no_cache"`, `"no_cache_filter"`, `"explicit_tag"` for an explicit
+`DockerTarget` tag, or combined values such as `"no_cache+explicit_tag"`).
+Neither enters the content hash or tag. They are mutually exclusive, matching
+buildx, which rejects whole-build and per-stage cache bypass together.
 
 | Backend | `target_stage` | `no_cache` | `no_cache_filter` |
 |---------|----------------|------------|-------------------|

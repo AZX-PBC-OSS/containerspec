@@ -99,6 +99,7 @@ from containerspec.targets import (
     AtomicCacheTarget,
     BuildTarget,
     BuiltImage,
+    DockerAliasError,
     DockerTarget,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
@@ -106,7 +107,9 @@ from containerspec.targets import (
     PreflightTarget,
     PushedImage,
     RegistryTarget,
+    apply_docker_extra_tags,
     ensure_docker_extra_tags,
+    lookup_docker_cache_image,
 )
 from containerspec.validation import (
     SpecValidationError,
@@ -120,6 +123,7 @@ if TYPE_CHECKING:
     from containerspec.spec import ImageSpec
 
 logger = logging.getLogger("containerspec")
+_DEFAULT_DOCKER_LOOKUP_CACHE = DockerTarget.lookup_cache
 
 # Memoization key for staged content hashes: the (source, staged path) pairs,
 # the layer's ``parents`` mode, and its ignore patterns. The same sources at the
@@ -1302,25 +1306,62 @@ async def execute_build(
                         },
                     )
                 elif isinstance(resolved_target, AtomicCacheTarget):
-                    cached: object = await run_with_lease(
-                        client_owner,
-                        functools.partial(
-                            resolved_target.lookup_cache, hash=hash_16, client=client
-                        ),
-                        abandoned_extra={"operation": "lookup_cache"},
-                    )
+                    cached_docker_image: Any = None
+                    if (
+                        isinstance(resolved_target, DockerTarget)
+                        and docker_extra_tags
+                        and type(resolved_target).lookup_cache is _DEFAULT_DOCKER_LOOKUP_CACHE
+                    ):
+                        cache_hit = await run_with_lease(
+                            client_owner,
+                            functools.partial(
+                                lookup_docker_cache_image,
+                                resolved_target,
+                                hash=hash_16,
+                                client=client,
+                            ),
+                            abandoned_extra={"operation": "lookup_cache"},
+                        )
+                        if cache_hit is not None:
+                            cached, cached_docker_image = cache_hit
+                        else:
+                            cached = None
+                    else:
+                        cached = await run_with_lease(
+                            client_owner,
+                            functools.partial(
+                                resolved_target.lookup_cache, hash=hash_16, client=client
+                            ),
+                            abandoned_extra={"operation": "lookup_cache"},
+                        )
                     if cached is not None:
                         if isinstance(resolved_target, DockerTarget) and docker_extra_tags:
-                            await run_with_lease(
-                                client_owner,
-                                functools.partial(
-                                    ensure_docker_extra_tags,
-                                    resolved_target,
-                                    primary_tag=tag,
-                                    client=client,
-                                ),
-                                abandoned_extra={"operation": "apply_extra_tags"},
-                            )
+                            if cached_docker_image is not None:
+                                await run_with_lease(
+                                    client_owner,
+                                    functools.partial(
+                                        apply_docker_extra_tags,
+                                        resolved_target,
+                                        image=cached_docker_image,
+                                        primary_tag=tag,
+                                    ),
+                                    abandoned_extra={"operation": "apply_extra_tags"},
+                                )
+                            else:
+                                expected_digest = (
+                                    cached.digest if isinstance(cached, BuiltImage) else None
+                                )
+                                await run_with_lease(
+                                    client_owner,
+                                    functools.partial(
+                                        ensure_docker_extra_tags,
+                                        resolved_target,
+                                        primary_tag=tag,
+                                        client=client,
+                                        expected_digest=expected_digest,
+                                    ),
+                                    abandoned_extra={"operation": "apply_extra_tags"},
+                                )
                         logger.info(
                             "containerspec.build.cache_hit",
                             extra={
@@ -1418,6 +1459,8 @@ async def execute_build(
                     except MissingToolError as e:
                         _emit_build_failed(e)
                         raise
+                    except DockerAliasError as e:
+                        raise _build_error(e) from e
                     except Exception as e:
                         debug_path, write_err = await asyncio.to_thread(
                             _save_failed_dockerfile, dockerfile, hash_16=hash_16

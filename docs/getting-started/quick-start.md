@@ -202,7 +202,9 @@ assert rebuilt.cached is False
   unlisted upstream stages keep their cached layers. Both bypass ContainerSpec's
   target cache: no cache lookup runs, the artifact is exported fresh,
   `BuiltImage.cached` is `False`, and
-  `containerspec.build.cache_bypassed` is logged with the reason. Neither
+  `containerspec.build.cache_bypassed` is logged with the reason (`"no_cache"`,
+  `"no_cache_filter"`, `"explicit_tag"` for an explicit `DockerTarget` tag, or
+  combined values such as `"no_cache+explicit_tag"`). Neither
   changes `content_hash()` or `tag()`, and they are mutually exclusive.
 
 `BuildKitBackend` supports all three options. `BuildahBackend` and

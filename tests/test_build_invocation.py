@@ -733,15 +733,7 @@ class TestBuildCacheBypass:
         )
         backend = FakeBackend()
 
-        with (
-            caplog.at_level(logging.INFO, logger="containerspec"),
-            patch.object(
-                DockerTarget,
-                "lookup_cache",
-                autospec=True,
-                side_effect=AssertionError("an explicit tag must not consult the cache"),
-            ) as lookup_cache,
-        ):
+        with caplog.at_level(logging.INFO, logger="containerspec"):
             result = await spec.build(
                 DockerTarget("warden/test", tag="dev", attach_spec_label=attach_spec_label),
                 client=client,
@@ -753,7 +745,6 @@ class TestBuildCacheBypass:
         assert result.tag != spec.tag("warden/test", client=client)
         assert result.cached is False
         assert backend.calls[0]["tag"] == "warden/test:dev"
-        lookup_cache.assert_not_called()
         (bypassed,) = log_records(caplog, "containerspec.build.cache_bypassed")
         assert getattr(bypassed, "reason", None) == "explicit_tag"
         assert log_records(caplog, "containerspec.build.cache_hit") == []

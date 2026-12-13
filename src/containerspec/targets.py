@@ -671,6 +671,15 @@ def _image_tag_refs(image: Any) -> set[str]:
     return {tag for tag in cast(Sequence[object] | Set[object], tags) if isinstance(tag, str)}
 
 
+class DockerAliasError(BuildError):
+    """Raised when local ``DockerTarget.extra_tags`` cannot be applied to an image.
+
+    A subclass of ``BuildError`` so callers catch ``BuildError`` as documented,
+    while ``execute_build()`` can distinguish an alias failure from a failed
+    Dockerfile build and skip saving a misleading debug Dockerfile.
+    """
+
+
 def _apply_extra_tags_to_image(
     image: Any,
     *,
@@ -680,11 +689,12 @@ def _apply_extra_tags_to_image(
 ) -> None:
     """Tag ``image`` with each additional local alias it does not already carry.
 
-    ``image.tag`` is an idempotent Engine overwrite, so a stale alias moves to
-    this image in one request without the extra ``images.get`` a pre-inspection
-    would cost. A failure leaves the requested alias set incomplete and is
-    reported rather than retried: earlier aliases may already point here, so the
-    image cannot be treated as fully published.
+    ``image.tag`` addresses the image by its immutable ID and performs an
+    idempotent Engine overwrite, so a stale alias moves to this image in one
+    request without an extra ``images.get`` lookup. A failure leaves the
+    requested alias set incomplete and is reported rather than retried: earlier
+    aliases may already point here, so the image cannot be treated as fully
+    published.
     """
     existing_tags = _image_tag_refs(image)
     for extra_tag in extra_tags:
@@ -694,23 +704,56 @@ def _apply_extra_tags_to_image(
         try:
             tagged = image.tag(repository=repository, tag=extra_tag)
         except Exception as exc:
-            raise BuildError(
+            raise DockerAliasError(
                 f"Could not tag {primary_tag} as {full_ref}; any earlier extra_tags "
                 "aliases may already have been applied"
             ) from exc
         if tagged is not True:
-            raise BuildError(
+            raise DockerAliasError(
                 f"Docker did not confirm tagging {primary_tag} as {full_ref}; any earlier "
                 "extra_tags aliases may already have been applied"
             )
 
 
-def ensure_docker_extra_tags(target: DockerTarget, *, primary_tag: str, client: Any) -> str | None:
+def apply_docker_extra_tags(target: DockerTarget, *, image: Any, primary_tag: str) -> None:
+    """Apply ``target``'s extra local aliases directly to an already-validated ``image``.
+
+    Tagging the validated docker-py ``Image`` addresses it by its immutable ID
+    instead of re-resolving ``primary_tag``, so a concurrent retag between cache
+    validation and alias application cannot receive aliases meant for this image.
+
+    Blocking: call from a worker thread that leases the image's client.
+    """
+    # The target keeps the one definition of primary-tag overlap, so this helper
+    # reads it rather than restating the filter on a different code path.
+    extra_tags = target._effective_extra_tags(  # pyright: ignore[reportPrivateUsage]
+        primary_tag
+    )
+    if not extra_tags:
+        return
+    _apply_extra_tags_to_image(
+        image,
+        repository=target.name,
+        primary_tag=primary_tag,
+        extra_tags=extra_tags,
+    )
+
+
+def ensure_docker_extra_tags(
+    target: DockerTarget,
+    *,
+    primary_tag: str,
+    client: Any,
+    expected_digest: str | None = None,
+) -> str | None:
     """Apply ``target``'s extra local aliases to the image at ``primary_tag``.
 
     Returns the image ID the daemon reported so a fresh export can reuse this
-    single ``images.get`` as its digest lookup. A failed lookup or tag fails
-    closed with ``BuildError``: a requested alias is part of the published state,
+    single ``images.get`` as its digest lookup. When ``expected_digest`` is
+    supplied, verifies the resolved image ID still matches it before tagging so
+    a mutable primary tag that moved cannot receive unvalidated aliases. A
+    failed lookup, mismatch, or tag fails closed with ``DockerAliasError`` (a
+    ``BuildError`` subclass): a requested alias is part of the published state,
     so a partially tagged image must never look like a successful build.
 
     Blocking: call from a worker thread that leases ``client``.
@@ -725,16 +768,45 @@ def ensure_docker_extra_tags(target: DockerTarget, *, primary_tag: str, client: 
     try:
         image = client.images.get(primary_tag)
     except Exception as exc:
-        raise BuildError(
+        raise DockerAliasError(
             f"Could not read {primary_tag} from the Docker daemon to apply extra_tags"
         ) from exc
+    image_id = _extract_image_id(image)
+    if expected_digest is not None and image_id != expected_digest:
+        raise DockerAliasError(
+            f"Local image at {primary_tag} changed after cache validation "
+            f"(expected {expected_digest}, found {image_id}); refusing to apply extra_tags"
+        )
     _apply_extra_tags_to_image(
         image,
         repository=target.name,
         primary_tag=primary_tag,
         extra_tags=extra_tags,
     )
-    return _extract_image_id(image)
+    return image_id
+
+
+def lookup_docker_cache_image(
+    target: DockerTarget, *, hash: str, client: Any | None
+) -> tuple[BuiltImage, Any] | None:
+    """Return the validated ``(BuiltImage, image)`` pair for a local cache hit, or ``None``.
+
+    Retaining the validated docker-py ``Image`` lets ``execute_build()`` apply
+    ``extra_tags`` directly to that exact image (by its immutable ID) without a
+    second ``images.get`` lookup against the primary tag.
+    """
+    if target.tag is not None or client is None:
+        return None
+    from docker.errors import ImageNotFound
+
+    tag = target.resolve_tag(hash)
+    try:
+        image = client.images.get(tag)
+    except ImageNotFound:
+        return None
+    if _image_carries_matching_spec_label(image, hash) != target.attach_spec_label:
+        return None
+    return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True), image
 
 
 @dataclass(frozen=True)
@@ -839,18 +911,8 @@ class DockerTarget:
         Returns ``None`` on a cache miss (``ImageNotFound`` or no client). Other
         daemon or transport errors propagate instead of masquerading as a miss.
         """
-        if self.tag is not None or client is None:
-            return None
-        from docker.errors import ImageNotFound
-
-        tag = self.resolve_tag(hash)
-        try:
-            image = client.images.get(tag)
-        except ImageNotFound:
-            return None
-        if _image_carries_matching_spec_label(image, hash) != self.attach_spec_label:
-            return None
-        return BuiltImage(tag=tag, digest=_extract_image_id(image), cached=True)
+        hit = lookup_docker_cache_image(self, hash=hash, client=client)
+        return None if hit is None else hit[0]
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return self.lookup_cache(hash=hash, client=client) is not None
@@ -888,7 +950,9 @@ class DockerTarget:
             # can use, so alias tagging must not report a missing client for it.
             effective_client = backend.client
         if effective_extra_tags and effective_client is None:
-            raise BuildError(f"Applying DockerTarget extra_tags to {tag} requires a Docker client")
+            raise DockerAliasError(
+                f"Applying DockerTarget extra_tags to {tag} requires a Docker client"
+            )
         solve_kwargs: dict[str, Any] = {
             "dockerfile": dockerfile,
             "tag": tag,

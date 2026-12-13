@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.8.0...v0.8.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* harden symlink containment, apk cache mount, sequence validation, and staging layout ([#120](https://github.com/AZX-PBC-OSS/containerspec/issues/120)) ([c606d31](https://github.com/AZX-PBC-OSS/containerspec/commit/c606d3163b360b50dcbaec03336e3c318adf95a2))
+
+
+### Documentation
+
+* **pins:** use untagged build target in load_dockerfile_pins example ([c42e543](https://github.com/AZX-PBC-OSS/containerspec/commit/c42e543ed3ed8f7826a57ee325ac24596aad7dca))
+
 ## [0.8.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.7.0...v0.8.0) (2026-12-13)
 
 

@@ -107,16 +107,22 @@ def _isolate_tempdir(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Scope ``tempfile.tempdir`` to a per-test directory for unit tests.
+) -> Path:
+    """Scope ``tempfile.gettempdir()`` to a per-test directory for unit tests.
 
-    Skipped for ``e2e`` and ``buildah_e2e`` tests so host bind mounts used by
-    Docker and Buildah keep using the host temp root.
+    Returns the isolated directory so tests can assert nothing leaks into it.
+    For ``e2e`` and ``buildah_e2e`` tests, returns the host temp root untouched
+    so host bind mounts used by Docker and Buildah keep working.
     """
     if request.node.get_closest_marker("e2e") or request.node.get_closest_marker("buildah_e2e"):
-        return
+        return Path(tempfile.gettempdir())
     isolated_tmp = tmp_path_factory.mktemp("tempdir")
     monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+    # Patch the environment too so subprocesses inherit the same scoped root.
+    monkeypatch.setenv("TMPDIR", str(isolated_tmp))
+    monkeypatch.setenv("TEMP", str(isolated_tmp))
+    monkeypatch.setenv("TMP", str(isolated_tmp))
+    return isolated_tmp
 
 
 class FakeBackend:
@@ -188,12 +194,6 @@ class FakeBackend:
             raise self._error
         if self._on_export is not None:
             await self._on_export(**call)
-
-
-@pytest.fixture
-def fake_backend() -> FakeBackend:
-    """A fresh ``FakeBackend`` per test."""
-    return FakeBackend()
 
 
 class LegacyShapeBackend:
@@ -386,12 +386,6 @@ class FakeDockerClient:
 
     def close(self) -> None:
         self.closed = True
-
-
-@pytest.fixture
-def fake_docker_client() -> FakeDockerClient:
-    """A fresh ``FakeDockerClient`` per test."""
-    return FakeDockerClient()
 
 
 def record_local_image(

@@ -103,7 +103,6 @@ clean:
 	rm -rf *.egg-info
 	rm -rf .pytest_cache
 	rm -rf .ruff_cache
-	rm -rf htmlcov
 	find src tests scripts -type d -name __pycache__ -exec rm -rf {} +
 	find src tests scripts -type f -name "*.pyc" -delete
 

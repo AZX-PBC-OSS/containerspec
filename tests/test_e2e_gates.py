@@ -244,6 +244,69 @@ class TestBuildahAvailabilityGate:
         assert "skipped" in result.stdout
 
 
+class TestIntegrationTempdirIsolation:
+    @pytest.mark.parametrize("marker", ["e2e", "buildah_e2e"])
+    def test_marked_tests_keep_the_host_temp_root(self, tmp_path: Path, marker: str) -> None:
+        host_temp = tmp_path / "host-temp"
+        host_temp.mkdir()
+        test_file = tmp_path / "test_marked_tempdir.py"
+        test_file.write_text(
+            f"""\
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.{marker}
+def test_uses_host_tempdir(_isolate_tempdir: Path) -> None:
+    expected = Path(os.environ["TMPDIR"])
+    assert _isolate_tempdir == expected
+    assert Path(tempfile.gettempdir()) == expected
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        assert os.environ[name] == str(expected)
+    with tempfile.TemporaryDirectory() as temporary:
+        assert Path(temporary).parent == expected
+""",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            env[name] = str(host_temp)
+
+        # Anchor config and cwd to the repo root so this passes regardless of
+        # where the outer pytest session was launched; cwd also puts the root
+        # on sys.path for `-p tests.conftest`.
+        repo_root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(  # noqa: S603  # fixed current interpreter and pytest arguments
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-c",
+                str(repo_root / "pyproject.toml"),
+                "-p",
+                "tests.conftest",
+                str(test_file),
+                "-o",
+                "addopts=",
+                "--strict-markers",
+                "-q",
+                "--no-header",
+            ],
+            env=env,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 passed" in result.stdout
+
+
 class TestE2eDigestPinning:
     """Unit tests for once-per-session E2E image and syntax digest pinning."""
 

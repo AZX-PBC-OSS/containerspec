@@ -371,11 +371,117 @@ class TestBuiltInUvPin:
     def test_compatibility_aliases_match_builtin_metadata(self) -> None:
         from containerspec import layers, renderers
 
-        assert layers.uv_image_ref(DEFAULT_UV_PIN.version) == DEFAULT_UV_PIN.image_ref
+        expected_ref = f"ghcr.io/astral-sh/uv:{DEFAULT_UV_PIN.version}"
+        assert layers.uv_image_ref(DEFAULT_UV_PIN.version) == expected_ref
+        assert DEFAULT_UV_PIN.image_ref == expected_ref
         assert DEFAULT_UV_PIN.version == renderers.UV_VERSION
         assert DEFAULT_UV_PIN.image_digest == renderers.UV_IMAGE_DIGEST
         assert DEFAULT_UV_PIN.tarball_sha256 == renderers.UV_SHA256
         assert DEFAULT_UV_PIN.pinned_image == renderers.UV_IMAGE
+
+    def test_parses_a_valid_uv_pin_document(self) -> None:
+        from containerspec._uv_pins import _parse_uv_pin_document
+
+        pin = _parse_uv_pin_document(
+            {
+                "version": "1.2.3",
+                "image_digest": "sha256:" + "a" * 64,
+                "tarball_sha256": {"x86_64-unknown-linux-gnu": "b" * 64},
+            }
+        )
+
+        assert pin == UvPin(
+            version="1.2.3",
+            image_digest="sha256:" + "a" * 64,
+            tarball_sha256={"x86_64-unknown-linux-gnu": "b" * 64},
+        )
+        assert pin.image_ref == "ghcr.io/astral-sh/uv:1.2.3"
+        assert pin.pinned_image == f"ghcr.io/astral-sh/uv:1.2.3@sha256:{'a' * 64}"
+
+    @pytest.mark.parametrize(
+        ("document", "expected_field"),
+        [
+            pytest.param(["not", "an", "object"], "document", id="non-object-document"),
+            pytest.param(None, "document", id="null-document"),
+            pytest.param({1: "value"}, "document", id="non-string-document-key"),
+            pytest.param(
+                {
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "version",
+                id="missing-version",
+            ),
+            pytest.param(
+                {
+                    "version": 123,
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "version",
+                id="non-string-version",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "image_digest",
+                id="missing-image-digest",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": ["sha256:" + "0" * 64],
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": "0" * 64},
+                },
+                "image_digest",
+                id="non-string-image-digest",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                },
+                "tarball_sha256",
+                id="missing-tarball-sha256",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": ["0" * 64],
+                },
+                "tarball_sha256",
+                id="non-object-tarball-sha256",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {1: "0" * 64},
+                },
+                "tarball_sha256",
+                id="non-string-tarball-sha256-key",
+            ),
+            pytest.param(
+                {
+                    "version": "0.0.0",
+                    "image_digest": "sha256:" + "0" * 64,
+                    "tarball_sha256": {"x86_64-unknown-linux-gnu": 123},
+                },
+                r"tarball_sha256\['x86_64-unknown-linux-gnu'\]",
+                id="non-string-tarball-sha256-value",
+            ),
+        ],
+    )
+    def test_rejects_malformed_uv_pin_documents_naming_the_offending_field(
+        self, document: object, expected_field: str
+    ) -> None:
+        from containerspec._uv_pins import _parse_uv_pin_document
+
+        with pytest.raises(ValueError, match=expected_field):
+            _parse_uv_pin_document(document)
 
     def test_constructor_requires_keyword_arguments(self) -> None:
         with pytest.raises(TypeError):

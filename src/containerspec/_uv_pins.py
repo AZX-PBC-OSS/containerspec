@@ -53,14 +53,34 @@ class UvPin:
 
 
 def _json_object(value: object, *, name: str) -> dict[str, object]:
-    """Narrow a decoded JSON value to a string-keyed object.
-
-    ``json.loads`` only produces string keys, so the cast records what the
-    parser already guarantees; the values are validated by the caller.
-    """
+    """Narrow a decoded JSON value to a string-keyed object."""
     if not isinstance(value, dict):
         raise ValueError(f"uv_pins.json {name} must be a JSON object")
-    return cast(dict[str, object], value)
+    entries = cast(dict[object, object], value)
+    result: dict[str, object] = {}
+    for key, entry in entries.items():
+        if not isinstance(key, str):
+            raise ValueError(f"uv_pins.json {name} keys must be strings")
+        result[key] = entry
+    return result
+
+
+def _parse_uv_pin_document(data: object) -> UvPin:
+    """Validate a decoded ``uv_pins.json`` object and return a :class:`UvPin`."""
+    document = _json_object(data, name="document")
+    version = document.get("version")
+    if not isinstance(version, str):
+        raise ValueError("uv_pins.json 'version' must be a string")
+    image_digest = document.get("image_digest")
+    if not isinstance(image_digest, str):
+        raise ValueError("uv_pins.json 'image_digest' must be a string")
+    raw_checksums = _json_object(document.get("tarball_sha256"), name="tarball_sha256")
+    tarball_sha256: dict[str, str] = {}
+    for target, checksum in raw_checksums.items():
+        if not isinstance(checksum, str):
+            raise ValueError(f"uv_pins.json tarball_sha256[{target!r}] must be a string")
+        tarball_sha256[target] = checksum
+    return UvPin(version=version, image_digest=image_digest, tarball_sha256=tarball_sha256)
 
 
 def _load_default_uv_pin() -> UvPin:
@@ -69,17 +89,7 @@ def _load_default_uv_pin() -> UvPin:
     raw: object = json.loads(
         importlib.resources.files(package).joinpath("uv_pins.json").read_text(encoding="utf-8")
     )
-    data = _json_object(raw, name="document")
-    version = data.get("version")
-    image_digest = data.get("image_digest")
-    if not isinstance(version, str) or not isinstance(image_digest, str):
-        raise ValueError("uv_pins.json has an invalid schema")
-    tarball_sha256: dict[str, str] = {}
-    for target, checksum in _json_object(data.get("tarball_sha256"), name="tarball_sha256").items():
-        if not isinstance(checksum, str):
-            raise ValueError("uv_pins.json tarball_sha256 entries must be str -> str")
-        tarball_sha256[target] = checksum
-    return UvPin(version=version, image_digest=image_digest, tarball_sha256=tarball_sha256)
+    return _parse_uv_pin_document(raw)
 
 
 DEFAULT_UV_PIN: Final[UvPin] = _load_default_uv_pin()

@@ -1044,6 +1044,123 @@ class TestStagedContextDuplicateSources:
             cleanup_build_context(first_context)
             cleanup_build_context(second_context)
 
+    def test_duplicate_content_across_multi_source_layers_keeps_name_work_linear(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A layer's combined digest does not restart a shared payload's duplicate cursor.
+
+        An auto-hashed source names itself by its own digest, so identical
+        payloads in different multi-source layers share one name sequence even
+        though each layer hashes to a different combined digest. A cursor split by
+        that combined digest would rescan every earlier index per layer, spending
+        ``1 + 2 + ... + layer_count`` candidate hashes on ``layer_count`` payloads.
+        """
+        from containerspec import _build
+        from containerspec._staging import staged_name
+        from containerspec.layers import Copy
+
+        name_calls: MagicMock = MagicMock(wraps=_build.staged_name)
+        monkeypatch.setattr(_build, "staged_name", name_calls)
+        layer_count = 8
+        source_count = 2 * layer_count
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        for index in range(layer_count):
+            layer_dir = tmp_path / f"layer-{index}"
+            layer_dir.mkdir()
+            payload = layer_dir / "payload.txt"
+            payload.write_text("same\n", encoding="utf-8")
+            sibling = layer_dir / "sibling.txt"
+            sibling.write_text(f"sibling {index}\n", encoding="utf-8")
+            spec = spec.copy([str(payload), str(sibling)], f"/layer-{index}/")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            payload_targets = [
+                targets[f"/layer-{index}/"].split()[0] for index in range(layer_count)
+            ]
+            expected_payload_targets = []
+            for index in range(layer_count):
+                layer = spec.layers[index]
+                assert isinstance(layer, Copy)
+                expected_payload_targets.append(
+                    staged_name(
+                        str(tmp_path / f"layer-{index}" / "payload.txt"),
+                        basename="payload.txt",
+                        src_hash=layer.src_hashes[0],
+                        content_hash=layer.content_hash,
+                        duplicate_index=index,
+                    )
+                )
+            assert payload_targets == expected_payload_targets
+            for target in payload_targets:
+                assert target.endswith("/payload.txt")
+                assert (Path(context_dir) / target).read_text(encoding="utf-8") == "same\n"
+            # Emitted names are unchanged by the cursor, so the resumption only
+            # shows up as work: one candidate per source plus at most one fresh
+            # candidate when resuming a shared payload.
+            assert name_calls.call_count <= 2 * source_count
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_interleaved_fallback_sources_keep_deterministic_duplicate_names(
+        self, tmp_path: Path
+    ) -> None:
+        """Interleaving source identities does not change each identity's duplicate sequence."""
+        from containerspec._staging import staged_name
+        from containerspec.layers import Copy
+
+        root = tmp_path / "sources"
+
+        def write_source(relative: str, *, directory: bool = False, payload: str = "same\n") -> str:
+            path = root / relative
+            if directory:
+                path.mkdir(parents=True)
+                (path / "payload.txt").write_text(payload, encoding="utf-8")
+                (path / "ignored.pyc").write_text("ignored\n", encoding="utf-8")
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(payload, encoding="utf-8")
+            return str(path)
+
+        requests = [
+            (write_source("one/payload.txt"), None, (), 0),
+            (write_source("four/other.txt"), None, (), 0),
+            (write_source("two/payload.txt"), None, (), 1),
+            (write_source("one/pkg", directory=True), None, (), 0),
+            (write_source("explicit-one/payload.txt"), "sha256:explicit", (), 0),
+            (write_source("three/payload.txt"), None, (), 2),
+            (write_source("two/other", directory=True), None, (), 1),
+            (write_source("explicit-two/payload.txt"), "sha256:explicit", (), 1),
+            (write_source("ignored-one/pkg", directory=True), None, ("*.pyc",), 0),
+            (write_source("ignored-two/other", directory=True), None, ("*.pyc",), 1),
+            (write_source("five/payload.txt", payload="different\n"), None, (), 0),
+        ]
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        for index, (source, content_hash, ignore, _duplicate_index) in enumerate(requests):
+            spec = spec.copy(source, f"/{index:02d}/", content_hash=content_hash, ignore=ignore)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            targets = _copy_targets(dockerfile)
+            assert len(spec.layers) == len(requests)
+            for index, (request, layer) in enumerate(zip(requests, spec.layers, strict=True)):
+                source, _content_hash, _ignore, duplicate_index = request
+                assert isinstance(layer, Copy)
+                expected = staged_name(
+                    source,
+                    basename=Path(source).name,
+                    is_dir=Path(source).is_dir(),
+                    src_hash=layer.src_hashes[0] if layer.auto_hashed else None,
+                    content_hash=layer.content_hash,
+                    ignore=layer.ignore,
+                    duplicate_index=duplicate_index,
+                )
+                assert targets[f"/{index:02d}/"] == expected
+                assert (Path(context_dir) / expected).exists()
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_trailing_separator_source_is_staged_and_rewritten(self, tmp_path: Path) -> None:
         """``copy("pkg/", ...)`` stages directly at ``ctx_<sha256>`` just like ``copy("pkg", ...)``."""
         src = tmp_path / "pkg"

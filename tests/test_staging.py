@@ -9,7 +9,8 @@ import os
 import shutil
 import stat
 import threading
-from pathlib import Path
+from itertools import chain, product
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -22,6 +23,7 @@ from containerspec._staging import (
     ContextFallbackReason,
     ContextLayout,
     ContextSource,
+    PreservedAncestor,
     file_sha256,
     iter_tree_entries,
     plan_context_layout,
@@ -57,6 +59,107 @@ def _layout_source(
 
 def _reasons(layout: ContextLayout) -> list[ContextFallbackReason | None]:
     return [placement.fallback_reason for placement in layout.placements]
+
+
+def _pairwise_subpath(ancestor: str, descendant: str) -> str | None:
+    if not ancestor:
+        return descendant or None
+    if descendant.startswith(f"{ancestor}/"):
+        return descendant[len(ancestor) + 1 :]
+    return None
+
+
+def _pairwise_covers(
+    ancestor: ContextSource,
+    ancestor_selection: frozenset[str],
+    descendant: ContextSource,
+    descendant_selection: frozenset[str],
+) -> bool:
+    if not ancestor.is_dir:
+        return False
+    subpath = _pairwise_subpath(ancestor.relative_path, descendant.relative_path)
+    if subpath is None or subpath not in ancestor_selection:
+        return False
+    if not descendant.is_dir:
+        return True
+    prefix = f"{subpath}/"
+    subtree = frozenset(
+        relative[len(prefix) :] for relative in ancestor_selection if relative.startswith(prefix)
+    )
+    return subtree == descendant_selection
+
+
+def _pairwise_conflict(
+    left: ContextSource,
+    left_selection: frozenset[str],
+    right: ContextSource,
+    right_selection: frozenset[str],
+) -> ContextFallbackReason | None:
+    """Classify one pair directly from the layout contract."""
+    if left.relative_path == right.relative_path:
+        if left.context_root != right.context_root or left.is_dir != right.is_dir:
+            return FALLBACK_PATH_CONFLICT
+        return None if left_selection == right_selection else FALLBACK_IGNORE_CONFLICT
+
+    if _pairwise_subpath(left.relative_path, right.relative_path) is not None:
+        ancestor, ancestor_selection = left, left_selection
+        descendant, descendant_selection = right, right_selection
+    elif _pairwise_subpath(right.relative_path, left.relative_path) is not None:
+        ancestor, ancestor_selection = right, right_selection
+        descendant, descendant_selection = left, left_selection
+    else:
+        left_folded = PurePosixPath(left.relative_path.casefold())
+        right_folded = PurePosixPath(right.relative_path.casefold())
+        case_fold_collision = left.relative_path != right.relative_path and (
+            left_folded.is_relative_to(right_folded) or right_folded.is_relative_to(left_folded)
+        )
+        left_modes = {item.relative_path.casefold(): item.mode for item in left.ancestors}
+        ancestor_mode_conflict = any(
+            item.relative_path.casefold() in left_modes
+            and left_modes[item.relative_path.casefold()] != item.mode
+            for item in right.ancestors
+        )
+        return FALLBACK_PATH_CONFLICT if case_fold_collision or ancestor_mode_conflict else None
+
+    if ancestor.context_root != descendant.context_root or not ancestor.is_dir:
+        return FALLBACK_PATH_CONFLICT
+    if _pairwise_covers(ancestor, ancestor_selection, descendant, descendant_selection):
+        return None
+    return FALLBACK_IGNORE_CONFLICT
+
+
+def _pairwise_conflicts(
+    sources: list[ContextSource],
+) -> list[tuple[str | None, ContextFallbackReason | None]]:
+    """Compute destinations and first-conflict reasons with an all-pairs scan."""
+    selections = tuple(
+        frozenset(relative for relative, _path, _stat in source.entries) for source in sources
+    )
+    destinations: list[str | None] = [
+        source.relative_path if source.context_root is not None else None for source in sources
+    ]
+    reasons: list[ContextFallbackReason | None] = [
+        None if source.context_root is not None else FALLBACK_MISSING_CONTEXT_DIR
+        for source in sources
+    ]
+    relative = [index for index, destination in enumerate(destinations) if destination is not None]
+    for position, left in enumerate(relative):
+        for right in relative[position + 1 :]:
+            reason = _pairwise_conflict(
+                sources[left], selections[left], sources[right], selections[right]
+            )
+            if reason is None:
+                continue
+            for index in (left, right):
+                if reasons[index] is None:
+                    destinations[index] = None
+                    reasons[index] = reason
+    if any(reason is not None for reason in reasons):
+        for index, source in enumerate(sources):
+            if reasons[index] is None and source.relative_path == "":
+                destinations[index] = None
+                reasons[index] = FALLBACK_ROOT_EXCLUSIVITY
+    return list(zip(destinations, reasons, strict=True))
 
 
 class TestValidateAndHashArtifact:
@@ -282,6 +385,77 @@ class TestPlanContextLayout:
         )
 
         assert _reasons(layout) == [FALLBACK_ROOT_EXCLUSIVITY, FALLBACK_MISSING_CONTEXT_DIR]
+
+    def test_layout_matches_pairwise_conflict_precedence(self, tmp_path: Path) -> None:
+        """Small permuted layouts keep the pairwise algorithm's destinations and reasons."""
+        first_root = tmp_path / "first"
+        second_root = tmp_path / "second"
+        entry_stat = os.lstat(tmp_path)
+
+        def source(
+            relative: str,
+            *,
+            root: Path = first_root,
+            is_dir: bool = False,
+            selection: tuple[str, ...] = (),
+            ancestors: tuple[PreservedAncestor, ...] = (),
+            has_context_root: bool = True,
+        ) -> ContextSource:
+            host = root / relative
+            return ContextSource(
+                real_path=os.path.realpath(host),
+                context_root=os.path.realpath(root) if has_context_root else None,
+                relative_path=relative if has_context_root else "",
+                is_dir=is_dir,
+                entries=(
+                    tuple((entry, Path(entry), entry_stat) for entry in selection) if is_dir else ()
+                ),
+                ancestors=ancestors,
+            )
+
+        ancestor = PreservedAncestor
+        templates = [
+            source("", is_dir=True, selection=("web", "web/index.html")),
+            source("web", is_dir=True, selection=("index.html", "sub", "sub/app.js")),
+            source("web", is_dir=True, selection=("index.html",)),
+            source("web", root=second_root, is_dir=True, selection=("index.html",)),
+            source("web/sub", is_dir=True, selection=("app.js",)),
+            source("web/sub/app.js"),
+            source("WEB"),
+            source("ß", is_dir=True, selection=("data.txt",)),
+            source("SS/file.txt"),
+            source(
+                "packages/a/pyproject.toml",
+                ancestors=(ancestor("packages", 0o701), ancestor("packages/a", 0o755)),
+            ),
+            source(
+                "packages/b/pyproject.toml",
+                root=second_root,
+                ancestors=(ancestor("packages", 0o755), ancestor("packages/b", 0o755)),
+            ),
+            source(
+                "packages/c/pyproject.toml",
+                ancestors=(ancestor("packages", 0o700), ancestor("packages/c", 0o755)),
+            ),
+            source("web", has_context_root=False),
+        ]
+
+        four_source_mode_sequences = [
+            (9, 10, 11, 10),
+            (10, 11, 9, 11),
+            (11, 10, 9, 10),
+        ]
+        for indices in chain(product(range(len(templates)), repeat=3), four_source_mode_sequences):
+            sources = [templates[index] for index in indices]
+
+            layout = plan_context_layout(sources, embed_dockerfile=False)
+            actual = [
+                (placement.destination, placement.fallback_reason)
+                for placement in layout.placements
+            ]
+            expected = _pairwise_conflicts(sources)
+
+            assert actual == expected, f"source template indices: {indices}"
 
     def test_large_monorepo_layout_keeps_every_preserved_path(self, tmp_path: Path) -> None:
         """Hundreds of parents-preserving sources sharing one directory stay relative."""

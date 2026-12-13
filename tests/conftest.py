@@ -602,7 +602,7 @@ def assert_no_secret_in_logs(
         message = rec.getMessage()
         for secret in secret_list:
             assert secret not in message, f"secret {secret!r} leaked in log message {message!r}"
-            for field_name in ("cmd", "error", "stderr", "dockerfile", "extra_tags"):
+            for field_name in ("cmd", "error", "stderr", "dockerfile", "tag", "extra_tags"):
                 val = getattr(rec, field_name, None)
                 if val is not None:
                     assert secret not in str(val), (

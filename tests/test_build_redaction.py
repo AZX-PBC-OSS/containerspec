@@ -866,6 +866,33 @@ class TestBuildSecretRedaction:
         assert_no_secret_in_logs(caplog, (alias_secret,))
 
     @pytest.mark.asyncio
+    async def test_explicit_docker_tag_is_redacted_from_classic_backend_and_digest_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tag_secret = "ci-tag-token-778899"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"CI_TOKEN": tag_secret}
+        )
+        client = FakeDockerClient(get_error=RuntimeError("image unavailable"))
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                DockerTarget("myapp", tag=tag_secret),
+                client=client,
+                backend=DockerBackend(client=client),
+            )
+
+        assert result.tag == f"myapp:{tag_secret}"
+        for event_name in (
+            "containerspec.docker.build",
+            "containerspec.docker.complete",
+            "containerspec.docker.digest_unavailable",
+        ):
+            (event,) = log_records(caplog, event_name)
+            assert getattr(event, "tag", None) == "myapp:<redacted>"
+        assert_no_secret_in_logs(caplog, (tag_secret,))
+
+    @pytest.mark.asyncio
     async def test_sensitive_registry_target_labels_and_tag_are_redacted(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:

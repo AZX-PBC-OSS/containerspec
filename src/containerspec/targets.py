@@ -566,7 +566,7 @@ def _resolve_local_image_digest(client: Any, tag: str) -> str | None:
         # build must not fail because the daemon could not report its ID.
         logger.warning(
             "containerspec.docker.digest_unavailable",
-            extra={"tag": tag, "error": redact_text(str(exc))},
+            extra={"tag": redact_text(tag), "error": redact_text(str(exc))},
         )
         return None
     return _extract_image_id(image)

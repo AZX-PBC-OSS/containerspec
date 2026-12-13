@@ -86,6 +86,14 @@ numeric uid is not statically known). Every built-in result also carries `cached
 (`True` when the build was served from an existing artifact, `False` when it was
 exported fresh).
 
+`DockerTarget(name, labels=None, *, tag=None, extra_tags=(), attach_spec_label=True)`
+selects the local reference and what the image carries: an explicit `tag` is a
+mutable reference that bypasses the local cache, `extra_tags` adds local
+aliases such as `latest` beside the primary tag, and
+`attach_spec_label=False` omits the canonical `containerspec.image_spec` label
+on export without stripping labels inherited from a parent image. See
+[Caching](#caching) for the full cache behaviour.
+
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
 [Installation](installation.md).
@@ -1089,7 +1097,9 @@ assert built.tag == spec.tag(
 
 Runtime `DockerTarget(labels=...)` values are applied on export but never enter
 the content hash, so a labels-only change reuses the cached image without
-relabeling it. External Buildx caches (`BuildKitBackend(cache_from=...,
+relabeling it. `extra_tags=(...)` adds local daemon aliases such as `latest` on
+both fresh exports and cache hits without entering the content hash or changing
+`BuiltImage.tag`. External Buildx caches (`BuildKitBackend(cache_from=...,
 cache_to=...)`) likewise stay outside the content hash; exporting caches with
 `cache_to` requires a `docker-container` or `remote` buildx driver rather than
 the stock `docker` driver.
@@ -1383,9 +1393,40 @@ target.
 `build()` computes the content hash (including the backend's `supports_buildkit`
 setting) and skips the build when a locally cached artifact already exists.
 `RegistryTarget` never uses this local cache and always pushes fresh. For
-`DockerTarget` it checks the Docker daemon for an image tagged
-`{name}:sha-{hash[:16]}`; for `FirecrackerRootfsTarget` and `OciTarget` it
-checks a sidecar file (`{artifact}.containerspec.json`) recording the hash and
+`DockerTarget` the decision follows `tag` and `attach_spec_label`:
+
+| `tag` | `attach_spec_label` | Primary reference | Local cache |
+|-------|---------------------|-------------------|-------------|
+| `None` | `True` | `{name}:sha-{hash[:16]}` | Hit only when the image carries this build's own `SPEC_LABEL` |
+| `None` | `False` | `{name}:sha-{hash[:16]}` | Hit when the image does not carry that self `SPEC_LABEL`, including an inherited parent `SPEC_LABEL` |
+| explicit | `True` | `{name}:{tag}` | Never consulted; every build exports fresh |
+| explicit | `False` | `{name}:{tag}` | Never consulted; every build exports fresh |
+
+Switching `attach_spec_label` in either direction therefore rebuilds once rather
+than reusing an image with the wrong label state. `extra_tags=(...)` adds local
+aliases such as `latest` or `dev` beside the primary tag on both a fresh export
+and a cache hit, which keeps the primary reference content-addressed while the
+mutable alias follows it:
+
+```python
+import asyncio
+from containerspec import DockerTarget, ImageSpec
+
+spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands("true")
+target = DockerTarget("myapp", tag=None, extra_tags=("latest", "dev"))
+
+first = asyncio.run(spec.build(target))  # exports myapp:sha-..., myapp:latest, myapp:dev
+second = asyncio.run(spec.build(target))  # cache hit, aliases already correct, no rebuild
+```
+
+An alias that spells the resolved primary tag is skipped, aliases already
+pointing at the image cost no tag request, and a failed alias tag fails the
+build instead of returning a partly tagged image. A Docker image export needs
+`BuildKitBackend` or `DockerBackend`: `BuildahBackend` does not support
+`output_type="docker"`.
+
+For `FirecrackerRootfsTarget` and `OciTarget` the cache is a sidecar file
+(`{artifact}.containerspec.json`) recording the hash and
 verifies artifact integrity — performing a full SHA-256 verification read of the
 artifact on cache hits, checking that the artifact file exists with non-zero
 size, and failing closed (rebuilding) if `artifact_size`, `artifact_sha256`, or

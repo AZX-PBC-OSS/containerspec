@@ -239,10 +239,34 @@ class LegacyShapeBackend:
 
 @dataclass
 class FakeDockerImage:
-    """Minimal Docker image object returned by ``FakeDockerClient.images.get``."""
+    """Minimal Docker image object returned by ``FakeDockerClient.images.get``.
+
+    ``tags`` mirrors docker-py's ``Image.tags``: the local references that point
+    at this image. ``tag()`` records into the daemon-wide ``tag_calls`` list so a
+    test can assert which aliases a build actually wrote, and updates
+    ``local_images`` like the real Engine's idempotent tag operation.
+    """
 
     id: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
+    tag_calls: list[tuple[str, str]] = field(default_factory=list)
+    tag_error: BaseException | None = None
+    tag_return: bool = True
+    local_images: dict[str, str | None] | None = field(default=None, repr=False)
+
+    def tag(self, repository: str, tag: str) -> bool:
+        self.tag_calls.append((repository, tag))
+        if self.tag_error is not None:
+            raise self.tag_error
+        if self.tag_return is not True:
+            return False
+        full_ref = f"{repository}:{tag}"
+        if full_ref not in self.tags:
+            self.tags.append(full_ref)
+        if self.local_images is not None:
+            self.local_images[full_ref] = self.id
+        return True
 
 
 @dataclass
@@ -263,6 +287,8 @@ class _FakeDockerImages:
         get_error: BaseException | None = None,
         registry_error: BaseException | None = None,
         build_error: BaseException | None = None,
+        tag_error: BaseException | None = None,
+        tag_return: bool = True,
     ) -> None:
         self.local_images: dict[str, str | None] = dict(local_images or {})
         self.local_image_labels: dict[str, dict[str, str]] = {
@@ -273,9 +299,19 @@ class _FakeDockerImages:
         self._get_error = get_error
         self._registry_error = registry_error
         self._build_error = build_error
+        self._tag_error = tag_error
+        self._tag_return = tag_return
         self.get_calls: list[str] = []
         self.registry_calls: list[str] = []
         self.build_calls: list[dict[str, Any]] = []
+        self.tag_calls: list[tuple[str, str]] = []
+
+    def _tags_for(self, tag: str) -> list[str]:
+        """Return the daemon refs sharing this image's ID, mirroring ``Image.tags``."""
+        image_id = self.local_images.get(tag)
+        if image_id is None:
+            return [tag]
+        return [ref for ref, ref_id in self.local_images.items() if ref_id == image_id]
 
     def get(self, tag: str) -> FakeDockerImage:
         from docker.errors import ImageNotFound
@@ -286,7 +322,13 @@ class _FakeDockerImages:
         if tag not in self.local_images:
             raise ImageNotFound(f"No such image: {tag}")
         return FakeDockerImage(
-            id=self.local_images[tag], labels=dict(self.local_image_labels.get(tag, {}))
+            id=self.local_images[tag],
+            labels=dict(self.local_image_labels.get(tag, {})),
+            tags=self._tags_for(tag),
+            tag_calls=self.tag_calls,
+            tag_error=self._tag_error,
+            tag_return=self._tag_return,
+            local_images=self.local_images,
         )
 
     def get_registry_data(self, ref: str) -> FakeRegistryData:
@@ -326,6 +368,8 @@ class FakeDockerClient:
         get_error: BaseException | None = None,
         registry_error: BaseException | None = None,
         build_error: BaseException | None = None,
+        tag_error: BaseException | None = None,
+        tag_return: bool = True,
     ) -> None:
         self.images = _FakeDockerImages(
             local_images=local_images,
@@ -335,6 +379,8 @@ class FakeDockerClient:
             get_error=get_error,
             registry_error=registry_error,
             build_error=build_error,
+            tag_error=tag_error,
+            tag_return=tag_return,
         )
         self.closed = False
 
@@ -556,7 +602,7 @@ def assert_no_secret_in_logs(
         message = rec.getMessage()
         for secret in secret_list:
             assert secret not in message, f"secret {secret!r} leaked in log message {message!r}"
-            for field_name in ("cmd", "error", "stderr", "dockerfile"):
+            for field_name in ("cmd", "error", "stderr", "dockerfile", "extra_tags"):
                 val = getattr(rec, field_name, None)
                 if val is not None:
                     assert secret not in str(val), (

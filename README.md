@@ -281,14 +281,16 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 
 | Target | Constructor | Result type | Fields |
 |--------|-------------|-------------|--------|
-| `DockerTarget` | `DockerTarget(name, labels=None, *, tag=None, attach_spec_label=True)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
+| `DockerTarget` | `DockerTarget(name, labels=None, *, tag=None, extra_tags=(), attach_spec_label=True)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
 | `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True)` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached` |
 | `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb`, `cached` |
 | `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash`, `cached` |
 
 Targets validate their inputs when constructed: `DockerTarget.name` must be an
-untagged repository name, its optional `tag` must be a valid OCI tag, its
-`attach_spec_label` must be a bool, and its optional runtime `labels` must be a
+untagged repository name, its optional `tag` must be a valid OCI tag,
+`extra_tags` must be a sequence of valid OCI tags (a bare string or other
+non-sequence container is rejected), its `attach_spec_label` must be a bool, and
+its optional runtime `labels` must be a
 valid label mapping outside the reserved `containerspec*` namespace,
 `RegistryTarget.name` must be an untagged repository name (a registry host and
 `:port` are allowed), its optional `tag` must be a valid OCI tag, `path` must be a
@@ -319,11 +321,31 @@ tag, so changing them alone reuses the cached image without relabeling it.
 `attach_spec_label` (default `True`) applies the canonical
 `containerspec.image_spec` label (exported as `SPEC_LABEL`) last so it cannot be
 overridden; `False` exports only `labels` and leaves labels inherited from a
-parent image in place. An explicit `tag` is a mutable local reference: it is
-never served from the local target cache and every build exports fresh. With
-`tag=None`, a cached image is a hit only when its own `SPEC_LABEL` matches the
-target's `attach_spec_label` policy, so switching that option rebuilds once
-instead of reusing an image with the wrong label state.
+parent image in place.
+
+`DockerTarget.extra_tags` adds further local daemon aliases beside the resolved
+primary tag. Each `{name}:{extra_tag}` is applied on a fresh export and again on
+a cache hit, so a mutable alias such as `latest` or `dev` can follow a
+content-hashed image without making the primary tag mutable or bypassing the
+cache. An alias already pointing at the image costs no tag request, an alias
+that spells the resolved primary tag is skipped, and a failed tag fails the
+build rather than returning a partly tagged image. `BuiltImage.tag` stays the
+primary reference, and `extra_tags` never enters `content_hash()` or `tag()`.
+
+The local cache decision follows `tag` and `attach_spec_label`:
+
+| `tag` | `attach_spec_label` | Primary reference | Local cache |
+|-------|---------------------|-------------------|-------------|
+| `None` | `True` | `{name}:sha-{hash[:16]}` | Hit only when the image carries this build's own `SPEC_LABEL` |
+| `None` | `False` | `{name}:sha-{hash[:16]}` | Hit when the image does not carry that self `SPEC_LABEL`, including an image with an inherited parent `SPEC_LABEL` |
+| explicit | `True` | `{name}:{tag}` | Never consulted; every build exports fresh |
+| explicit | `False` | `{name}:{tag}` | Never consulted; every build exports fresh |
+
+Switching `attach_spec_label` in either direction therefore exports exactly once
+instead of reusing an image with the wrong label state, and any effective
+`extra_tags` are then applied to the image the build exports or reuses. A Docker
+image export needs `BuildKitBackend` or `DockerBackend`; `BuildahBackend` does
+not support `output_type="docker"`.
 
 `PushedImage` describes a registry push. `tag` is the full pushed reference
 (`{name}:{tag}`), `digest` is the manifest or image-index digest Buildx reported
@@ -561,9 +583,10 @@ assert built.tag == spec.tag(
   `content_hash()`/`tag()`. See [Stage targeting and cache
   bypass](#stage-targeting-and-cache-bypass).
 
-Runtime `DockerTarget.labels` are non-hashing: a labels-only change returns the
-cached image unchanged, because the tag is unchanged and the image is not
-relabeled.
+Runtime `DockerTarget.labels` and `DockerTarget.extra_tags` are non-hashing: a
+labels-only change returns the cached image unchanged because the tag is
+unchanged and the image is not relabeled, while extra aliases are applied to
+whichever image the build exports or reuses.
 
 ### Stage targeting and cache bypass
 

@@ -106,6 +106,7 @@ from containerspec.targets import (
     PreflightTarget,
     PushedImage,
     RegistryTarget,
+    ensure_docker_extra_tags,
 )
 from containerspec.validation import (
     SpecValidationError,
@@ -696,6 +697,13 @@ def collect_output_redactions(
     return replacements
 
 
+def _extra_tag_log_fields(extra_tags: Sequence[str], *, repository: str) -> dict[str, Any]:
+    """Return the redacted extra local aliases describing a build's image, when any apply."""
+    if not extra_tags:
+        return {}
+    return {"extra_tags": [redact_text(f"{repository}:{extra_tag}") for extra_tag in extra_tags]}
+
+
 def _mark_cache_hit(result: object) -> object:
     """Report a cache hit on a built-in result dataclass returned by a custom target.
 
@@ -1010,7 +1018,12 @@ async def execute_build(
     because a cached image under a mutable reference would not describe this
     build. A content-hashed ``DockerTarget`` stays cacheable, and its cache lookup
     fails closed when the cached image's ``SPEC_LABEL`` does not match the
-    target's ``attach_spec_label`` policy.
+    target's ``attach_spec_label`` policy. A ``DockerTarget`` with effective
+    ``extra_tags`` applies them to the image a cache hit returns, on a worker
+    thread leasing the client, before the hit is reported; a tagging failure is a
+    build failure. ``containerspec.build.cache_hit`` and
+    ``containerspec.build.complete`` carry the redacted extra aliases only when
+    the target declares effective ones.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent
@@ -1166,6 +1179,13 @@ async def execute_build(
                 if isinstance(resolved_target, DockerTarget | RegistryTarget)
                 else f"{resolved_target.name}:sha-{hash_16}"
             )
+            docker_extra_tags: tuple[str, ...] = (
+                # The target owns the one definition of primary-tag overlap; the
+                # build reads it to decide whether a hit needs aliasing and what to log.
+                resolved_target._effective_extra_tags(tag)  # pyright: ignore[reportPrivateUsage]
+                if isinstance(resolved_target, DockerTarget)
+                else ()
+            )
             target_name = type(resolved_target).__name__
 
             logger.info(
@@ -1290,7 +1310,26 @@ async def execute_build(
                         abandoned_extra={"operation": "lookup_cache"},
                     )
                     if cached is not None:
-                        logger.info("containerspec.build.cache_hit", extra={"hash": hash_16})
+                        if isinstance(resolved_target, DockerTarget) and docker_extra_tags:
+                            await run_with_lease(
+                                client_owner,
+                                functools.partial(
+                                    ensure_docker_extra_tags,
+                                    resolved_target,
+                                    primary_tag=tag,
+                                    client=client,
+                                ),
+                                abandoned_extra={"operation": "apply_extra_tags"},
+                            )
+                        logger.info(
+                            "containerspec.build.cache_hit",
+                            extra={
+                                "hash": hash_16,
+                                **_extra_tag_log_fields(
+                                    docker_extra_tags, repository=resolved_target.name
+                                ),
+                            },
+                        )
                         return _mark_cache_hit(cached)
                 elif await run_with_lease(
                     client_owner,
@@ -1420,7 +1459,11 @@ async def execute_build(
                 if deferred_client is not None:
                     await close_docker_client(deferred_client, primary_failed=primary_failed)
 
-        complete_extra: dict[str, Any] = {"hash": hash_16, "tag": redact_text(tag)}
+        complete_extra: dict[str, Any] = {
+            "hash": hash_16,
+            "tag": redact_text(tag),
+            **_extra_tag_log_fields(docker_extra_tags, repository=resolved_target.name),
+        }
         if isinstance(result, PushedImage):
             complete_extra["digest_ref"] = redact_text(result.digest_ref)
         logger.info("containerspec.build.complete", extra=complete_extra)

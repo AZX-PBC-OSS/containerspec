@@ -278,6 +278,10 @@ class TestPublicApi:
                 id="target-attach-spec-label",
             ),
             pytest.param(
+                lambda: containerspec.DockerTarget("app", extra_tags=["not a tag"]),
+                id="target-extra-tags",
+            ),
+            pytest.param(
                 lambda: ImageSpec.from_registry("base").stopsignal("SIGSIGTERM"),
                 id="stopsignal",
             ),

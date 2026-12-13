@@ -2266,8 +2266,15 @@ class ImageSpec:
         and always exports fresh with ``cached=False``. A content-hashed target is
         reusable, but its cache lookup fails closed on the target's spec-label
         policy: an image is a hit only when its own ``SPEC_LABEL`` matches what
-        this build would attach, so toggling ``attach_spec_label`` exports once
-        instead of reusing an image with the wrong label state.
+        this build would attach, so toggling ``attach_spec_label`` in either
+        direction exports once instead of reusing an image with the wrong label
+        state. Extra local aliases from ``extra_tags`` are applied as
+        ``{name}:{extra_tag}`` on both a fresh export and a cache hit, so a
+        mutable alias such as ``latest`` can follow a content-hashed image without
+        making the primary tag mutable or disabling caching. An alias that spells
+        the resolved primary tag is skipped, and a failed alias tag fails the
+        build rather than returning a partly tagged image. ``extra_tags`` neither
+        enters ``content_hash()`` nor changes ``tag()``.
 
         Custom ``BuildTarget`` and ``BuildBackend`` implementations keep working
         unchanged with the other built-in targets on default builds:

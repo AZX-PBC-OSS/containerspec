@@ -1019,6 +1019,25 @@ def validate_image_tag(value: object, *, field: str = "tag") -> str:
     return value
 
 
+def validate_image_tags(value: object, *, field: str = "extra_tags") -> tuple[str, ...]:
+    """Validate a sequence of additional OCI image tags into a frozen tuple.
+
+    The container shape matters as much as the entries: a bare string is a
+    common way to pass one tag, but iterating it would silently accept
+    per-character tags as the sequence type, so strings, bytes, and other
+    non-sequence containers are rejected with ``TypeError``. Tags are validated
+    individually and deduplicated case-sensitively in first-seen caller order,
+    which keeps deterministic alias application and isolates the target from a
+    caller mutating its own list afterwards.
+    """
+    if isinstance(value, str | bytes | bytearray) or not isinstance(value, Sequence):
+        raise TypeError(f"{field} must be a sequence of image tags, got {type(value).__name__}")
+    entries = cast(Sequence[object], value)
+    return tuple(
+        dict.fromkeys(validate_image_tag(element, field=f"{field} entry") for element in entries)
+    )
+
+
 def validate_tagged_image_ref(value: object, *, field: str = "image reference") -> str:
     """Validate a repository reference that names an explicit tag, never a digest.
 

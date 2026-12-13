@@ -27,6 +27,7 @@ from containerspec.validation import (
     validate_dockerfile_header,
     validate_image_ref,
     validate_image_tag,
+    validate_image_tags,
     validate_label_key,
     validate_label_mapping,
     validate_mount_target,
@@ -1394,6 +1395,45 @@ def test_image_tag_accepts_the_oci_tag_grammar(tag: str) -> None:
 def test_image_tag_rejects_values_outside_the_oci_grammar(tag: Any, match: str) -> None:
     with pytest.raises(SpecValidationError, match=match):
         validate_image_tag(tag)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("latest", id="bare-string"),
+        pytest.param(b"latest", id="bytes"),
+        pytest.param(bytearray(b"latest"), id="bytearray"),
+        pytest.param({"latest"}, id="set"),
+        pytest.param({"latest": "ci"}, id="dict"),
+        pytest.param(iter(["latest"]), id="generator"),
+    ],
+)
+def test_image_tags_rejects_non_sequence_containers(value: Any) -> None:
+    with pytest.raises(TypeError, match="must be a sequence"):
+        validate_image_tags(value)
+
+
+def test_image_tags_validates_deduplicates_and_keeps_caller_order() -> None:
+    assert validate_image_tags(["latest", "Latest", "latest", "ci-scan"]) == (
+        "latest",
+        "Latest",
+        "ci-scan",
+    )
+
+
+def test_image_tags_rejects_an_invalid_entry_with_its_field() -> None:
+    with pytest.raises(SpecValidationError, match="extra_tags entry"):
+        validate_image_tags(["latest", "not a tag"])
+
+
+def test_image_tags_isolates_the_caller_sequence() -> None:
+    source = ["latest"]
+
+    validated = validate_image_tags(source)
+    source.append("ci-scan")
+
+    assert validated == ("latest",)
 
 
 @pytest.mark.parametrize(

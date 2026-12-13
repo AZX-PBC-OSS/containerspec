@@ -30,6 +30,7 @@ from containerspec import (
     BuildKitBackend,
     BuildTarget,
     BuiltImage,
+    DockerBackend,
     DockerTarget,
     FirecrackerRootfs,
     FirecrackerRootfsTarget,
@@ -377,6 +378,8 @@ class TestDockerTarget:
         with pytest.raises(TypeError):
             DockerTarget("warden/test", None, "dev")  # pyright: ignore[reportCallIssue]
         with pytest.raises(TypeError):
+            DockerTarget("warden/test", None, ("latest",))  # pyright: ignore[reportCallIssue]
+        with pytest.raises(TypeError):
             DockerTarget("warden/test", None, None, False)  # pyright: ignore[reportCallIssue]
 
     @pytest.mark.parametrize(
@@ -411,16 +414,79 @@ class TestDockerTarget:
     def test_legacy_hash_shapes_survive_the_default_options(self) -> None:
         assert hash(DockerTarget("app")) == hash(("app",))
         assert hash(DockerTarget("app", {"a": "1"})) == hash(("app", (("a", "1"),)))
+        assert hash(DockerTarget("app", extra_tags=())) == hash(("app",))
+        assert DockerTarget("app", extra_tags=()) == DockerTarget("app")
 
     def test_non_default_options_compare_and_hash_by_value(self) -> None:
         base = DockerTarget("app")
         explicit = DockerTarget("app", tag="dev")
         detached = DockerTarget("app", attach_spec_label=False)
+        aliased = DockerTarget("app", extra_tags=("latest",))
 
-        assert len({base, explicit, detached}) == 3
+        assert len({base, explicit, detached, aliased}) == 4
         assert explicit == DockerTarget("app", tag="dev")
         assert hash(explicit) == hash(DockerTarget("app", tag="dev"))
         assert detached == DockerTarget("app", attach_spec_label=False)
+        assert aliased == DockerTarget("app", extra_tags=("latest",))
+        assert hash(aliased) == hash(DockerTarget("app", extra_tags=("latest",)))
+
+    @pytest.mark.parametrize(
+        "extra_tags",
+        [
+            pytest.param(None, id="none"),
+            pytest.param("latest", id="bare-string"),
+            pytest.param(b"latest", id="bytes"),
+            pytest.param(bytearray(b"latest"), id="bytearray"),
+            pytest.param({"latest"}, id="set"),
+            pytest.param({"latest": "ci"}, id="dict"),
+            pytest.param(iter(["latest"]), id="generator"),
+        ],
+    )
+    def test_extra_tags_reject_non_sequence_containers(self, extra_tags: object) -> None:
+        with pytest.raises(TypeError, match="DockerTarget extra_tags"):
+            DockerTarget(
+                name="warden/test",
+                extra_tags=extra_tags,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("has space", id="space"),
+            pytest.param("a/b", id="slash"),
+            pytest.param("-leading", id="leading-dash"),
+            pytest.param("a" * 129, id="too-long"),
+            pytest.param(123, id="non-string"),
+        ],
+    )
+    def test_extra_tags_reject_invalid_entries(self, entry: object) -> None:
+        with pytest.raises(SpecValidationError, match=r"DockerTarget extra_tags entry"):
+            DockerTarget(
+                name="warden/test",
+                extra_tags=[entry],  # type: ignore[list-item]  # runtime type boundary
+            )
+
+    def test_extra_tags_deduplicate_case_sensitively_in_caller_order(self) -> None:
+        target = DockerTarget(
+            name="warden/test", extra_tags=["latest", "Latest", "latest", "ci-scan"]
+        )
+
+        assert target.extra_tags == ("latest", "Latest", "ci-scan")
+        assert isinstance(target.extra_tags, tuple)
+
+    def test_extra_tags_isolate_the_caller_sequence(self) -> None:
+        caller_tags = ["latest"]
+        target = DockerTarget(name="warden/test", extra_tags=caller_tags)
+
+        caller_tags.append("ci-scan")
+
+        assert target.extra_tags == ("latest",)
+
+    def test_extra_tags_preserve_primary_overlap_until_tag_resolution(self) -> None:
+        target = DockerTarget("warden/test", tag="dev", extra_tags=("dev", "latest"))
+
+        assert target.extra_tags == ("dev", "latest")
 
     def test_resolve_tag_uses_the_explicit_tag_or_the_content_hash(self) -> None:
         assert DockerTarget("warden/test").resolve_tag("abc123def4567890") == (
@@ -526,6 +592,25 @@ class TestDockerTarget:
             cached=True,
         )
         assert target.exists(hash=_SPEC_HASH_16, client=client) is True
+
+    def test_cache_reads_never_apply_extra_tags(self) -> None:
+        tag = f"warden/test:sha-{_SPEC_HASH_16}"
+        client = FakeDockerClient(
+            local_images={tag: "sha256:img"},
+            local_image_labels={tag: {SPEC_LABEL: _SPEC_JSON}},
+        )
+        target = DockerTarget(name="warden/test", extra_tags=("latest",))
+
+        assert target.lookup_cache(hash=_SPEC_HASH_16, client=client) is not None
+        assert target.exists(hash=_SPEC_HASH_16, client=client) is True
+        assert target.result_from_cache(hash=_SPEC_HASH_16, client=client) == BuiltImage(
+            tag=tag,
+            digest="sha256:img",
+            cached=True,
+        )
+
+        assert client.images.tag_calls == []
+        assert "warden/test:latest" not in client.images.local_images
 
     def test_exists_true_when_image_in_daemon(self) -> None:
         tag = f"warden/test:sha-{_SPEC_HASH_16}"
@@ -911,6 +996,191 @@ class TestDockerTarget:
 
         assert backend.calls[0]["tag"] == "warden/test:sha-abc123def4567890"
         assert result == BuiltImage(tag="warden/test:sha-abc123def4567890", digest=None)
+
+    @pytest.mark.asyncio
+    async def test_export_with_extra_tags_fails_before_the_backend_without_a_client(
+        self,
+    ) -> None:
+        backend = FakeBackend()
+        target = DockerTarget(name="warden/test", extra_tags=("latest",))
+
+        with pytest.raises(BuildError, match="requires a Docker client"):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json=_SPEC_JSON,
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_export_applies_missing_aliases_and_skips_ones_already_present(
+        self,
+    ) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient(
+            local_images={tag: "sha256:img", "warden/test:nightly": "sha256:img"},
+            local_image_labels={tag: {SPEC_LABEL: _SPEC_JSON}},
+        )
+        target = DockerTarget(name="warden/test", extra_tags=("nightly", "latest"))
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag=tag,
+            canonical_json=_SPEC_JSON,
+            client=client,
+            backend=FakeBackend(),
+            pull=False,
+        )
+
+        assert result == BuiltImage(tag=tag, digest="sha256:img")
+        # One daemon read serves both the alias check and the digest.
+        assert client.images.get_calls == [tag]
+        assert client.images.tag_calls == [("warden/test", "latest")]
+        assert client.images.local_images["warden/test:latest"] == "sha256:img"
+
+    @pytest.mark.asyncio
+    async def test_export_applies_extra_tags_with_a_legacy_shape_backend(self) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient(local_images={tag: "sha256:img"})
+        backend = LegacyShapeBackend()
+
+        await DockerTarget(name="warden/test", extra_tags=("latest",)).export(
+            dockerfile="FROM base\n",
+            tag=tag,
+            canonical_json=_SPEC_JSON,
+            client=client,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+        )
+
+        assert backend.calls[0]["tag"] == tag
+        assert client.images.tag_calls == [("warden/test", "latest")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tag", "extra_tags"),
+        [
+            pytest.param("warden/test:dev", ("dev", "latest"), id="explicit-tag"),
+            pytest.param(
+                f"warden/test:sha-{_SPEC_HASH_16}",
+                (f"sha-{_SPEC_HASH_16}", "latest"),
+                id="content-hashed-tag",
+            ),
+        ],
+    )
+    async def test_export_drops_an_alias_that_spells_the_primary_tag(
+        self, tag: str, extra_tags: tuple[str, ...]
+    ) -> None:
+        client = FakeDockerClient(local_images={tag: "sha256:img"})
+
+        await DockerTarget(name="warden/test", extra_tags=extra_tags).export(
+            dockerfile="FROM base\n",
+            tag=tag,
+            canonical_json=_SPEC_JSON,
+            client=client,
+            backend=FakeBackend(),
+            pull=False,
+        )
+
+        assert client.images.tag_calls == [("warden/test", "latest")]
+
+    @pytest.mark.asyncio
+    async def test_export_with_only_an_overlapping_alias_keeps_the_advisory_digest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tag = f"warden/test:sha-{_SPEC_HASH_16}"
+        client = FakeDockerClient(get_error=RuntimeError("image vanished"))
+
+        with caplog.at_level(logging.WARNING, logger="containerspec"):
+            result = await DockerTarget(
+                name="warden/test", extra_tags=(f"sha-{_SPEC_HASH_16}",)
+            ).export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                canonical_json=_SPEC_JSON,
+                client=client,
+                backend=FakeBackend(),
+                pull=False,
+            )
+
+        assert result.digest is None
+        assert client.images.tag_calls == []
+        assert len(log_records(caplog, "containerspec.docker.digest_unavailable")) == 1
+
+    @pytest.mark.asyncio
+    async def test_export_fails_closed_when_the_built_image_cannot_be_read(self) -> None:
+        cause = RuntimeError("daemon unavailable")
+        client = FakeDockerClient(get_error=cause)
+
+        with pytest.raises(BuildError, match="Could not read") as exc_info:
+            await DockerTarget(name="warden/test", extra_tags=("latest",)).export(
+                dockerfile="FROM base\n",
+                tag="warden/test:sha-abc123def4567890",
+                canonical_json=_SPEC_JSON,
+                client=client,
+                backend=FakeBackend(),
+                pull=False,
+            )
+
+        assert exc_info.value.__cause__ is cause
+
+    @pytest.mark.asyncio
+    async def test_export_fails_closed_when_an_alias_cannot_be_tagged(self) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        cause = RuntimeError("daemon refused")
+        client = FakeDockerClient(local_images={tag: "sha256:img"}, tag_error=cause)
+
+        with pytest.raises(BuildError, match=f"{tag} as warden/test:latest") as exc_info:
+            await DockerTarget(name="warden/test", extra_tags=("latest",)).export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                canonical_json=_SPEC_JSON,
+                client=client,
+                backend=FakeBackend(),
+                pull=False,
+            )
+
+        assert exc_info.value.__cause__ is cause
+        assert "earlier extra_tags aliases may already have been applied" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_export_fails_closed_when_docker_does_not_confirm_an_alias(self) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient(local_images={tag: "sha256:img"}, tag_return=False)
+
+        with pytest.raises(BuildError, match="did not confirm tagging") as exc_info:
+            await DockerTarget(name="warden/test", extra_tags=("latest",)).export(
+                dockerfile="FROM base\n",
+                tag=tag,
+                canonical_json=_SPEC_JSON,
+                client=client,
+                backend=FakeBackend(),
+                pull=False,
+            )
+
+        assert exc_info.value.__cause__ is None
+
+    @pytest.mark.asyncio
+    async def test_export_uses_the_docker_backend_client_for_extra_tags(self) -> None:
+        tag = "warden/test:sha-abc123def4567890"
+        client = FakeDockerClient()
+
+        result = await DockerTarget(name="warden/test", extra_tags=("latest",)).export(
+            dockerfile="FROM base\n",
+            tag=tag,
+            canonical_json=_SPEC_JSON,
+            client=None,
+            backend=DockerBackend(client=client),
+            pull=False,
+        )
+
+        assert result.tag == tag
+        assert client.images.get_calls == [tag]
+        assert client.images.tag_calls == [("warden/test", "latest")]
 
 
 class TestPushedImage:

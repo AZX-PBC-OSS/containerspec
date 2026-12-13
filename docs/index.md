@@ -65,9 +65,17 @@ reuse the same configuration without rebuilding from scratch.
   identity as SHA-256 fingerprints only, so raw values never land in labels or
   sidecars; they are not a secret channel — use `SecretMount` with an external
   `--secret` for credentials.
-- **Runtime-only image labels and external caches** — `DockerTarget(labels=...)`
-  and `RegistryTarget(labels=...)` attach non-hashing labels such as CI
-  metadata, and
+- **Runtime-only image labels, local aliases, and external caches**:
+  `DockerTarget(labels=..., extra_tags=...)` and
+  `RegistryTarget(labels=...)` attach non-hashing labels such as CI metadata;
+  `extra_tags` adds local daemon aliases such as `latest` on both fresh exports
+  and cache hits while `BuiltImage.tag` stays the content-hashed (or explicit)
+  primary reference. An explicit `DockerTarget` tag bypasses the local cache;
+  with `tag=None` the cache honours the image's own `containerspec.image_spec`
+  label against `attach_spec_label`, so switching that option rebuilds once
+  instead of reusing an image with the wrong label state. A Docker image export
+  needs `BuildKitBackend` or `DockerBackend`, because `BuildahBackend` does not
+  support `output_type="docker"`.
   `BuildKitBackend(cache_from=..., cache_to=...)` wires external Buildx caches
   (exporting with `cache_to` requires a `docker-container` or `remote` buildx
   driver rather than the stock `docker` driver);

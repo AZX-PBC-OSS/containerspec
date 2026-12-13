@@ -10,7 +10,7 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence, Set
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args, runtime_checkable
@@ -53,6 +53,7 @@ from containerspec.validation import (
     validate_build_cache_controls,
     validate_image_ref,
     validate_image_tag,
+    validate_image_tags,
     validate_label_mapping,
     validate_oci_digest,
     validate_platform,
@@ -657,6 +658,85 @@ def _image_carries_matching_spec_label(image: Any, hash_16: str) -> bool:
     return hash_canonical_json(spec_label)[:16] == hash_16
 
 
+def _image_tag_refs(image: Any) -> set[str]:
+    """Return the local references ``image`` already carries.
+
+    docker-py exposes ``Image.tags`` from the daemon's ``RepoTags``, which can be
+    absent. Anything that is not a sequence or set of strings counts as unknown,
+    so the caller tags rather than assuming an alias is already in place.
+    """
+    tags = getattr(image, "tags", None)
+    if isinstance(tags, str | bytes | bytearray) or not isinstance(tags, Sequence | Set):
+        return set()
+    return {tag for tag in cast(Sequence[object] | Set[object], tags) if isinstance(tag, str)}
+
+
+def _apply_extra_tags_to_image(
+    image: Any,
+    *,
+    repository: str,
+    primary_tag: str,
+    extra_tags: Sequence[str],
+) -> None:
+    """Tag ``image`` with each additional local alias it does not already carry.
+
+    ``image.tag`` is an idempotent Engine overwrite, so a stale alias moves to
+    this image in one request without the extra ``images.get`` a pre-inspection
+    would cost. A failure leaves the requested alias set incomplete and is
+    reported rather than retried: earlier aliases may already point here, so the
+    image cannot be treated as fully published.
+    """
+    existing_tags = _image_tag_refs(image)
+    for extra_tag in extra_tags:
+        full_ref = f"{repository}:{extra_tag}"
+        if full_ref in existing_tags:
+            continue
+        try:
+            tagged = image.tag(repository=repository, tag=extra_tag)
+        except Exception as exc:
+            raise BuildError(
+                f"Could not tag {primary_tag} as {full_ref}; any earlier extra_tags "
+                "aliases may already have been applied"
+            ) from exc
+        if tagged is not True:
+            raise BuildError(
+                f"Docker did not confirm tagging {primary_tag} as {full_ref}; any earlier "
+                "extra_tags aliases may already have been applied"
+            )
+
+
+def ensure_docker_extra_tags(target: DockerTarget, *, primary_tag: str, client: Any) -> str | None:
+    """Apply ``target``'s extra local aliases to the image at ``primary_tag``.
+
+    Returns the image ID the daemon reported so a fresh export can reuse this
+    single ``images.get`` as its digest lookup. A failed lookup or tag fails
+    closed with ``BuildError``: a requested alias is part of the published state,
+    so a partially tagged image must never look like a successful build.
+
+    Blocking: call from a worker thread that leases ``client``.
+    """
+    # The target keeps the one definition of primary-tag overlap, so this helper
+    # reads it rather than restating the filter on a different code path.
+    extra_tags = target._effective_extra_tags(  # pyright: ignore[reportPrivateUsage]
+        primary_tag
+    )
+    if not extra_tags:
+        return None
+    try:
+        image = client.images.get(primary_tag)
+    except Exception as exc:
+        raise BuildError(
+            f"Could not read {primary_tag} from the Docker daemon to apply extra_tags"
+        ) from exc
+    _apply_extra_tags_to_image(
+        image,
+        repository=target.name,
+        primary_tag=primary_tag,
+        extra_tags=extra_tags,
+    )
+    return _extract_image_id(image)
+
+
 @dataclass(frozen=True)
 class DockerTarget:
     """Build and load into a Docker daemon.
@@ -666,44 +746,76 @@ class DockerTarget:
     already exists; an explicit ``tag`` is a mutable reference the caller owns, so
     every build exports fresh and never reads or writes that cache.
 
+    ``extra_tags`` adds further local aliases, applied as ``{name}:{extra_tag}``
+    both on a fresh export and on a cache hit, so a mutable alias such as
+    ``latest`` or ``dev`` can follow a content-hashed image without making the
+    primary tag mutable or bypassing the cache. An alias equal to the resolved
+    primary tag is dropped so one ``extra_tags`` tuple can be shared across
+    targets. Aliases already pointing at the image cost no tag request; a
+    failed tag fails the build instead of returning a partly tagged image.
+
     ``labels`` attach runtime-only image labels such as CI metadata. They are
     applied when an image is exported but never enter ``content_hash()`` or
     ``tag()``, so changing them alone reuses the cached image without relabeling
     it. ``attach_spec_label`` decides whether the canonical spec label is merged
-    last and made unoverridable; ``False`` exports only ``labels``.
+    last and made unoverridable; ``False`` exports only ``labels`` and leaves
+    labels inherited from a parent image in place.
 
-    The local cache fails closed on this target's label policy: a content-hashed
-    image is a hit only when its own ``SPEC_LABEL`` matches what this build would
-    attach. Switching ``attach_spec_label`` therefore exports exactly once
-    instead of reusing an image with the wrong label state.
+    The local cache follows the ``(tag, attach_spec_label)`` state: an explicit
+    tag bypasses the cache and exports fresh on every build;
+    ``tag=None, attach_spec_label=True`` hits only an image whose own
+    ``SPEC_LABEL`` matches this build's content hash;
+    ``tag=None, attach_spec_label=False`` hits an image without that self label
+    and misses one left by an attached build. Switching ``attach_spec_label`` in
+    either direction therefore exports exactly once instead of reusing an image
+    with the wrong label state. ``extra_tags`` never changes these decisions; it
+    only decides which aliases the resulting image carries.
+
+    A Docker image export needs ``BuildKitBackend`` or ``DockerBackend``;
+    ``BuildahBackend`` does not support ``output_type="docker"``.
     """
 
     name: str
     labels: Mapping[str, str] | None = None
     _: KW_ONLY
     tag: str | None = None
+    extra_tags: Sequence[str] = ()
     attach_spec_label: bool = True
 
     def __post_init__(self) -> None:
         validate_repo_name(self.name, field="DockerTarget name")
         if self.tag is not None:
             validate_image_tag(self.tag, field="DockerTarget tag")
+        object.__setattr__(
+            self,
+            "extra_tags",
+            validate_image_tags(self.extra_tags, field="DockerTarget extra_tags"),
+        )
         validate_bool(self.attach_spec_label, field="DockerTarget attach_spec_label")
         object.__setattr__(self, "labels", _freeze_runtime_labels(self.labels))
 
     def __hash__(self) -> int:
         # Preserve the original dataclass hash shapes for the legacy default state.
-        if self.tag is None and self.attach_spec_label:
+        if self.tag is None and not self.extra_tags and self.attach_spec_label:
             if self.labels is None:
                 return hash((self.name,))
             # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
             return hash((self.name, tuple(self.labels.items())))
         labels = () if self.labels is None else tuple(self.labels.items())
-        return hash((self.name, labels, self.tag, self.attach_spec_label))
+        return hash((self.name, labels, self.tag, self.extra_tags, self.attach_spec_label))
 
     @property
     def needs_client(self) -> bool:
         return True
+
+    def _effective_extra_tags(self, primary_tag: str) -> tuple[str, ...]:
+        """Return the extra aliases that differ from the resolved ``primary_tag``.
+
+        Filtering here rather than at construction handles both a static overlap
+        (``tag="dev", extra_tags=("dev",)``) and a dynamic one where the alias
+        happens to spell the content hash (``extra_tags=(f"sha-{hash_16}",)``).
+        """
+        return tuple(tag for tag in self.extra_tags if f"{self.name}:{tag}" != primary_tag)
 
     def resolve_tag(self, hash_16: str) -> str:
         """Return the local image reference for content-hash prefix ``hash_16``.
@@ -721,7 +833,8 @@ class DockerTarget:
         decides the hit: ``attach_spec_label=True`` requires the label this build
         would attach, and ``attach_spec_label=False`` requires its absence, so
         switching the option exports once instead of reusing an image whose label
-        state contradicts the target.
+        state contradicts the target. Cache lookup never applies ``extra_tags``;
+        that happens on the build path so a read-only probe cannot mutate aliases.
 
         Returns ``None`` on a cache miss (``ImageNotFound`` or no client). Other
         daemon or transport errors propagate instead of masquerading as a miss.
@@ -758,6 +871,24 @@ class DockerTarget:
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
     ) -> BuiltImage:
+        """Export the image and then apply any additional local aliases.
+
+        ``extra_tags`` are applied after ``backend.solve_and_export`` through one
+        leased daemon lookup, so backends stay unaware of them. Without effective
+        extras that lookup stays advisory: a daemon that cannot report the image
+        ID yields ``digest=None`` instead of failing a completed build. With
+        extras it is part of the export contract and fails closed.
+        """
+        from containerspec.backends import DockerBackend, docker_client_lease
+
+        effective_extra_tags = self._effective_extra_tags(tag)
+        effective_client = client
+        if effective_client is None and isinstance(backend, DockerBackend):
+            # The fallback backend may hold the only daemon connection this call
+            # can use, so alias tagging must not report a missing client for it.
+            effective_client = backend.client
+        if effective_extra_tags and effective_client is None:
+            raise BuildError(f"Applying DockerTarget extra_tags to {tag} requires a Docker client")
         solve_kwargs: dict[str, Any] = {
             "dockerfile": dockerfile,
             "tag": tag,
@@ -778,18 +909,28 @@ class DockerTarget:
                 no_cache_filter=no_cache_filter,
             ),
         }
-        from containerspec.backends import DockerBackend, docker_client_lease
-
         if isinstance(backend, DockerBackend):
             # Forward the build's client so the fallback build reuses its daemon
             # connection instead of opening another one.
             solve_kwargs["client"] = client
         await backend.solve_and_export(**solve_kwargs)
-        digest = await run_with_lease(
-            docker_client_lease(client),
-            functools.partial(_resolve_local_image_digest, client, tag),
-            abandoned_extra={"operation": "resolve_local_digest"},
-        )
+        if effective_extra_tags:
+            digest = await run_with_lease(
+                docker_client_lease(effective_client),
+                functools.partial(
+                    ensure_docker_extra_tags,
+                    self,
+                    primary_tag=tag,
+                    client=effective_client,
+                ),
+                abandoned_extra={"operation": "apply_extra_tags"},
+            )
+        else:
+            digest = await run_with_lease(
+                docker_client_lease(client),
+                functools.partial(_resolve_local_image_digest, client, tag),
+                abandoned_extra={"operation": "resolve_local_digest"},
+            )
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:

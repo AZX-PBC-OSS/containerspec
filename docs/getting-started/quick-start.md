@@ -184,6 +184,94 @@ files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
 
+### Build-time variables in copied sources
+
+Pass `expand=True` to `copy_from_stage()` or `copy_from_image()` to allow strict
+`$NAME` and `${NAME}` build-time variable references in `src`:
+
+```python
+runtime = (
+    ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+    .arg("APP")
+    .copy_from_stage(builder_stage, "/app/$APP/dist", "/usr/share/nginx/html", expand=True)
+)
+```
+
+Only those two reference forms are accepted; shell expansion modifiers such as
+`${APP:-fallback}`, command substitution, a lone `$`, quotes, backslashes,
+whitespace, and newlines raise `ValueError`. `dest` and a `copy_from_image()`
+image reference always stay literal. Each reference resolves from the `ARG` and
+`ENV` values in scope before the copy; declare it in the stage with `arg()` and
+supply a value through `build(build_args=...)` or `--build-arg` (omitting the
+in-stage `arg()` keeps `--build-arg` out of stage scope). BuildKit expands an
+unset variable to an empty string and collapses adjacent separators: a mid-path
+reference (`/app/$APP/dist` -> `/app/dist`) can fail the build when the
+shortened path does not exist, whereas a trailing reference (`/out/$APP` ->
+`/out/`) widens the copy to the entire parent directory.
+Because `expand=True` is part of the layer's identity, it changes
+`content_hash()` and appears as `, expand=True` in the generated comment, while
+the default `expand=False` keeps existing specs byte-identical.
+
+### File-global build arguments
+
+`global_arg()` declares an `ARG` once for the whole Dockerfile. It renders
+before the first `FROM`, after `# syntax=` and any `header`, and is shared by
+every stage the file emits:
+
+```python
+from containerspec import Arg, DockerfileSpec, ImageSpec
+
+base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+builder = (
+    ImageSpec.from_stage(base.with_stage("base"))
+    .arg("APP")
+    .run_commands("mkdir -p /out/$APP")
+    .with_stage("builder")
+)
+runtime = (
+    ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+    .arg("APP")
+    .copy_from_stage(builder, "/out/$APP", "/usr/share/nginx/html", expand=True)
+)
+
+df = DockerfileSpec.from_stages(
+    runtime.with_stage("runtime"), global_args=[Arg("REGION", "eu-west-1")]
+)
+print(df.to_dockerfile())
+```
+
+The merged prelude renders in declaration order, with `from_stages(global_args=)`
+first and then declarations on emitted stages:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+ARG REGION=eu-west-1
+ARG APP=app1
+
+FROM alpine:3.20 AS base
+...
+```
+
+Scope follows Docker's own rule: a global declaration is **not** injected into
+any stage, because `ARG` scope resets at every `FROM`. A stage that reads the
+value still declares it with `.arg("APP")`; that bare in-stage declaration is
+the explicit hand-off from the file-global default to the stage. Redeclaring
+the same name inside a stage with a different default is allowed because the two
+live in different scopes.
+
+A name may appear only once in the prelude. Exact duplicates collapse in
+first-seen order; a repeated name with a different default or `expand` raises
+`ValueError` naming the argument but never echoing either value. The prelude is
+root identity, so changing a global `ARG` changes `content_hash()` and `tag()`
+for every target that renders the file, including a targeted build of an
+unrelated stage. Nested stage hashes stay prelude-free, and omitting global
+`ARG`s keeps rendering and hashing byte-identical to previous releases.
+
+`ARG` is not a secret channel: Docker records build-argument values in image
+history and provenance. Keep credentials out of global defaults and
+`build_args=`, and use a `SecretMount` with an external `--secret` instead.
+Sensitive global defaults are still redacted from build diagnostics.
+
 ### Multi-target Dockerfiles
 
 Sibling images that share upstream stages (an `api` and a `worker` built from
@@ -232,9 +320,11 @@ only one target and its upstream stages.
 
 `DockerfileSpec` renders and pins the file only, and strips any suppressed inner
 `stage_name` recursively across `targets`, `stages`, `stage(name)`, and nested
-stages so every handle shares one emitted identity. `build()`, `content_hash()`,
-and `tag()` stay on `ImageSpec`, so a target is built and tagged through its
-stage and shares that emitted stage's cache identity.
+stages so every handle shares one emitted identity. It also merges and binds the
+file-global `ARG` prelude across those handles, so `df.stage("api").spec`
+renders and hashes exactly the prelude `df.to_dockerfile()` emits. `build()`,
+`content_hash()`, and `tag()` stay on `ImageSpec`, so a target is built and
+tagged through its stage and shares that emitted stage's cache identity.
 
 ## Stage targeting and cache bypass
 
@@ -273,8 +363,13 @@ assert rebuilt.cached is False
   suppressed inner `stage_name` removed, so a targeted build's tag matches
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
   and matches a standalone build of the stage for the standard `stage_name=None`
-  `.with_stage(...)` idiom (while differing if a nested spec carries its own
-  `stage_name`); the returned
+  `.with_stage(...)` idiom when the file declares no global `ARG` (while
+  differing if a nested spec carries its own `stage_name`). The file-global
+  `ARG` prelude is the one shared exception: it
+  belongs to the whole file, so changing a global `ARG` on any stage invalidates
+  every target's identity. The targeted build still renders that same prelude,
+  so its Dockerfile and hash stay consistent with the committed whole file; the
+  returned
   `BuiltImage.uid`/`hf_home` come from the selected stage rather than the final
   runtime stage. The build also stages and renders only that reachable subgraph,
   whose final stage is `FROM ... AS <selected stage>`, so a downstream or
@@ -1226,11 +1321,14 @@ Key portable rendering and user-switching behaviors:
   produces a distinct content hash and tag matching `DockerBackend`
   (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
   root identity exactly as `build()` forwards them, while `target_stage` hashes
-  just the selected stage and its transitive upstream stages with any suppressed
-  inner `stage_name` removed, matching direct standalone hashing for the
-  standard `stage_name=None` `.with_stage(...)` idiom (while differing if a
-  nested spec carries its own `stage_name`; nested stage hashes stay
-  invocation-independent). `build()` automatically passes the backend's
+  the selected stage and its transitive upstream stages with any suppressed
+  inner `stage_name` removed plus the file-global `ARG` prelude, matching direct
+  standalone hashing for the standard `stage_name=None` `.with_stage(...)` idiom
+  when the file declares no global `ARG` (while differing if a nested spec
+  carries its own `stage_name`; nested stage hashes stay
+  invocation-independent). Because the prelude belongs to the whole file, a
+  global `ARG` change on any stage changes every target's hash and tag.
+  `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read
@@ -1307,11 +1405,58 @@ as a doc comment. Blank lines become a bare `#`, lines already starting with
 `#` are kept, and every other line is prefixed with `# `. A header cannot
 declare a parser directive: `syntax=`, `escape=`, and `check=` are rejected
 (pass `syntax=` for the real directive). `comments=False` removes only the
-generated annotations; `# syntax=`, the header, and `#`/`#!` lines inside a
-`run_script()` heredoc body stay intact, and an annotation-only layer leaves no
-blank separator behind. Both options are presentation-only: `content_hash()`,
-`tag()`, and `build()` are unaffected, the canonical payload is unchanged, and
-the defaults render byte-identically to previous releases.
+generated annotations; `# syntax=`, the header, stage comments, instruction
+comments, and `#`/`#!` lines inside a `run_script()` heredoc body stay intact,
+and an annotation-only layer leaves no blank separator behind. Every option is
+presentation-only: `content_hash()`, `tag()`, and `build()` are unaffected, the
+canonical payload is unchanged, and the defaults render byte-identically to
+previous releases.
+
+#### Stage and instruction comments
+
+A comment that explains one stage or one instruction belongs next to it. Pass
+`comment=` to `from_registry()`, `from_stage()`, or `with_stage()` for lines above
+that stage's `FROM`, and call `.comment()` before the instruction it explains:
+
+```python
+spec = (
+    ImageSpec.from_registry(
+        "python:3.12-slim",
+        pin_digest=False,
+        comment="Runtime image; the builder stage is not shipped.",
+    )
+    .comment("Stop containers with SIGTERM so workers drain in-flight jobs.")
+    .stopsignal("SIGTERM")
+    .cmd(["python", "-m", "app"])
+)
+print(spec.to_dockerfile(comments=False))
+# # syntax=docker/dockerfile:1.7
+#
+# # Runtime image; the builder stage is not shipped.
+# FROM python:3.12-slim
+#
+# # Stop containers with SIGTERM so workers drain in-flight jobs.
+# STOPSIGNAL SIGTERM
+#
+# CMD ["python", "-m", "app"]
+```
+
+`.comment()` pre-attaches to the next instruction added in the chain, so the
+rationale reads top to bottom next to the step it explains; consecutive calls
+share one slot, and a comment attached after the last layer trails the stage.
+Text is normalized exactly like `header=`, and a line that would declare a
+parser directive (`syntax=`, `escape=`, `check=`) is rejected, because a stage
+comment can land on line 1 when `syntax=None`, `header=None`, and no global
+`ARG` is declared. `from_stage()` never inherits the parent stage's comment, and
+`with_stage(comment=...)` replaces the spec's own comment while `with_stage()`
+keeps it.
+
+Comments are presentation-only: adding, editing, or removing one leaves
+`content_hash()`, `tag()`, and the build-context Dockerfile a backend builds
+byte-identical, and they stay visible under `comments=False`, which suppresses
+only the generated annotations. Two identical stages that differ only in
+comments still deduplicate to one emitted stage, and the first emitted comment
+wins.
 
 ### Build arguments, platform, pull, and pre-resolved digests
 

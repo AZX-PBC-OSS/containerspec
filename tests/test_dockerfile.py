@@ -451,6 +451,82 @@ class TestDockerfile:
         with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
             spec.to_dockerfile(buildkit=False)
 
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_copy_from_stage_renders_expandable_sources_verbatim(self, buildkit: bool) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/$APP/dist", "/srv/", expand=True
+        )
+
+        dockerfile = runtime.to_dockerfile(buildkit=buildkit)
+
+        assert '# copy_from_stage("builder", "/app/$APP/dist", "/srv/", expand=True)' in dockerfile
+        assert "COPY --from=builder /app/$APP/dist /srv/" in dockerfile
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_copy_from_image_renders_expandable_sources_verbatim(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True
+        )
+
+        dockerfile = spec.to_dockerfile(buildkit=buildkit)
+
+        assert (
+            '# copy_from_image("ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True)'
+            in dockerfile
+        )
+        assert "COPY --from=ghcr.io/acme/tools:1.2 /bin/${SERVICE} /opt/" in dockerfile
+
+    def test_expanded_copy_survives_comments_false(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True
+        )
+
+        dockerfile = spec.to_dockerfile(comments=False)
+
+        assert "COPY --from=ghcr.io/acme/tools:1.2 /bin/${SERVICE} /opt/" in dockerfile
+        assert "copy_from_image(" not in dockerfile
+
+    def test_copy_comment_omits_expand_when_not_opted_in(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/dist", "/srv/"
+        )
+
+        dockerfile = runtime.to_dockerfile()
+
+        assert '# copy_from_stage("builder", "/app/dist", "/srv/")' in dockerfile
+        assert "expand=True" not in dockerfile
+
+    def test_copy_from_image_comment_omits_expand_when_not_opted_in(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/tool", "/opt/"
+        )
+
+        dockerfile = spec.to_dockerfile()
+
+        assert '# copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/opt/")' in dockerfile
+        assert "expand=True" not in dockerfile
+
+    def test_multi_source_expand_comment_orders_options(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage,
+            ["/a/$APP", "/b/${LIB}/"],
+            "/srv/",
+            chown="0:0",
+            chmod="755",
+            expand=True,
+        )
+
+        dockerfile = runtime.to_dockerfile()
+
+        assert (
+            '# copy_from_stage("builder", ["/a/$APP", "/b/${LIB}/"], "/srv/", '
+            'chown="0:0", chmod="0755", expand=True)'
+        ) in dockerfile
+        assert "COPY --from=builder --chown=0:0 --chmod=0755 /a/$APP /b/${LIB}/ /srv/" in dockerfile
+
     def test_cmd_none_renders_comment_only(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).cmd(None)
         df = spec.to_dockerfile()
@@ -4281,6 +4357,117 @@ class TestDockerfileHeaderPresentation:
         assert spec.to_dockerfile(comments=True) == spec.to_dockerfile()
 
 
+class TestGlobalArgPrelude:
+    """File-global ``ARG`` declarations render once before the first ``FROM``."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+
+    def test_prelude_follows_the_syntax_directive_and_precedes_the_stage(self) -> None:
+        assert (
+            self._spec()
+            .to_dockerfile()
+            .startswith("# syntax=docker/dockerfile:1.7\nARG APP=app1\n\nFROM alpine:3.20\n")
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_prelude_renders_in_both_rendering_modes(self, buildkit: bool) -> None:
+        df = self._spec().run_commands("echo hi").to_dockerfile(buildkit=buildkit)
+
+        assert df.count("ARG APP=app1") == 1
+        assert df.index("ARG APP=app1") < df.index("FROM alpine:3.20")
+        if not buildkit:
+            assert df.startswith("ARG APP=app1\n\nFROM alpine:3.20\n")
+
+    def test_header_precedes_the_prelude_with_one_blank_line_each(self) -> None:
+        df = self._spec().to_dockerfile(header=["Owner: platform"])
+
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\n"
+            "# Owner: platform\n"
+            "\n"
+            "ARG APP=app1\n"
+            "\n"
+            "FROM alpine:3.20\n"
+        )
+
+    def test_prelude_keeps_declaration_order_and_collapses_exact_duplicates(self) -> None:
+        spec = (
+            self._spec()
+            .global_arg("TIER", "web")
+            .global_arg("APP", "app1")
+            .global_arg("REGION", "eu")
+        )
+
+        lines = spec.to_dockerfile().splitlines()
+        prelude = [line for line in lines if line.startswith("ARG ")]
+
+        assert prelude == ["ARG APP=app1", "ARG TIER=web", "ARG REGION=eu"]
+
+    def test_prelude_has_no_generated_annotation_and_survives_comment_suppression(self) -> None:
+        df = self._spec().global_arg("NO_DEFAULT").to_dockerfile(comments=False)
+
+        assert "ARG APP=app1" in df
+        assert "ARG NO_DEFAULT\n" in df
+        assert "# arg(" not in df
+
+    def test_prelude_values_use_the_in_stage_arg_quoting_and_expansion_rules(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("LITERAL", "abc$def")
+            .global_arg("SUB", "$BASE/app", expand=True)
+            .global_arg("WITH_SPACES", "hello world")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert 'ARG LITERAL="abc\\$def"\n' in df
+        assert "ARG SUB=$BASE/app\n" in df
+        assert 'ARG WITH_SPACES="hello world"\n' in df
+
+    def test_multistage_prelude_is_emitted_once_before_the_first_stage(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("TIER", "web")
+            .copy_from_stage(base.with_stage("base"), "/app", "/app")
+        )
+
+        df = runtime.to_dockerfile()
+
+        assert df.count("ARG APP=app1") == 1
+        assert df.count("ARG TIER=web") == 1
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\nARG APP=app1\nARG TIER=web\n\nFROM alpine:3.20 AS base\n"
+        )
+
+    def test_global_arg_is_not_injected_into_a_stage_scope(self) -> None:
+        stage = self._spec().with_stage("base")
+        runtime = ImageSpec.from_stage(stage).run_commands('echo "$APP"')
+
+        runtime_body = runtime.to_dockerfile().split("FROM base\n", 1)[1]
+
+        assert "ARG APP" not in runtime_body
+
+        explicit = runtime.arg("APP").to_dockerfile().split("FROM base\n", 1)[1]
+        assert "ARG APP\n" in explicit
+
+    def test_expandable_copy_redeclares_the_global_arg_in_the_consuming_stage(self) -> None:
+        builder = self._spec().arg("APP").with_stage("builder")
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .arg("APP")
+            .copy_from_stage(builder, "/out/$APP", "/srv/", expand=True)
+        )
+
+        dockerfile = runtime.to_dockerfile(comments=False)
+        runtime_body = dockerfile.split("FROM nginx:alpine\n", 1)[1]
+
+        assert dockerfile.count("ARG APP=app1") == 1
+        assert "ARG APP\n\nCOPY --from=builder /out/$APP /srv/" in runtime_body
+
+
 class TestLayerCommentSuppression:
     """``comments=False`` drops only generated annotations, never directives or bodies."""
 
@@ -4334,3 +4521,145 @@ class TestLayerCommentSuppression:
         assert "# entrypoint" not in df
         assert "HEALTHCHECK NONE\n" in df
         assert df.endswith("RUN echo hi\n")
+
+
+class TestStageAndInstructionComments:
+    """Rationale comments render next to their instruction and never reach identity."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+    def test_instruction_comments_render_each_slot_and_a_trailing_comment(self) -> None:
+        spec = (
+            self._spec()
+            .comment("Build tooling only.")
+            .run_commands("echo build")
+            .comment("Runtime rationale.")
+            .comment("Second line of it.")
+            .cmd(["echo", "run"])
+            .comment("Trailing note.")
+        )
+
+        assert spec.to_dockerfile(comments=False).endswith(
+            "FROM alpine:3.20\n"
+            "\n"
+            "# Build tooling only.\n"
+            "RUN echo build\n"
+            "\n"
+            "# Runtime rationale.\n"
+            "# Second line of it.\n"
+            'CMD ["echo", "run"]\n'
+            "\n"
+            "# Trailing note.\n"
+        )
+
+    def test_comments_survive_annotation_suppression_only_as_user_lines(self) -> None:
+        spec = self._spec().comment("Why this step.").run_commands("echo hi")
+
+        assert spec.to_dockerfile() == (
+            "# syntax=docker/dockerfile:1.7\n"
+            "FROM alpine:3.20\n"
+            "\n"
+            "# Why this step.\n"
+            '# run_commands("echo hi")\n'
+            "RUN echo hi\n"
+        )
+        assert spec.to_dockerfile(comments=False) == (
+            "# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n\n# Why this step.\nRUN echo hi\n"
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_stage_comment_renders_directly_above_from(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment=["Toolchain stage.", "Dropped later."]
+        ).run_commands("echo hi")
+
+        df = spec.to_dockerfile(buildkit=buildkit)
+
+        assert "# Toolchain stage.\n# Dropped later.\nFROM alpine:3.20\n" in df
+        assert df.split("FROM alpine:3.20\n", 1)[1] == '\n# run_commands("echo hi")\nRUN echo hi\n'
+
+    def test_stage_comment_starts_line_one_without_a_prelude(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Air-gapped build.")
+
+        assert spec.to_dockerfile(buildkit=False, syntax=None) == (
+            "# Air-gapped build.\nFROM alpine:3.20\n"
+        )
+
+    def test_stage_comment_follows_the_header_and_global_arg_prelude(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .global_arg("APP", "app1")
+            .comment("One step.")
+            .run_commands("echo hi")
+        )
+
+        assert spec.to_dockerfile(header="Owner: platform") == (
+            "# syntax=docker/dockerfile:1.7\n"
+            "# Owner: platform\n"
+            "\n"
+            "ARG APP=app1\n"
+            "\n"
+            "# Stage rationale.\n"
+            "FROM alpine:3.20\n"
+            "\n"
+            "# One step.\n"
+            '# run_commands("echo hi")\n'
+            "RUN echo hi\n"
+        )
+
+    def test_a_comment_cannot_declare_a_parser_directive(self) -> None:
+        with pytest.raises(SpecValidationError, match="parser directive"):
+            ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment="syntax=docker/dockerfile:1.10"
+            )
+        with pytest.raises(SpecValidationError, match="parser directive"):
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False).comment("# escape=\\")
+
+    def test_a_comment_requires_text_to_render(self) -> None:
+        with pytest.raises(SpecValidationError, match="comment cannot be None"):
+            self._spec().comment(None)  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(SpecValidationError, match="comment cannot be empty"):
+            self._spec().comment("   ")
+
+    @pytest.mark.parametrize(
+        "layer_comments",
+        [
+            pytest.param(((2, ("# beyond the last layer",)),), id="slot-past-the-last-layer"),
+            pytest.param(((0, ("# first",)), (0, ("# second",))), id="repeated-slot"),
+            pytest.param(((0, ("RUN evil",)),), id="line-that-is-not-a-comment"),
+            pytest.param(((0, ("# first\nRUN evil",)),), id="comment-line-carrying-a-newline"),
+        ],
+    )
+    def test_comment_metadata_invariants_are_revalidated_at_construction(
+        self, layer_comments: tuple[tuple[int, tuple[str, ...]], ...]
+    ) -> None:
+        commented = self._spec().run_commands("echo hi").comment("Why this step.")
+
+        with pytest.raises(SpecValidationError, match="layer comment"):
+            replace(commented, _layer_comments=layer_comments)
+
+    @pytest.mark.parametrize(
+        "stage_comment",
+        [
+            pytest.param(("RUN evil",), id="not-a-comment"),
+            pytest.param(("# syntax=docker/dockerfile:1.10",), id="parser-directive"),
+            pytest.param(("# lone \ud800 surrogate",), id="lone-surrogate"),
+        ],
+    )
+    def test_stage_comment_metadata_must_hold_normalized_comment_lines(
+        self, stage_comment: tuple[str, ...]
+    ) -> None:
+        with pytest.raises(SpecValidationError, match="stage comment"):
+            replace(self._spec(), _stage_comment=stage_comment)
+
+    def test_instruction_comment_metadata_requires_at_least_one_line(self) -> None:
+        with pytest.raises(SpecValidationError, match="layer comment"):
+            replace(self._spec(), _layer_comments=((0, ()),))
+
+    def test_a_comment_slot_stays_within_the_layers_it_was_attached_to(self) -> None:
+        commented = self._spec().run_commands("echo hi").comment("Why this step.")
+
+        with pytest.raises(SpecValidationError, match="outside the 0 instructions"):
+            replace(commented, layers=())

@@ -27,9 +27,26 @@ from tests.integration.helpers import (
 )
 
 if TYPE_CHECKING:
-    from containerspec import ImageSpec
+    from containerspec import DockerfileSpec, ImageSpec
 
 pytestmark = [pytest.mark.e2e, pytest.mark.usefixtures("_require_docker")]
+
+
+def _assert_image_files(tag: str, expected: Mapping[str, str]) -> None:
+    """Every expected file holds its exact bytes at its image path."""
+    for path, content in expected.items():
+        result = _docker_run(tag, "cat", path, timeout=30)
+        assert result.returncode == 0, f"{path}: {result.stderr.decode(errors='replace')}"
+        assert result.stdout.decode() == content, path
+
+
+def _assert_image_paths_absent(tag: str, paths: list[str]) -> None:
+    """None of the image paths exist, proving a source was not copied."""
+    script = (
+        'for path in "$@"; do if [ -e "$path" ]; then echo "unexpected $path" >&2; exit 1; fi; done'
+    )
+    result = _docker_run(tag, "sh", "-c", script, "sh", *paths, timeout=30)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
 
 
 class TestCopyParentsBuildkitSemantics:
@@ -82,26 +99,8 @@ class TestCopyParentsBuildkitSemantics:
     @classmethod
     def _assert_preserved_image_contents(cls, tag: str) -> None:
         """Every copied source sits at its preserved relative path, bytes intact."""
-        cls._assert_image_files(tag, cls._IMAGE_FILES)
+        _assert_image_files(tag, cls._IMAGE_FILES)
         assert cls._synthetic_prefix_leaks(tag) == [], "the staging prefix reached the image"
-
-    @staticmethod
-    def _assert_image_files(tag: str, expected: Mapping[str, str]) -> None:
-        """Every expected file holds its exact bytes at its image path."""
-        for path, content in expected.items():
-            result = _docker_run(tag, "cat", path, timeout=30)
-            assert result.returncode == 0, f"{path}: {result.stderr.decode(errors='replace')}"
-            assert result.stdout.decode() == content, path
-
-    @staticmethod
-    def _assert_image_paths_absent(tag: str, paths: list[str]) -> None:
-        """None of the image paths exist, proving a source was not copied."""
-        script = (
-            'for path in "$@"; do if [ -e "$path" ]; then '
-            'echo "unexpected $path" >&2; exit 1; fi; done'
-        )
-        result = _docker_run(tag, "sh", "-c", script, "sh", *paths, timeout=30)
-        assert result.returncode == 0, result.stderr.decode(errors="replace")
 
     @staticmethod
     def _synthetic_prefix_leaks(tag: str) -> list[str]:
@@ -189,7 +188,7 @@ class TestCopyParentsBuildkitSemantics:
             syntax=_pin_e2e_image("docker/dockerfile:1.20"),
         )
 
-        self._assert_image_files(
+        _assert_image_files(
             built.tag,
             {
                 "/app/packages/a/pyproject.toml": self._MONOREPO_FILES["packages/a/pyproject.toml"],
@@ -197,7 +196,7 @@ class TestCopyParentsBuildkitSemantics:
             },
         )
         # The glob selects the two manifests only, so nothing else in the tree lands.
-        self._assert_image_paths_absent(
+        _assert_image_paths_absent(
             built.tag, ["/app/src", "/app/[draft].txt", f"/app/{self._SIBLING_DECOY}"]
         )
 
@@ -228,7 +227,7 @@ class TestCopyParentsBuildkitSemantics:
             syntax=_pin_e2e_image("docker/dockerfile:1.20"),
         )
 
-        self._assert_image_files(
+        _assert_image_files(
             built.tag,
             {
                 "/app/packages/a/pyproject.toml": self._MONOREPO_FILES["packages/a/pyproject.toml"],
@@ -236,7 +235,7 @@ class TestCopyParentsBuildkitSemantics:
             },
         )
         assert self._synthetic_prefix_leaks(built.tag) == [], "the staging prefix reached the image"
-        self._assert_image_paths_absent(built.tag, [f"/app/{self._SIBLING_DECOY}"])
+        _assert_image_paths_absent(built.tag, [f"/app/{self._SIBLING_DECOY}"])
 
     @pytest.mark.asyncio
     async def test_copy_parents_recursive_glob_builds_nested_files_at_their_paths(
@@ -267,7 +266,7 @@ class TestCopyParentsBuildkitSemantics:
             syntax=_pin_e2e_image("docker/dockerfile:1.20"),
         )
 
-        self._assert_image_files(
+        _assert_image_files(
             built.tag,
             {
                 f"/app/{path}": content
@@ -276,7 +275,7 @@ class TestCopyParentsBuildkitSemantics:
             },
         )
         # The recursive glob selects manifests at every depth and nothing else.
-        self._assert_image_paths_absent(built.tag, ["/app/src/lib/notes.md"])
+        _assert_image_paths_absent(built.tag, ["/app/src/lib/notes.md"])
 
     @pytest.mark.asyncio
     async def test_copy_parents_repo_relative_build_preserves_monorepo_paths(
@@ -465,6 +464,131 @@ class TestCopyParentsBuildkitSemantics:
         assert read_marker(rebuilt.tag) != read_marker(cold.tag), (
             "editing a copied manifest did not invalidate the COPY --parents layer"
         )
+
+
+class TestGlobalArgsExpandedCopiesAndComments:
+    """Real BuildKit build of one composed file: global ARGs, expanded copies, and comments.
+
+    A ``DockerfileSpec`` whose runtime stage combines a file-global ``ARG``
+    prelude, bare in-stage ``arg()`` declarations, ``copy_from_stage(...,
+    expand=True)`` from a build stage, and ``copy_from_image(..., expand=True)``
+    from the pinned base image, with stage and instruction comments rendered
+    under ``comments=False``. The build runs through ``docker buildx build
+    --build-arg`` exactly as an external caller would drive it, and verifies
+    both the rendered Dockerfile and the files inside the built image.
+    """
+
+    # One variant per app so the ``--build-arg APP=app2`` override is only
+    # proven when the selected file carries app2's exact bytes.
+    _WORKSPACE: ClassVar[Mapping[str, str]] = {
+        "apps/app1/hello.txt": "hello from app1\n",
+        "apps/app2/hello.txt": "hello from app2\n",
+    }
+
+    @classmethod
+    def _write_workspace(cls, repo: Path) -> None:
+        for path, content in cls._WORKSPACE.items():
+            destination = repo / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+
+    @staticmethod
+    def _compose(
+        base: str,
+        repo: Path,
+        *,
+        builder_stage_comment: str,
+        runtime_stage_comment: str,
+        instruction_comment: str,
+    ) -> DockerfileSpec:
+        """Compose the multi-stage file with stage and instruction comments.
+
+        The relative copy sources are statted against ``repo`` at construction,
+        which is what content hashing requires.
+        """
+        from containerspec import Arg, DockerfileSpec, ImageSpec
+
+        builder = (
+            ImageSpec.from_registry(base, context_dir=repo, comment=builder_stage_comment)
+            .copy("apps/app1", "/out/apps/app1")
+            .copy("apps/app2", "/out/apps/app2")
+            .with_stage("builder")
+        )
+        # Bare in-stage declarations bring the global ARGs into stage scope;
+        # Docker resets ARG scope at every FROM, so they are never injected.
+        # The runtime starts from the pinned base, not from the builder stage,
+        # so the builder's staging tree stays behind in the builder.
+        runtime = (
+            ImageSpec.from_registry(base, comment=runtime_stage_comment)
+            .arg("APP")
+            .arg("ASSET")
+            .comment(instruction_comment)
+        )
+        return DockerfileSpec.from_stages(
+            runtime.copy_from_stage(builder, "/out/apps/$APP/hello.txt", "/srv/", expand=True)
+            .copy_from_image(base, "/etc/$ASSET", "/etc/external/", expand=True)
+            .entrypoint([])
+            .with_stage("runtime"),
+            global_args=[Arg("APP", "app1"), Arg("ASSET", "os-release")],
+        )
+
+    def test_expanded_copies_build_the_selected_files_under_real_buildkit(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        builder_comment = "Both variants are staged here; only one reaches the runtime."
+        runtime_comment = "The runtime image copies the variant the build argument selects."
+        instruction_comment = "The build argument selects which variant is copied."
+        base = _pin_e2e_image("alpine:3.20")
+        syntax = _pin_e2e_syntax()
+        repo = tmp_path / "repo"
+        self._write_workspace(repo)
+        df = self._compose(
+            base,
+            repo,
+            builder_stage_comment=builder_comment,
+            runtime_stage_comment=runtime_comment,
+            instruction_comment=instruction_comment,
+        )
+
+        rendered = df.to_dockerfile(comments=False, syntax=syntax)
+        # Human rationale survives; only the generated method annotations go.
+        prelude = rendered[: rendered.index("\nFROM ")]
+        assert prelude.index("ARG APP=app1") < prelude.index("ARG ASSET=os-release")
+        assert f"# {builder_comment}" in rendered
+        assert f"# {runtime_comment}" in rendered
+        assert f"# {instruction_comment}" in rendered
+        assert "# copy_from_stage(" not in rendered
+        assert "# copy_from_image(" not in rendered
+        assert "# copy(" not in rendered
+        assert "# arg(" not in rendered
+        assert "# entrypoint(" not in rendered
+
+        dockerfile_path = tmp_path / "Dockerfile"
+        dockerfile_path.write_text(rendered, encoding="utf-8")
+        tag = docker_tag_factory("containerspec-test-composed-args-expand")
+        result = _buildx_build_rendered_dockerfile(
+            context=repo,
+            dockerfile=dockerfile_path,
+            tag=tag,
+            build_args={"APP": "app2"},
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+        # The stage copy resolved $APP to the overridden value: exact app2 bytes.
+        selected = _docker_run(tag, "cat", "/srv/hello.txt", timeout=30)
+        assert selected.returncode == 0, selected.stderr.decode(errors="replace")
+        assert selected.stdout.decode() == self._WORKSPACE["apps/app2/hello.txt"]
+
+        # The image copy resolved the second global ARG to its default value.
+        expected_asset = _docker_run(base, "cat", "/etc/os-release", timeout=30)
+        assert expected_asset.returncode == 0, expected_asset.stderr.decode(errors="replace")
+        copied_asset = _docker_run(tag, "cat", "/etc/external/os-release", timeout=30)
+        assert copied_asset.returncode == 0, copied_asset.stderr.decode(errors="replace")
+        assert copied_asset.stdout == expected_asset.stdout
+
+        # An unset ASSET would have expanded to /etc/ and copied sibling files
+        # into /etc/external/.
+        _assert_image_paths_absent(tag, ["/etc/external/alpine-release"])
 
 
 class TestBuildkitCopyChmodAndMounts:

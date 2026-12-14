@@ -12,13 +12,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from containerspec.layers import (
     AddPython,
     AnyLayer,
+    Arg,
     BindMount,
     Copy,
     CopyFromImage,
@@ -28,7 +29,7 @@ from containerspec.layers import (
     replace_layer_mounts,
     uv_image_ref,
 )
-from containerspec.renderers import build_render_context, render_layer
+from containerspec.renderers import build_render_context, render_global_arg, render_layer
 from containerspec.validation import (
     SpecValidationError,
     resolve_stage,
@@ -103,6 +104,29 @@ def is_stage_base(spec: ImageSpec) -> bool:
     return spec._base_is_stage  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
 
 
+def projected_global_args(spec: ImageSpec) -> tuple[Arg, ...]:
+    """Read a spec's projected file-global ``ARG`` prelude without expanding its public API."""
+    return spec._projected_global_args  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+
+
+_projected_global_args_of = projected_global_args
+
+
+def presentation_comments(
+    spec: ImageSpec,
+) -> tuple[tuple[str, ...], dict[int, tuple[str, ...]]]:
+    """Read a spec's presentation-only comments without expanding its public API.
+
+    Returns the stage comment rendered above ``FROM`` and the instruction
+    comments indexed by the layer slot they precede (``len(spec.layers)`` holds
+    comments that trail the last instruction). ``ImageSpec`` keeps both private
+    because they are not identity; this renderer is their only reader.
+    """
+    stage_comment = spec._stage_comment  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+    slots = dict(spec._layer_comments)  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+    return stage_comment, slots
+
+
 def unpinned_image_refs(layer: AnyLayer, *, buildkit: bool) -> tuple[str, ...]:
     """Return the tag-only image references this layer wants pinned.
 
@@ -167,18 +191,34 @@ def collect_stages(spec: ImageSpec) -> tuple[StageSpec, ...]:
 def _normalize_emitted_spec(
     spec: ImageSpec,
     memo: dict[int, ImageSpec],
+    *,
+    projected_global_args: tuple[Arg, ...] | None = None,
 ) -> ImageSpec:
-    """Return ``spec`` with suppressed ``stage_name`` cleared on it and every nested stage."""
+    """Return ``spec`` with emitted-stage identity applied across it and every nested stage.
+
+    A suppressed ``stage_name`` is always cleared, because an emitted stage
+    renders under its ``StageSpec.name``. When ``projected_global_args`` is a
+    tuple (including ``()``), it is bound onto ``_projected_global_args`` across
+    every visited spec while leaving authored ``spec.global_args`` untouched;
+    passing ``None`` preserves each spec's existing projection. A spec that
+    needs neither change is returned unchanged.
+    """
     spec_id = id(spec)
     cached = memo.get(spec_id)
     if cached is not None:
         return cached
 
-    changed = spec.stage_name is not None
+    bind_projected = (
+        projected_global_args is not None
+        and _projected_global_args_of(spec) != projected_global_args
+    )
+    changed = spec.stage_name is not None or bind_projected
 
     new_stages_list: list[StageSpec] | None = None
     for idx, nested in enumerate(spec.stages):
-        normalized_nested = _normalize_emitted_stage(nested, memo)
+        normalized_nested = _normalize_emitted_stage(
+            nested, memo, projected_global_args=projected_global_args
+        )
         if normalized_nested is not nested:
             if new_stages_list is None:
                 new_stages_list = list(spec.stages[:idx])
@@ -193,7 +233,9 @@ def _normalize_emitted_spec(
             new_mounts_list: list[RunMount] | None = None
             for mount_idx, mount in enumerate(mounts):
                 if isinstance(mount, BindMount) and mount.from_stage is not None:
-                    normalized_from_stage = _normalize_emitted_stage(mount.from_stage, memo)
+                    normalized_from_stage = _normalize_emitted_stage(
+                        mount.from_stage, memo, projected_global_args=projected_global_args
+                    )
                     if normalized_from_stage is not mount.from_stage:
                         if new_mounts_list is None:
                             new_mounts_list = list(mounts[:mount_idx])
@@ -220,6 +262,11 @@ def _normalize_emitted_spec(
         stage_name=None,
         stages=tuple(new_stages_list) if new_stages_list is not None else spec.stages,
         layers=tuple(new_layers_list) if new_layers_list is not None else spec.layers,
+        _projected_global_args=(
+            projected_global_args
+            if projected_global_args is not None
+            else _projected_global_args_of(spec)
+        ),
     )
     memo[spec_id] = normalized
     return normalized
@@ -228,18 +275,35 @@ def _normalize_emitted_spec(
 def _normalize_emitted_stage(
     stage: StageSpec,
     memo: dict[int, ImageSpec],
+    *,
+    projected_global_args: tuple[Arg, ...] | None = None,
 ) -> StageSpec:
-    """Return ``stage`` with suppressed ``stage_name`` cleared across its spec graph."""
-    normalized_spec = _normalize_emitted_spec(stage.spec, memo)
+    """Return ``stage`` with emitted-stage identity applied across its spec graph."""
+    normalized_spec = _normalize_emitted_spec(
+        stage.spec, memo, projected_global_args=projected_global_args
+    )
     if normalized_spec is stage.spec:
         return stage
     return replace(stage, spec=normalized_spec)
 
 
-def normalize_emitted_stages(stages: Sequence[StageSpec]) -> tuple[StageSpec, ...]:
-    """Strip suppressed ``stage_name`` aliases across ``stages`` and their nested graphs."""
+def normalize_emitted_stages(
+    stages: Sequence[StageSpec],
+    *,
+    projected_global_args: tuple[Arg, ...] | None = None,
+) -> tuple[StageSpec, ...]:
+    """Apply emitted-stage identity across ``stages`` and their nested graphs.
+
+    Suppressed ``stage_name`` aliases are always cleared. When
+    ``projected_global_args`` is a tuple (including ``()``), it is bound onto
+    ``_projected_global_args`` across every visited spec without mutating
+    authored ``spec.global_args``; ``None`` preserves existing projections.
+    """
     memo: dict[int, ImageSpec] = {}
-    return tuple(_normalize_emitted_stage(stage, memo) for stage in stages)
+    return tuple(
+        _normalize_emitted_stage(stage, memo, projected_global_args=projected_global_args)
+        for stage in stages
+    )
 
 
 def collect_target_stages(targets: Sequence[StageSpec]) -> tuple[StageSpec, ...]:
@@ -339,6 +403,10 @@ def _validate_stage_graph(spec: ImageSpec, stages: tuple[StageSpec, ...]) -> Non
     if spec.stage_name is not None:
         defined_names.add(spec.stage_name.lower())
 
+    # The file-global ARG prelude is emitted once, so every spec in the graph
+    # must agree on each name before anything renders or hashes.
+    collect_global_args((*(stage.spec for stage in stages), spec))
+
     for stage in stages:
         _validate_emitted_stage(stage, defined_names)
 
@@ -368,9 +436,86 @@ def _validate_emitted_stage(stage: StageSpec, defined_names: set[str]) -> None:
 
 def _validate_composed_stage_graph(stages: tuple[StageSpec, ...]) -> None:
     """Reject stage references one composed Dockerfile would resolve ambiguously."""
+    collect_global_args(stage.spec for stage in stages)
     defined_names = {stage.name.lower() for stage in stages}
     for stage in stages:
         _validate_emitted_stage(stage, defined_names)
+
+
+def _merge_global_arg(merged: dict[str, Arg], arg: Arg) -> None:
+    """Add one global ``ARG`` to ``merged``, collapsing an exact duplicate.
+
+    Names compare case-sensitively, matching Docker's ``ARG`` scope. A repeated
+    name that resolves differently fails closed, because only one definition can
+    be the file-global default. Neither default is named in the error: a build
+    argument value may be a credential.
+    """
+    existing = merged.get(arg.name)
+    if existing is None:
+        merged[arg.name] = arg
+        return
+    if existing != arg:
+        raise SpecValidationError(
+            f"Conflicting global ARG {arg.name!r}: declared more than once with a "
+            "different default or expansion; a file-global ARG name must be unique"
+        )
+
+
+def validate_global_args(value: object, *, field: str = "global_args") -> tuple[Arg, ...]:
+    """Validate file-global ``ARG`` declarations and collapse exact duplicates.
+
+    ``value`` must be a tuple of :class:`Arg`; a list, or any element that is not
+    an :class:`Arg`, raises ``TypeError`` at the construction boundary.
+    Declarations keep first-seen order, so the rendered prelude follows
+    declaration order rather than deduplication order. A repeated name that
+    differs in default or expansion raises :class:`SpecValidationError` without
+    echoing either default.
+    """
+    if not isinstance(value, tuple):
+        raise TypeError(f"{field} must be a tuple of Arg, got {type(value).__name__}")
+    merged: dict[str, Arg] = {}
+    for arg in cast(tuple[object, ...], value):
+        if not isinstance(arg, Arg):
+            raise TypeError(f"{field} must contain Arg entries, got {type(arg).__name__}")
+        _merge_global_arg(merged, arg)
+    return tuple(merged.values())
+
+
+def collect_global_args(
+    specs: Iterable[ImageSpec], *, leading: Iterable[Arg] = ()
+) -> tuple[Arg, ...]:
+    """Merge authored file-global ``ARG`` declarations from ``leading`` and ``specs``.
+
+    Reads only each spec's authored ``global_args`` (never a projected prelude
+    carried by a ``DockerfileSpec`` handle). First-seen declaration order is
+    preserved across the whole Dockerfile, exact duplicates collapse, and a
+    repeated name declared differently fails closed. Callers pass the specs
+    their Dockerfile emits, in emission order.
+    """
+    merged: dict[str, Arg] = {}
+    for arg in leading:
+        _merge_global_arg(merged, arg)
+    for spec in specs:
+        for arg in spec.global_args:
+            _merge_global_arg(merged, arg)
+    return tuple(merged.values())
+
+
+def effective_global_args(
+    spec: ImageSpec, stages: Iterable[StageSpec] | None = None
+) -> tuple[Arg, ...]:
+    """Return the effective file-global ``ARG`` prelude for ``spec``.
+
+    When ``spec`` carries a projected prelude (for example from a
+    ``DockerfileSpec`` handle or a targeted projection), that prelude wins so
+    the handle keeps rendering, hashing, and redacting the originating file's
+    complete prelude. Otherwise, authored declarations are collected across
+    ``stages`` (or ``collect_stages(spec)``) and ``spec``.
+    """
+    if projected := projected_global_args(spec):
+        return projected
+    emitted_stages = collect_stages(spec) if stages is None else stages
+    return collect_global_args((*(stage.spec for stage in emitted_stages), spec))
 
 
 def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
@@ -383,7 +528,14 @@ def selectable_stages(spec: ImageSpec) -> dict[str, tuple[str, ImageSpec]]:
     case-folded because BuildKit stage identity is case-insensitive; values keep
     the declared spelling so a build emits the name the author wrote.
     """
-    selectable = {stage.name.lower(): (stage.name, stage.spec) for stage in collect_stages(spec)}
+    return _selectable_stage_map(collect_stages(spec), spec)
+
+
+def _selectable_stage_map(
+    stages: Sequence[StageSpec], spec: ImageSpec
+) -> dict[str, tuple[str, ImageSpec]]:
+    """Map a collected stage sequence plus the root to selectable stage handles."""
+    selectable = {stage.name.lower(): (stage.name, stage.spec) for stage in stages}
     if spec.stage_name is not None:
         selectable[spec.stage_name.lower()] = (spec.stage_name, spec)
     return selectable
@@ -423,15 +575,24 @@ def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedT
     Hashing, digest resolution, and capability checks follow the projection, so a
     targeted build shares its cache key with hashing that stage's spec with any
     suppressed inner ``stage_name`` removed (matching a standalone build for the
-    standard ``stage_name=None`` ``.with_stage(...)`` idiom, while differing if a
-    nested spec carries its own ``stage_name``) and never depends on a downstream
-    or sibling stage. The full stage graph is always
-    validated first, so a spec with conflicting or shadowing stages fails closed
-    even when the selected stage is unrelated. Names are matched
-    case-insensitively and reported in their declared spelling; an invalid or
-    unknown name raises :class:`SpecValidationError` before any I/O.
+    standard ``stage_name=None`` ``.with_stage(...)`` idiom when the file declares
+    no global ``ARG``, while differing if a nested spec carries its own
+    ``stage_name``). Apart from the shared global ``ARG`` prelude described
+    below, it never depends on a downstream or sibling stage. The full stage
+    graph is always validated first, so a spec with conflicting or shadowing
+    stages fails closed even when the selected stage is unrelated. Names are
+    matched case-insensitively and reported in their declared spelling; an
+    invalid or unknown name raises :class:`SpecValidationError` before any I/O.
+
+    A nested projection also carries the complete file's file-global ``ARG``
+    prelude: it is derived from the full file via :func:`effective_global_args`
+    and bound onto ``_projected_global_args`` across the projected subgraph
+    (clearing any stale projection when the file has none) without mutating
+    authored ``ImageSpec.global_args``. The projected file therefore declares
+    the same prelude, in the same order, as an untargeted render.
     """
-    selectable = selectable_stages(spec)
+    stages = collect_stages(spec)
+    selectable = _selectable_stage_map(stages, spec)
     declared = validate_target_stage(
         target_stage, available={key: name for key, (name, _) in selectable.items()}
     )
@@ -439,11 +600,14 @@ def resolve_target_stage(spec: ImageSpec, target_stage: str | None) -> ResolvedT
         return ResolvedTarget(None, spec, True, spec.stage_name)
     is_root_stage = spec.stage_name is not None and declared.lower() == spec.stage_name.lower()
     target_spec = selectable[declared.lower()][1]
-    if not is_root_stage and target_spec.stage_name is not None:
-        # A nested stage renders under its StageSpec.name, not its inner alias.
-        # Remove that alias from the projection so every downstream graph walk
-        # applies the same emitted-stage semantics as hashing and rendering.
-        target_spec = replace(target_spec, stage_name=None)
+    if not is_root_stage:
+        # A nested stage renders under its StageSpec.name, not its inner alias,
+        # so the alias is removed from the projection. The complete file's global
+        # ARG prelude is projected onto ``_projected_global_args`` (actively
+        # clearing any stale projection when empty) so the projected file always
+        # declares the same prelude as the untargeted render, in the same order.
+        prelude = effective_global_args(spec, stages)
+        target_spec = _normalize_emitted_spec(target_spec, {}, projected_global_args=prelude)
     return ResolvedTarget(
         declared_name=declared,
         spec=target_spec,
@@ -511,13 +675,26 @@ def _render_stage_body(
     staged_bind_sources: Mapping[int, Mapping[int, str]] | None = None,
     header_lines: Sequence[str] = (),
     comments: bool = True,
+    include_user_comments: bool = False,
+    global_args: Sequence[Arg] = (),
 ) -> list[str]:
     """Render the optional file header, ``FROM`` line, and layers for a single stage.
 
     ``include_header`` marks the stage that begins the Dockerfile, which owns the
-    single ``# syntax=`` directive and the caller's presentation-only
-    ``header_lines``. ``comments=False`` drops generated layer annotations; a
+    single ``# syntax=`` directive, the caller's presentation-only
+    ``header_lines``, and the file-global ``ARG`` prelude. The prelude renders
+    once after the syntax and header and before the first ``FROM``, followed by
+    one blank line. ``comments=False`` drops generated layer annotations; a
     layer that renders nothing then adds no separator blank line either.
+
+    ``include_user_comments`` is the fail-closed presentation channel for the
+    stage and instruction comments a spec carries. Only the public
+    ``to_dockerfile()`` renderers enable it, so the canonical payload and the
+    build-context Dockerfile can never observe a comment. A stage comment renders
+    directly above ``FROM``, separated from a non-blank prelude by one blank line
+    and never starting the file with one; instruction comments render directly
+    above the layer they precede, and they stay visible under ``comments=False``
+    because only the generated annotation is suppressed.
     """
     lines: list[str] = []
     if include_header and buildkit and syntax is not None:
@@ -527,6 +704,18 @@ def _render_stage_body(
         # The blank line keeps BuildKit from reading the header as the FROM's
         # doc comment (`DocComment`), which would attach it to the stage.
         lines.append("")
+    if include_header and global_args:
+        lines.extend(render_global_arg(arg) for arg in global_args)
+        lines.append("")
+
+    stage_comment: tuple[str, ...] = ()
+    slot_comments: Mapping[int, tuple[str, ...]] = {}
+    if include_user_comments:
+        stage_comment, slot_comments = presentation_comments(spec)
+    if stage_comment:
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.extend(stage_comment)
 
     validated_from = validate_image_ref(from_ref, field="base image")
     if stage_as is not None:
@@ -550,10 +739,16 @@ def _render_stage_body(
             ),
             comments=comments,
         )
-        if rendered:
+        user_lines = slot_comments.get(i, ())
+        if user_lines or rendered:
             lines.append("")
+            lines.extend(user_lines)
             lines.extend(rendered)
         ctx.update(layer)
+    trailing_lines = slot_comments.get(len(spec.layers), ())
+    if trailing_lines:
+        lines.append("")
+        lines.extend(trailing_lines)
     return lines
 
 
@@ -567,14 +762,21 @@ def render_stage_sequence(
     staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
     header_lines: Sequence[str] = (),
     comments: bool = True,
+    include_user_comments: bool = False,
+    global_args: Sequence[Arg] = (),
 ) -> str:
     """Render ordered ``(spec, stage_as)`` pairs as one Dockerfile body sequence.
 
     Each pair contributes one emitted stage: its ``FROM`` base, its ``AS`` name
     when ``stage_as`` is not ``None``, and its layers. The first pair owns the
-    single ``# syntax=`` directive and the caller's presentation-only header.
-    Every other pair starts after a blank separator, so a single-stage render and
-    a multi-stage render share exactly one layout path.
+    single ``# syntax=`` directive, the caller's presentation-only header, and
+    the file-global ``ARG`` prelude. Every other pair starts after a blank
+    separator, so a single-stage render and a multi-stage render share exactly
+    one layout path.
+
+    ``include_user_comments`` enables the stage and instruction comments each
+    spec carries; it defaults to ``False`` so only the public renderers can
+    surface presentation-only text.
 
     ``staged_copy_sources`` and ``staged_bind_sources`` are indexed by emitted
     position, in the same order as ``stages``.
@@ -599,6 +801,8 @@ def render_stage_sequence(
                 ),
                 header_lines=header_lines,
                 comments=comments,
+                global_args=global_args,
+                include_user_comments=include_user_comments,
             )
         )
         if index != len(stages) - 1:
@@ -617,6 +821,7 @@ def render_dockerfile(
     staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
     header: str | Sequence[str] | None = None,
     comments: bool = True,
+    include_user_comments: bool = False,
 ) -> str:
     """Render the multi-stage Dockerfile for ``spec`` and its collected stages.
 
@@ -626,16 +831,24 @@ def render_dockerfile(
     stage the builder will not build. An untargeted render emits the whole graph
     and the root spec's own ``stage_name``.
 
-    ``header`` and ``comments`` are presentation-only: they are validated and
-    consumed here, and the canonical payload deliberately renders through
-    ``_render_stage_body`` without them, so neither can reach
-    ``content_hash()``, ``tag()``, or ``build()``.
+    ``header``, ``comments``, and ``include_user_comments`` are presentation-only:
+    they are validated and consumed here, and the canonical payload deliberately
+    renders through ``_render_stage_body`` without them, so none of them can reach
+    ``content_hash()``, ``tag()``, or ``build()``. ``include_user_comments``
+    defaults to ``False`` so only the public ``to_dockerfile()`` renderers emit
+    the stage and instruction comments a spec carries, keeping the build-context
+    Dockerfile free of presentation text.
+
+    The file-global ``ARG`` prelude is derived from the specs this render emits,
+    in emission order, so a targeted render carries the same declarations, and
+    the same order, as the untargeted file.
     """
     header_lines = validate_dockerfile_header(header)
     include_comments = validate_bool(comments, field="comments")
     resolved = resolve_target_stage(spec, target_stage)
+    collected = collect_stages(resolved.spec)
     stages = (
-        *((stage.spec, stage.name) for stage in collect_stages(resolved.spec)),
+        *((stage.spec, stage.name) for stage in collected),
         (resolved.spec, resolved.stage_as),
     )
     return render_stage_sequence(
@@ -647,6 +860,8 @@ def render_dockerfile(
         staged_bind_sources=staged_bind_sources,
         header_lines=header_lines,
         comments=include_comments,
+        global_args=effective_global_args(resolved.spec, collected),
+        include_user_comments=include_user_comments,
     )
 
 
@@ -677,6 +892,7 @@ def _build_canonical_payload(
     build_args: Mapping[str, str] | None = None,
     platform: str | None = None,
     syntax: str | None = DEFAULT_DOCKERFILE_SYNTAX,
+    global_args: tuple[Arg, ...] = (),
 ) -> dict[str, Any]:
     """Build the canonical payload, including the rendered identity of this stage.
 
@@ -686,6 +902,11 @@ def _build_canonical_payload(
     ``spec`` plus exactly those stages, so an omitted ``syntax=`` promotes on the
     features this payload actually renders and a nested stage hash stays
     independent of its siblings.
+
+    ``global_args`` is the file-global ``ARG`` prelude. It participates only in
+    the payload it is passed to: a nested stage is hashed without one, and an
+    empty prelude leaves the payload byte-identical to a file that declares no
+    global ``ARG``s.
     """
     # ``_hash_collected_stages`` renders a stage under its ``StageSpec.name``,
     # never its own ``stage_name``, so that alias is invisible in the emitted
@@ -746,6 +967,7 @@ def _build_canonical_payload(
         # Copy sources render canonically so this identity survives a fresh
         # scratch parent per run; every other directive renders verbatim.
         canonical_copy_sources=True,
+        global_args=global_args,
     )
     render_sha256 = hashlib.sha256(("\n".join(rendered_lines) + "\n").encode("utf-8")).hexdigest()
 
@@ -755,6 +977,10 @@ def _build_canonical_payload(
         "layers": layers,
         "render_sha256": render_sha256,
     }
+    if global_args:
+        # Omitted when empty so a spec without global ARGs keeps its released
+        # canonical JSON byte for byte.
+        payload["global_args"] = [layer_payload(arg) for arg in global_args]
     if not buildkit:
         payload["buildkit"] = False
     build_args_payload = _build_args_fingerprints(build_args)
@@ -781,7 +1007,12 @@ def _hash_collected_stages(
     buildkit: bool,
     warned_pin: list[bool],
 ) -> tuple[tuple[StageSpec, str], ...]:
-    """Collect transitive stages in topological order and hash each stage once."""
+    """Collect transitive stages in topological order and hash each stage once.
+
+    A nested stage's hash deliberately excludes the file-global ``ARG`` prelude:
+    the prelude is one declaration owned by the root, so a change to it must not
+    masquerade as a change to every stage body.
+    """
     stage_memo: dict[int, tuple[StageSpec, ...]] = {}
     ordered_stages = _collect_stages_unvalidated(spec, _memo=stage_memo)
     _validate_stage_graph(spec, ordered_stages)
@@ -827,10 +1058,16 @@ def canonical_payload(
     ``target_stage`` names one stage of a multi-stage spec in any casing. The
     payload then describes only that stage and its transitive upstream stages,
     with any suppressed inner ``stage_name`` removed, matching direct standalone
-    hashing for the standard ``stage_name=None`` ``.with_stage(...)`` idiom
-    (while differing if a nested spec carries its own ``stage_name``). No extra
-    identity entry is recorded, and an untargeted payload is unchanged. The full
-    stage graph is still validated, so a conflicting graph fails closed.
+    hashing for the standard ``stage_name=None`` ``.with_stage(...)`` idiom when
+    the file declares no global ``ARG`` (while differing if a nested spec
+    carries its own ``stage_name``). No extra identity entry is recorded, and an
+    untargeted payload is unchanged. The full stage graph is still validated, so
+    a conflicting graph fails closed.
+
+    The file-global ``ARG`` prelude joins only the root payload, and is derived
+    via :func:`effective_global_args`. A global change on any stage therefore
+    changes the root and targeted identities, while each nested stage hash stays
+    prelude-free and an empty prelude adds no payload key.
     """
     resolved = resolve_target_stage(spec, target_stage)
     warned_pin = [False]
@@ -840,6 +1077,13 @@ def canonical_payload(
         resolved_digests=resolved_digests,
         buildkit=buildkit,
         warned_pin=warned_pin,
+    )
+    # The root owns the file-global ARG prelude. It is derived through
+    # ``effective_global_args``, so a change to a global ARG anywhere in the file
+    # changes the root identity even when the declaration sits on a stage or was
+    # projected onto a handle.
+    effective_globals = effective_global_args(
+        resolved.spec, (stage for stage, _ in stages_with_hashes)
     )
     return _build_canonical_payload(
         resolved.spec,
@@ -852,6 +1096,7 @@ def canonical_payload(
         build_args=build_args,
         platform=platform,
         syntax=syntax,
+        global_args=effective_globals,
     )
 
 

@@ -142,6 +142,35 @@ class TestPublicApi:
             assert name not in containerspec.__all__
             assert not hasattr(containerspec, name)
 
+    def test_expandable_path_validator_stays_internal(self) -> None:
+        assert not hasattr(containerspec, "validate_expandable_path")
+
+    def test_global_arg_surface_extends_the_existing_types_without_new_exports(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).global_arg("APP", "1")
+
+        assert spec.global_args == (containerspec.Arg("APP", "1"),)
+
+        df = containerspec.DockerfileSpec.from_stages(
+            spec.with_stage("app"), global_args=[containerspec.Arg("LEAD", "l")]
+        )
+
+        assert [arg.name for arg in df.global_args] == ["LEAD", "APP"]
+        for name in ("validate_global_args", "collect_global_args", "render_global_arg"):
+            assert name not in containerspec.__all__
+            assert not hasattr(containerspec, name)
+
+    def test_comment_surface_extends_the_existing_types_without_new_exports(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False, comment="Stage rationale.")
+
+        assert spec.comment("Step rationale.").to_dockerfile().count("# Step rationale.") == 1
+        assert spec.with_stage("app").spec.to_dockerfile().count("# Stage rationale.") == 1
+        rendered = containerspec.DockerfileSpec.from_stages(
+            spec.with_stage("app", comment="Overridden rationale.")
+        ).to_dockerfile()
+        assert rendered.count("# Overridden rationale.") == 1
+        assert "Comment" not in containerspec.__all__
+        assert not hasattr(containerspec, "validate_comment")
+
     def test_user_switch_spelling_stays_internal(self) -> None:
         assert "UserSwitch" not in containerspec.__all__
         assert not hasattr(containerspec, "UserSwitch")

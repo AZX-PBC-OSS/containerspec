@@ -75,6 +75,8 @@ from containerspec.renderers import (
 from containerspec.validation import (
     SpecValidationError,
     validate_bool,
+    validate_comment,
+    validate_comment_metadata,
     validate_context_dir,
     validate_dockerfile_header,
     validate_env_mapping,
@@ -179,22 +181,36 @@ class DockerfileSpec:
     duplicate, shadowed, or conflicting stage name fails there instead of
     rendering a file a builder would resolve differently. Construction also
     strips any suppressed inner ``ImageSpec.stage_name`` recursively across
-    :attr:`targets`, :attr:`stages`, :meth:`stage`, and nested stages, so every
-    handle in the composed file shares the emitted block's identity (matching
-    direct standalone hashing for the standard ``stage_name=None``
-    ``.with_stage(...)`` idiom, while differing if a nested spec carried its own
-    ``stage_name``). ``DockerfileSpec`` renders the file and resolves its
+    :attr:`targets`, :attr:`stages`, :meth:`stage`, and nested stages, and binds
+    the merged file-global ``ARG`` prelude to every handle, so each one shares
+    the emitted block's identity and the same prelude. A handle therefore
+    matches direct standalone hashing for the standard ``stage_name=None``
+    ``.with_stage(...)`` idiom only when no other stage declares a global
+    ``ARG``; it also differs when a nested spec carries its own ``stage_name``.
+    ``DockerfileSpec`` renders the file and resolves its
     digests only: :class:`ImageSpec` stays the owner of ``build()``,
     ``content_hash()``, and ``tag()``, so a team builds and tags one target with
     ``await df.stage("api").spec.build(...)``.
+
+    ``global_args`` declares file-global ``ARG`` defaults rendered once before
+    the first ``FROM``. Construction merges them with every declaration in the
+    emitted stages, stores that merged prelude back on ``global_args``, and
+    projects it onto every target handle, so ``df.stage("api").spec.build()``
+    renders the same prelude as ``df.to_dockerfile()``. Each target handle keeps
+    its own authored ``ImageSpec.global_args``, so reusing a handle in another
+    composition does not carry sibling or file-level declarations forward.
+    Declarations are shared but never injected into a stage: use
+    ``ImageSpec.arg()`` inside a stage to bring a global ``ARG`` into its scope.
     """
 
     targets: tuple[StageSpec, ...]
+    global_args: tuple[Arg, ...] = ()
 
     def __post_init__(self) -> None:
         validate_tuple(self.targets, field="targets")
         if not self.targets:
             raise SpecValidationError("DockerfileSpec requires at least one target stage")
+        declared_global_args = _graph.validate_global_args(self.global_args)
         declared: dict[str, str] = {}
         for target in self.targets:
             validated = _require_stage_spec(target, field="DockerfileSpec target")
@@ -209,13 +225,60 @@ class DockerfileSpec:
                     "when compared case-insensitively"
                 )
             declared[key] = validated.name
-        _graph.collect_target_stages(self.targets)
-        object.__setattr__(self, "targets", _graph.normalize_emitted_stages(self.targets))
+        effective_globals = _graph.collect_global_args(
+            (stage.spec for stage in _graph.collect_target_stages(self.targets)),
+            leading=declared_global_args,
+        )
+        object.__setattr__(
+            self,
+            "targets",
+            _graph.normalize_emitted_stages(self.targets, projected_global_args=effective_globals),
+        )
+        object.__setattr__(self, "global_args", effective_globals)
 
     @classmethod
-    def from_stages(cls, *stages: StageSpec) -> DockerfileSpec:
-        """Compose several named stages as the build targets of one Dockerfile."""
-        return cls(targets=stages)
+    def from_stages(
+        cls,
+        *stages: StageSpec,
+        global_args: Sequence[Arg] = (),
+    ) -> DockerfileSpec:
+        """Compose several named stages as the build targets of one Dockerfile.
+
+        ``global_args`` declares file-global ``ARG`` defaults rendered once
+        before the first ``FROM``. They are shared by every emitted stage but
+        never injected into one: a stage that uses a value still declares it
+        with :meth:`ImageSpec.arg`. A name that a stage declares differently
+        raises ``ValueError`` at construction. Build arguments are not a secret
+        channel, so keep credentials out of a global ``ARG`` default.
+        """
+        return cls(
+            targets=stages,
+            global_args=_graph.validate_global_args(
+                validate_sequence(
+                    global_args,
+                    requirement="from_stages() global_args must be a sequence of Arg",
+                )
+            ),
+        )
+
+    def global_arg(
+        self,
+        name: str,
+        default: str | None = None,
+        *,
+        expand: bool = False,
+    ) -> DockerfileSpec:
+        """Return this Dockerfile with one more file-global ``ARG`` declaration.
+
+        ``default``, ``expand``, conflict handling, and the secret-handling
+        warning match :meth:`ImageSpec.global_arg`. The declaration renders once
+        before the first ``FROM`` and participates in the root identity of every
+        target that renders this file.
+        """
+        return replace(
+            self,
+            global_args=(*self.global_args, Arg(name=name, default=default, expand=expand)),
+        )
 
     @property
     def stages(self) -> tuple[StageSpec, ...]:
@@ -259,7 +322,10 @@ class DockerfileSpec:
         each ``StageSpec.name`` is the ``--target`` a builder selects. The
         ``syntax``, ``buildkit``, ``resolved_digests``, ``header``, and
         ``comments`` arguments behave exactly as they do for
-        :meth:`ImageSpec.to_dockerfile`, except that an omitted ``syntax=`` is
+        :meth:`ImageSpec.to_dockerfile`, including stage comments declared on a
+        stage's ``with_stage()``, ``from_registry()``, or ``from_stage()`` call
+        and instruction comments declared with ``.comment()``, which render even
+        when ``comments=False``. An omitted ``syntax=`` is
         promoted to ``docker/dockerfile:1.20`` while any emitted stage uses
         ``copy(..., parents=True)``. ``resolved_digests`` must cover every
         eligible unpinned reference in the whole file (extra valid entries are
@@ -291,6 +357,10 @@ class DockerfileSpec:
             resolved_digests=digests or {},
             header_lines=header_lines,
             comments=include_comments,
+            global_args=self.global_args,
+            # Only the public render includes human rationale; a composed
+            # Dockerfile's build context omits these user comments.
+            include_user_comments=True,
         )
 
     async def resolve_digests(
@@ -424,6 +494,27 @@ class ImageSpec:
     # equality: two stages staging identical files from the same roots must not
     # conflict only because an unused default differed.
     context_dir: str | None = field(default=None, repr=False, compare=False)
+    # File-global ARG prelude rendered once before the first FROM. Declarations
+    # are shared by every stage but never injected into one: an in-stage
+    # .arg("NAME") stays the explicit way to bring a global ARG into scope.
+    global_args: tuple[Arg, ...] = ()
+    # Presentation-only rationale rendered above this stage's FROM. It is
+    # deliberately outside equality: two stages that differ only in comments
+    # must still deduplicate to one emitted stage.
+    _stage_comment: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    # Presentation-only instruction comments keyed by the layer slot they precede,
+    # or by ``len(layers)`` for comments trailing the last instruction. Same
+    # equality exclusion as the stage comment.
+    _layer_comments: tuple[tuple[int, tuple[str, ...]], ...] = field(
+        default=(), repr=False, compare=False
+    )
+    # File-global ARG prelude projected from an owning DockerfileSpec or
+    # targeted subgraph. Kept separate from authored ``global_args`` and outside
+    # equality so handles render, hash, and redact the originating file's
+    # prelude without leaking sibling declarations when reused elsewhere.
+    _projected_global_args: tuple[Arg, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
@@ -437,6 +528,15 @@ class ImageSpec:
             validate_stage_name(self.stage_name, field="stage name")
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
+        object.__setattr__(self, "global_args", _graph.validate_global_args(self.global_args))
+        object.__setattr__(
+            self,
+            "_projected_global_args",
+            _graph.validate_global_args(self._projected_global_args, field="projected global_args"),
+        )
+        validate_comment_metadata(
+            self._stage_comment, self._layer_comments, layer_count=len(self.layers)
+        )
         for stage in self.stages:
             _require_stage_spec(stage)
 
@@ -449,6 +549,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         stage_name: str | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
 
@@ -468,17 +569,25 @@ class ImageSpec:
                 sources, so a monorepo service directory can be used without changing
                 the process working directory. Inherited by ``from_stage()`` and
                 overridable per ``copy()`` call or bind mount.
+            comment: Presentation-only rationale (a ``str`` or a sequence of lines)
+                rendered above this stage's ``FROM``. See :meth:`comment` for the
+                text rules; the lines never reach ``content_hash()``, ``tag()``, or
+                ``build()``.
 
         Raises:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
                 valid image reference (including a malformed ``@<digest>`` payload);
-                if ``distro`` is not a known distro family name; or if ``context_dir``
-                is empty/whitespace or contains a NUL character.
+                if ``distro`` is not a known distro family name; if ``context_dir``
+                is empty/whitespace or contains a NUL character; or if ``comment``
+                is empty or carries a line a ``#`` comment cannot express.
             TypeError: If ``context_dir`` is not a text path or is a ``bytes`` path.
         """
         validated_base = validate_str(base, field="base image")
         if not validated_base.strip():
             raise SpecValidationError("from_registry requires a non-empty base image reference")
+        stage_comment = (
+            () if comment is None else validate_comment(comment, field="from_registry() comment")
+        )
         return cls(
             base=validated_base,
             pin_digest=pin_digest,
@@ -487,6 +596,7 @@ class ImageSpec:
             distro=distro,
             stage_name=stage_name,
             context_dir=validate_context_dir(context_dir, field="from_registry() context_dir"),
+            _stage_comment=stage_comment,
         )
 
     @classmethod
@@ -498,6 +608,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         pin_digest: bool | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
 
@@ -505,6 +616,10 @@ class ImageSpec:
         of a digest-pinned stage stays pinned and a child of an unpinned stage
         still pulls. Pass an explicit boolean to override either way.
         ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted.
+
+        ``comment`` is this stage's own presentation-only rationale. The parent
+        stage keeps its own comment, so one comment never appears above two
+        ``FROM`` lines; pass ``comment=`` here to explain what this stage adds.
         """
         stage = _require_stage_spec(stage)
         if pin_digest is not None:
@@ -524,15 +639,18 @@ class ImageSpec:
             stage_name=stage_name,
             _base_is_stage=True,
             context_dir=effective_context_dir,
+            _stage_comment=(
+                () if comment is None else validate_comment(comment, field="from_stage() comment")
+            ),
         )
         spec._collect_stages()
         return spec
 
     def _with(self, layer: AnyLayer) -> ImageSpec:
-        return replace(self, layers=(*self.layers, layer))
+        return replace(self, layers=(*self.layers, layer), _projected_global_args=())
 
     def _with_stage(self, stage: StageSpec) -> ImageSpec:
-        return replace(self, stages=(*self.stages, stage))
+        return replace(self, stages=(*self.stages, stage), _projected_global_args=())
 
     def _prepare_run_mounts(
         self,
@@ -577,7 +695,12 @@ class ImageSpec:
                 continue
             seen.add(key)
             unique.append(stage)
-        return replace(staged, stages=tuple(unique), layers=(*self.layers, build_layer(hashed)))
+        return replace(
+            staged,
+            stages=tuple(unique),
+            layers=(*self.layers, build_layer(hashed)),
+            _projected_global_args=(),
+        )
 
     def _inherit_bind_mount_context(self, mount: RunMount) -> RunMount:
         """Resolve a host bind's context root without touching stage or image mounts."""
@@ -1103,12 +1226,51 @@ class ImageSpec:
         such as ``arg("SUB", "$BASE/app", expand=True)``; references then
         resolve from an ``ARG`` default, a preceding ``ENV``, a value passed to
         ``build(build_args=...)``, or ``--build-arg`` passed to an external
-        builder via :meth:`to_dockerfile`. Build arguments are not a secret
-        channel: Docker records them in image history and provenance, so keep
-        credentials out of ``arg()`` and ``build_args=`` and use a
+        builder via :meth:`to_dockerfile`. This is also the explicit declaration
+        that brings a :meth:`global_arg` into a stage's scope, because Docker
+        resets ``ARG`` scope at ``FROM``; a global declaration is never injected
+        into a stage. Build arguments are not a secret channel: Docker records
+        them in image history and provenance, so keep credentials out of
+        ``arg()`` and ``build_args=`` and use a
         :class:`SecretMount` with an external ``--secret`` instead.
         """
         return self._with(Arg(name=name, default=default, expand=expand))
+
+    def global_arg(
+        self,
+        name: str,
+        default: str | None = None,
+        *,
+        expand: bool = False,
+    ) -> ImageSpec:
+        """Declare a file-global build argument before the first ``FROM`` (``ARG``).
+
+        A global ``ARG`` renders once at the top of the Dockerfile, after
+        ``# syntax=`` and any ``header``, and is shared by every stage the file
+        emits. Docker resets in-stage ``ARG`` scope at ``FROM``, so a stage that
+        uses the value still declares it with :meth:`arg`; a global declaration
+        is never injected into a stage. Use :meth:`arg` for an argument one
+        stage consumes.
+
+        ``default`` and ``expand`` behave exactly as they do for :meth:`arg`,
+        including ``$`` escaping. A name declared anywhere in the stage graph
+        with a different default or expansion raises ``ValueError`` when the
+        graph is collected, so the file always has one definition per name.
+
+        Build arguments are not a secret channel: Docker records them in image
+        history and provenance, so keep credentials out of a global ``ARG``
+        default and use a :class:`SecretMount` with an external ``--secret``
+        instead. The prelude participates in the root ``content_hash()``, so
+        changing a global ``ARG`` invalidates every target that renders this
+        spec.
+        """
+        updated = replace(
+            self,
+            global_args=(*self.global_args, Arg(name=name, default=default, expand=expand)),
+            _projected_global_args=(),
+        )
+        updated._collect_stages()
+        return updated
 
     def label(self, labels: Mapping[str, str], *, expand: bool = False) -> ImageSpec:
         """Attach OCI image metadata labels (``LABEL``).
@@ -1139,6 +1301,46 @@ class ImageSpec:
         exact rendered directive either way.
         """
         return self._with(Label(labels=labels, expand=expand))
+
+    def comment(self, text: str | Sequence[str]) -> ImageSpec:
+        """Attach presentation-only rationale to the instruction that follows.
+
+        The lines render directly above the instruction this call precedes in the
+        fluent chain, so the reason reads next to the step it explains::
+
+            spec = (
+                ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+                .comment("Build tooling only; dropped from the runtime image.")
+                .apt_install("build-essential")
+                .comment(["Runtime dependencies.", "Pinned through the lockfile."])
+                .uv_pip_install("httpx")
+            )
+
+        Consecutive calls attach contiguously to the same slot. A comment attached
+        after the last layer stays at the end of the stage, documenting the
+        image's final state instead of being dropped, and attaches to the next
+        instruction if another layer is chained later. ``text`` is a ``str`` or a
+        sequence of lines, normalized exactly like a ``to_dockerfile()`` header:
+        blank lines become a bare ``#``, lines already starting with ``#`` are
+        kept, and every other line is prefixed with ``# ``. A line that would
+        declare a parser directive (``syntax=``, ``escape=``, ``check=``) is
+        rejected.
+
+        Comments survive ``to_dockerfile(comments=False)``, which suppresses only
+        the generated ``# method(...)`` annotations, and they are never part of
+        ``content_hash()``, ``tag()``, ``build()``, the canonical payload, or a
+        build-context Dockerfile. Comment metadata is excluded from spec equality,
+        so identical stages differing only in comments deduplicate to one emitted
+        stage and the first emitted comment wins.
+        """
+        lines = validate_comment(text, field="comment")
+        slot = len(self.layers)
+        attached = list(self._layer_comments)
+        if attached and attached[-1][0] == slot:
+            attached[-1] = (slot, (*attached[-1][1], *lines))
+        else:
+            attached.append((slot, lines))
+        return replace(self, _layer_comments=tuple(attached))
 
     def run_commands(self, *commands: str, mounts: Sequence[RunMount] = ()) -> ImageSpec:
         """Chain commands into one ``RUN`` layer, optionally with BuildKit mounts.
@@ -1779,10 +1981,11 @@ class ImageSpec:
         *,
         chown: str | None = None,
         chmod: str | None = None,
+        expand: bool = False,
     ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
-        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        A multi-source copy requires ``dest`` to end in ``/``. ``docker build``
         treats any other destination as a single file name and rejects the copy.
         ``stage`` must be a ``StageSpec``; a stage name string, ``None``, or an
         ``ImageSpec`` raises ``TypeError`` before ``src``/``dest`` are validated.
@@ -1790,6 +1993,19 @@ class ImageSpec:
         constructed, before the stage graph is collected. ``chmod`` takes three
         or four octal digits and renders ``COPY --chmod=0755``; it requires
         BuildKit, so ``buildkit=False`` rendering raises ``ValueError``.
+
+        ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
+        build-time variable expansion, for sources such as ``/app/$APP/dist``;
+        the stage name and ``dest`` stay literal. Each reference resolves from
+        the ``ARG`` and ``ENV`` values in scope before the copy, so declare it
+        in the stage with ``arg()`` and supply a value through
+        ``build(build_args=...)`` or ``--build-arg`` (omitting the in-stage
+        ``arg()`` keeps ``--build-arg`` out of stage scope). BuildKit expands an
+        unset variable to an empty string and collapses adjacent separators: a
+        mid-path reference (``/app/$APP/dist`` -> ``/app/dist``) can fail the
+        build when the shortened path does not exist, whereas a trailing
+        reference (``/out/$APP`` -> ``/out/``) widens the copy to the entire
+        parent directory.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -1804,6 +2020,7 @@ class ImageSpec:
             dest=dest,
             chown=chown,
             chmod=chmod,
+            expand=expand,
         )
         with_layer = self._with(layer)
         updated = with_layer._with_stage(stage)
@@ -1823,6 +2040,7 @@ class ImageSpec:
         *,
         chown: str | None = None,
         chmod: str | None = None,
+        expand: bool = False,
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
@@ -1834,7 +2052,7 @@ class ImageSpec:
         ``DockerBackend``), but rejected by remote builders that disallow
         external-image ``COPY --from``.
 
-        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        A multi-source copy requires ``dest`` to end in ``/``. ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
         constructed, so an invalid reference, destination, or ``chmod`` fails
@@ -1843,19 +2061,51 @@ class ImageSpec:
         rendering raises ``ValueError``.
         An ``image`` matching a defined stage name is rejected to prevent
         stage/registry ambiguity; use ``copy_from_stage()``.
+
+        ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
+        build-time variable expansion; the image reference and ``dest`` stay
+        literal. Each reference resolves from the ``ARG`` and ``ENV`` values in
+        scope before the copy, so declare it in the stage with ``arg()`` and
+        supply a value through ``build(build_args=...)`` or ``--build-arg``
+        (omitting the in-stage ``arg()`` keeps ``--build-arg`` out of stage
+        scope). BuildKit expands an unset variable to an empty string and
+        collapses adjacent separators: a mid-path reference
+        (``/app/$APP/dist`` -> ``/app/dist``) can fail the build when the
+        shortened path does not exist, whereas a trailing reference
+        (``/out/$APP`` -> ``/out/``) widens the copy to the entire parent
+        directory.
         """
         normalized_src = _normalize_copy_src(src, method="copy_from_image")
         updated = self._with(
-            CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown, chmod=chmod)
+            CopyFromImage(
+                image=image,
+                src=normalized_src,
+                dest=dest,
+                chown=chown,
+                chmod=chmod,
+                expand=expand,
+            )
         )
         # A bare copy_from_image() image that matches a stage name is ambiguous,
         # so reject it as soon as the graph is known.
         updated._collect_stages()
         return updated
 
-    def with_stage(self, name: str) -> StageSpec:
-        """Create a named build stage from this spec for use in multi-stage builds."""
-        return StageSpec(name=name, spec=self)
+    def with_stage(self, name: str, *, comment: str | Sequence[str] | None = None) -> StageSpec:
+        """Create a named build stage from this spec for use in multi-stage builds.
+
+        ``comment`` attaches presentation-only comment lines above this stage's
+        ``FROM`` and replaces any stage comment the spec already carries, while
+        ``None`` keeps the one it has. Lines follow the rules in :meth:`comment`.
+        """
+        if comment is None:
+            return StageSpec(name=name, spec=self)
+        return StageSpec(
+            name=name,
+            spec=replace(
+                self, _stage_comment=validate_comment(comment, field="with_stage() comment")
+            ),
+        )
 
     def nvm_install(self, version: str) -> ImageSpec:
         """Install Node.js via nvm. Symlinks node/npm/npx to /usr/local/bin.
@@ -2240,18 +2490,23 @@ class ImageSpec:
 
         ``target_stage`` selects one named stage of a multi-stage spec (matched
         case-insensitively and canonicalized to its declared spelling) and hashes
-        only that stage and its transitive upstream stages. The identity equals
-        hashing that stage's spec with any suppressed inner ``stage_name``
-        removed, so ``runtime.content_hash(target_stage="builder")`` equals
+        that stage and its transitive upstream stages. With no global ``ARG``
+        prelude the identity equals hashing that stage's spec with any suppressed
+        inner ``stage_name`` removed, so
+        ``runtime.content_hash(target_stage="builder")`` equals
         ``builder.spec.content_hash()`` for the standard ``stage_name=None``
         ``.with_stage(...)`` idiom (while differing if a nested spec carries its
         own ``stage_name``). No extra identity entry is recorded: targeting the
         spec's own root stage equals the untargeted hash, and editing a
-        downstream or sibling stage never changes an upstream stage's hash or
-        tag. Registry digest resolution, syntax promotion, and portable-rendering
-        checks are scoped to the same reachable stages. Invalid or unknown stage
-        names raise ``ValueError``, and the full stage graph is still validated
-        first, so a conflicting graph fails closed.
+        downstream or sibling stage's layers never changes an upstream stage's
+        hash or tag. The file-global ``ARG`` prelude is the exception: it belongs
+        to the whole file, so every declaration anywhere in the file joins every
+        targeted identity and editing a sibling or downstream stage's global
+        ``ARG`` does change an upstream stage's hash. Registry digest resolution,
+        syntax promotion, and portable-rendering checks are scoped to the same
+        reachable stages. Invalid or unknown stage names raise ``ValueError``,
+        and the full stage graph is still validated first, so a conflicting graph
+        fails closed.
 
         A layer portable rendering cannot express (an explicit
         ``add_python(uv_version=...)``, a ``SecretMount`` or ``BindMount`` on
@@ -2315,8 +2570,11 @@ class ImageSpec:
         :meth:`content_hash`: the selected stage and its transitive upstream stages
         hash with any suppressed inner ``stage_name`` removed (matching direct
         standalone hashing for the standard ``stage_name=None``
-        ``.with_stage(...)`` idiom, while differing if a nested spec carries its
-        own ``stage_name``), and ignore downstream or sibling edits.
+        ``.with_stage(...)`` idiom when the file declares no global ``ARG``,
+        while differing if a nested spec carries its own ``stage_name``), and
+        ignore downstream or sibling layer edits. A file-global ``ARG`` prelude
+        is shared by the whole file, so it joins every targeted identity and a
+        change to it on any stage changes the tag.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(
@@ -2409,9 +2667,14 @@ class ImageSpec:
         rejected (pass ``syntax=`` for the real directive). ``comments=False``
         drops the generated per-layer ``# ...`` annotations, including layers
         whose only output is that annotation, while keeping ``# syntax=``, the
-        header, and ``#``/``#!`` lines inside a ``run_script()`` body. Both
-        options are strictly presentation-only: they never reach
-        ``content_hash()``, ``tag()``, the canonical payload, or ``build()``.
+        header, ``#``/``#!`` lines inside a ``run_script()`` body, stage comments
+        declared on ``from_registry()``, ``from_stage()``, or ``with_stage()``,
+        and instruction comments declared with :meth:`comment`. Stage comments
+        render directly above their ``FROM``; a :meth:`global_arg` prelude, when
+        declared, renders after the header and before the first stage comment,
+        once per Dockerfile. These presentation controls never reach
+        ``content_hash()``, ``tag()``, the canonical payload, ``build()``, or a
+        build-context Dockerfile.
         """
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")
@@ -2448,6 +2711,9 @@ class ImageSpec:
             staged_copy_sources=staged_copy_sources,
             header=header,
             comments=comments,
+            # Only the public render includes human rationale; the canonical
+            # payload and build-context Dockerfile omit these user comments.
+            include_user_comments=True,
         )
 
     def _prepare_build_context(
@@ -2654,10 +2920,12 @@ class ImageSpec:
         ``BuiltImage`` from that stage's own spec instead of the final runtime
         stage. It joins the identity exactly as in :meth:`tag` (the selected stage
         and its transitive upstream stages, with any suppressed inner
-        ``stage_name`` removed), so a content-hashed target's returned tag
-        matches ``tag(name, target_stage=...)`` and matches a standalone build of
-        that stage for the standard ``stage_name=None`` ``.with_stage(...)``
-        idiom (while differing if a nested spec carries its own ``stage_name``).
+        ``stage_name`` removed, plus the file-global ``ARG`` prelude), so a
+        content-hashed target's returned tag matches
+        ``tag(name, target_stage=...)`` and matches a standalone build of that
+        stage for the standard ``stage_name=None`` ``.with_stage(...)`` idiom
+        when the file declares no global ``ARG`` (while differing if a nested
+        spec carries its own ``stage_name``).
         The build then works only on that reachable subgraph: it stages and
         renders just those stages, so the emitted Dockerfile's final stage is
         ``FROM ... AS <selected stage>``, and evaluates ``--pull``,

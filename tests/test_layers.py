@@ -2962,6 +2962,128 @@ class TestCopyFromImageLayerValidation:
             CopyFromImage(image="img:1@sha256:no", src="/dist", dest="/srv")
 
 
+class TestCopySourceExpansion:
+    """Opt-in ``expand=True`` on ``CopyFromStage`` and ``CopyFromImage`` sources."""
+
+    @pytest.mark.parametrize(
+        "api",
+        [
+            pytest.param(CopyFromStage, id="stage-layer"),
+            pytest.param(CopyFromImage, id="image-layer"),
+            pytest.param(ImageSpec.copy_from_stage, id="stage-fluent"),
+            pytest.param(ImageSpec.copy_from_image, id="image-fluent"),
+        ],
+    )
+    def test_expand_option_is_keyword_only(self, api: Callable[..., object]) -> None:
+        assert inspect.signature(api).parameters["expand"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    @pytest.mark.parametrize(
+        "src",
+        [
+            pytest.param("/dist/$APP", id="plain-reference"),
+            pytest.param("/artifacts/${SERVICE}/bin", id="braced-reference"),
+            pytest.param(("/dist/$APP", "/lib/${LIB}/"), id="multi-source"),
+        ],
+    )
+    def test_layer_accepts_expandable_sources_when_opted_in(
+        self, src: str | tuple[str, ...]
+    ) -> None:
+        stage_layer = CopyFromStage(stage_name="builder", src=src, dest="/srv/", expand=True)
+        image_layer = CopyFromImage(
+            image="ghcr.io/acme/tools:1.0", src=src, dest="/srv/", expand=True
+        )
+
+        assert stage_layer.src == src
+        assert stage_layer.src_paths == ((src,) if isinstance(src, str) else src)
+        assert image_layer.src == src
+        assert image_layer.src_paths == ((src,) if isinstance(src, str) else src)
+
+    def test_stage_layer_rejects_a_variable_source_by_default(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage src"):
+            CopyFromStage(stage_name="builder", src="/dist/$APP", dest="/srv")
+
+    def test_image_layer_rejects_a_variable_source_by_default(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image src"):
+            CopyFromImage(image="ghcr.io/acme/tools:1.0", src="/dist/$APP", dest="/srv")
+
+    @pytest.mark.parametrize(
+        "src",
+        [
+            pytest.param("/dist/${APP:-fallback}", id="default-modifier"),
+            pytest.param("/dist/$(whoami)", id="command-substitution"),
+            pytest.param("/dist/$1BAD", id="digit-identifier"),
+            pytest.param("/dist/$APP extra", id="whitespace"),
+        ],
+    )
+    def test_rejects_unsafe_variable_syntax_even_when_opted_in(self, src: str) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage src"):
+            CopyFromStage(stage_name="builder", src=src, dest="/srv", expand=True)
+
+    def test_destination_stays_literal_when_expansion_is_opted_in(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_stage dest"):
+            CopyFromStage(stage_name="builder", src="/dist/$APP", dest="/srv/$APP", expand=True)
+
+    def test_image_reference_stays_literal_when_expansion_is_opted_in(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy_from_image image"):
+            CopyFromImage(image="ghcr.io/acme/tools:$TAG", src="/tool", dest="/bin/", expand=True)
+
+    def test_host_context_copy_remains_strictly_literal(self) -> None:
+        with pytest.raises(ValueError, match="Invalid copy src"):
+            Copy(src="dist/$APP", dest="/app/", content_hash="sha256:abc")
+
+    @pytest.mark.parametrize(
+        "expand",
+        [pytest.param(1, id="int"), pytest.param("true", id="str")],
+    )
+    def test_rejects_a_non_bool_expand_flag(self, expand: object) -> None:
+        with pytest.raises(ValueError, match="copy_from_stage expand must be a bool"):
+            CopyFromStage(
+                stage_name="builder",
+                src="/dist",
+                dest="/srv",
+                expand=cast(bool, expand),
+            )
+        with pytest.raises(ValueError, match="copy_from_image expand must be a bool"):
+            CopyFromImage(
+                image="ghcr.io/acme/tools:1.0",
+                src="/tool",
+                dest="/bin/",
+                expand=cast(bool, expand),
+            )
+
+    def test_payload_records_expansion_only_when_opted_in(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        literal_stage = base.copy_from_stage(stage, "/dist", "/srv")
+        expanded_stage = base.copy_from_stage(stage, "/dist", "/srv", expand=True)
+
+        assert _layer_payload(literal_stage, "copy_from_stage") == {
+            "type": "copy_from_stage",
+            "stage_name": "builder",
+            "src": "/dist",
+            "dest": "/srv",
+        }
+        assert _layer_payload(expanded_stage, "copy_from_stage") == {
+            "type": "copy_from_stage",
+            "stage_name": "builder",
+            "src": "/dist",
+            "dest": "/srv",
+            "expand": True,
+        }
+        assert literal_stage.content_hash(client=None) != expanded_stage.content_hash(client=None)
+
+    def test_image_payload_records_expansion_only_when_opted_in(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        literal_image = base.copy_from_image("ghcr.io/acme/tools:1.0", "/tool", "/bin/")
+        expanded_image = base.copy_from_image(
+            "ghcr.io/acme/tools:1.0", "/tool", "/bin/", expand=True
+        )
+
+        assert "expand" not in _layer_payload(literal_image, "copy_from_image")
+        assert _layer_payload(expanded_image, "copy_from_image")["expand"] is True
+        assert literal_image.content_hash(client=None) != expanded_image.content_hash(client=None)
+
+
 def test_directive_value_layers_store_neutralized_lone_surrogates() -> None:
     """Directive layers neutralize lone surrogates once, at construction time."""
     surrogate = "päss\udcff"

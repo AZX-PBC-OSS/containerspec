@@ -27,6 +27,7 @@ from containerspec import (
     BuildKitBackend,
     CacheMount,
     Copy,
+    DockerfileSpec,
     ImageSpec,
     MissingToolError,
     SpecValidationError,
@@ -4464,3 +4465,146 @@ class TestCopyParentsGlobMatchSet:
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
+
+
+class TestGlobalArgBuildContext:
+    """The rendered build Dockerfile carries the file-global ``ARG`` prelude."""
+
+    def test_the_build_context_dockerfile_matches_the_public_render(self) -> None:
+        base = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("APP", "app1")
+            .with_stage("base")
+        )
+        builder = (
+            ImageSpec.from_stage(base).arg("APP").run_commands("echo $APP").with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("TIER", "web")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert dockerfile == spec.to_dockerfile()
+            assert dockerfile.startswith(
+                "# syntax=docker/dockerfile:1.7\n"
+                "ARG APP=app1\n"
+                "ARG TIER=web\n"
+                "\n"
+                "FROM alpine:3.20 AS base\n"
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_targeted_build_context_carries_the_complete_file_prelude(self) -> None:
+        sibling = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("SIBLING", "s")
+            .with_stage("sibling")
+        )
+        builder = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("BASE_ONLY", "b")
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("APP", "a")
+            .copy_from_stage(sibling, "/sibling", "/sibling")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(target_stage="builder")
+        try:
+            prelude = [line for line in dockerfile.splitlines() if line.startswith("ARG ")]
+            assert prelude == ["ARG SIBLING=s", "ARG BASE_ONLY=b", "ARG APP=a"]
+            assert "FROM alpine:3.20 AS builder\n" in dockerfile
+            assert "AS sibling" not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_composed_target_build_context_matches_its_public_render(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
+        api = ImageSpec.from_stage(base).global_arg("APP", "api").with_stage("api")
+        worker = ImageSpec.from_stage(base).global_arg("JOB", "migrate").with_stage("worker")
+        df = DockerfileSpec.from_stages(api, worker)
+        handle = df.stage("api").spec
+
+        context_dir, dockerfile = handle._prepare_build_context()
+        try:
+            assert dockerfile == handle.to_dockerfile()
+            assert dockerfile.split("FROM", 1)[0] == df.to_dockerfile().split("FROM", 1)[0]
+            assert "AS worker" not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+
+class TestPresentationCommentBuildContext:
+    """A build-context Dockerfile never carries presentation-only comments."""
+
+    def test_comments_render_publicly_and_stay_out_of_the_build_context(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .comment("Step rationale.")
+            .run_commands("echo hi")
+            .comment("Trailing rationale.")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert dockerfile == (
+                "# syntax=docker/dockerfile:1.7\n"
+                "FROM alpine:3.20\n"
+                "\n"
+                '# run_commands("echo hi")\n'
+                "RUN echo hi\n"
+            )
+            rendered = spec.to_dockerfile()
+            assert rendered.count("# Stage rationale.") == 1
+            assert rendered.count("# Step rationale.") == 1
+            assert rendered.count("# Trailing rationale.") == 1
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_staged_copy_build_context_omits_every_presentation_comment(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .comment("Copy rationale.")
+            .copy(str(source), "/app/app.py")
+            .comment("Trailing rationale.")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "Stage rationale." not in dockerfile
+            assert "Copy rationale." not in dockerfile
+            assert "Trailing rationale." not in dockerfile
+            assert (Path(context_dir) / "Dockerfile").read_text(encoding="utf-8") == dockerfile
+            assert "COPY " in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_composed_handle_build_context_omits_every_stage_comment(self) -> None:
+        base = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment="Shared base."
+        ).with_stage("base")
+        api = (
+            ImageSpec.from_stage(base, comment="API target.")
+            .run_commands("echo api")
+            .with_stage("api")
+        )
+        handle = DockerfileSpec.from_stages(api).stage("api").spec
+
+        context_dir, dockerfile = handle._prepare_build_context()
+        try:
+            assert "# Shared base." not in dockerfile
+            assert "# API target." not in dockerfile
+            assert "# Shared base." in handle.to_dockerfile()
+        finally:
+            cleanup_build_context(context_dir)

@@ -22,10 +22,12 @@ from containerspec.validation import (
     validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
+    validate_comment,
     validate_container_file_path,
     validate_copy_dest,
     validate_directive_value,
     validate_dockerfile_header,
+    validate_expandable_path,
     validate_image_ref,
     validate_image_tag,
     validate_image_tags,
@@ -126,6 +128,7 @@ _SCALAR_VALIDATORS: list[Callable[..., str]] = [
     validate_stage_name,
     validate_version,
     validate_path,
+    validate_expandable_path,
 ]
 
 
@@ -372,6 +375,81 @@ def test_scalar_validators_reject_empty_value(validate: Callable[..., str]) -> N
 @pytest.mark.parametrize("validate", _SCALAR_VALIDATORS)
 def test_scalar_validators_return_valid_value(validate: Callable[..., str]) -> None:
     assert validate("app-1", field="field") == "app-1"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("dist", id="relative"),
+        pytest.param("/workspace/apps/$APP/dist", id="plain-reference"),
+        pytest.param("/artifacts/${SERVICE}/bin", id="braced-reference"),
+        pytest.param("/data/$A", id="single-letter-reference"),
+        pytest.param("/data/${APP_1}/bin", id="digits-in-braced-reference"),
+        pytest.param("${APP}/dist", id="reference-first"),
+        pytest.param("/dist/$APP/", id="trailing-separator"),
+        pytest.param("/dist/${APP}*", id="glob-after-reference"),
+        pytest.param("/dist/$APP-$SERVICE.bin", id="adjacent-references"),
+    ],
+)
+def test_expandable_path_accepts_literal_and_strict_variable_sources(value: str) -> None:
+    assert validate_expandable_path(value, field="copy_from_stage src") == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("/dist/${APP:-fallback}", id="default-modifier"),
+        pytest.param("/dist/${APP:+set}", id="alternate-modifier"),
+        pytest.param("/dist/$(whoami)", id="command-substitution"),
+        pytest.param("/dist/`whoami`", id="backtick-substitution"),
+        pytest.param("/dist/$", id="lone-dollar"),
+        pytest.param("/dist/$1BAD", id="digit-identifier"),
+        pytest.param("/dist/${}", id="empty-braced-reference"),
+        pytest.param("/dist/${APP", id="unclosed-brace"),
+        pytest.param("/dist/${APP}}", id="extra-closing-brace"),
+        pytest.param("/dist/$APP}", id="unbalanced-closing-brace"),
+        pytest.param("-dist/$APP", id="leading-dash"),
+        pytest.param("+dist/$APP", id="leading-plus"),
+        pytest.param("/dist/\\$APP", id="backslash"),
+        pytest.param('/dist/"$APP"', id="double-quote"),
+        pytest.param("/dist/'$APP'", id="single-quote"),
+        pytest.param("/dist/$APP extra", id="whitespace"),
+        pytest.param("/dist/$APP\nRUN evil", id="newline"),
+        pytest.param("/dist/$APP;rm", id="semicolon"),
+        pytest.param("/dist/$APP|cat", id="pipe"),
+        pytest.param("/dist/$APP&&id", id="ampersand"),
+        pytest.param("/dist/païss", id="non-ascii"),
+    ],
+)
+def test_expandable_path_rejects_shell_and_malformed_references(value: str) -> None:
+    with pytest.raises(ValueError, match="Invalid copy_from_stage src"):
+        validate_expandable_path(value, field="copy_from_stage src")
+
+
+def test_expandable_path_handles_long_braced_references() -> None:
+    name = "A" * 20_000
+
+    assert validate_expandable_path(f"${{{name}}}", field="src") == f"${{{name}}}"
+    with pytest.raises(ValueError, match="Invalid src"):
+        validate_expandable_path(f"${{{name}", field="src")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("/dist", id="absolute"),
+        pytest.param("dist/*.whl", id="relative-glob"),
+        pytest.param("/dist/app?.bin", id="question-glob"),
+    ],
+)
+def test_literal_copy_paths_stay_valid_without_expansion(value: str) -> None:
+    assert validate_path(value, field="src") == value
+    assert validate_expandable_path(value, field="src") == value
+
+
+def test_literal_copy_path_still_rejects_a_dollar_reference() -> None:
+    with pytest.raises(ValueError, match="Invalid src"):
+        validate_path("/dist/$APP", field="src")
 
 
 @pytest.mark.parametrize(
@@ -2256,6 +2334,64 @@ def test_dockerfile_header_normalizes_every_line_into_a_comment(
     header: object, expected: tuple[str, ...]
 ) -> None:
     assert validate_dockerfile_header(header) == expected
+
+
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        pytest.param("Why this step", ("# Why this step",), id="single-line"),
+        pytest.param(
+            "First reason\nSecond reason",
+            ("# First reason", "# Second reason"),
+            id="multi-line-string",
+        ),
+        pytest.param("Reason\n", ("# Reason",), id="trailing-newline-adds-no-blank-line"),
+        pytest.param("# already a comment", ("# already a comment",), id="already-commented"),
+        pytest.param(" \n#\n", ("#", "#"), id="blank-lines-become-a-bare-hash"),
+        pytest.param(
+            ["Runtime deps.", "Pinned by the lockfile."],
+            ("# Runtime deps.", "# Pinned by the lockfile."),
+            id="sequence",
+        ),
+    ],
+)
+def test_comment_normalizes_every_line_like_a_header(
+    comment: object, expected: tuple[str, ...]
+) -> None:
+    assert validate_comment(comment) == expected
+
+
+@pytest.mark.parametrize("comment", [*rejected_sequence_shapes(), pytest.param(42, id="int")])
+def test_comment_rejects_non_sequence_containers(comment: object) -> None:
+    with pytest.raises(TypeError, match="comment"):
+        validate_comment(comment)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("", id="empty-string"),
+        pytest.param("   ", id="whitespace-string"),
+        pytest.param("\n\t\n", id="blank-lines-only"),
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param("syntax=docker/dockerfile:1.10", id="bare-syntax-directive"),
+        pytest.param("# syntax=docker/dockerfile:1.10", id="commented-syntax-directive"),
+        pytest.param("# escape=\\", id="escape-directive"),
+        pytest.param("\u3000check=skip=all", id="ideographic-space-check-directive"),
+        pytest.param(["first line", "syntax=x"], id="directive-in-a-later-sequence-element"),
+        pytest.param(["first line", "two\nlines"], id="newline-inside-sequence-element"),
+        pytest.param("a\x00b", id="nul"),
+        pytest.param("a\rb", id="carriage-return"),
+        pytest.param("a\u2028b", id="line-separator"),
+        pytest.param("a\ud800b", id="lone-surrogate"),
+        pytest.param(("ok", 42), id="non-str-line"),
+    ],
+)
+def test_comment_rejects_values_that_cannot_stay_a_comment(comment: object) -> None:
+    with pytest.raises(SpecValidationError, match="comment"):
+        validate_comment(comment)
 
 
 @pytest.mark.parametrize("header", [*rejected_sequence_shapes(), pytest.param(42, id="int")])

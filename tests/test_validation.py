@@ -22,6 +22,7 @@ from containerspec.validation import (
     validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
+    validate_container_file_path,
     validate_copy_dest,
     validate_directive_value,
     validate_dockerfile_header,
@@ -489,6 +490,51 @@ def test_mount_target_normalizes_container_paths(value: str, expected: str) -> N
 def test_mount_target_rejects_unsafe_paths(value: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_mount_target(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("/app/package.json", "/app/package.json", id="absolute"),
+        pytest.param("package.json", "package.json", id="relative"),
+        pytest.param("./package.json", "package.json", id="leading-dot-segment"),
+        pytest.param(".hidden", ".hidden", id="dot-file"),
+        pytest.param("/app//package.json", "/app/package.json", id="repeated-slash"),
+        pytest.param("//app/./package.json", "/app/package.json", id="leading-double-slash"),
+        pytest.param("frontend/./package.json", "frontend/package.json", id="inner-dot-segment"),
+    ],
+)
+def test_container_file_path_normalizes_equivalent_spellings(value: str, expected: str) -> None:
+    assert validate_container_file_path(value, field="package_json") == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        pytest.param(None, "must be a str", id="none"),
+        pytest.param("", "cannot be empty", id="empty"),
+        pytest.param("/app/", "Must name a file, not a directory", id="trailing-slash"),
+        pytest.param(
+            "app/package.json/", "Must name a file, not a directory", id="relative-trailing"
+        ),
+        pytest.param(".", "Must name a file, not '.'", id="current-directory"),
+        pytest.param("./.", "Must name a file, not '.'", id="repeated-current-directory"),
+        pytest.param("frontend/.", "Must name a file, not '.'", id="relative-trailing-dot"),
+        pytest.param("/app/.", "Must name a file, not '.'", id="absolute-trailing-dot"),
+        pytest.param("..", "Must not contain a '..' segment", id="parent-directory"),
+        pytest.param("../package.json", "Must not contain a '..' segment", id="parent-escape"),
+        pytest.param("/app/../package.json", "Must not contain a '..' segment", id="parent-fold"),
+        pytest.param("//", "Must name a file, not a directory", id="double-slash-root"),
+        pytest.param("/", "Must name a file, not a directory", id="root"),
+        pytest.param("package.json\n", "Invalid package_json", id="trailing-newline"),
+        pytest.param("-package.json", "Invalid package_json", id="leading-dash"),
+        pytest.param("$APP/package.json", "Invalid package_json", id="variable-expansion"),
+        pytest.param("package name.json", "Invalid package_json", id="space"),
+    ],
+)
+def test_container_file_path_rejects_paths_that_name_no_file(value: object, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_container_file_path(value, field="package_json")
 
 
 class TestCopyParentsValidation:

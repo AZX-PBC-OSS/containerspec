@@ -1129,6 +1129,82 @@ class TestPnpmSetupHash:
             "9.12.3"
         ).content_hash(client=None)
 
+    def test_the_direct_manifest_layer_and_the_fluent_method_share_one_identity(self) -> None:
+        fluent = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup(
+            package_json="/app/package.json"
+        )
+        direct = ImageSpec(
+            base="node:22-slim",
+            pin_digest=False,
+            layers=(PnpmSetup(package_json="/app/package.json"),),
+        )
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            pytest.param("//app/./package.json", "/app/package.json", id="absolute"),
+            pytest.param("./package.json", "package.json", id="workdir-relative"),
+        ],
+    )
+    def test_equivalent_manifest_spellings_share_one_identity(
+        self, first: str, second: str
+    ) -> None:
+        base = ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+        assert base.pnpm_setup(package_json=first).content_hash(client=None) == base.pnpm_setup(
+            package_json=second
+        ).content_hash(client=None)
+        assert (
+            base.pnpm_setup(package_json=first).to_dockerfile()
+            == base.pnpm_setup(package_json=second).to_dockerfile()
+        )
+
+    def test_the_manifest_and_an_explicit_release_differ(self) -> None:
+        base = ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+        assert base.pnpm_setup(package_json="/app/package.json").content_hash(
+            client=None
+        ) != base.pnpm_setup("9.12.3").content_hash(client=None)
+
+
+class TestQuietPnpmBootstrapHash:
+    """The quiet bootstrap flags reach ``pnpm_setup`` and ``pnpm_install`` only."""
+
+    _BASE = ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+    def test_the_quiet_bootstrap_moves_the_setup_identity(self) -> None:
+        assert (
+            self._BASE.pnpm_setup().content_hash(client=None)
+            == "c8f6abc56b8b82ecc7a352fec718f34fed72e28411fb3b0237f9a09bf9c7ea2c"
+        )
+        assert (
+            self._BASE.pnpm_setup("9.12.3").content_hash(client=None)
+            == "ef7678c7b0253e27d6a0c791171b592a26619f274270ab394fdc96481460ff42"
+        )
+
+    def test_the_quiet_bootstrap_moves_the_pnpm_install_identity(self) -> None:
+        assert (
+            self._BASE.pnpm_install("react").content_hash(client=None)
+            == "eb7438f98f0a379323a1b815fedf130d4d06c3300ca672839a56d77a81843adb"
+        )
+
+    def test_other_javascript_layers_keep_their_identities(self) -> None:
+        assert (
+            self._BASE.pnpm_install_lockfile().content_hash(client=None)
+            == "fa7adc3db23391ad3f94d69c63be221dcf7ed68030562be104a3921091df797b"
+        )
+        assert (
+            self._BASE.npm_install("typescript").content_hash(client=None)
+            == "af1a89fefc628e52c239548c58e47e8e17b33e22810af6c871c2a06e213d77e1"
+        )
+        assert (
+            self._BASE.yarn_install("eslint").content_hash(client=None)
+            == "c7c6d447949ad62338c924207bd09c0153182089a68f7d017b40138a7c9989ee"
+        )
+
 
 class TestPnpmInstallLockfileHash:
     def test_the_direct_layer_and_the_fluent_method_share_one_identity(self) -> None:

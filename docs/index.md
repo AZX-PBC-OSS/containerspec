@@ -139,7 +139,16 @@ reuse the same configuration without rebuilding from scratch.
   so a digest never moves onto another tag: a minor-floating digest-pinned tag
   keeps its key when Dependabot refreshes the digest, and
   `match_dockerfile_pin()` selects the refreshed key when a policy pins exact
-  patch tags. Current Dependabot updates `FROM` pins natively (with
+  patch tags. Pass `strict=True` to either loader to fail closed on any
+  unpinned `FROM`, `COPY --from=`, or `RUN --mount=type=bind|cache,from=`
+  reference instead of skipping it; `scratch` and stages defined strictly
+  earlier in the file stay exempt (by name, or by numeric index on
+  `COPY --from` only). Empty mount sources and non-source mount types need no
+  image pin. Named `--build-context` and `$ARG` references fail closed because
+  they depend on build-time caller inputs the file alone cannot resolve;
+  `ONBUILD` instructions are ignored by contract, so `strict=True` does not
+  validate references nested inside `ONBUILD` triggers deferred to child
+  builds. Current Dependabot updates `FROM` pins natively (with
   `COPY --from` tracked upstream and `RUN --mount` unsupported), so give a tool
   image a named stage when Dependabot should keep it fresh.
 - **BuildKit cache sharing with raw Buildx builds** — with `context_dir=` set,
@@ -169,7 +178,10 @@ reuse the same configuration without rebuilding from scratch.
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
   `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
-  user, and every JS installer's `npm install -g` bootstrap
+  user, either pinned with `pnpm_version=` or derived in the build from the
+  `packageManager` field of a `package.json` the image carries
+  (`package_json=`), and its bootstrap always passes `--no-fund --no-audit`.
+  Every JS installer's `npm install -g` bootstrap
   (`npm_install()`, `pnpm_setup()`, `pnpm_install()`, `yarn_install()`) mounts
   `$HOME/.npm` as a cache whenever BuildKit can safely derive the active user's
   home and numeric ownership, so npm's `_cacache` stays out of the image layer.

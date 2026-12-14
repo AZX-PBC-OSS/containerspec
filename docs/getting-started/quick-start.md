@@ -935,6 +935,42 @@ FROM python:3.12-slim@sha256:...
 COPY --from=tools /bin/tool /usr/local/bin/tool
 ```
 
+##### Verifying pin completeness
+
+Reading pins skips whatever the file does not pin. A CI or release gate that
+requires every external image to be digest-pinned can pass `strict=True` to
+either loader and fail closed instead:
+
+```python
+from containerspec import SpecValidationError, load_dockerfile_pins
+
+try:
+    pins = load_dockerfile_pins("Dockerfile", strict=True)
+except SpecValidationError as error:
+    raise SystemExit(f"incomplete image pins: {error}") from error
+```
+
+`strict=True` requires a digest on every `FROM` image, `COPY --from=` source,
+and `RUN --mount=type=bind|cache,from=` source, and exempts `scratch` and
+stages defined strictly earlier in the file: by name, case-insensitively, or on
+`COPY --from` only by an ASCII stage index below the number of stages already
+defined. An empty or omitted mount `from=` needs no image pin, and neither do
+non-source mount types such as `secret`, `ssh`, and `tmpfs`. `FROM` and
+`RUN --mount` take no numeric exemption because BuildKit resolves digits there
+as external images rather than stage indices. Self-references, forward
+references, and out-of-range indices fail with the line that named them, as does
+reusing an image pinned earlier in the file without its digest, which reports
+both the earlier line and its digest. Conflicting repeated `RUN --mount` `from=`
+values fail closed unless every non-empty value is provably an earlier stage or
+`scratch`. The default `strict=False` reads exactly the pins it read before.
+
+A named build context passed to `docker buildx build --build-context` and a
+reference interpolated from an `$ARG` or environment variable depend on
+build-time caller inputs that the file alone cannot resolve, so `strict=True`
+fails closed on them like any other unpinned reference. `ONBUILD` instructions
+are ignored by contract, so `strict=True` does not validate image references
+nested inside `ONBUILD` triggers deferred to child builds.
+
 ### Non-BuildKit Dockerfiles
 
 By default, `to_dockerfile()` (`buildkit=True`) emits `# syntax=docker/dockerfile:1.7`,
@@ -1305,7 +1341,7 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]
 # RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "yarn@1.22.22"]
 ```
 
@@ -1315,8 +1351,7 @@ rejected when the layer is constructed because they would float the build away
 from the pin. `yarn_version` must be an exact Yarn Classic `1.x` SemVer release
 because `yarn_install()` renders `yarn global add` (removed in Yarn 2+). The pin
 participates in `layer_payload()` and `content_hash()`, so a different pin
-rebuilds the layer, while omitting it keeps the existing unpinned Dockerfile and
-hash unchanged.
+rebuilds the layer, while omitting it selects the unpinned bootstrap.
 
 ## Lockfile-driven dependency layers
 
@@ -1461,13 +1496,53 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
+
+The bootstrap always passes `--no-fund --no-audit`, so the build log carries no
+funding or audit report and the install makes no audit request.
+
+When the project already declares its package manager, name the manifest
+instead of repeating the version. `pnpm_setup(package_json=...)` reads that file
+inside the image at build time, so the `packageManager` field stays the only
+pin:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .copy("package.json", "/app/package.json")
+    .pnpm_setup(package_json="/app/package.json")
+    .pnpm_install_lockfile(
+        prod=True, mounts=[BindMount("/app/pnpm-lock.yaml", source="pnpm-lock.yaml")]
+    )
+)
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["node", "-e", "...", "--", "/app/package.json"]
+# ENV PNPM_HOME=/opt/pnpm
+# ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
+```
+
+That `RUN` is one shell-free `node -e` command, so an active `SHELL` cannot
+change it, and a relative `package_json` resolves against the image's active
+`WORKDIR` without reading the build host. The script strips an optional UTF-8
+BOM, then requires `packageManager` to be an exact `pnpm@<semver>` release and
+installs it with the same `--no-fund --no-audit` bootstrap, checking that the
+installed binary reports exactly that version. Corepack's integrity suffix is
+accepted as `pnpm@<semver>+sha256.<64 lowercase hex>` or
+`pnpm@<semver>+sha512.<128 lowercase hex>`; the suffix is syntax-checked and
+stripped, because npm resolves the release by version and enforces the
+packument's own SRI integrity. Anything else, including a range, a dist-tag,
+another package manager, a URL, arbitrary build metadata, or a malformed digest,
+fails the build with a message naming the manifest before npm runs.
+`package_json` and `pnpm_version` are mutually exclusive. Note that a
+subsequent `pnpm_install()` runs its own pnpm bootstrap, so pass `pnpm_version=`
+to `pnpm_install()` or use `pnpm_install_lockfile()` instead of relying on an
+earlier `pnpm_setup(package_json=...)` to keep `pnpm_install()` pinned.
 
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
@@ -1532,7 +1607,7 @@ spec = (
         ],
     )
 )
-# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]

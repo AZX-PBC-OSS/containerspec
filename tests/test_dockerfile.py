@@ -892,7 +892,7 @@ class TestDockerfile:
         df_plain = spec.to_dockerfile(buildkit=False)
         assert (
             "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-            '["npm", "install", "-g", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]'
         ) in df_bk
         assert (
             '["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
@@ -911,10 +911,10 @@ class TestDockerfile:
         df_plain = spec.to_dockerfile(buildkit=False)
         assert (
             "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-            '["npm", "install", "-g", "pnpm@9.12.3"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]'
         ) in df_bk
-        assert 'RUN ["npm", "install", "-g", "pnpm@9.12.3"]' in df_plain
-        assert '["npm", "install", "-g", "pnpm"]' not in df_bk
+        assert 'RUN ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]' in df_plain
+        assert '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]' not in df_bk
         assert "--config.global-bin-dir=/opt/pnpm/bin" in df_bk
         assert "--config.global-bin-dir=/opt/pnpm/bin" in df_plain
         assert (
@@ -1015,7 +1015,7 @@ class TestDockerfile:
 
     @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
     @pytest.mark.parametrize("manager", ["pnpm", "yarn"])
-    def test_unpinned_js_manager_dockerfile_is_byte_identical(
+    def test_unpinned_js_manager_renders_the_full_dockerfile(
         self, manager: str, buildkit: bool
     ) -> None:
         package = "react" if manager == "pnpm" else "eslint"
@@ -1037,6 +1037,11 @@ class TestDockerfile:
             "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:$PATH\n" if manager == "pnpm" else ""
         )
         bootstrap_mount = "--mount=type=cache,target=/root/.npm,sharing=locked " if buildkit else ""
+        bootstrap = (
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]'
+            if manager == "pnpm"
+            else '["npm", "install", "-g", "yarn"]'
+        )
         if manager == "pnpm":
             add = (
                 f'["pnpm", "add", "-g", "--store-dir", "/root/.local/share/pnpm/store", '
@@ -1048,7 +1053,7 @@ class TestDockerfile:
             add = f'["yarn", "global", "add", "{package}"]'
         assert spec.to_dockerfile(buildkit=buildkit) == (
             f'{header}FROM base\n\n# {manager}_install("{package}")\n'
-            f'RUN {bootstrap_mount}["npm", "install", "-g", "{manager}"]\n'
+            f"RUN {bootstrap_mount}{bootstrap}\n"
             f"{setup}RUN {mount}{add}\n"
         )
 

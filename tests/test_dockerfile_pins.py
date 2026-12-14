@@ -740,6 +740,326 @@ class TestParseDockerfilePins:
         assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
 
 
+class TestStrictPinCompleteness:
+    """``strict=True`` verifies every external image reference instead of skipping it."""
+
+    def test_accepts_a_fully_pinned_multistage_dockerfile(self) -> None:
+        text = (
+            f"FROM python:3.12-slim@{_BASE} AS base\n"
+            "FROM base AS deps\n"
+            "FROM deps AS final\n"
+            f"COPY --from=ghcr.io/acme/tools:1.2@{_TOOL} /bin/tool /usr/local/bin/tool\n"
+            "COPY --from=0 /a /b\n"
+            "COPY --from=1 /c /d\n"
+            f"RUN --mount=type=cache,target=/root/.cache,from=ghcr.io/acme/cache:1@{_CACHE} true\n"
+            "RUN --mount=type=bind,from=base,target=/src true\n"
+            "RUN --mount=type=bind,source=.,target=/src true\n"
+            "RUN --mount=type=secret,id=token,from=whatever true\n"
+            "FROM scratch\n"
+        )
+
+        assert parse_dockerfile_pins(text, strict=True) == {
+            "python:3.12-slim": _BASE,
+            "ghcr.io/acme/tools:1.2": _TOOL,
+            "ghcr.io/acme/cache:1": _CACHE,
+        }
+
+    def test_matches_earlier_stage_names_and_scratch_case_insensitively(self) -> None:
+        text = (
+            f"FROM python:3.12-slim@{_BASE} AS Build\n"
+            f"FROM alpine:3.20@{_TOOL} AS final\n"
+            "COPY --from=build /a /b\n"
+            "COPY --from=SCRATCH /a /b\n"
+            "RUN --mount=type=bind,from=BuIlD,target=/src true\n"
+        )
+
+        assert parse_dockerfile_pins(text, strict=True) == {
+            "python:3.12-slim": _BASE,
+            "alpine:3.20": _TOOL,
+        }
+
+    def test_accepts_a_repeated_mount_source_when_every_value_is_local(self) -> None:
+        text = (
+            f"FROM python:3.12-slim@{_BASE} AS base\n"
+            f"FROM alpine:3.20@{_TOOL} AS deps\n"
+            "FROM scratch AS final\n"
+            "RUN --mount=type=bind,from=base,from=deps,target=/src true\n"
+        )
+
+        assert parse_dockerfile_pins(text, strict=True) == {
+            "python:3.12-slim": _BASE,
+            "alpine:3.20": _TOOL,
+        }
+
+    def test_accepts_a_repeated_identical_pinned_mount_source(self) -> None:
+        text = (
+            f"RUN --mount=type=cache,from=tool:1@{_TOOL},from=tool:1@{_TOOL},target=/cache true\n"
+        )
+
+        assert parse_dockerfile_pins(text, strict=True) == {"tool:1": _TOOL}
+
+    def test_accepts_an_empty_mount_source(self) -> None:
+        text = "RUN --mount=type=cache,from=,target=/cache true\n"
+
+        assert parse_dockerfile_pins(text, strict=True) == {}
+
+    def test_ignores_a_mount_source_whose_final_type_carries_no_image(self) -> None:
+        text = "RUN --mount=type=cache,type=secret,from=tool:1,target=/x true\n"
+
+        assert parse_dockerfile_pins(text, strict=True) == {}
+
+    def test_requires_a_pin_when_the_final_mount_type_carries_an_image(self) -> None:
+        text = "RUN --mount=type=secret,type=cache,from=tool:1,target=/x true\n"
+
+        with pytest.raises(SpecValidationError, match="unpinned external image"):
+            parse_dockerfile_pins(text, strict=True)
+
+    def test_accepts_an_earlier_stage_index_with_leading_zeroes(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE} AS base\nFROM scratch\nCOPY --from=000 /a /b\n"
+
+        assert parse_dockerfile_pins(text, strict=True) == {"python:3.12-slim": _BASE}
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param("FROM python:3.12-slim", id="from"),
+            pytest.param(
+                "COPY --from=ghcr.io/acme/tools:1.2 /bin/tool /usr/local/bin/tool", id="copy-from"
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,from=ghcr.io/acme/tools:1.2,target=/tools true",
+                id="run-mount",
+            ),
+            pytest.param(
+                "RUN --mount=type=bind,from=assets,target=/assets true",
+                id="named-build-context",
+            ),
+        ],
+    )
+    def test_rejects_an_unpinned_external_reference(self, instruction: str) -> None:
+        with pytest.raises(SpecValidationError, match="unpinned external image") as excinfo:
+            parse_dockerfile_pins(f"{instruction}\n", strict=True)
+
+        assert "line 1" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("text", "expected_line"),
+        [
+            pytest.param(f"FROM python@{_BASE} AS base\nFROM 0\n", "line 2", id="from-index"),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=0,target=/out true\n",
+                "line 3",
+                id="run-mount-bind-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=00,target=/out true\n",
+                "line 3",
+                id="run-mount-leading-zero-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=cache,from=0,target=/cache true\n",
+                "line 3",
+                id="run-mount-cache-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=7,target=/out true\n",
+                "line 3",
+                id="run-mount-out-of-range-digits",
+            ),
+        ],
+    )
+    def test_does_not_apply_the_numeric_stage_exemption_to_from_or_run_mount(
+        self, text: str, expected_line: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match="unpinned external image") as excinfo:
+            parse_dockerfile_pins(text, strict=True)
+
+        assert expected_line in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param("FROM ${BASE_IMAGE}", id="from"),
+            pytest.param("COPY --from=$TOOLS /a /b", id="copy-from"),
+            pytest.param("RUN --mount=type=bind,from=$TOOLS,target=/tools true", id="run-mount"),
+        ],
+    )
+    def test_rejects_a_variable_reference(self, instruction: str) -> None:
+        with pytest.raises(SpecValidationError, match="contains a variable") as excinfo:
+            parse_dockerfile_pins(f"{instruction}\n", strict=True)
+
+        assert "line 1" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param("FROM", id="no-words"),
+            pytest.param("FROM --platform=linux/amd64", id="flags-only"),
+            pytest.param("FROM --", id="flag-sentinel-only"),
+        ],
+    )
+    def test_rejects_a_from_without_an_image(self, instruction: str) -> None:
+        with pytest.raises(SpecValidationError, match="missing its image reference"):
+            parse_dockerfile_pins(f"{instruction}\n", strict=True)
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            pytest.param(f"FROM python@{_BASE} base", id="missing-as"),
+            pytest.param(f"FROM python@{_BASE} AS", id="missing-alias"),
+            pytest.param(f"FROM python@{_BASE} AS base extra", id="trailing-token"),
+        ],
+    )
+    def test_rejects_a_malformed_from_tail(self, instruction: str) -> None:
+        with pytest.raises(SpecValidationError, match="FROM must be either"):
+            parse_dockerfile_pins(f"{instruction}\n", strict=True)
+
+    @pytest.mark.parametrize("alias", ["1base", "base/x", "base:x"])
+    def test_rejects_an_invalid_from_stage_alias(self, alias: str) -> None:
+        with pytest.raises(SpecValidationError, match="FROM stage name"):
+            parse_dockerfile_pins(f"FROM python@{_BASE} AS {alias}\n", strict=True)
+
+    def test_leaves_the_from_tail_unvalidated_in_default_mode(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE} not-a-valid-tail\n"
+
+        assert parse_dockerfile_pins(text) == {"python:3.12-slim": _BASE}
+        with pytest.raises(SpecValidationError, match="FROM must be either"):
+            parse_dockerfile_pins(text, strict=True)
+
+    def test_rejects_a_reference_to_the_stage_being_defined(self) -> None:
+        text = f"FROM python:3.12-slim@{_BASE} AS base\nCOPY --from=base /a /b\n"
+
+        with pytest.raises(SpecValidationError, match="stage the instruction belongs to"):
+            parse_dockerfile_pins(text, strict=True)
+
+    def test_rejects_a_forward_stage_reference(self) -> None:
+        text = (
+            f"FROM python:3.12-slim@{_BASE} AS final\n"
+            "COPY --from=later /a /b\n"
+            f"FROM alpine:3.20@{_TOOL} AS later\n"
+        )
+
+        with pytest.raises(SpecValidationError, match="unpinned external image"):
+            parse_dockerfile_pins(text, strict=True)
+
+    @pytest.mark.parametrize(
+        ("text", "counts"),
+        [
+            pytest.param(
+                f"FROM python@{_BASE} AS base\nFROM alpine@{_TOOL} AS final\nCOPY --from=1 /a /b\n",
+                "1 defined so far",
+                id="self-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\nCOPY --from=7 /a /b\n",
+                "0 defined so far",
+                id="far-index",
+            ),
+            pytest.param("COPY --from=0 /a /b\n", "0 defined so far", id="before-any-from"),
+        ],
+    )
+    def test_rejects_a_stage_index_that_names_no_earlier_stage(
+        self, text: str, counts: str
+    ) -> None:
+        with pytest.raises(SpecValidationError, match="does not name a stage defined") as excinfo:
+            parse_dockerfile_pins(text, strict=True)
+
+        assert counts in str(excinfo.value)
+
+    def test_rejects_an_oversized_stage_index_with_a_validation_error(self) -> None:
+        reference = "9" * 5_000
+
+        with pytest.raises(SpecValidationError, match="does not name a stage defined") as excinfo:
+            parse_dockerfile_pins(f"COPY --from={reference} /a /b\n", strict=True)
+
+        assert "line 1" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                f"FROM python:3.12-slim@{_BASE}\nCOPY --from=python:3.12-slim /a /b\n",
+                id="copy-from",
+            ),
+            pytest.param(
+                f"FROM python:3.12-slim@{_BASE}\nFROM python:3.12-slim\n", id="second-from"
+            ),
+            pytest.param(
+                f"FROM python:3.12-slim@{_BASE}\n"
+                "RUN --mount=type=cache,from=python:3.12-slim,target=/cache true\n",
+                id="run-mount",
+            ),
+        ],
+    )
+    def test_rejects_an_image_reused_without_its_earlier_digest(self, text: str) -> None:
+        with pytest.raises(SpecValidationError) as excinfo:
+            parse_dockerfile_pins(text, strict=True)
+
+        message = str(excinfo.value)
+        assert "has no digest here but was pinned as" in message
+        assert _BASE in message
+        assert "on line 1" in message
+        assert "line 2" in message
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param(
+                "type=bind,from=base,from=ghcr.io/acme/tools:1,target=/x",
+                id="stage-and-unpinned-image",
+            ),
+            pytest.param(
+                f"type=bind,from=base,from=ghcr.io/acme/tools:1@{_TOOL},target=/x",
+                id="stage-and-pinned-image",
+            ),
+            pytest.param("type=bind,from=base,from=0,target=/x", id="stage-and-numeric-mount"),
+            pytest.param("type=bind,from=base,from=later,target=/x", id="stage-and-forward-name"),
+            pytest.param(
+                f"type=bind,from=tool:1@{_TOOL},from=other:1@{_CACHE},target=/x",
+                id="two-pinned-images",
+            ),
+        ],
+    )
+    def test_rejects_conflicting_mount_sources_that_are_not_provably_local(
+        self, options: str
+    ) -> None:
+        text = f"FROM python@{_BASE} AS base\nFROM scratch\nRUN --mount={options} true\n"
+
+        with pytest.raises(SpecValidationError, match="repeats 'from' with conflicting values"):
+            parse_dockerfile_pins(text, strict=True)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("# only a comment\n", id="comment-only"),
+            pytest.param("ONBUILD COPY --from=tool:1 /a /b\n", id="onbuild-copy"),
+            pytest.param(
+                "ONBUILD RUN --mount=type=bind,from=tool:1,target=/x true\n", id="onbuild-run"
+            ),
+            pytest.param("ONBUILD RUN <<EOF\nFROM evil:1\nEOF\n", id="onbuild-heredoc"),
+        ],
+    )
+    def test_ignores_onbuild_instructions_and_empty_input(self, text: str) -> None:
+        assert parse_dockerfile_pins(text, strict=True) == {}
+
+    @pytest.mark.parametrize(
+        "strict",
+        [pytest.param(1, id="int"), pytest.param("true", id="str"), pytest.param(None, id="none")],
+    )
+    def test_rejects_a_non_bool_strict_flag(self, strict: object) -> None:
+        with pytest.raises(SpecValidationError, match="strict must be a bool"):
+            parse_dockerfile_pins(f"FROM python@{_BASE}\n", strict=strict)  # type: ignore[arg-type]  # runtime type boundary
+
+
 class TestLoadDockerfilePins:
     def test_reads_pins_after_shell_arithmetic_and_a_trailing_comment(self, tmp_path: Path) -> None:
         path = tmp_path / "Dockerfile"
@@ -835,6 +1155,41 @@ class TestLoadDockerfilePins:
     def test_rejects_non_path_arguments(self, value: object) -> None:
         with pytest.raises(TypeError, match=r"os\.PathLike path|text path"):
             load_dockerfile_pins(value)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_reads_a_strictly_pinned_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text(
+            f"FROM python:3.12-slim@{_BASE} AS base\n"
+            f"FROM scratch AS final\n"
+            "COPY --from=base /a /b\n",
+            encoding="utf-8",
+        )
+
+        assert load_dockerfile_pins(path, strict=True) == {"python:3.12-slim": _BASE}
+
+    def test_defaults_to_non_strict_mode_for_unpinned_files(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text("COPY --from=tool:1 /a /b\n", encoding="utf-8")
+
+        assert load_dockerfile_pins(path) == {}
+
+    def test_rejects_an_unpinned_file_in_strict_mode(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text("COPY --from=tool:1 /a /b\n", encoding="utf-8")
+
+        with pytest.raises(SpecValidationError, match="unpinned external image"):
+            load_dockerfile_pins(path, strict=True)
+
+    @pytest.mark.parametrize(
+        "strict",
+        [pytest.param(1, id="int"), pytest.param("true", id="str"), pytest.param(None, id="none")],
+    )
+    def test_rejects_a_non_bool_strict_flag_before_reading_the_file(
+        self, tmp_path: Path, strict: object
+    ) -> None:
+        # The path does not exist, so reaching it would raise FileNotFoundError first.
+        with pytest.raises(SpecValidationError, match="strict must be a bool"):
+            load_dockerfile_pins(tmp_path / "missing", strict=strict)  # type: ignore[arg-type]  # runtime type boundary
 
 
 class TestMatchDockerfilePin:

@@ -1769,13 +1769,19 @@ class ImageSpec:
             packages,
         )
 
-    def pnpm_setup(self, pnpm_version: str | None = None) -> ImageSpec:
+    def pnpm_setup(
+        self, pnpm_version: str | None = None, *, package_json: str | None = None
+    ) -> ImageSpec:
         """Install the pnpm CLI on its own, without installing a global package.
 
         Use this when a later layer needs ``pnpm`` itself, for example
         :meth:`pnpm_install_lockfile`, on an image that already provides Node and
         npm. Calling :meth:`pnpm_install` instead requires at least one package
-        and installs it too.
+        and installs it too. A subsequent :meth:`pnpm_install` runs its own pnpm
+        bootstrap, which replaces an earlier manifest-derived release unless
+        ``pnpm_version=`` is passed to it; prefer :meth:`pnpm_install_lockfile`
+        for project dependencies or pass ``pnpm_version=`` to
+        :meth:`pnpm_install`.
 
         The rendered install follows the active user. As root, pnpm lands in the
         image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and both
@@ -1789,16 +1795,25 @@ class ImageSpec:
         With BuildKit and a statically known home and owner, the ``npm install
         -g`` bootstrap mounts ``$HOME/.npm`` as a cache, so npm's ``_cacache``
         stays out of the image layer and shares the cache with the other JS
-        bootstraps.
+        bootstraps. The bootstrap always passes ``--no-fund --no-audit``.
 
         Args:
             pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as
                 ``"9.12.0"``. ``None`` installs the latest release.
+            package_json: Path of a ``package.json`` already inside the image
+                whose ``packageManager`` field names the exact pnpm release to
+                install, such as ``"/app/package.json"``. A relative path
+                resolves against the image's active ``WORKDIR``; the build host
+                is never read. Mutually exclusive with ``pnpm_version``.
 
         Raises:
-            ValueError: If ``pnpm_version`` is not an exact SemVer 2.0.0 release.
+            ValueError: If ``pnpm_version`` is not an exact SemVer 2.0.0 release,
+                if ``package_json`` is not a container file path, or if both are
+                given. The build also fails when the named ``package.json`` is
+                unreadable, malformed, or declares a ``packageManager`` that is
+                not an exact ``pnpm@<semver>`` release.
         """
-        return self._with(PnpmSetup(pnpm_version=pnpm_version))
+        return self._with(PnpmSetup(pnpm_version=pnpm_version, package_json=package_json))
 
     def pnpm_install_lockfile(
         self,

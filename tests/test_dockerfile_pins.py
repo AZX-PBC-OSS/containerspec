@@ -803,6 +803,17 @@ class TestStrictPinCompleteness:
 
         assert parse_dockerfile_pins(text, strict=True) == {}
 
+    def test_ignores_a_mount_source_whose_final_type_carries_no_image(self) -> None:
+        text = "RUN --mount=type=cache,type=secret,from=tool:1,target=/x true\n"
+
+        assert parse_dockerfile_pins(text, strict=True) == {}
+
+    def test_requires_a_pin_when_the_final_mount_type_carries_an_image(self) -> None:
+        text = "RUN --mount=type=secret,type=cache,from=tool:1,target=/x true\n"
+
+        with pytest.raises(SpecValidationError, match="unpinned external image"):
+            parse_dockerfile_pins(text, strict=True)
+
     def test_accepts_an_earlier_stage_index_with_leading_zeroes(self) -> None:
         text = (
             f"FROM python:3.12-slim@{_BASE} AS base\n"

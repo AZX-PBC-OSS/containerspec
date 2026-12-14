@@ -1000,7 +1000,7 @@ class TestPnpmManifestBootstrap:
             )
         spec = (
             spec.copy("package.json", "/app/package.json", context_dir=str(project))
-            .pnpm_setup(package_json="/app/package.json")
+            .pnpm_setup(package_json="/app/package.json" if as_non_root else "package.json")
             .pnpm_install_lockfile(
                 prod=True,
                 mounts=[BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml"))],
@@ -1087,6 +1087,11 @@ class TestPnpmManifestBootstrap:
                 '{"packageManager": "pnpm@latest"}',
                 "unsupported packageManager",
                 id="dist-tag",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@09.12.3"}',
+                "unsupported packageManager",
+                id="leading-zero-version",
             ),
             pytest.param(
                 '{"packageManager": "pnpm@https://example.com/pnpm-9.12.3.tgz"}',

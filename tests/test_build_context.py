@@ -4403,6 +4403,44 @@ class TestCopyParentsGlobMatchSet:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_changed_contents_are_rejected_when_the_match_set_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """Match-set revalidation complements rather than replaces byte verification."""
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        (root / "packages" / "b" / "pyproject.toml").write_text(
+            "[project]\nname = 'changed'\n", encoding="utf-8"
+        )
+
+        before = _leaked_context_dirs()
+        with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+        assert "copy() glob source(s)" not in str(exc_info.value)
+
+    def test_a_literal_path_appearing_later_supersedes_its_glob_interpretation(
+        self, tmp_path: Path
+    ) -> None:
+        """Literal-first revalidation catches a new exact spelling of an expanded pattern."""
+        root = self._repo(tmp_path)
+        pattern = "packages/a/artifact[1].toml"
+        matched = root / "packages" / "a" / "artifact1.toml"
+        matched.write_text("glob match\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            pattern, "/app/", parents=True
+        )
+        (root / "packages" / "a" / "artifact[1].toml").write_text(
+            "literal match\n", encoding="utf-8"
+        )
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 1 matched path(s), got 1",
+            f"expected 'packages/a/artifact1.toml', got '{pattern}'",
+        )
+
     def test_an_unexpanded_literal_glob_spelling_is_not_revalidated(self, tmp_path: Path) -> None:
         """A literal-only layer keeps its missing-source behavior instead of expanding."""
         root = self._repo(tmp_path)

@@ -937,24 +937,29 @@ class PnpmInstallLockfile(Layer):
 
     With BuildKit and a statically known home directory, the layer mounts
     ``$HOME/.local/share/pnpm/store`` as a cache and names it with an explicit
-    ``--store-dir``: a preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would
-    otherwise move the store back into an image layer. Without a usable cache
-    mount (portable rendering, an unknown non-root user, or ``create_home=False``
-    without a home) pnpm keeps its own default store location. A caller
-    ``CacheMount`` on that same directory replaces the derived mount, so its
-    ``id``, ``sharing``, and ownership win without a duplicate target.
+    ``--store-dir`` alongside ``--config.enable-global-virtual-store=false``: a
+    preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would otherwise move the
+    store back into an image layer, and a workspace
+    ``enableGlobalVirtualStore: true`` setting on pnpm >= 11 would otherwise
+    leave ``node_modules`` symlinks pointing into the unmounted cache mount.
+    Without a usable cache mount (portable rendering, an unknown non-root user,
+    or ``create_home=False`` without a home) pnpm keeps its own default store
+    location. A caller ``CacheMount`` on that same directory replaces the
+    derived mount, so its ``id``, ``sharing``, and ownership win without a
+    duplicate target.
 
     ``store_dir`` names the store explicitly instead of deriving it from the
     active user's home. It becomes both the cache mount target and the
     ``--store-dir`` argument, so a later
     ``run_commands("pnpm --store-dir=...", mounts=[CacheMount(...)])`` layer
     shares one store without ``ERR_PNPM_UNEXPECTED_STORE``. The cache mount is
-    still derived when the home is unknown but the user's numeric identity is
+    still rendered when the home is unknown but the user's numeric identity is
     known (``create_home=False``, numeric ``switch_user("1000:1000")``), an
     unknown-uid non-root user keeps only the argument, and the argument is
     always passed so the store stays in sync with
-    ``node_modules/.modules.yaml``. A caller ``CacheMount`` on the same target
-    replaces the derived mount.
+    ``node_modules/.modules.yaml``. Whenever the store is mounted,
+    ``--config.enable-global-virtual-store=false`` is passed too. A caller
+    ``CacheMount`` on the same target replaces the derived mount.
 
     Args:
         frozen_lockfile: Install the lockfile exactly as written

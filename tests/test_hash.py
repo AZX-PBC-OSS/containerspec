@@ -1160,8 +1160,11 @@ class TestPnpmInstallLockfileHash:
     def test_default_store_hashes_stay_locked_to_the_release(self) -> None:
         spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
 
+        # BuildKit's rendered command includes --config.enable-global-virtual-store=false
+        # alongside the mounted --store-dir, while portable mode renders no mount and
+        # keeps its prior hash unchanged.
         assert spec.content_hash(client=None) == (
-            "fc0e15dc26886918b853f3718fa4f50a29c2ee1240b553766822ed8a4c557af9"
+            "fa7adc3db23391ad3f94d69c63be221dcf7ed68030562be104a3921091df797b"
         )
         assert spec.content_hash(client=None, buildkit=False) == (
             "c15f42c9327c18206dee3857d7c29b12731ed732c335cdc1cefb38681e69c54c"

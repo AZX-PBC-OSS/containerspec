@@ -729,6 +729,7 @@ class TestPnpmInstallLockfileRendering:
     """``pnpm_install_lockfile()`` installs the lockfile into the mounted store."""
 
     _ROOT_STORE = "/root/.local/share/pnpm/store"
+    _DISABLE_GVS = "--config.enable-global-virtual-store=false"
 
     @staticmethod
     def _spec() -> ImageSpec:
@@ -740,7 +741,8 @@ class TestPnpmInstallLockfileRendering:
         assert "# pnpm_install_lockfile()" in df
         assert (
             f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
         assert df.count('"pnpm", "install"') == 1
 
@@ -762,6 +764,7 @@ class TestPnpmInstallLockfileRendering:
             "--ignore-scripts",
             "--store-dir",
             self._ROOT_STORE,
+            self._DISABLE_GVS,
         ]
         assert (
             "# pnpm_install_lockfile(frozen_lockfile=False, prod=True, offline=True, "
@@ -781,7 +784,8 @@ class TestPnpmInstallLockfileRendering:
             "RUN --mount=type=cache,target=/home/app/.local/share/pnpm/store,"
             "sharing=locked,uid=1000,gid=1001 "
             '["pnpm", "install", "--frozen-lockfile", '
-            '"--store-dir", "/home/app/.local/share/pnpm/store"]'
+            '"--store-dir", "/home/app/.local/share/pnpm/store", '
+            f'"{self._DISABLE_GVS}"]'
         )
         assert f"{guard}\n{mounted}" in df
 
@@ -801,7 +805,8 @@ class TestPnpmInstallLockfileRendering:
 
         assert (
             f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=shared,id=pnpm-store "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
         assert df.count("--mount=type=cache") == 1
 
@@ -817,7 +822,8 @@ class TestPnpmInstallLockfileRendering:
         assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=shared,id=team/pnpm,uid=1000,gid=1001 "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
         assert df.count("--mount=type=cache") == 1
 
@@ -841,6 +847,7 @@ class TestPnpmInstallLockfileRendering:
 
         assert df.count("--mount=type=cache") == int(expect_store)
         assert ('"--store-dir"' in df) is expect_store
+        assert (f'"{self._DISABLE_GVS}"' in df) is expect_store
         assert ('RUN ["mkdir"' in df) is expect_store
 
     def test_cache_override_deduplicates_a_normalized_home_target(self) -> None:
@@ -854,7 +861,7 @@ class TestPnpmInstallLockfileRendering:
 
         assert df.count("--mount=type=cache") == 1
         assert f"target={store},sharing=shared" in df
-        assert f'"--store-dir", "{store}"' in df
+        assert f'"--store-dir", "{store}", "{self._DISABLE_GVS}"' in df
 
     def test_caller_mounts_follow_the_derived_store_mount(self) -> None:
         df = (
@@ -870,7 +877,7 @@ class TestPnpmInstallLockfileRendering:
             "--mount=type=cache,target=/var/cache/build,sharing=locked "
             "--mount=type=secret,id=npm_token "
             '["pnpm", "install", "--frozen-lockfile", '
-            f'"--store-dir", "{self._ROOT_STORE}"]'
+            f'"--store-dir", "{self._ROOT_STORE}", "{self._DISABLE_GVS}"]'
         ) in df
         assert (
             '# pnpm_install_lockfile() mounts=[CacheMount(target="/var/cache/build", '
@@ -902,6 +909,7 @@ class TestPnpmInstallLockfileRendering:
 
         assert 'RUN ["pnpm", "install", "--frozen-lockfile"]' in df
         assert "--store-dir" not in df
+        assert "--config.enable-global-virtual-store" not in df
         assert "type=cache" not in df
         assert '"mkdir"' not in df
 
@@ -918,7 +926,8 @@ class TestPnpmInstallLockfileRendering:
         assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=shared,uid=1000,gid=1000 "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_a_legacy_unnormalized_home_keeps_the_derived_mount_spelling(self) -> None:
@@ -937,7 +946,8 @@ class TestPnpmInstallLockfileRendering:
             "RUN --mount=type=cache,target=/var/lib/app/./.local/share/pnpm/store,"
             "sharing=locked,uid=1000,gid=1000 "
             '["pnpm", "install", "--frozen-lockfile", '
-            '"--store-dir", "/var/lib/app/.local/share/pnpm/store"]'
+            '"--store-dir", "/var/lib/app/.local/share/pnpm/store", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_an_active_shell_does_not_change_the_command(self) -> None:
@@ -995,6 +1005,7 @@ class TestPnpmInstallLockfileStoreDir:
     """``store_dir`` names one pnpm store for the mount and ``--store-dir`` alike."""
 
     _STORE = "/pnpm/store"
+    _DISABLE_GVS = "--config.enable-global-virtual-store=false"
 
     @staticmethod
     def _spec() -> ImageSpec:
@@ -1006,7 +1017,8 @@ class TestPnpmInstallLockfileStoreDir:
         assert '# pnpm_install_lockfile(store_dir="/pnpm/store")' in df
         assert (
             "RUN --mount=type=cache,target=/pnpm/store,sharing=locked "
-            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]'
+            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
         assert '"mkdir"' not in df
 
@@ -1015,7 +1027,7 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert '# pnpm_install_lockfile(store_dir="/pnpm/store")' in df
         assert "target=/pnpm/store,sharing=locked" in df
-        assert '"--store-dir", "/pnpm/store"' in df
+        assert f'"--store-dir", "/pnpm/store", "{self._DISABLE_GVS}"' in df
 
     def test_store_dir_follows_the_other_options_in_the_comment_and_command(self) -> None:
         df = (
@@ -1043,6 +1055,7 @@ class TestPnpmInstallLockfileStoreDir:
             "--ignore-scripts",
             "--store-dir",
             self._STORE,
+            self._DISABLE_GVS,
         ]
 
     def test_a_caller_cache_mount_on_the_store_replaces_the_derived_mount(self) -> None:
@@ -1063,7 +1076,8 @@ class TestPnpmInstallLockfileStoreDir:
             "RUN --mount=type=cache,target=/var/cache/build,sharing=locked "
             "--mount=type=cache,target=/pnpm/store,sharing=shared,id=team/pnpm,"
             "uid=1000,gid=1000 "
-            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]'
+            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_an_equivalent_caller_spelling_still_deduplicates_the_store(self) -> None:
@@ -1078,6 +1092,7 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert df.count("--mount=type=cache") == 1
         assert "target=/pnpm/store,sharing=shared" in df
+        assert f'"{self._DISABLE_GVS}"' in df
 
     @pytest.mark.parametrize(
         "store",
@@ -1098,7 +1113,8 @@ class TestPnpmInstallLockfileStoreDir:
         assert '"mkdir"' not in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=locked,uid=1000,gid=1001 "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_non_root_prepares_a_store_parent_inside_its_home(self) -> None:
@@ -1113,7 +1129,8 @@ class TestPnpmInstallLockfileStoreDir:
         guard = 'RUN ["mkdir", "-p", "/home/app/.pnpm"]'
         mounted = (
             f"RUN --mount=type=cache,target={store},sharing=locked,uid=1000,gid=1001 "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
+            f'"{self._DISABLE_GVS}"]'
         )
         assert f"{guard}\n{mounted}" in df
 
@@ -1175,7 +1192,8 @@ class TestPnpmInstallLockfileStoreDir:
         assert '"mkdir"' not in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=locked,uid=1000,gid=1000 "
-            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]'
+            f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_unknown_user_keeps_the_argument_without_a_derived_mount(self) -> None:
@@ -1188,6 +1206,7 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert "type=cache" not in df
         assert '"mkdir"' not in df
+        assert "--config.enable-global-virtual-store" not in df
         assert ('RUN ["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]') in df
 
     def test_unknown_user_renders_a_caller_owned_store_mount(self) -> None:
@@ -1202,13 +1221,15 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert (
             "RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=65534,gid=65534 "
-            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]'
+            '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store", '
+            f'"{self._DISABLE_GVS}"]'
         ) in df
 
     def test_portable_rendering_keeps_the_explicit_store_argument(self) -> None:
         df = self._spec().pnpm_install_lockfile(store_dir=self._STORE).to_dockerfile(buildkit=False)
 
         assert "type=cache" not in df
+        assert "--config.enable-global-virtual-store" not in df
         assert ('RUN ["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]') in df
 
     def test_portable_non_root_never_prepares_an_in_home_store_parent(self) -> None:
@@ -1222,10 +1243,11 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert '"mkdir"' not in df
         assert "type=cache" not in df
+        assert "--config.enable-global-virtual-store" not in df
         assert (f'RUN ["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}"]') in df
 
     def test_comments_false_drops_only_the_annotation(self) -> None:
         df = self._spec().pnpm_install_lockfile(store_dir=self._STORE).to_dockerfile(comments=False)
 
         assert "# pnpm_install_lockfile" not in df
-        assert '"--store-dir", "/pnpm/store"' in df
+        assert f'"--store-dir", "/pnpm/store", "{self._DISABLE_GVS}"' in df

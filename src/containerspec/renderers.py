@@ -2513,6 +2513,11 @@ def _render_pnpm_install_lockfile(
     so a later ``pnpm --store-dir=...`` layer and the installed
     ``node_modules/.modules.yaml`` agree even in portable mode or under an
     unknown user, where only the argument remains.
+
+    Whenever the store is mounted, ``--config.enable-global-virtual-store=false``
+    follows ``--store-dir`` so a workspace ``enableGlobalVirtualStore: true``
+    setting on pnpm >= 11 cannot leave ``node_modules`` symlinks pointing into a
+    BuildKit cache mount that disappears after ``RUN``.
     """
     resolved_mounts = _resolved_run_mounts(
         layer.mounts,
@@ -2552,6 +2557,12 @@ def _render_pnpm_install_lockfile(
         )
         args.extend(("--store-dir", layer.store_dir))
         prepare_dirs = _store_parent_preparation(store.mounted_target, ctx)
+
+    if store.mounted:
+        # Disable pnpm's global virtual store while the store lives in a
+        # BuildKit cache mount, so pnpm >= 11 keeps package files inside
+        # node_modules instead of symlinking into a mount that unmounts after RUN.
+        args.append("--config.enable-global-virtual-store=false")
 
     mounts_comment = _run_mounts_comment(
         layer.mounts,

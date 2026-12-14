@@ -783,6 +783,76 @@ class TestLockfileDependencyLayers:
         _require_docker_ok(leftover, action=f"verify the store stayed out of {built.tag}")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "store_dir",
+        [
+            pytest.param(None, id="home-store"),
+            pytest.param("/pnpm/store", id="explicit-store"),
+        ],
+    )
+    async def test_pnpm_install_lockfile_keeps_dependencies_importable_when_workspace_enables_global_virtual_store(
+        self,
+        store_dir: str | None,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        """Mounted stores disable pnpm's global virtual store so ``node_modules`` never dangles."""
+        from containerspec import BindMount, ImageSpec
+
+        project = _write_project_files(
+            tmp_path / "project",
+            {
+                **_PNPM_PROJECT_FILES,
+                "pnpm-workspace.yaml": "enableGlobalVirtualStore: true\n",
+            },
+        )
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+            .workdir("/app")
+            .run_commands("install -d -o 1000 -g 1000 /app")
+            .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+            .pnpm_setup(pnpm_version="12.29.0")
+            .pnpm_install_lockfile(
+                prod=True,
+                store_dir=store_dir,
+                mounts=[
+                    BindMount("/app/package.json", source=str(project / "package.json")),
+                    BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml")),
+                    BindMount(
+                        "/app/pnpm-workspace.yaml", source=str(project / "pnpm-workspace.yaml")
+                    ),
+                ],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-lockfile-gvs"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        # Once the BuildKit cache mount unmounts, dependencies must still resolve
+        # inside /app/node_modules rather than dangling into the store path.
+        installed = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            "cd /app && node -e \"console.log(require('is-number')(42))\"",
+            timeout=60,
+        )
+        _require_docker_ok(installed, action=f"import is-number in {built.tag}")
+        assert installed.stdout.decode().strip() == "true"
+
+        store_path = store_dir or "/home/node/.local/share/pnpm/store"
+        leftover = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            f'test ! -e {store_path} || test -z "$(ls -A {store_path})"',
+        )
+        _require_docker_ok(leftover, action=f"verify {store_path} stayed out of {built.tag}")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("as_non_root", [False, True], ids=["root", "non-root"])
     async def test_pnpm_setup_places_global_cli_binaries_on_path(
         self,

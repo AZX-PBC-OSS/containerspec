@@ -1258,10 +1258,12 @@ class ImageSpec:
                 direct reuse (``switch=True``) still emits ``ENV HOME`` pointing at
                 the requested effective home without creating it unless an
                 ``ENV HOME`` is already active. In either
-                case, render-time optional cache mounts are omitted,
+                case, render-time optional home cache mounts are omitted,
                 ``uv_pip_install()`` and ``uv_sync()`` render ``--no-cache``,
-                ``pnpm_install_lockfile()`` omits ``--store-dir`` unless an
-                explicit ``store_dir=`` is passed,
+                ``pnpm_install_lockfile()`` omits its store cache mount and
+                ``--store-dir`` unless an explicit ``store_dir=`` is passed
+                (which keeps the BuildKit cache mount because the account's
+                numeric identity is known),
                 ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a
                 statically known literal value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
@@ -1309,7 +1311,7 @@ class ImageSpec:
                 ``shell=None`` preserves it. With ``switch=True`` the layer also
                 emits ``ENV HOME`` for the account's effective home unless an
                 ``ENV HOME`` is already active (even with ``create_home=False``,
-                without creating that directory, while caches and
+                without creating that directory, while home caches and
                 ``BuiltImage.hf_home`` stay disabled). With ``switch=False`` neither
                 ``USER`` nor ``ENV HOME`` is emitted, and activating the account
                 later requires its numeric id (``.switch_user("{uid}:{gid}")``)
@@ -1818,20 +1820,25 @@ class ImageSpec:
 
         With BuildKit and a statically known home directory, the layer mounts
         ``$HOME/.local/share/pnpm/store`` as a cache and passes an explicit
-        ``--store-dir``, so a preceding ``PNPM_HOME=/opt/pnpm`` cannot move the
-        store into the image layer. Without a usable cache mount (portable
-        rendering, an unknown non-root user, or ``create_home=False`` without a
-        home) pnpm keeps its own default store location. A caller
-        ``CacheMount`` on that same directory replaces the derived mount, so its
-        ``id``, ``sharing``, and ownership win without duplicating the target.
+        ``--store-dir`` alongside ``--config.enable-global-virtual-store=false``,
+        so a preceding ``PNPM_HOME=/opt/pnpm`` cannot move the store into the
+        image layer and a workspace ``enableGlobalVirtualStore: true`` setting
+        on pnpm >= 11 cannot symlink ``node_modules`` into the unmounted cache
+        mount. Without a usable cache mount (portable rendering, an unknown
+        non-root user, or ``create_home=False`` without a home) pnpm keeps its
+        own default store location. A caller ``CacheMount`` on that same
+        directory replaces the derived mount, so its ``id``, ``sharing``, and
+        ownership win without duplicating the target.
 
         ``store_dir`` selects the store explicitly instead of deriving it from
         the active user's home. It becomes both the cache mount target and the
         ``--store-dir`` argument, so a later
         ``run_commands("pnpm --store-dir=...", mounts=[CacheMount(...)])`` layer
         shares one store and the installed ``node_modules/.modules.yaml`` names
-        it. An explicit store keeps the derived cache mount when the active
-        user's numeric identity is known and always the argument, while a
+        it. An explicit store keeps the derived cache mount when BuildKit is
+        enabled and the active user's numeric identity is known and always keeps
+        the argument; whenever the store is mounted,
+        ``--config.enable-global-virtual-store=false`` is passed too, while a
         caller ``CacheMount`` on the same target still replaces the derived
         mount.
 

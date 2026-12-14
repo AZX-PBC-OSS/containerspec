@@ -1000,6 +1000,38 @@ class TestCopyParentsGlobExpansion:
 
         assert staged_relative_files(spec) == {"packages/a/mod.py", "packages/b/mod.py"}
 
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param("./packages/*/pyproject.toml", id="leading-dot-slash"),
+            pytest.param("packages//*/pyproject.toml", id="doubled-slash"),
+            pytest.param("packages/*/pyproject.toml", id="plain"),
+        ],
+    )
+    def test_glob_path_spellings_normalize_alike_and_stage_cleanly(
+        self, tmp_path: Path, pattern: str
+    ) -> None:
+        """``./`` and doubled-slash glob spellings expand, hash, and revalidate like plain ones."""
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        plain = base.copy("packages/*/pyproject.toml", "/app/", parents=True)
+        spec = base.copy(pattern, "/app/", parents=True)
+
+        assert (
+            self._layer(spec).src_paths
+            == self._layer(plain).src_paths
+            == (
+                "packages/a/pyproject.toml",
+                "packages/b/pyproject.toml",
+            )
+        )
+        assert spec.content_hash(client=None) == plain.content_hash(client=None)
+        assert self._layer(spec).source_patterns == (pattern,)
+        assert staged_relative_files(spec) == {
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        }
+
 
 class TestExplicitHashCanonicalIdentity:
     def test_relocated_explicit_hash_sources_share_a_cache_key(self, tmp_path: Path) -> None:

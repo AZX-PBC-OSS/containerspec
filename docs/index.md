@@ -128,8 +128,10 @@ reuse the same configuration without rebuilding from scratch.
   under different workspace directories keep their relative paths instead of
   colliding, expands a glob source such as `packages/*/pyproject.toml` into the
   deterministic sorted list of files it matches at construction time (literal
-  names stay literal, and a build fails closed when that match set changes
-  after construction), promotes an omitted `syntax=` to
+  names stay literal; cache-miss builds revalidate the match set before staging
+  and fail closed when it changes after construction, while warm cache hits
+  return the cached artifact for the construction-time hash without disk I/O),
+  promotes an omitted `syntax=` to
   `docker/dockerfile:1.20`, and fails closed under `buildkit=False` and
   `BuildahBackend`.
 - **Dependabot-maintained digest pins** — `load_dockerfile_pins(path)` and

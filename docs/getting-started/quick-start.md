@@ -624,7 +624,10 @@ character class, a whole `**` segment for zero or more directories, and a
 trailing `/` for directories only. `src/**/*.toml` therefore matches manifests at
 every depth, and a matched directory brings its own subtree, so `packages/**`
 selects `packages` rather than every file below it. An embedded `**` and a
-malformed character class raise `ValueError` naming the source.
+malformed character class raise `ValueError` naming the source. Symlinked
+directories reached through a wildcard are never followed; name any symlinked
+workspace root explicitly as a literal path instead of relying on a wildcard to
+traverse it.
 
 Expansion is literal first: a source that exists under its exact spelling stays
 literal even when its name contains `*`, `?`, or `[`, so a file named
@@ -632,11 +635,15 @@ literal even when its name contains `*`, `?`, or `[`, so a file named
 enters glob matching. `ignore=` then applies to the expanded paths exactly as it
 does to literal ones. `parents=False` sources never expand.
 
-`build()` re-runs each glob-expanded layer's recorded patterns while it
-assembles the build context and fails closed with `ValueError` before the builder
-runs when a file was added, removed, or renamed after construction, naming the
-pattern, the expected and actual match counts, and the first differing path. An
-explicit `content_hash=` instead keeps its glob spelling raw in
+On a cache-miss build, `build()` re-runs each glob-expanded layer's recorded
+patterns while it assembles the build context and fails closed with `ValueError`
+before the builder runs when a file was added, removed, or renamed after
+construction, naming the pattern, the expected and actual match counts, and the
+first differing path; warm cache hits return the cached artifact for the
+construction-time hash without disk I/O. Without `context_dir=`, glob
+revalidation (like literal copy staging) resolves relative to the working
+directory at build time; pass `context_dir=` for working-directory-independent
+builds. An explicit `content_hash=` instead keeps its glob spelling raw in
 `to_dockerfile()`, so rendering stays disk-free, and `build()` fails with
 `FileNotFoundError` when no source exists under that literal spelling. Omit
 `content_hash=` for automatic expansion, or enumerate the literal paths yourself.

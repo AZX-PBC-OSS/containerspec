@@ -4340,7 +4340,11 @@ class TestCopyParentsGlobMatchSet:
     def test_drift_is_rejected_without_an_explicit_context_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A cwd-relative glob is revalidated against the same root it expanded from."""
+        """Revalidate a ``context_dir=None`` glob against the active working directory.
+
+        Build staging re-expands the pattern against the current working directory
+        and rejects match-set drift.
+        """
         root = self._repo(tmp_path)
         monkeypatch.chdir(root)
         spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(

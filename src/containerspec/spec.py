@@ -1525,10 +1525,15 @@ class ImageSpec:
         literal, so a glob spelling there names one path and keeps its
         Dockerfile-only meaning.
 
-        When ``build()`` stages a glob-expanded layer, it re-runs the recorded
-        source patterns and raises ``ValueError`` if the matched paths changed
-        after construction. Changes to their contents or modes are caught by the
-        staged-byte verification described below.
+        On a cache-miss build, when ``build()`` stages a glob-expanded layer, it
+        re-runs the recorded source patterns and raises ``ValueError`` if the
+        matched paths changed after construction (warm cache hits return the
+        cached artifact for the construction-time hash without staging or disk
+        I/O). Without ``context_dir=``, glob revalidation (like literal copy
+        staging) resolves relative to the working directory at build time; pass
+        ``context_dir=`` for working-directory-independent builds. Changes to
+        matched file contents or modes are caught by the staged-byte verification
+        described below.
 
         Because each source carries its relative parents, ``dest`` must end in
         ``/`` even for a single source, and every source must name a relative path

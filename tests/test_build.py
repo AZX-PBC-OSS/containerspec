@@ -695,6 +695,37 @@ class TestBuildCopyParents:
         )
         assert staged_manifests == {"a": "name = 'a'\n", "b": "name = 'b'\n"}
 
+    @pytest.mark.asyncio
+    async def test_warm_cache_hit_skips_glob_revalidation_and_staging(self, tmp_path: Path) -> None:
+        """Warm cache hits return the cached artifact without revalidating or staging globs."""
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = '{name}'\n")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo).copy(
+            "packages/*/pyproject.toml", "/app/", parents=True
+        )
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
+        backend = FakeBackend()
+
+        (repo / "packages" / "c").mkdir()
+        (repo / "packages" / "c" / "pyproject.toml").write_text("name = 'c'\n")
+
+        with patch.object(
+            ImageSpec,
+            "_prepare_build_context",
+            autospec=True,
+            side_effect=AssertionError("staging must not run"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert result.tag == spec.tag("warden/test", client=client)
+        assert result.digest == "sha256:cached"
+        assert backend.calls == []
+
 
 class TestBuildContextCleanup:
     @pytest.mark.asyncio

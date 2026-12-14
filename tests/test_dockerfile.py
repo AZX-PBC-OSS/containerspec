@@ -37,6 +37,9 @@ from tests.conftest import (
 from tests.conftest import (
     single_run as _single_run,
 )
+from tests.conftest import (
+    single_run_line as _single_run_line,
+)
 
 _PINNED_UV_COPY_IMAGE = f"ghcr.io/astral-sh/uv:0.13.7@{_sha256_digest('ab')}"
 
@@ -2518,6 +2521,90 @@ class TestNativePackageManagerRendering:
         # The subclass also has to reach distro inference, which is what makes the
         # portable add_python() fallback pick the Debian curl bootstrap.
         assert "apt-get install -y --no-install-recommends curl ca-certificates" in df
+
+
+class TestSystemUpdateCacheControls:
+    """`no_cache` and `cache_bust_arg` reshape only the system-update `RUN`."""
+
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_no_cache_drops_mounts_and_preludes_and_cleans_in_the_same_run(
+        self, case: _NativeManagerCase
+    ) -> None:
+        spec = getattr(ImageSpec.from_registry("base", pin_digest=False), f"{case.manager}_update")(
+            no_cache=True
+        )
+        dockerfile = spec.to_dockerfile()
+        run = _single_run_line(dockerfile)
+
+        assert "--mount" not in run
+        assert "keepcache=True" not in dockerfile
+        if case.prelude:
+            assert case.prelude not in dockerfile
+        argv = _exec_run_argv(run)
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert argv[2] == f"{case.update_command} && {case.cleanup}"
+
+    @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
+    def test_cache_bust_value_leads_the_mounted_update(self, case: _NativeManagerCase) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False).arg("SECURITY_UPDATE"),
+            f"{case.manager}_update",
+        )(cache_bust_arg="SECURITY_UPDATE")
+
+        run = _single_run_line(spec.to_dockerfile())
+        for target in case.cache_targets:
+            assert f"--mount=type=cache,target={target}" in run
+        update_command = case.update_with_cache or case.update_command
+        expected = " && ".join(filter(None, (case.prelude, update_command)))
+        assert _exec_run_argv(run)[2] == f': "${{SECURITY_UPDATE}}" && {expected}'
+
+    def test_no_cache_and_cache_bust_value_update_then_clean_up(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("SECURITY_UPDATE")
+            .dnf_update(no_cache=True, cache_bust_arg="SECURITY_UPDATE")
+        )
+
+        run = _single_run_line(spec.to_dockerfile())
+        assert "--mount" not in run
+        assert _exec_run_argv(run)[2] == (
+            ': "${SECURITY_UPDATE}" && dnf upgrade -y && dnf clean all'
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_cache_bust_value_runs_under_posix_sh_whatever_shell_is_active(
+        self, buildkit: bool
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("SECURITY_UPDATE")
+            .shell(["/bin/false"])
+            .apt_update(cache_bust_arg="SECURITY_UPDATE")
+        )
+
+        argv = _single_run(spec.to_dockerfile(buildkit=buildkit))
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert argv[2].startswith(': "${SECURITY_UPDATE}" && ')
+
+    def test_comment_omits_default_options(self) -> None:
+        df = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update()
+        dockerfile = df.to_dockerfile()
+
+        assert '# system_update("apt")\n' in dockerfile
+        assert "no_cache" not in dockerfile
+        assert "cache_bust_arg" not in dockerfile
+
+    def test_comment_records_every_non_default_option(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("SECURITY_UPDATE")
+            .apt_update(no_cache=True, cache_bust_arg="SECURITY_UPDATE")
+        )
+
+        assert (
+            '# system_update("apt"), no_cache=True, cache_bust_arg="SECURITY_UPDATE"'
+            in spec.to_dockerfile()
+        )
 
 
 _CACHED_INSTALLERS = [

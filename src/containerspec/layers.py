@@ -246,9 +246,23 @@ class SystemUpdate(Layer):
     A typed layer rather than raw ``run_commands`` so rendering owns the
     per-manager update command and cache mounts, and ``RenderContext`` can infer
     the base image's distro family from the manager.
+
+    ``no_cache=True`` drops the BuildKit cache mounts and the cache-enabling
+    preludes, so the update runs as a self-cleaning unmounted layer that keeps
+    the base image's own cache-cleanup hooks. This is not retroactive when an
+    earlier layer already removed a hook, and offline rendering cannot inspect an
+    external base image's ``Config.Env`` or package-manager configuration.
+    ``cache_bust_arg`` names an ``ARG`` already declared in the current stage:
+    the rendered ``RUN`` reads it first, so a new builder value re-runs the
+    update while every layer rendered before the declaration stays cached.
+    BuildKit also rebuilds the later ``RUN`` steps
+    of that stage, so declare the ``ARG`` directly above the update.
     """
 
     manager: PackageManager
+    _: KW_ONLY
+    no_cache: bool = False
+    cache_bust_arg: str | None = None
 
     def __post_init__(self) -> None:
         if self.manager not in PACKAGE_MANAGERS:
@@ -256,6 +270,9 @@ class SystemUpdate(Layer):
             raise SpecValidationError(
                 f"system_update manager must be one of {valid} — got {self.manager!r}"
             )
+        validate_bool(self.no_cache, field="system_update no_cache")
+        if self.cache_bust_arg is not None:
+            validate_env_key(self.cache_bust_arg, field="system_update cache_bust_arg")
 
 
 @dataclass(frozen=True)
@@ -1825,7 +1842,16 @@ def _layer_base_payload(
         case ZypperInstall():
             return {"type": "zypper_install", "packages": list(layer.packages)}
         case SystemUpdate():
-            return {"type": "system_update", "manager": layer.manager}
+            system_update_payload: dict[str, Any] = {
+                "type": "system_update",
+                "manager": layer.manager,
+            }
+            # Omit defaults so every pre-existing spec keeps its canonical hash.
+            if layer.no_cache:
+                system_update_payload["no_cache"] = True
+            if layer.cache_bust_arg is not None:
+                system_update_payload["cache_bust_arg"] = layer.cache_bust_arg
+            return system_update_payload
         case AurInstall():
             return {"type": "aur_install", "packages": list(layer.packages)}
         case UvPipInstall():

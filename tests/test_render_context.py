@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 import pytest
 
-from containerspec import CacheMount, ImageSpec, SecretMount
+from containerspec import Arg, CacheMount, Env, ImageSpec, SecretMount, SpecValidationError
+from containerspec.layers import SystemUpdate
 from containerspec.renderers import RenderContext, build_render_context
 
 
@@ -318,6 +320,68 @@ class TestSystemUpdateDistroInference:
         df = spec.add_python("3.12").to_dockerfile(buildkit=False)
 
         assert ensure_curl in df
+
+
+class TestSystemUpdateCacheBustScope:
+    """``ARG``/``ENV`` scope is resolved once from the layers preceding an update."""
+
+    def test_context_tracks_stage_args_and_env_names(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .arg("SECURITY_UPDATE")
+            .arg("UNUSED", "1")
+            .env({"SECURITY_UPDATE": "daily", "EMPTY": ""})
+        )
+
+        ctx = build_render_context(spec)
+
+        assert ctx.stage_args == {"SECURITY_UPDATE", "UNUSED"}
+        assert ctx.inherited_args == set()
+        assert ctx.env_names == {"SECURITY_UPDATE", "EMPTY"}
+
+    def test_direct_layer_rejects_an_undeclared_cache_bust_arg(self) -> None:
+        spec = replace(
+            ImageSpec.from_registry("base", pin_digest=False),
+            layers=(SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),),
+        )
+
+        with pytest.raises(
+            SpecValidationError, match="cache_bust_arg 'SECURITY_UPDATE' is not declared"
+        ):
+            spec.to_dockerfile()
+
+    @pytest.mark.parametrize("expand", [False, True], ids=["literal", "expand"])
+    @pytest.mark.parametrize("env_first", [False, True], ids=["arg-first", "env-first"])
+    @pytest.mark.parametrize("value", ["daily", ""], ids=["nonempty", "empty"])
+    def test_direct_layer_rejects_an_env_that_shadows_its_cache_bust_arg(
+        self, expand: bool, env_first: bool, value: str
+    ) -> None:
+        arg = Arg("SECURITY_UPDATE")
+        env = Env({"SECURITY_UPDATE": value}, expand=expand)
+        declarations = (env, arg) if env_first else (arg, env)
+        spec = replace(
+            ImageSpec.from_registry("base", pin_digest=False),
+            layers=(
+                *declarations,
+                SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),
+            ),
+        )
+
+        with pytest.raises(
+            SpecValidationError, match="cache_bust_arg 'SECURITY_UPDATE' is shadowed"
+        ):
+            spec.to_dockerfile()
+
+    def test_direct_layer_renders_its_declared_cache_bust_arg(self) -> None:
+        spec = replace(
+            ImageSpec.from_registry("base", pin_digest=False),
+            layers=(
+                Arg("SECURITY_UPDATE"),
+                SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),
+            ),
+        )
+
+        assert r": \"${SECURITY_UPDATE}\" && " in spec.to_dockerfile()
 
 
 class TestRenderContextChownSandwich:

@@ -302,6 +302,63 @@ lookup, or staging, because they cannot invalidate a single stage's cache; use
 keyword-only arguments, and ContainerSpec omits them at their defaults so
 existing implementations keep working unchanged on default builds.
 
+## System updates and targeted cache busting
+
+`apt_update()`, `dnf_update()`, `pacman_update()`, and `zypper_update()` run one
+atomic update layer, and a security rebuild usually needs only that layer
+regenerated. All four accept two keyword-only options for exactly that:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .copy("requirements.txt", "/app/")
+    .arg("SECURITY_UPDATE", "2026-12-01")
+    .apt_update(cache_bust_arg="SECURITY_UPDATE")
+    .entrypoint([])
+)
+
+# Only the apt update re-runs for a new token: the COPY above keeps its cache,
+# and the update RUN reads the value inside its explicit /bin/sh -c argv.
+assert "${SECURITY_UPDATE}" in spec.to_dockerfile()
+```
+
+- **`cache_bust_arg`** names an `ARG` declared with `.arg()` in the same stage as
+  the update. The no-op `: "${NAME}"` command leads the update script, so the
+  layer's cache key follows the value, and BuildKit also passes the ARGs
+  declared so far to every later `RUN` step, so a new token rebuilds those `RUN`
+  steps as well, while a `COPY` rendered between the declaration and the update
+  keeps its cache. Declaring `.arg("SECURITY_UPDATE")` directly above the update
+  therefore confines a new token to that layer and leaves everything before it
+  in this stage cached. Parent stages follow the same rule if they also declare
+  the same ARG. The no-op command runs under an explicit `/bin/sh -c` exec form,
+  so an earlier `shell()` cannot break or hijack it.
+  Buildah and classic Docker (`buildkit=False`) reset `ARG` scope at `FROM`, so a
+  stage building `FROM` another stage redeclares `.arg("SECURITY_UPDATE")`; a
+  missing declaration, one declared only in the parent stage, or an active `ENV`
+  of the same name all raise `SpecValidationError` from the update method
+  itself.
+- **`no_cache=True`** runs the update as a self-cleaning layer with no BuildKit
+  cache mounts and without the prelude that disables the base image's own
+  cleanup (apt's `docker-clean` hook, pacman's cleanup hook, zypper's repository
+  `keeppackages` setting, dnf's `keepcache`). Use it when the image must keep the
+  base image's packaging policy:
+
+```python
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update(
+    no_cache=True
+)
+```
+
+`no_cache` applies only to the layer that sets it. It cannot restore a file an
+earlier layer already removed, so an earlier mounted apt update in the same
+image has already deleted `docker-clean`, and an external base image's own
+`Config.Env` and config files cannot be inspected from the spec. Both options
+stay out of the rendered comment and the content hash at their defaults, so
+existing specs keep their tags and build caches. Neither is
+`build(no_cache=True)`, which bypasses the build cache for the whole build.
+
 ## BuildKit mounts: cache, secret, and bind
 
 `run_commands()` takes typed mounts for tooling ContainerSpec has no helper for.

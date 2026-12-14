@@ -127,15 +127,15 @@ package operands are never echoed in the error message.
 | Method | Returns | Notes |
 |--------|---------|-------|
 | `apt_install(*packages)` | `ImageSpec` | Debian/Ubuntu. Packages sorted and passed as positional argv. One atomic `RUN` running `apt-get update && apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive` scoped to that layer and `/var/cache/apt` + `/var/lib/apt` cache mounts; while mounted it also removes APT's `docker-clean` hook so the mount is not emptied, and when unmounted it chains a same-layer `apt-get clean && rm -rf /var/lib/apt/lists/*`. |
-| `apt_update()` | `ImageSpec` | Debian/Ubuntu. One atomic `RUN` running `apt-get update && apt-get upgrade -y --no-install-recommends` with layer-scoped `DEBIAN_FRONTEND=noninteractive` and the same apt cache mounts (same mounted `docker-clean` removal, same-layer clean when unmounted). |
+| `apt_update(*, no_cache=False, cache_bust_arg=None)` | `ImageSpec` | Debian/Ubuntu. One atomic `RUN` running `apt-get update && apt-get upgrade -y --no-install-recommends` with layer-scoped `DEBIAN_FRONTEND=noninteractive` and the same apt cache mounts (same mounted `docker-clean` removal, same-layer clean when unmounted). `no_cache=True` drops the mounts and the `docker-clean` removal so the base image's cleanup hooks survive, chaining a same-layer clean instead. `cache_bust_arg` names an `ARG` whose value re-runs the update layer, as described in [System update cache controls](#system-update-cache-controls). |
 | `apk_install(*packages)` | `ImageSpec` | Alpine. Packages sorted and passed as positional argv. One exec-form `RUN` running `apk add`, with a `/var/cache/apk` cache mount; while mounted it passes `--cache-dir /var/cache/apk --update-cache` so apk caches indexes and `.apk` files in the mount instead of writing nothing (`--no-cache` bypasses the cache entirely), and when unmounted it passes `--no-cache`. |
 | `dnf_install(*packages)` | `ImageSpec` | RPM distros (RHEL, Fedora, UBI). Packages sorted and passed as positional argv. One atomic `RUN` running `dnf install -y` with a `/var/cache/dnf` cache mount; while mounted it passes `--setopt=keepcache=True` (DNF otherwise deletes downloaded RPMs even inside the mount), and when unmounted it chains a same-layer `dnf clean all`. |
-| `dnf_update()` | `ImageSpec` | RPM distros. One atomic `RUN` running `dnf upgrade -y` with the same dnf cache mount (`--setopt=keepcache=True` while mounted, same-layer `dnf clean all` when unmounted). |
+| `dnf_update(*, no_cache=False, cache_bust_arg=None)` | `ImageSpec` | RPM distros. One atomic `RUN` running `dnf upgrade -y` with the same dnf cache mount (`--setopt=keepcache=True` while mounted, same-layer `dnf clean all` when unmounted). `no_cache=True` drops the mount and that override, so dnf's own `keepcache=False` default applies. `cache_bust_arg` as for `apt_update()`. |
 | `pacman_install(*packages)` | `ImageSpec` | Arch Linux. Packages sorted and passed as positional argv. One atomic `RUN` running `pacman -Syu --needed --noconfirm` with a `/var/cache/pacman/pkg` cache mount that drops `package-cleanup.hook` (same-layer `pacman -Scc --noconfirm` when unmounted). `-Syu` (not `-Sy`) because a partial upgrade against refreshed sync databases is unsupported on Arch. |
-| `pacman_update()` | `ImageSpec` | Arch Linux. One atomic `RUN` running `pacman -Syu --noconfirm` with the same mounted cache handling (same-layer `pacman -Scc --noconfirm` when unmounted). |
+| `pacman_update(*, no_cache=False, cache_bust_arg=None)` | `ImageSpec` | Arch Linux. One atomic `RUN` running `pacman -Syu --noconfirm` with the same mounted cache handling (same-layer `pacman -Scc --noconfirm` when unmounted). `no_cache=True` drops the mount and the `package-cleanup.hook` removal. `cache_bust_arg` as for `apt_update()`. |
 | `aur_install(*packages)` | `ImageSpec` | Arch User Repository (AUR). Packages sorted. Runs `yay -S --noconfirm` (requires `yay` in the image). |
 | `zypper_install(*packages)` | `ImageSpec` | openSUSE. Packages sorted and passed as positional argv. One atomic `RUN` running `zypper --non-interactive install --no-recommends` with a `/var/cache/zypp` cache mount (same-layer `zypper clean -a` when unmounted). While mounted it prepends `zypper --non-interactive modifyrepo --all --keep-packages`, which rewrites every repository definition to keep downloaded packages — that `keeppackages` setting is written to `/etc/zypp/repos.d` and persists in the built image beyond the layer. |
-| `zypper_update()` | `ImageSpec` | openSUSE. One atomic `RUN` running `zypper --non-interactive update` with the same mounted cache handling (the persistent repository-rewriting `modifyrepo --all --keep-packages` prelude while mounted, same-layer `zypper clean -a` when unmounted). |
+| `zypper_update(*, no_cache=False, cache_bust_arg=None)` | `ImageSpec` | openSUSE. One atomic `RUN` running `zypper --non-interactive update` with the same mounted cache handling (the persistent repository-rewriting `modifyrepo --all --keep-packages` prelude while mounted, same-layer `zypper clean -a` when unmounted). `no_cache=True` drops the mount and the prelude, so `/etc/zypp/repos.d` is left untouched. `cache_bust_arg` as for `apt_update()`. |
 | `brew_install(*packages)` | `ImageSpec` | Homebrew/Linuxbrew. Installs brew if missing by fetching the upstream `Homebrew/install` `HEAD` script (unpinned). Packages sorted. |
 | `add_python(version, *, uv_version=None, uv_digest=None)` | `ImageSpec` | Installs Python via `uv` into `/opt/venv` (when running as root) or `{home}/.venv` (when a non-root user is active) and prepends it to `PATH`. By default, with `buildkit=True`, copies `uv`/`uvx` from a digest-pinned `ghcr.io/astral-sh/uv:<version>@sha256:...` image; with `buildkit=False`, downloads a pinned, SHA-256-verified `uv` release tarball instead of `COPY --from` so the Dockerfile stays single-stage and avoids external-image `COPY --from` for hosted remote builders (such as Modal — where `Image.from_dockerfile(..., registry_secret=...)` rejects multi-stage Dockerfiles — and Beam) (infers distro family from the base image when `distro=` is unset; installs `curl` only when `curl`, `wget`, and `python3` are all absent; non-root portable mode requires one of those three in the image). Pass `uv_version=` to select a specific `uv` release (tag-only unless its manifest digest is resolved through `pin_digest=True` or pinned explicitly with `uv_digest=`, which requires `uv_version=` and always stays pinned); explicit `uv_version=` is rejected with `buildkit=False`. Rendering raises `ValueError` on BusyBox bases — uv-managed Python needs a glibc or musl loader BusyBox lacks — so use an Alpine or Debian/Ubuntu base. |
 | `uv_pip_install(*packages, index_url=None, extra_index_url=None, find_links=None, no_deps=False, no_build_isolation=False, pre=False)` | `ImageSpec` | Fast pip via `uv pip install` (targeting the active venv / environment) with `UV_LINK_MODE=copy`. Accepts PEP 508 requirements (specifiers, extras, markers), local wheel/directory specs, and direct URL/VCS references, sorted within the layer. `index_url`, `extra_index_url`, and URL `find_links` entries must be absolute `http`/`https`/`file` URLs without embedded userinfo, query strings, or fragments; `extra_index_url` and `find_links` keep the caller's order and duplicates. Renders `--index-url`, `--extra-index-url`, `--find-links`, `--no-deps`, `--no-build-isolation`, then `--prerelease=allow` when `pre=True`. Uses a uv cache mount when BuildKit is enabled and the active home is known; passes `--no-cache` whenever no mount is emitted. |
@@ -179,6 +179,57 @@ query tokens directly in requirements.
 For a project that already pins its dependencies in `pyproject.toml` and
 `uv.lock`, `uv_sync()` installs the lockfile instead of a repeated package list
 (see [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers)).
+
+#### System update cache controls
+
+`apt_update()`, `dnf_update()`, `pacman_update()`, and `zypper_update()` attach
+the manager's BuildKit cache mount and a cache-enabling prelude by default, so
+repeated builds reuse downloaded packages. Two keyword-only options change that
+for security-driven rebuilds:
+
+```python
+import asyncio
+
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .arg("SECURITY_UPDATE", "2026-12-01")
+    .apt_update(cache_bust_arg="SECURITY_UPDATE")
+)
+
+# A new value re-runs the update, leaving the layers above the ARG cached:
+built = asyncio.run(spec.build("myapp", build_args={"SECURITY_UPDATE": "2026-12-14"}))
+```
+
+- **`cache_bust_arg="NAME"`** requires `NAME` to be declared with `.arg()` in the
+  same stage that calls the update. The rendered `RUN` expands it as a no-op
+  `: "${NAME}"` command ahead of the update script, so the layer's cache key
+  follows the value. BuildKit also gives every later `RUN` step in the stage the
+  ARGs declared so far, so a new value rebuilds those `RUN` steps too, while a
+  `COPY` in between keeps its cache. `.arg("NAME")` therefore belongs directly
+  above the update. Everything before it in that stage stays cached; parent
+  stages follow the same rule if they also declare the same ARG. The no-op
+  command runs under an explicit `/bin/sh -c` exec form, so a
+  custom `SHELL` cannot break or hijack it. `ARG` scope resets at `FROM` in
+  Buildah and classic Docker (`buildkit=False`), so a stage that builds `FROM`
+  another stage must redeclare `.arg("NAME")`; a name that is undeclared, or
+  declared only in a parent stage, raises `SpecValidationError` when the update
+  method is called. An active `ENV` of the same name shadows the `ARG` inside
+  `RUN` and is rejected the same way.
+- **`no_cache=True`** leaves BuildKit cache mounts out entirely and skips the
+  cache-enabling prelude, so the base image's own cleanup hooks stay intact
+  (`/etc/apt/apt.conf.d/docker-clean`, pacman's `package-cleanup.hook`, zypper's
+  repository `keeppackages` settings, dnf's `keepcache=False` default) and the
+  update chains a same-layer cache clean instead. It is local to the layer that
+  sets it: it cannot restore a file an earlier layer already removed, so an
+  earlier mounted apt update in the same image has already deleted
+  `docker-clean`. `no_cache=True` also cannot see an external base image's own
+  `Config.Env` or config files, because those live in the registry image rather
+  than in the spec.
+Both options keep their keys out of the canonical payload and off the rendered
+comment when they stay at their defaults, so existing specs keep their `v0.8.1`
+hashes and build caches.
 
 #### Language toolchains
 

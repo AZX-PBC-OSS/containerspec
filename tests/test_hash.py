@@ -130,6 +130,33 @@ class TestImageSpecHash:
         released_buildkit = "087465dca6f1b27b78a7aa7e7863fe48a79a96a8b9e9d78fe3d50954df25c7be"
         assert spec.content_hash(client=None) != released_buildkit
 
+    def test_apt_update_defaults_keep_the_released_hashes(self) -> None:
+        """Default cache controls must not move an existing build cache."""
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update()
+
+        assert spec.content_hash(client=None) == (
+            "1869c5f564f315801863b6203052cf9da93f54cb2839a225c11ce71fd006e690"
+        )
+        assert spec.content_hash(client=None, buildkit=False) == (
+            "f5ae459869d0ddf71d964e85b9613006745df063aaa4547c0a3d82e7e5111cb9"
+        )
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param({"no_cache": True}, id="no-cache"),
+            pytest.param({"cache_bust_arg": "SECURITY_UPDATE"}, id="cache-bust-arg"),
+        ],
+    )
+    def test_system_update_cache_options_change_the_hash(self, options: dict[str, Any]) -> None:
+        base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).arg(
+            "SECURITY_UPDATE"
+        )
+
+        assert base.apt_update(**options).content_hash(client=None) != (
+            base.apt_update().content_hash(client=None)
+        )
+
     def test_different_base_different_hash(self) -> None:
         a = ImageSpec.from_registry("base-a", pin_digest=False)
         b = ImageSpec.from_registry("base-b", pin_digest=False)

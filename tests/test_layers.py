@@ -246,6 +246,20 @@ class TestLayerPayload:
             "manager": manager,
         }
 
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_cache_options_reach_the_payload(self, manager: str) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False).arg("SECURITY_UPDATE"),
+            f"{manager}_update",
+        )(no_cache=True, cache_bust_arg="SECURITY_UPDATE")
+
+        assert _layer_payload(spec, "system_update") == {
+            "type": "system_update",
+            "manager": manager,
+            "no_cache": True,
+            "cache_bust_arg": "SECURITY_UPDATE",
+        }
+
     def test_expose_payload(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).expose(8000)
         assert _layer_payload(spec, "expose") == {"type": "expose", "ports": [8000]}
@@ -2199,6 +2213,16 @@ class TestSystemUpdateLayerValidation:
     def test_rejects_an_unknown_manager(self) -> None:
         with pytest.raises(ValueError, match="system_update manager must be one of"):
             SystemUpdate(manager="yum")  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("no_cache", [1, 0, "true", None], ids=repr)
+    def test_rejects_a_non_bool_no_cache(self, no_cache: object) -> None:
+        with pytest.raises(ValueError, match="system_update no_cache must be a bool"):
+            SystemUpdate(manager="apt", no_cache=no_cache)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("name", ["", "1TOKEN", "TO-KEN", "TO KEN"], ids=repr)
+    def test_rejects_an_invalid_cache_bust_arg(self, name: str) -> None:
+        with pytest.raises(ValueError, match="system_update cache_bust_arg"):
+            SystemUpdate(manager="apt", cache_bust_arg=name)
 
 
 class TestPathAndUserLayerValidation:

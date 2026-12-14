@@ -41,6 +41,7 @@ from containerspec.layers import (
     Label,
     NpmInstall,
     NvmInstall,
+    PackageManager,
     PacmanInstall,
     PipInstall,
     PnpmInstall,
@@ -65,7 +66,11 @@ from containerspec.layers import (
     ZypperInstall,
     _StageHandle,  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
 )
-from containerspec.renderers import build_render_context, resolve_chown_uid_gid
+from containerspec.renderers import (
+    build_render_context,
+    resolve_chown_uid_gid,
+    resolve_system_update_cache_bust_arg,
+)
 from containerspec.validation import (
     SpecValidationError,
     validate_bool,
@@ -630,6 +635,24 @@ class ImageSpec:
         # instead of a sort TypeError; the layer then revalidates the frozen tuple.
         return self._with(layer_cls(tuple(sorted(packages, key=validate_package))))
 
+    def _system_update(
+        self,
+        manager: PackageManager,
+        *,
+        no_cache: bool,
+        cache_bust_arg: str | None,
+    ) -> ImageSpec:
+        """Append a system update, validating a requested cache-bust ``ARG`` eagerly.
+
+        The same resolver runs again at render time, so a directly constructed
+        ``SystemUpdate`` layer obeys identical rules. Building a render context is
+        skipped unless a ``cache_bust_arg`` actually needs checking.
+        """
+        layer = SystemUpdate(manager=manager, no_cache=no_cache, cache_bust_arg=cache_bust_arg)
+        if cache_bust_arg is not None:
+            resolve_system_update_cache_bust_arg(layer, build_render_context(self))
+        return self._with(layer)
+
     def _with_python_packages(
         self,
         layer_cls: type[PipInstall | UvPipInstall],
@@ -704,9 +727,23 @@ class ImageSpec:
     def apt_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(AptInstall, packages)
 
-    def apt_update(self) -> ImageSpec:
-        """Bring the base image's packages up to date with apt-get upgrade."""
-        return self._with(SystemUpdate(manager="apt"))
+    def apt_update(self, *, no_cache: bool = False, cache_bust_arg: str | None = None) -> ImageSpec:
+        """Bring the base image's packages up to date with apt-get upgrade.
+
+        ``no_cache=True`` drops the apt cache mounts and the ``docker-clean`` hook
+        removal, leaving the base image's cleanup hooks intact and chaining a
+        same-layer ``apt-get clean`` instead. This is not retroactive when an
+        earlier layer already removed the hook, and offline rendering cannot
+        inspect an external base image's ``Config.Env`` or apt configuration.
+        ``cache_bust_arg`` names an ``ARG`` declared in this stage: the rendered
+        ``RUN`` reads it first, so a new
+        value passed with ``build_args=`` re-runs the update while every layer
+        rendered before the declaration stays cached. BuildKit also rebuilds the
+        later ``RUN`` steps of the stage, so declare the ``ARG`` directly above
+        the update. A name that is undeclared, declared only in a parent stage,
+        or shadowed by an active ``ENV`` raises ``SpecValidationError`` here.
+        """
+        return self._system_update("apt", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 
     def apk_install(self, *packages: str) -> ImageSpec:
         """Install Alpine packages with ``apk add``, sorted within the layer.
@@ -720,17 +757,29 @@ class ImageSpec:
     def dnf_install(self, *packages: str) -> ImageSpec:
         return self._with_packages(DnfInstall, packages)
 
-    def dnf_update(self) -> ImageSpec:
-        """Bring the base image's packages up to date with dnf upgrade."""
-        return self._with(SystemUpdate(manager="dnf"))
+    def dnf_update(self, *, no_cache: bool = False, cache_bust_arg: str | None = None) -> ImageSpec:
+        """Bring the base image's packages up to date with dnf upgrade.
+
+        ``no_cache=True`` drops the dnf cache mount and its ``keepcache=True``
+        override, chaining a same-layer ``dnf clean all`` instead.
+        ``cache_bust_arg`` behaves as in :meth:`ImageSpec.apt_update`.
+        """
+        return self._system_update("dnf", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 
     def pacman_install(self, *packages: str) -> ImageSpec:
         """Install packages from Arch Linux repositories via pacman. Sorted within layer."""
         return self._with_packages(PacmanInstall, packages)
 
-    def pacman_update(self) -> ImageSpec:
-        """Bring the Arch base's packages up to date with pacman -Syu."""
-        return self._with(SystemUpdate(manager="pacman"))
+    def pacman_update(
+        self, *, no_cache: bool = False, cache_bust_arg: str | None = None
+    ) -> ImageSpec:
+        """Bring the Arch base's packages up to date with pacman -Syu.
+
+        ``no_cache=True`` drops the pacman cache mount and the
+        ``package-cleanup.hook`` removal, chaining a same-layer ``pacman -Scc``
+        instead. ``cache_bust_arg`` behaves as in :meth:`ImageSpec.apt_update`.
+        """
+        return self._system_update("pacman", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 
     def aur_install(self, *packages: str) -> ImageSpec:
         """Install packages from the AUR (Arch User Repository).
@@ -744,9 +793,16 @@ class ImageSpec:
         """Install packages via zypper (openSUSE). Sorted within layer."""
         return self._with_packages(ZypperInstall, packages)
 
-    def zypper_update(self) -> ImageSpec:
-        """Bring the openSUSE base's packages up to date with zypper update."""
-        return self._with(SystemUpdate(manager="zypper"))
+    def zypper_update(
+        self, *, no_cache: bool = False, cache_bust_arg: str | None = None
+    ) -> ImageSpec:
+        """Bring the openSUSE base's packages up to date with zypper update.
+
+        ``no_cache=True`` drops the zypper cache mount and the repository-rewriting
+        ``--keep-packages`` prelude, chaining a same-layer ``zypper clean -a``
+        instead. ``cache_bust_arg`` behaves as in :meth:`ImageSpec.apt_update`.
+        """
+        return self._system_update("zypper", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 
     def yarn_install(self, *packages: str, yarn_version: str | None = None) -> ImageSpec:
         """Install npm packages globally via yarn. Requires nvm_install or base with node.

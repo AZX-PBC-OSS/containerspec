@@ -760,3 +760,214 @@ class TestBuildkitCacheSharing:
             docker_tag_factory=docker_tag_factory,
             verify_built_image=verify_root_copy_image,
         )
+
+
+_PLAIN_PROGRESS_STEP_RE = re.compile(r"^#(?P<step>\d+) \[[^\]]*\] (?P<command>.*)$", re.MULTILINE)
+
+
+class TestSystemUpdateCacheControls:
+    """Real builds proving the update cache controls reach Docker.
+
+    ``no_cache=True`` must leave the base image's own cache-cleanup hook in
+    place while cleaning in the same layer, and its cache-bust value read must keep
+    the update insulated from a custom ``SHELL``. A new cache-bust token must
+    re-run the update and leave every layer rendered before the ``ARG``
+    declaration cached, which is the placement the documentation recommends;
+    BuildKit additionally rebuilds the later ``RUN`` steps, while a ``COPY``
+    rendered after the declaration keeps its cache. Each case uses its own
+    ephemeral builder so the package caches it writes neither depend on nor
+    disturb the cache of the tests around it.
+    """
+
+    @classmethod
+    def _assert_step_outcome(cls, log: str, command_needle: str, expected: str) -> None:
+        """Assert that the plain-progress step naming ``command_needle`` was ``CACHED`` or ``RAN``."""
+        commands = {
+            int(match["step"]): match["command"] for match in _PLAIN_PROGRESS_STEP_RE.finditer(log)
+        }
+        for step, command in commands.items():
+            if command_needle not in command:
+                continue
+            if re.search(rf"^#{step} CACHED$", log, re.MULTILINE):
+                outcome = "CACHED"
+            else:
+                assert re.search(rf"^#{step} DONE ", log, re.MULTILINE), (
+                    f"build step {step} neither completed nor reported a cache hit:\n{log}"
+                )
+                outcome = "RAN"
+            assert outcome == expected, (
+                f"build step {step} ({command_needle!r}) was {outcome}, expected {expected}:\n{log}"
+            )
+            return
+        raise AssertionError(f"no build step containing {command_needle!r} in:\n{log}")
+
+    @staticmethod
+    def _read_marker(tag: str) -> bytes:
+        result = _docker_run(tag, "cat", "/etc/cache-marker", timeout=30)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        return result.stdout.strip()
+
+    @staticmethod
+    def _build_token_a_a_b(
+        spec: ImageSpec,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+        label: str,
+    ) -> tuple[list[str], list[str]]:
+        """Build ``spec`` for token A, then A again, then B on one fresh builder.
+
+        Returns the three tags and their plain-progress logs, so each test can
+        state which step Docker cached and which it re-ran for each token.
+        """
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(spec.to_dockerfile(syntax=_pin_e2e_syntax()), encoding="utf-8")
+        tags = [
+            f"{docker_tag_factory(f'containerspec-test-{label}-{index}')}:latest"
+            for index in range(3)
+        ]
+        logs: list[str] = []
+        with _temporary_buildx_container_builder() as builder:
+            for tag, token in zip(tags, ("token-a", "token-a", "token-b"), strict=True):
+                build = _buildx_build_rendered_dockerfile(
+                    context=tmp_path,
+                    dockerfile=dockerfile,
+                    tag=tag,
+                    builder=builder,
+                    build_args={"SECURITY_UPDATE": token},
+                    progress="plain",
+                )
+                assert build.returncode == 0, build.stderr.decode(errors="replace")
+                logs.append(build.stderr.decode(errors="replace"))
+        return tags, logs
+
+    @pytest.mark.asyncio
+    async def test_no_cache_update_keeps_the_base_cleanup_hook_under_a_broken_shell(
+        self, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import BuildKitBackend, ImageSpec
+
+        base = _pin_e2e_image("debian:bookworm-slim")
+        spec = (
+            ImageSpec.from_registry(base)
+            .shell(["/bin/false"])
+            .arg("SECURITY_UPDATE", "0000")
+            .apt_update(no_cache=True, cache_bust_arg="SECURITY_UPDATE")
+            .entrypoint([])
+        )
+        with _temporary_buildx_container_builder() as builder:
+            built = await spec.build(
+                docker_tag_factory("containerspec-test-update-no-cache"),
+                backend=BuildKitBackend(builder=builder),
+                build_args={"SECURITY_UPDATE": uuid.uuid4().hex},
+                syntax=_pin_e2e_syntax(),
+            )
+
+        def read(tag: str, *cmd: str) -> bytes:
+            result = _docker_run(tag, *cmd, timeout=60)
+            assert result.returncode == 0, result.stderr.decode(errors="replace")
+            return result.stdout
+
+        # The base hook survives byte for byte, so the cache-enabling prelude
+        # never ran; ``ls`` finds nothing, so the same-layer cleanup did.
+        assert read(built.tag, "cat", "/etc/apt/apt.conf.d/docker-clean") == read(
+            base, "cat", "/etc/apt/apt.conf.d/docker-clean"
+        )
+        assert read(built.tag, "sh", "-c", "ls -A /var/lib/apt/lists | wc -l").strip() == b"0"
+
+    @pytest.mark.asyncio
+    async def test_a_new_cache_bust_token_reruns_only_the_update_layer(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        upstream = (
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"))
+            .run_commands(_CACHE_MARKER_COMMAND)
+            .with_stage("upstream")
+        )
+        runtime = (
+            ImageSpec.from_stage(upstream)
+            .arg("SECURITY_UPDATE", "token-a")
+            .apt_update(cache_bust_arg="SECURITY_UPDATE")
+            .entrypoint([])
+        )
+        tags, logs = self._build_token_a_a_b(
+            runtime, tmp_path, docker_tag_factory, "update-two-stage"
+        )
+        cold, repeated, busted = logs
+
+        self._assert_step_outcome(cold, "cache-marker", "RAN")
+        self._assert_step_outcome(cold, "apt-get upgrade", "RAN")
+        self._assert_step_outcome(repeated, "cache-marker", "CACHED")
+        self._assert_step_outcome(repeated, "apt-get upgrade", "CACHED")
+        self._assert_step_outcome(busted, "cache-marker", "CACHED")
+        self._assert_step_outcome(busted, "apt-get upgrade", "RAN")
+        # Only the update layer re-ran: its upstream nondeterministic layer kept
+        # both its cache hit and the marker value it wrote on the first build.
+        assert self._read_marker(tags[2]) == self._read_marker(tags[0])
+
+    @pytest.mark.asyncio
+    async def test_a_new_cache_bust_token_keeps_work_rendered_above_the_arg_cached(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        (tmp_path / "requirements.txt").write_text("httpx==0.28.1\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"), context_dir=tmp_path)
+            .copy("requirements.txt", "/app/requirements.txt")
+            .run_commands(_CACHE_MARKER_COMMAND)
+            .arg("SECURITY_UPDATE", "token-a")
+            .apt_update(cache_bust_arg="SECURITY_UPDATE")
+            .entrypoint([])
+        )
+        tags, logs = self._build_token_a_a_b(spec, tmp_path, docker_tag_factory, "update-arg-last")
+        cold, repeated, busted = logs
+
+        self._assert_step_outcome(cold, "COPY requirements.txt", "RAN")
+        self._assert_step_outcome(cold, "cache-marker", "RAN")
+        self._assert_step_outcome(cold, "apt-get upgrade", "RAN")
+        self._assert_step_outcome(repeated, "COPY requirements.txt", "CACHED")
+        self._assert_step_outcome(repeated, "cache-marker", "CACHED")
+        self._assert_step_outcome(repeated, "apt-get upgrade", "CACHED")
+        # The ARG follows the copied dependency manifest and the marker, so a new
+        # token leaves both layers, their cache hits, and the marker value the
+        # first build wrote intact.
+        self._assert_step_outcome(busted, "COPY requirements.txt", "CACHED")
+        self._assert_step_outcome(busted, "cache-marker", "CACHED")
+        self._assert_step_outcome(busted, "apt-get upgrade", "RAN")
+        assert self._read_marker(tags[2]) == self._read_marker(tags[0])
+
+    @pytest.mark.asyncio
+    async def test_a_new_cache_bust_token_rebuilds_work_rendered_below_the_arg(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        (tmp_path / "requirements.txt").write_text("httpx==0.28.1\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("debian:bookworm-slim"), context_dir=tmp_path)
+            .arg("SECURITY_UPDATE", "token-a")
+            .copy("requirements.txt", "/app/requirements.txt")
+            .run_commands(_CACHE_MARKER_COMMAND)
+            .apt_update(cache_bust_arg="SECURITY_UPDATE")
+            .entrypoint([])
+        )
+        _tags, logs = self._build_token_a_a_b(
+            spec, tmp_path, docker_tag_factory, "update-arg-first"
+        )
+        cold, repeated, busted = logs
+
+        self._assert_step_outcome(cold, "COPY requirements.txt", "RAN")
+        self._assert_step_outcome(cold, "cache-marker", "RAN")
+        self._assert_step_outcome(cold, "apt-get upgrade", "RAN")
+        self._assert_step_outcome(repeated, "COPY requirements.txt", "CACHED")
+        self._assert_step_outcome(repeated, "cache-marker", "CACHED")
+        self._assert_step_outcome(repeated, "apt-get upgrade", "CACHED")
+        # BuildKit gives every RUN step the ARGs declared before it, so this
+        # ordering rebuilds the marker RUN as well, while the COPY before it is
+        # keyed on its inputs alone and stays cached. The documentation tells
+        # callers to declare the ARG directly above the update to avoid that.
+        self._assert_step_outcome(busted, "COPY requirements.txt", "CACHED")
+        self._assert_step_outcome(busted, "cache-marker", "RAN")
+        self._assert_step_outcome(busted, "apt-get upgrade", "RAN")

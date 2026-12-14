@@ -2381,6 +2381,64 @@ class TestReusableUserRendering:
         assert "groupadd" not in run_line
 
 
+class TestNamedUserRendering:
+    """``switch="name"`` keeps numeric identity but spells ``USER <name>``."""
+
+    def test_legacy_account_emits_the_named_directive_and_comment(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(uid=1000, gid=1000, name="app", switch="name")
+            .to_dockerfile()
+        )
+
+        assert '# user(uid=1000, gid=1000, name="app", switch="name")' in dockerfile
+        assert "USER app" in dockerfile
+        assert "USER 1000:1000" not in dockerfile
+
+    @pytest.mark.parametrize("distro", [*_SHADOW_DISTROS, *_BUSYBOX_DISTROS])
+    def test_system_account_emits_the_named_directive(self, distro: DistroName) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro=distro)
+            .user(uid=999, gid=999, name="app", system=True, switch="name")
+            .to_dockerfile()
+        )
+
+        assert '# user(uid=999, gid=999, name="app", switch="name", system=True)' in dockerfile
+        assert "USER app" in dockerfile
+        assert "USER 999:999" not in dockerfile
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_numeric_spelling_renders_the_default_dockerfile(self, buildkit: bool) -> None:
+        base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+        default = base.user(uid=1000, gid=1000, name="app")
+        numeric = base.user(uid=1000, gid=1000, name="app", switch="numeric")
+
+        assert numeric.to_dockerfile(buildkit=buildkit) == default.to_dockerfile(buildkit=buildkit)
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_chown_restores_the_named_user_after_the_root_sandwich(self, buildkit: bool) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(uid=1000, gid=1000, name="app", switch="name")
+            .chown("/data")
+            .to_dockerfile(buildkit=buildkit)
+        )
+
+        chown_section = dockerfile.split('# chown("/data")')[1]
+        assert "USER root" in chown_section
+        assert "USER app" in chown_section
+        assert "USER 1000:1000" not in chown_section
+
+    def test_reuse_still_requires_the_numeric_spelling(self) -> None:
+        dockerfile = (
+            ImageSpec.from_registry("base", pin_digest=False, distro="debian")
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse")
+            .to_dockerfile()
+        )
+
+        assert "USER 1000:1000" in dockerfile
+
+
 class TestNativePackageManagerRendering:
     @pytest.mark.parametrize("case", _NATIVE_PACKAGE_MANAGERS, ids=lambda case: case.manager)
     def test_mounted_install_is_one_atomic_run_with_argv_packages(
@@ -2602,7 +2660,7 @@ class TestSystemUpdateCacheControls:
         )
 
         assert (
-            '# system_update("apt"), no_cache=True, cache_bust_arg="SECURITY_UPDATE"'
+            '# system_update("apt", no_cache=True, cache_bust_arg="SECURITY_UPDATE")'
             in spec.to_dockerfile()
         )
 

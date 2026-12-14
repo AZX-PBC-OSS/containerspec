@@ -402,6 +402,19 @@ class TestLayerPayload:
         deferred_payload = layer_payload(User(uid=1000, gid=1000, name="app", switch=False))
         assert deferred_payload["switch"] is False
 
+    def test_user_numeric_switch_is_the_default_for_payload_and_equality(self) -> None:
+        default = User(uid=1000, gid=1000, name="app")
+        numeric = User(uid=1000, gid=1000, name="app", switch="numeric")
+
+        assert numeric == default
+        assert numeric.switch is True
+        assert layer_payload(numeric) == layer_payload(default)
+
+    def test_user_name_switch_payload_records_the_name_spelling(self) -> None:
+        payload = layer_payload(User(uid=1000, gid=1000, name="app", switch="name"))
+
+        assert payload["switch"] == "name"
+
     def test_user_system_payload_omits_default_and_records_true(self) -> None:
         default_payload = layer_payload(User(uid=999, gid=999, name="app"))
         assert "system" not in default_payload
@@ -2285,9 +2298,51 @@ class TestPathAndUserLayerValidation:
         with pytest.raises(ValueError, match="user create_home must be a bool"):
             User(uid=1000, gid=1000, name="app", create_home=1)  # type: ignore[arg-type]  # runtime type boundary
 
-    def test_user_rejects_a_non_bool_switch_flag(self) -> None:
-        with pytest.raises(ValueError, match="user switch must be a bool"):
-            User(uid=1000, gid=1000, name="app", switch=1)  # type: ignore[arg-type]  # runtime type boundary
+    @pytest.mark.parametrize("switch", [1, 0, 1.0, None], ids=repr)
+    def test_user_rejects_a_non_bool_switch_value(self, switch: object) -> None:
+        with pytest.raises(ValueError, match="user switch must be a bool, 'numeric', or 'name'"):
+            User(uid=1000, gid=1000, name="app", switch=switch)  # type: ignore[arg-type]  # runtime type boundary
+
+    @pytest.mark.parametrize("switch", ["uid", "", "Name", "true", "numeric "], ids=repr)
+    def test_user_rejects_an_unknown_switch_spelling(self, switch: object) -> None:
+        with pytest.raises(ValueError, match="user switch must be a bool, 'numeric', or 'name'"):
+            User(uid=1000, gid=1000, name="app", switch=switch)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_user_canonicalizes_the_numeric_switch_spelling_to_true(self) -> None:
+        numeric = User(uid=1000, gid=1000, name="app", switch="numeric")
+
+        assert numeric.switch is True
+        assert numeric == User(uid=1000, gid=1000, name="app")
+
+    def test_user_name_switch_rejects_an_all_digit_name(self) -> None:
+        with pytest.raises(ValueError, match=r"all digits.*Docker parses as a uid"):
+            User(uid=1000, gid=1000, name="1000", switch="name")
+
+    def test_user_name_switch_rejects_the_reuse_conflict_policy(self) -> None:
+        with pytest.raises(ValueError, match=r'switch="name".*on_conflict="reuse"'):
+            User(uid=1000, gid=1000, name="app", switch="name", on_conflict="reuse")
+
+    def test_user_accepts_the_name_switch_spelling(self) -> None:
+        layer = User(uid=1000, gid=1000, name="app", switch="name")
+
+        assert layer.switch == "name"
+        assert layer.on_conflict == "error"
+
+    @pytest.mark.parametrize(
+        ("switch", "directive"),
+        [
+            pytest.param(True, "1000:1000", id="default"),
+            pytest.param("numeric", "1000:1000", id="numeric"),
+            pytest.param("name", "app", id="name"),
+            pytest.param(False, None, id="deferred"),
+        ],
+    )
+    def test_user_directive_reports_the_switch_spelling(
+        self, switch: object, directive: str | None
+    ) -> None:
+        layer = User(uid=1000, gid=1000, name="app", switch=switch)  # type: ignore[arg-type]  # runtime type boundary
+
+        assert layer.user_directive == directive
 
     @pytest.mark.parametrize("system", [1, "true", None])
     def test_user_rejects_a_non_bool_system_flag(self, system: object) -> None:
@@ -2304,9 +2359,12 @@ class TestPathAndUserLayerValidation:
 
     def test_user_accepts_legacy_fields_positionally(self) -> None:
         layer = User(1000, 1000, "app", False, True, None, None, True)
+        named = User(1000, 1000, "app", False, True, None, None, "name")
 
         assert layer.switch is True
         assert layer.system is False
+        assert named.switch == "name"
+        assert named.system is False
 
     def test_label_rejects_a_non_bool_expand_flag(self) -> None:
         with pytest.raises(ValueError, match="label expand must be a bool"):

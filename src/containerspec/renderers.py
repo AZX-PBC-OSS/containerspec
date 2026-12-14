@@ -808,7 +808,11 @@ class RenderContext:
         if self.switched_user is not None:
             return self.switched_user
         if self.current_user is not None:
-            return f"{self.current_user.uid}:{self.current_user.gid}"
+            directive = self.current_user.user_directive
+            # ``update()`` only promotes a switching account, so a deferred account
+            # never reaches here; root is what such a layer leaves active anyway.
+            if directive is not None:
+                return directive
         return "root"
 
     def cargo_registry(self) -> str:
@@ -914,7 +918,7 @@ class RenderContext:
                 # with switch=False the previously active user stays active.
                 self.known_users[layer.name] = identity
                 self.known_uids[layer.uid] = identity
-            if layer.switch:
+            if layer.user_directive is not None:
                 self.current_user = layer
                 self.switched_user = None
                 self.switched_home = None
@@ -1363,11 +1367,12 @@ def _render_package_manager(
     """
     render = _PACKAGE_MANAGER_RENDERS[manager]
     if packages is None:
-        comment = f'# system_update("{manager}")'
+        comment = f'# system_update("{manager}"'
         if no_cache:
             comment += ", no_cache=True"
         if cache_bust_arg is not None:
             comment += f", cache_bust_arg={json.dumps(cache_bust_arg)}"
+        comment += ")"
     else:
         pkgs_repr = ", ".join(f'"{package}"' for package in packages)
         comment = f"# {manager}_install({pkgs_repr})"
@@ -2087,8 +2092,10 @@ def _user_comment(layer: User) -> str:
         comment += f", home={json.dumps(layer.home)}"
     if layer.shell is not None:
         comment += f", shell={json.dumps(layer.shell)}"
-    if not layer.switch:
+    if layer.switch is False:
         comment += ", switch=False"
+    elif layer.switch == "name":
+        comment += ', switch="name"'
     if layer.system:
         comment += ", system=True"
     if layer.on_conflict != "error":
@@ -2098,7 +2105,7 @@ def _user_comment(layer: User) -> str:
 
 def _reuse_emits_env_home(layer: User, ctx: RenderContext) -> bool:
     """A direct reuse emits ``ENV HOME`` only when no ``ENV HOME`` is active."""
-    return layer.on_conflict == "reuse" and layer.switch and not ctx.env_home_set
+    return layer.on_conflict == "reuse" and layer.switch is not False and not ctx.env_home_set
 
 
 def _render_user(layer: User, ctx: RenderContext) -> list[str]:
@@ -2160,8 +2167,8 @@ def _render_legacy_user(
             shell_arg=shell_arg,
         )
     lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
-    if layer.switch:
-        lines.append(f"USER {uid}:{gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
     return lines
 
 
@@ -2212,8 +2219,8 @@ def _render_system_user(
     else:
         user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
     lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
-    if layer.switch:
-        lines.append(f"USER {uid}:{gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
     return lines
 
 
@@ -2233,8 +2240,8 @@ def _render_reuse_user(
         system=layer.system,
     )
     lines = [_user_comment(layer), _posix_run(setup, ctx)]
-    if layer.switch:
-        lines.append(f"USER {layer.uid}:{layer.gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
         if _reuse_emits_env_home(layer, ctx):
             home = format_directive_value(layer.effective_home, expand=False)
             lines.append(f"ENV HOME={home}")

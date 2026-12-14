@@ -142,6 +142,10 @@ class TestPublicApi:
             assert name not in containerspec.__all__
             assert not hasattr(containerspec, name)
 
+    def test_user_switch_spelling_stays_internal(self) -> None:
+        assert "UserSwitch" not in containerspec.__all__
+        assert not hasattr(containerspec, "UserSwitch")
+
     def test_exports_the_spec_label_and_validation_error_contracts(self) -> None:
         assert containerspec.SPEC_LABEL == "containerspec.image_spec"
         assert issubclass(SpecValidationError, ValueError)

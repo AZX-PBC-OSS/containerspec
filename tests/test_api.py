@@ -201,6 +201,30 @@ class TestImageSpecFluentApi:
         assert isinstance(layer, User)
         assert layer.switch is False
 
+    def test_user_name_switch_flag(self) -> None:
+        spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="app", switch="name")
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.switch == "name"
+        assert layer.user_directive == "app"
+
+    def test_user_numeric_switch_flag_canonicalizes_to_the_default(self) -> None:
+        spec = ImageSpec.from_registry("base").user(
+            uid=1000, gid=1000, name="app", switch="numeric"
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.switch is True
+        assert layer.user_directive == "1000:1000"
+
+    def test_user_name_switch_rejects_ambiguous_combinations_eagerly(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(ValueError, match="all digits"):
+            base.user(uid=1000, gid=1000, name="1000", switch="name")
+        with pytest.raises(ValueError, match='on_conflict="reuse"'):
+            base.user(uid=1000, gid=1000, name="app", switch="name", on_conflict="reuse")
+
     def test_user_system_flag(self) -> None:
         spec = ImageSpec.from_registry("base").user(uid=999, gid=999, name="app", system=True)
         layer = spec.layers[0]

@@ -833,6 +833,53 @@ class TestDeferredUserCreation:
         assert "USER" not in chown_section
 
 
+class TestNamedUserRenderContext:
+    """A named ``USER`` spelling changes the directive only, never numeric ownership."""
+
+    def test_cache_and_secret_mounts_keep_numeric_ownership(self) -> None:
+        spec = (
+            ImageSpec.from_registry("base", pin_digest=False)
+            .user(uid=1000, gid=1001, name="warden", switch="name")
+            .run_commands(
+                "make",
+                mounts=[CacheMount("/var/cache/app"), SecretMount("build_token")],
+            )
+        )
+
+        df = spec.to_dockerfile()
+
+        assert (
+            "RUN --mount=type=cache,target=/var/cache/app,sharing=locked,uid=1000,gid=1001"
+            " --mount=type=secret,id=build_token,uid=1000,gid=1001 make" in df
+        )
+
+    def test_context_reports_the_named_directive_until_root_is_switched_to(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).user(
+            uid=1000, gid=1000, name="app", switch="name"
+        )
+
+        assert build_render_context(spec).user_directive == "app"
+        assert build_render_context(spec.switch_user("root")).user_directive == "root"
+
+    def test_from_stage_restores_the_name_in_the_chown_sandwich(self) -> None:
+        base_stage = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="warden", switch="name")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(base_stage).uv_pip_install("httpx").chown("/data")
+
+        after_child = child.to_dockerfile().split("FROM base\n", 1)[1]
+
+        assert (
+            "--mount=type=cache,target=/home/warden/.cache/uv,sharing=locked,uid=1000,gid=1000"
+            in after_child
+        )
+        assert "USER root\nRUN mkdir -p /data && chown -R 1000:1000 /data\nUSER warden" in (
+            after_child
+        )
+
+
 class TestSwitchUserRenderContext:
     def test_unknown_named_user_keeps_conventional_tool_home(self) -> None:
         spec = (

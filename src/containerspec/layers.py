@@ -1060,6 +1060,11 @@ class Chown(Layer):
 type UserConflictPolicy = Literal["error", "reuse"]
 _USER_CONFLICT_POLICIES: Final[tuple[str, ...]] = get_args(UserConflictPolicy.__value__)
 
+# How ``.user()`` spells the emitted ``USER`` directive: the numeric ``uid:gid``
+# by default, an explicit ``"numeric"`` spelling of that default, or the named
+# account with ``"name"``.
+type UserSwitch = bool | Literal["numeric", "name"]
+
 
 @dataclass(frozen=True)
 class User(Layer):
@@ -1075,6 +1080,12 @@ class User(Layer):
     the caller's numeric ids used verbatim. ``on_conflict="reuse"`` accepts a
     uid/gid the base image already occupies and reuses that account instead of
     failing closed.
+
+    ``switch`` selects the ``USER`` spelling: ``True`` (and the canonical
+    ``"numeric"`` alias) emits ``USER <uid>:<gid>``, ``"name"`` emits
+    ``USER <name>``, and ``False`` emits no directive. The numeric uid and gid
+    still drive mount ownership, home resolution, and ``BuiltImage`` metadata in
+    every mode.
     """
 
     uid: int
@@ -1084,7 +1095,7 @@ class User(Layer):
     create_home: bool = True
     home: str | None = None
     shell: str | None = None
-    switch: bool = True
+    switch: UserSwitch = True
     _: KW_ONLY
     system: bool = False
     on_conflict: UserConflictPolicy = "error"
@@ -1095,13 +1106,43 @@ class User(Layer):
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
-        validate_bool(self.switch, field="user switch")
+        # ``"numeric"`` is an alias for the default; canonicalizing it here means
+        # equality, comments, rendering, and content hashes cannot tell the two
+        # apart. Matching ``bool()`` first keeps integers such as ``1`` from being
+        # accepted through ``1 == True``, and the default arm is the runtime type
+        # boundary for values the annotation does not cover.
+        match self.switch:
+            case bool():
+                pass
+            case "numeric":
+                object.__setattr__(self, "switch", True)
+            case "name":
+                pass
+            case _:
+                raise SpecValidationError(
+                    "user switch must be a bool, 'numeric', or 'name', got "
+                    f"{type(self.switch).__name__}: {self.switch!r}"
+                )
         validate_bool(self.system, field="user system")
         if self.on_conflict not in _USER_CONFLICT_POLICIES:
             valid = ", ".join(repr(policy) for policy in _USER_CONFLICT_POLICIES)
             raise SpecValidationError(
                 f"user on_conflict must be one of {valid} — got {self.on_conflict!r}"
             )
+        if self.switch == "name":
+            if self.on_conflict == "reuse":
+                raise SpecValidationError(
+                    'user(..., switch="name") cannot be combined with on_conflict="reuse": '
+                    "the reused account may carry a different name, so USER would not match "
+                    'it. Create the account with switch="name", or activate the reused '
+                    'account by numeric id with .switch_user("uid:gid").'
+                )
+            if self.name.isdigit():
+                raise SpecValidationError(
+                    f"user name {self.name!r} is all digits, which Docker parses as a uid in a "
+                    'USER directive rather than a username. Pass switch="numeric" (or the '
+                    "default True) to emit USER uid:gid, or choose a name that is not all digits."
+                )
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -1116,6 +1157,19 @@ class User(Layer):
     def effective_home(self) -> str:
         """The home used for account creation and direct-reuse ``ENV HOME``."""
         return self.home if self.home is not None else f"/home/{self.name}"
+
+    @property
+    def user_directive(self) -> str | None:
+        """The argument after ``USER`` for this account, or ``None`` when deferred.
+
+        Single source of truth for the three user renderers and for restoring the
+        active user after a ``.chown()`` root sandwich (including across stages).
+        """
+        if self.switch is False:
+            return None
+        if self.switch == "name":
+            return self.name
+        return f"{self.uid}:{self.gid}"
 
 
 @dataclass(frozen=True)
@@ -1957,8 +2011,10 @@ def _layer_base_payload(
                 user_payload["home"] = layer.home
             if layer.shell is not None:
                 user_payload["shell"] = layer.shell
-            if not layer.switch:
-                user_payload["switch"] = False
+            # ``switch="numeric"`` canonicalizes to ``True`` at construction, so
+            # only a deferred or named switch is a non-default payload value.
+            if layer.switch is not True:
+                user_payload["switch"] = layer.switch
             if layer.system:
                 user_payload["system"] = True
             if layer.on_conflict != "error":

@@ -57,6 +57,7 @@ from containerspec.layers import (
     SystemUpdate,
     User,
     UserConflictPolicy,
+    UserSwitch,
     UvPipInstall,
     UvSync,
     UvxInstall,
@@ -1295,7 +1296,7 @@ class ImageSpec:
         create_home: bool = True,
         home: str | None = None,
         shell: str | None = None,
-        switch: bool = True,
+        switch: UserSwitch = True,
         system: bool = False,
         on_conflict: UserConflictPolicy = "error",
     ) -> ImageSpec:
@@ -1341,12 +1342,23 @@ class ImageSpec:
                 provisioned and opted into via ``switch_user(..., home=...)``.
             shell: Absolute container path to the account's login shell, for example
                 ``/usr/sbin/nologin``. Defaults to the distro's choice.
-            switch: Switch to the account (default True). Pass ``switch=False`` to
-                create and register the account without leaving the active user:
-                the ``RUN`` line emits group/user creation only, and a later
-                ``.switch_user(name)`` (or numeric ``"uid:gid"``, which is required
-                for ``on_conflict="reuse"``) activates the account for
-                ownership resolution, cache mounts, and ``BuiltImage.uid`` /
+            switch: How to spell the emitted ``USER`` directive (default ``True``).
+                ``True`` and the ``"numeric"`` alias both emit ``USER uid:gid``, which
+                keeps the numeric identity that BuildKit mounts and ``BuiltImage.uid``
+                already follow. Pass ``"name"`` to emit ``USER <name>`` for tooling
+                that reads ``Config.User`` as an account name; the renderers restore
+                that name after every ``.chown()`` root sandwich, both in this stage
+                and in downstream ``from_stage()`` stages, while numeric ownership and
+                metadata stay unchanged. Kubernetes treats ``runAsNonRoot: true``
+                without an explicit ``runAsUser`` as a startup check that a named
+                ``USER`` cannot satisfy, so deploy with both set. ``"name"`` is
+                rejected with ``on_conflict="reuse"`` (the reused account may have a
+                different name) and with an all-digit name (Docker parses that as a
+                uid). Pass ``switch=False`` to create and register the account without
+                leaving the active user: the ``RUN`` line emits group/user creation
+                only, and a later ``.switch_user(name)`` (or numeric ``"uid:gid"``,
+                which is required for ``on_conflict="reuse"``) activates the account
+                for ownership resolution, cache mounts, and ``BuiltImage.uid`` /
                 ``BuiltImage.hf_home``. After initial root with no user selected, bare
                 ``.chown()`` fails eagerly and names ``switch=False``; an earlier active
                 user remains valid for ownership resolution.

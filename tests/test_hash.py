@@ -141,6 +141,35 @@ class TestImageSpecHash:
             "f5ae459869d0ddf71d964e85b9613006745df063aaa4547c0a3d82e7e5111cb9"
         )
 
+    def test_user_defaults_keep_the_released_hashes(self) -> None:
+        """The ``USER uid:gid`` default must not move an existing build cache."""
+        spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).user(
+            uid=1000, gid=1000, name="app"
+        )
+
+        assert spec.content_hash(client=None) == (
+            "318d33ea35f360624fc9f960b940c5b9a037cbd161473a907fe01ddcaa32c489"
+        )
+        assert spec.content_hash(client=None, buildkit=False) == (
+            "788ce8048bb3de0076be082af8476dc8abb0da0cd962c9d14a3a156b843b95ce"
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_named_user_switch_changes_the_hash_but_the_numeric_alias_does_not(
+        self, buildkit: bool
+    ) -> None:
+        base = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+        default = base.user(uid=1000, gid=1000, name="app")
+        numeric = base.user(uid=1000, gid=1000, name="app", switch="numeric")
+        named = base.user(uid=1000, gid=1000, name="app", switch="name")
+
+        assert numeric.content_hash(client=None, buildkit=buildkit) == default.content_hash(
+            client=None, buildkit=buildkit
+        )
+        assert named.content_hash(client=None, buildkit=buildkit) != default.content_hash(
+            client=None, buildkit=buildkit
+        )
+
     @pytest.mark.parametrize(
         "options",
         [

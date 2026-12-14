@@ -10,6 +10,7 @@ import pytest
 from tests.integration.helpers import (
     _build_failing,
     _default_buildkit_backend,
+    _docker_inspect,
     _docker_run,
     _pin_e2e_image,
     _pin_e2e_syntax,
@@ -826,3 +827,58 @@ class TestUserAccountCreation:
         )
         assert env_home_check.returncode == 0, env_home_check.stderr.decode()
         assert env_home_check.stdout.decode().strip() == "/var/lib/app /var/lib/app/.venv packaging"
+
+
+class TestNamedUserSwitching:
+    """``switch="name"`` records the account name while ownership stays numeric."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("base", "distro"),
+        [
+            pytest.param("debian:bookworm-slim", "debian", id="debian"),
+            pytest.param("alpine:3.20", "alpine", id="alpine"),
+        ],
+    )
+    async def test_named_user_survives_a_child_stage_chown_and_cache_mount(
+        self, base: str, distro: DistroName, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import CacheMount, ImageSpec
+
+        parent = (
+            ImageSpec.from_registry(_pin_e2e_image(base), distro=distro)
+            .user(uid=999, gid=998, name="appuser", system=True, switch="name")
+            .with_stage("parent")
+        )
+        spec = (
+            ImageSpec.from_stage(parent)
+            .run_commands("true", mounts=[CacheMount("/var/cache/app")])
+            .chown("/data")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory(f"containerspec-test-named-user-{distro}"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        assert built.uid == 999
+        config = _docker_inspect(built.tag, timeout=30)[0]["Config"]
+        assert isinstance(config, dict)
+        assert config["User"] == "appuser"
+
+        identity = _docker_run(
+            built.tag,
+            "sh",
+            "-c",
+            'id -u; id -g; id -un; id -gn; stat -c "%u:%g" /data',
+            timeout=30,
+        )
+        assert identity.returncode == 0, identity.stderr.decode()
+        assert identity.stdout.decode().splitlines() == [
+            "999",
+            "998",
+            "appuser",
+            "appuser",
+            "999:998",
+        ]

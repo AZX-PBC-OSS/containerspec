@@ -1140,7 +1140,7 @@ Key portable rendering and user-switching behaviors:
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
 - **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False, on_conflict="error")`**
-  creates the account and sets `USER uid:gid`. Pass `create_home=False` for
+  creates the account and sets the numeric `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
   `/usr/sbin/nologin`. Pass `system=True` to create a system account
@@ -1194,7 +1194,14 @@ Key portable rendering and user-switching behaviors:
   for ownership resolution, cache mounts, and `BuiltImage.uid` /
   `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()`
   fails eagerly with an error naming `switch=False`; an earlier active user
-  remains valid for ownership resolution.
+  remains valid for ownership resolution. Pass `switch="name"` to emit
+  `USER <name>` instead of the numeric `USER uid:gid` default (`switch="numeric"`
+  is an explicit alias for the default, with identical output and content hash);
+  mount ownership, home resolution, `BuiltImage.uid`, and `BuiltImage.hf_home`
+  stay numeric, and the name is restored after `.chown()` root sandwiches in the
+  current stage and across `from_stage()` stages. Kubernetes cannot resolve a
+  named `USER` before startup, so pair `runAsNonRoot: true` with an explicit
+  numeric `runAsUser` (and `runAsGroup`).
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a

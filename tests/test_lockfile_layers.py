@@ -808,21 +808,23 @@ class TestPnpmSetupRendering:
 
 
 class TestPnpmInstallLockfileRendering:
-    """``pnpm_install_lockfile()`` installs the lockfile into the mounted store."""
+    """``pnpm_install_lockfile()`` installs the lockfile into its cache mounts."""
 
     _ROOT_STORE = "/root/.local/share/pnpm/store"
+    _ROOT_CACHE = "/root/.cache/pnpm"
     _DISABLE_GVS = "--config.enable-global-virtual-store=false"
 
     @staticmethod
     def _spec() -> ImageSpec:
         return ImageSpec.from_registry("node:22-slim", pin_digest=False)
 
-    def test_installs_the_frozen_lockfile_into_the_mounted_store(self) -> None:
+    def test_installs_the_frozen_lockfile_into_the_store_and_metadata_caches(self) -> None:
         df = self._spec().pnpm_install_lockfile().to_dockerfile()
 
         assert "# pnpm_install_lockfile()" in df
         assert (
             f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            f"--mount=type=cache,target={self._ROOT_CACHE},sharing=locked "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}", '
             f'"{self._DISABLE_GVS}"]'
         ) in df
@@ -853,7 +855,7 @@ class TestPnpmInstallLockfileRendering:
             "ignore_scripts=True)"
         ) in df
 
-    def test_non_root_creates_the_store_parent_before_mounting_it(self) -> None:
+    def test_non_root_creates_each_cache_parent_before_mounting_it(self) -> None:
         df = (
             self._spec()
             .user(uid=1000, gid=1001, name="app")
@@ -861,10 +863,11 @@ class TestPnpmInstallLockfileRendering:
             .to_dockerfile()
         )
 
-        guard = 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]'
+        guard = 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm", "/home/app/.cache"]'
         mounted = (
             "RUN --mount=type=cache,target=/home/app/.local/share/pnpm/store,"
             "sharing=locked,uid=1000,gid=1001 "
+            "--mount=type=cache,target=/home/app/.cache/pnpm,sharing=locked,uid=1000,gid=1001 "
             '["pnpm", "install", "--frozen-lockfile", '
             '"--store-dir", "/home/app/.local/share/pnpm/store", '
             f'"{self._DISABLE_GVS}"]'
@@ -886,14 +889,41 @@ class TestPnpmInstallLockfileRendering:
         )
 
         assert (
-            f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=shared,id=pnpm-store "
+            f"RUN --mount=type=cache,target={self._ROOT_CACHE},sharing=locked "
+            f"--mount=type=cache,target={self._ROOT_STORE},sharing=shared,id=pnpm-store "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{self._ROOT_STORE}", '
             f'"{self._DISABLE_GVS}"]'
         ) in df
-        assert df.count("--mount=type=cache") == 1
+        assert df.count("--mount=type=cache") == 2
+
+    @pytest.mark.parametrize(
+        ("mount", "expected_flag"),
+        [
+            pytest.param(
+                BindMount(_ROOT_STORE, source="store", content_hash=""),
+                f"--mount=type=bind,source=store,target={_ROOT_STORE}",
+                id="bind-mount",
+            ),
+            pytest.param(
+                SecretMount("store", target=_ROOT_STORE),
+                f"--mount=type=secret,id=store,target={_ROOT_STORE}",
+                id="secret-mount",
+            ),
+        ],
+    )
+    def test_a_caller_non_cache_mount_on_the_store_suppresses_the_derived_mount(
+        self, mount: RunMount, expected_flag: str
+    ) -> None:
+        df = self._spec().pnpm_install_lockfile(mounts=[mount]).to_dockerfile()
+
+        assert expected_flag in df
+        assert df.count(f"target={self._ROOT_STORE}") == 1
+        assert f"type=cache,target={self._ROOT_STORE}" not in df
+        assert f'"--store-dir", "{self._ROOT_STORE}", "{self._DISABLE_GVS}"' in df
 
     def test_non_root_caller_store_mount_keeps_the_parent_guard(self) -> None:
         store = "/home/app/.local/share/pnpm/store"
+        cache = "/home/app/.cache/pnpm"
         df = (
             self._spec()
             .user(uid=1000, gid=1001, name="app")
@@ -901,13 +931,14 @@ class TestPnpmInstallLockfileRendering:
             .to_dockerfile()
         )
 
-        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm", "/home/app/.cache"]' in df
         assert (
-            f"RUN --mount=type=cache,target={store},sharing=shared,id=team/pnpm,uid=1000,gid=1001 "
+            f"RUN --mount=type=cache,target={cache},sharing=locked,uid=1000,gid=1001 "
+            f"--mount=type=cache,target={store},sharing=shared,id=team/pnpm,uid=1000,gid=1001 "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
             f'"{self._DISABLE_GVS}"]'
         ) in df
-        assert df.count("--mount=type=cache") == 1
+        assert df.count("--mount=type=cache") == 2
 
     @pytest.mark.parametrize(
         ("uid", "expect_store"),
@@ -927,6 +958,8 @@ class TestPnpmInstallLockfileRendering:
             .to_dockerfile()
         )
 
+        # Without a statically known owner neither mount is renderable, and a
+        # caller-owned store mount does not make the derived metadata cache one.
         assert df.count("--mount=type=cache") == int(expect_store)
         assert ('"--store-dir"' in df) is expect_store
         assert (f'"{self._DISABLE_GVS}"' in df) is expect_store
@@ -934,6 +967,7 @@ class TestPnpmInstallLockfileRendering:
 
     def test_cache_override_deduplicates_a_normalized_home_target(self) -> None:
         store = "/var/lib/app/.local/share/pnpm/store"
+        cache = "/var/lib/app/.cache/pnpm"
         df = (
             self._spec()
             .env({"HOME": "/var/lib/app/./"})
@@ -941,11 +975,12 @@ class TestPnpmInstallLockfileRendering:
             .to_dockerfile()
         )
 
-        assert df.count("--mount=type=cache") == 1
+        assert df.count("--mount=type=cache") == 2
         assert f"target={store},sharing=shared" in df
+        assert f"target={cache},sharing=locked" in df
         assert f'"--store-dir", "{store}", "{self._DISABLE_GVS}"' in df
 
-    def test_caller_mounts_follow_the_derived_store_mount(self) -> None:
+    def test_caller_mounts_follow_the_derived_cache_mounts(self) -> None:
         df = (
             self._spec()
             .pnpm_install_lockfile(
@@ -956,6 +991,7 @@ class TestPnpmInstallLockfileRendering:
 
         assert (
             f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            f"--mount=type=cache,target={self._ROOT_CACHE},sharing=locked "
             "--mount=type=cache,target=/var/cache/build,sharing=locked "
             "--mount=type=secret,id=npm_token "
             '["pnpm", "install", "--frozen-lockfile", '
@@ -1005,7 +1041,7 @@ class TestPnpmInstallLockfileRendering:
         )
 
         assert df.count("--mount=type=cache") == 1
-        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
+        assert 'RUN ["mkdir"' not in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=shared,uid=1000,gid=1000 "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
@@ -1021,12 +1057,13 @@ class TestPnpmInstallLockfileRendering:
             .to_dockerfile()
         )
 
-        # The derived mount keeps the raw home spelling, while the argument and
-        # the parent guard name the canonical target, as they always have.
-        assert 'RUN ["mkdir", "-p", "/var/lib/app/.local/share/pnpm"]' in df
+        # The derived store mount keeps the raw home spelling, while the metadata
+        # mount, the argument, and the parent guard name canonical targets.
+        assert 'RUN ["mkdir", "-p", "/var/lib/app/.local/share/pnpm", "/var/lib/app/.cache"]' in df
         assert (
             "RUN --mount=type=cache,target=/var/lib/app/./.local/share/pnpm/store,"
             "sharing=locked,uid=1000,gid=1000 "
+            "--mount=type=cache,target=/var/lib/app/.cache/pnpm,sharing=locked,uid=1000,gid=1000 "
             '["pnpm", "install", "--frozen-lockfile", '
             '"--store-dir", "/var/lib/app/.local/share/pnpm/store", '
             f'"{self._DISABLE_GVS}"]'
@@ -1054,6 +1091,7 @@ class TestPnpmInstallLockfileRendering:
         assert "# pnpm_install_lockfile" not in df
         assert (
             f"RUN --mount=type=cache,target={self._ROOT_STORE},sharing=locked "
+            f"--mount=type=cache,target={self._ROOT_CACHE},sharing=locked "
             "--mount=type=cache,target=/var/cache/build,sharing=locked "
             "--mount=type=secret,id=npm_token "
             '["pnpm", "install"' in df
@@ -1082,6 +1120,299 @@ class TestPnpmInstallLockfileRendering:
         with pytest.raises(SpecValidationError, match=match):
             self._spec().pnpm_install_lockfile(mounts=[mount]).to_dockerfile(buildkit=False)
 
+    @pytest.mark.parametrize(
+        ("xdg_cache_home", "expected_target"),
+        [
+            pytest.param("/cache/xdg", "/cache/xdg/pnpm", id="absolute"),
+            pytest.param("/cache/xdg/", "/cache/xdg/pnpm", id="trailing-slash"),
+            pytest.param("//cache/./xdg", "/cache/xdg/pnpm", id="redundant-segments"),
+            pytest.param("/", "/pnpm", id="filesystem-root"),
+        ],
+    )
+    def test_metadata_cache_follows_a_literal_xdg_cache_home(
+        self, xdg_cache_home: str, expected_target: str
+    ) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env({"XDG_CACHE_HOME": xdg_cache_home})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert f"--mount=type=cache,target={expected_target},sharing=locked,uid=1000,gid=1001" in df
+        assert "/home/app/.cache/pnpm" not in df
+
+    def test_xdg_cache_home_inside_the_home_prepares_its_parent(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env({"XDG_CACHE_HOME": "/home/app/xdg"})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm", "/home/app/xdg"]' in df
+        assert "target=/home/app/xdg/pnpm,sharing=locked,uid=1000,gid=1001" in df
+
+    @pytest.mark.parametrize(
+        "xdg_cache_home",
+        [
+            pytest.param("/home/app", id="home-itself"),
+            pytest.param("/home/app-other", id="sibling-prefix"),
+        ],
+    )
+    def test_xdg_cache_home_never_creates_a_parent_outside_its_home(
+        self, xdg_cache_home: str
+    ) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env({"XDG_CACHE_HOME": xdg_cache_home})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
+        assert f"target={xdg_cache_home}/pnpm" in df
+
+    @pytest.mark.parametrize(
+        ("env_vars", "expand"),
+        [
+            pytest.param({"XDG_CACHE_HOME": "$CACHE_VAR"}, True, id="expanded-variable"),
+            pytest.param({"XDG_CACHE_HOME": "$CACHE_VAR"}, False, id="literal-dollar"),
+            pytest.param({"XDG_CACHE_HOME": "relative/cache"}, False, id="relative"),
+            pytest.param({"XDG_CACHE_HOME": "/cache/../other"}, False, id="parent-segment"),
+            pytest.param({"XDG_CACHE_HOME": "/cache/a,b"}, False, id="comma"),
+            pytest.param({"XDG_CACHE_HOME": "   "}, False, id="whitespace-only"),
+        ],
+    )
+    def test_unsafe_xdg_cache_home_fails_closed_without_a_home_fallback(
+        self, env_vars: dict[str, str], expand: bool
+    ) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env(env_vars, expand=expand)
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "/home/app/.cache/pnpm" not in df
+        assert "target=/home/app/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1001" in df
+        assert df.count("--mount=type=cache") == 1
+
+    def test_an_unsafe_xdg_cache_home_never_falls_back_to_an_earlier_literal(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env({"XDG_CACHE_HOME": "/cache/xdg"})
+            .env({"XDG_CACHE_HOME": "relative/cache"})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "/cache/xdg/pnpm" not in df
+        assert "/home/app/.cache/pnpm" not in df
+        assert df.count("--mount=type=cache") == 1
+
+    def test_xdg_cache_home_is_independent_of_pnpm_home(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .env({"PNPM_HOME": "/opt/pnpm", "XDG_CACHE_HOME": "/cache/xdg"})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "target=/cache/xdg/pnpm,sharing=locked,uid=1000,gid=1001" in df
+        assert "/opt/pnpm/pnpm" not in df
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            pytest.param(
+                ImageSpec.from_registry("node:22-slim", pin_digest=False).switch_user("1000:1000"),
+                id="numeric-user",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("node:22-slim", pin_digest=False).user(
+                    uid=1000, gid=1000, name="app", create_home=False
+                ),
+                id="create-home-false",
+            ),
+        ],
+    )
+    def test_xdg_cache_home_mounts_without_a_known_home(self, spec: ImageSpec) -> None:
+        df = spec.env({"XDG_CACHE_HOME": "/cache/xdg"}).pnpm_install_lockfile().to_dockerfile()
+
+        assert "--mount=type=cache,target=/cache/xdg/pnpm,sharing=locked,uid=1000,gid=1000" in df
+        assert '"mkdir"' not in df
+
+    @pytest.mark.parametrize(
+        ("mount", "expected_flag"),
+        [
+            pytest.param(
+                CacheMount("/root/.cache/pnpm", sharing="shared", id="pnpm-metadata"),
+                "--mount=type=cache,target=/root/.cache/pnpm,sharing=shared,id=pnpm-metadata",
+                id="cache-mount",
+            ),
+            pytest.param(
+                BindMount("/root/.cache/pnpm", source="cache", content_hash=""),
+                "--mount=type=bind,source=cache,target=/root/.cache/pnpm",
+                id="bind-mount",
+            ),
+            pytest.param(
+                SecretMount("token", target="/root/.cache/pnpm"),
+                "--mount=type=secret,id=token,target=/root/.cache/pnpm",
+                id="secret-target",
+            ),
+        ],
+    )
+    def test_a_caller_mount_on_the_metadata_cache_suppresses_the_derived_mount(
+        self, mount: RunMount, expected_flag: str
+    ) -> None:
+        df = self._spec().pnpm_install_lockfile(mounts=[mount]).to_dockerfile()
+
+        assert expected_flag in df
+        assert df.count("target=/root/.cache/pnpm") == 1
+
+    def test_a_derived_mount_never_duplicates_a_default_secret_target(self) -> None:
+        df = (
+            self._spec()
+            .env({"XDG_CACHE_HOME": "/run/secrets"})
+            .pnpm_install_lockfile(mounts=[SecretMount("pnpm")])
+            .to_dockerfile()
+        )
+
+        assert "--mount=type=secret,id=pnpm " in df
+        assert df.count("target=/run/secrets/pnpm") == 0
+        assert "type=cache,target=/run/secrets/pnpm" not in df
+
+    def test_an_equivalent_caller_spelling_still_deduplicates_the_metadata_cache(self) -> None:
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(mounts=[CacheMount("//root/./.cache/pnpm", sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert df.count("target=/root/.cache/pnpm") == 1
+        assert "target=/root/.cache/pnpm,sharing=shared" in df
+
+    def test_a_non_root_caller_metadata_mount_keeps_the_parent_guard(self) -> None:
+        cache = "/home/app/.cache/pnpm"
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app")
+            .pnpm_install_lockfile(mounts=[CacheMount(cache, sharing="shared")])
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm", "/home/app/.cache"]' in df
+        assert f"target={cache},sharing=shared,uid=1000,gid=1000" in df
+
+    def test_a_create_home_false_account_can_own_the_metadata_cache_mount(self) -> None:
+        cache = "/home/app/.cache/pnpm"
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .pnpm_install_lockfile(mounts=[CacheMount(cache, sharing="shared")])
+            .to_dockerfile()
+        )
+
+        # The caller-owned mount opts the metadata cache back in without asking
+        # the non-root user to create a home its account deliberately does not own.
+        assert df.count("--mount=type=cache") == 1
+        assert f"target={cache},sharing=shared,uid=1000,gid=1000" in df
+        assert '"--store-dir"' not in df
+        assert 'RUN ["mkdir"' not in df
+
+    def test_a_caller_bind_mount_on_the_metadata_cache_adds_no_parent_guard(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile(
+                mounts=[BindMount("/home/app/.cache/pnpm", source="cache", content_hash="")]
+            )
+            .to_dockerfile()
+        )
+
+        assert 'RUN ["mkdir", "-p", "/home/app/.local/share/pnpm"]' in df
+        assert df.count('RUN ["mkdir"') == 1
+
+    @pytest.mark.parametrize(
+        ("env_home", "expected_store", "expected_metadata"),
+        [
+            pytest.param(
+                "/var/lib/app/./",
+                "target=/var/lib/app/./.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000",
+                "target=/var/lib/app/.cache/pnpm,sharing=locked,uid=1000,gid=1000",
+                id="legacy-spelling",
+            ),
+            pytest.param(
+                "/var/lib/app/../other",
+                "target=/var/lib/app/../other/.local/share/pnpm/store,"
+                "sharing=locked,uid=1000,gid=1000",
+                None,
+                id="parent-segment-fails-closed",
+            ),
+        ],
+    )
+    def test_home_edge_cases_resolve_the_store_and_metadata_consistently(
+        self, env_home: str, expected_store: str, expected_metadata: str | None
+    ) -> None:
+        df = (
+            self._spec()
+            .env({"HOME": env_home})
+            .switch_user("1000:1000")
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert expected_store in df
+        if expected_metadata is None:
+            assert ".cache/pnpm" not in df
+        else:
+            assert expected_metadata in df
+
+    def test_a_rooted_home_prepares_no_cache_parent(self) -> None:
+        df = (
+            self._spec()
+            .env({"HOME": "/"})
+            .switch_user("1000:1000")
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "target=/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000" in df
+        assert "target=/.cache/pnpm,sharing=locked,uid=1000,gid=1000" in df
+        assert '"mkdir"' not in df
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            pytest.param(ImageSpec.from_registry("node:22-slim", pin_digest=False), id="root"),
+            pytest.param(
+                ImageSpec.from_registry("node:22-slim", pin_digest=False).user(
+                    uid=1000, gid=1001, name="app"
+                ),
+                id="non-root",
+            ),
+            pytest.param(
+                ImageSpec.from_registry("node:22-slim", pin_digest=False)
+                .user(uid=1000, gid=1001, name="app")
+                .env({"XDG_CACHE_HOME": "/cache/xdg"}),
+                id="xdg-cache-home",
+            ),
+        ],
+    )
+    def test_portable_rendering_omits_every_pnpm_cache(self, spec: ImageSpec) -> None:
+        df = spec.pnpm_install_lockfile().to_dockerfile(buildkit=False)
+
+        assert 'RUN ["pnpm", "install", "--frozen-lockfile"]' in df
+        assert "type=cache" not in df
+        assert '"mkdir"' not in df
+
 
 class TestPnpmInstallLockfileStoreDir:
     """``store_dir`` names one pnpm store for the mount and ``--store-dir`` alike."""
@@ -1099,6 +1430,7 @@ class TestPnpmInstallLockfileStoreDir:
         assert '# pnpm_install_lockfile(store_dir="/pnpm/store")' in df
         assert (
             "RUN --mount=type=cache,target=/pnpm/store,sharing=locked "
+            "--mount=type=cache,target=/root/.cache/pnpm,sharing=locked "
             '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store", '
             f'"{self._DISABLE_GVS}"]'
         ) in df
@@ -1153,9 +1485,10 @@ class TestPnpmInstallLockfileStoreDir:
             .to_dockerfile()
         )
 
-        assert df.count("--mount=type=cache") == 2
+        assert df.count("--mount=type=cache") == 3
         assert (
-            "RUN --mount=type=cache,target=/var/cache/build,sharing=locked "
+            "RUN --mount=type=cache,target=/root/.cache/pnpm,sharing=locked "
+            "--mount=type=cache,target=/var/cache/build,sharing=locked "
             "--mount=type=cache,target=/pnpm/store,sharing=shared,id=team/pnpm,"
             "uid=1000,gid=1000 "
             '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store", '
@@ -1172,8 +1505,9 @@ class TestPnpmInstallLockfileStoreDir:
             .to_dockerfile()
         )
 
-        assert df.count("--mount=type=cache") == 1
+        assert df.count("--mount=type=cache") == 2
         assert "target=/pnpm/store,sharing=shared" in df
+        assert "target=/root/.cache/pnpm" in df
         assert f'"{self._DISABLE_GVS}"' in df
 
     @pytest.mark.parametrize(
@@ -1192,9 +1526,11 @@ class TestPnpmInstallLockfileStoreDir:
             .to_dockerfile()
         )
 
-        assert '"mkdir"' not in df
+        # The metadata cache lives inside the home, so only its parent is prepared.
+        assert 'RUN ["mkdir", "-p", "/home/app/.cache"]' in df
         assert (
             f"RUN --mount=type=cache,target={store},sharing=locked,uid=1000,gid=1001 "
+            "--mount=type=cache,target=/home/app/.cache/pnpm,sharing=locked,uid=1000,gid=1001 "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
             f'"{self._DISABLE_GVS}"]'
         ) in df
@@ -1208,9 +1544,10 @@ class TestPnpmInstallLockfileStoreDir:
             .to_dockerfile()
         )
 
-        guard = 'RUN ["mkdir", "-p", "/home/app/.pnpm"]'
+        guard = 'RUN ["mkdir", "-p", "/home/app/.pnpm", "/home/app/.cache"]'
         mounted = (
             f"RUN --mount=type=cache,target={store},sharing=locked,uid=1000,gid=1001 "
+            "--mount=type=cache,target=/home/app/.cache/pnpm,sharing=locked,uid=1000,gid=1001 "
             f'["pnpm", "install", "--frozen-lockfile", "--store-dir", "{store}", '
             f'"{self._DISABLE_GVS}"]'
         )
@@ -1231,7 +1568,9 @@ class TestPnpmInstallLockfileStoreDir:
             .to_dockerfile()
         )
 
-        assert '"mkdir"' not in df
+        # Only the metadata cache's parent is inside the home and gets prepared.
+        assert 'RUN ["mkdir", "-p", "/home/app/.cache"]' in df
+        assert df.count('RUN ["mkdir"') == 1
         assert f"--mount=type=cache,target={store}" in df
 
     def test_non_root_never_prepares_a_rooted_home(self) -> None:
@@ -1333,3 +1672,77 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert "# pnpm_install_lockfile" not in df
         assert f'"--store-dir", "/pnpm/store", "{self._DISABLE_GVS}"' in df
+
+    def test_a_store_on_the_metadata_cache_renders_one_mount(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile(store_dir="/home/app/.cache/pnpm/")
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert df.count("target=/home/app/.cache/pnpm,") == 1
+        assert '"mkdir"' in df
+
+    def test_a_store_on_the_metadata_cache_keeps_parent_preparation_with_the_store(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile(store_dir="/home/app/.cache/pnpm")
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert 'RUN ["mkdir", "-p", "/home/app/.cache"]' in df
+
+    def test_a_store_on_the_metadata_cache_skips_parent_preparation_without_a_known_home(
+        self,
+    ) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app", create_home=False)
+            .pnpm_install_lockfile(store_dir="/home/app/.cache/pnpm")
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert '"mkdir"' not in df
+
+    def test_a_non_cache_store_mount_also_covers_a_colliding_metadata_target(self) -> None:
+        store = "/root/.cache/pnpm"
+        df = (
+            self._spec()
+            .pnpm_install_lockfile(
+                store_dir=store,
+                mounts=[BindMount(store, source="cache", content_hash="")],
+            )
+            .to_dockerfile()
+        )
+
+        assert df.count(f"target={store}") == 1
+        assert "type=cache" not in df
+        assert f'"--store-dir", "{store}", "{self._DISABLE_GVS}"' in df
+
+    def test_xdg_cache_home_matching_an_explicit_store_renders_one_mount(self) -> None:
+        df = (
+            self._spec()
+            .env({"XDG_CACHE_HOME": "/cache"})
+            .pnpm_install_lockfile(store_dir="/cache/pnpm")
+            .to_dockerfile()
+        )
+
+        assert df.count("--mount=type=cache") == 1
+        assert df.count("target=/cache/pnpm,") == 1
+
+    def test_shared_store_and_metadata_parents_merge_into_one_guard(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_install_lockfile(store_dir="/home/app/.cache/store")
+            .to_dockerfile()
+        )
+
+        assert df.count('RUN ["mkdir"') == 1
+        assert 'RUN ["mkdir", "-p", "/home/app/.cache"]' in df
+        assert df.count("--mount=type=cache") == 2

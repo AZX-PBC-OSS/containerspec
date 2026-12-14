@@ -979,7 +979,20 @@ class PnpmInstallLockfile(Layer):
     or ``create_home=False`` without a home) pnpm keeps its own default store
     location. A caller ``CacheMount`` on that same directory replaces the
     derived mount, so its ``id``, ``sharing``, and ownership win without a
-    duplicate target.
+    duplicate target. An absolute caller bind or secret mount on either cache
+    directory likewise suppresses the derived cache mount.
+
+    pnpm's registry metadata cache is mounted beside the store so cold metadata
+    lookups stay out of the image layer and are reused across builds. It lives
+    at ``$XDG_CACHE_HOME/pnpm`` when a preceding ``ENV XDG_CACHE_HOME`` is a
+    literal absolute path, and at ``$HOME/.cache/pnpm`` otherwise; ``PNPM_HOME``
+    never moves it. An expanded or otherwise unsafe ``XDG_CACHE_HOME`` omits the
+    metadata mount instead of guessing. A caller mount already occupying that
+    directory, or a store mounted on it, suppresses the derived mount. A
+    non-root install prepares every mounted cache's parent inside its home with
+    one deduplicated ``mkdir -p``. A custom ``cacheDir`` from ``.npmrc`` or
+    ``PNPM_CONFIG_CACHE_DIR`` is resolved by pnpm at runtime, so it stays
+    outside what the layer can mount statically.
 
     ``store_dir`` names the store explicitly instead of deriving it from the
     active user's home. It becomes both the cache mount target and the
@@ -1005,8 +1018,9 @@ class PnpmInstallLockfile(Layer):
             (``--ignore-scripts``).
         store_dir: Absolute container path for the pnpm store, such as
             ``"/pnpm/store"``. ``None`` keeps the home-derived store. The path
-            is canonicalized, and a non-root install creates its parent
-            directory only when the parent lies inside the active user's home.
+            is canonicalized, and a non-root install creates the parent
+            directories of the cache mounts it renders, when those parents lie
+            inside the active user's home, in one deduplicated ``mkdir -p``.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
             sources are hashed when attached unless the owning spec sets

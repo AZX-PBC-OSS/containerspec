@@ -204,7 +204,11 @@ reuse the same configuration without rebuilding from scratch.
   `pnpm_install_lockfile()` from `package.json` + `pnpm-lock.yaml`. The two
   install layers keep the package-manager cache in a BuildKit cache mount by
   default (naming `--cache-dir` / `--store-dir` explicitly so environment
-  overrides cannot redirect it into an image layer); `uv_sync(no_cache=True)`
+  overrides cannot redirect it into an image layer), and
+  `pnpm_install_lockfile()` mounts pnpm's registry metadata cache beside the
+  store (`$XDG_CACHE_HOME/pnpm` from an active literal `ENV XDG_CACHE_HOME`,
+  else `$HOME/.cache/pnpm`) so cold metadata lookups stay out of the image
+  layer too; `uv_sync(no_cache=True)`
   opts out on a non-editable sync that installs a local project after its
   source changed, bypassing uv's persistent cache with `--no-cache` so a stale
   cached wheel cannot be reused, and `pnpm_install_lockfile(store_dir=...)`

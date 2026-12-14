@@ -553,6 +553,7 @@ class TestBindMountStaging:
             ]
             assert (
                 "--mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked "
+                "--mount=type=cache,target=/root/.cache/pnpm,sharing=locked "
                 f"--mount=type=bind,source={sources[0]},target=/app/pnpm-lock.yaml "
                 "--mount=type=cache,target=/app/.cache,sharing=locked "
                 f"--mount=type=bind,source={sources[1]},target=/app/package.json "

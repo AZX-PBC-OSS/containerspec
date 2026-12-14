@@ -353,12 +353,14 @@ def _assert_pnpm_lockfile_install(
     assert version.returncode == 0, version.stderr.decode(errors="replace")
     assert version.stdout.decode().strip() == "9.12.3"
 
-    # The store lives only in the BuildKit cache mount, never under PNPM_HOME or
-    # the active home, npm's bootstrap cache stays in its own mount, and the
-    # bind-mounted project files never enter the image.
+    # The store and pnpm's registry metadata cache live only in BuildKit cache
+    # mounts, never under PNPM_HOME or the active home, npm's bootstrap cache
+    # stays in its own mount, and the bind-mounted project files never enter the
+    # image.
     leftovers = [
         f"test ! -e {home}/.local/share/pnpm/store",
         "test ! -e /opt/pnpm/store",
+        f'test ! -e {home}/.cache/pnpm || test -z "$(ls -A {home}/.cache/pnpm)"',
         f"test ! -e {home}/.npm/_cacache",
         *(f"test ! -e {path}" for path in absent_paths),
     ]
@@ -766,6 +768,9 @@ class TestLockfileDependencyLayers:
         launcher = _docker_run(built.tag, "test", "-x", "/home/node/.local/bin/pnpm")
         assert launcher.returncode == 0, launcher.stderr.decode(errors="replace")
         _assert_pnpm_lockfile_install(built.tag, home="/home/node")
+        cache_owner = _docker_run(built.tag, "stat", "-c", "%u:%g", "/home/node/.cache")
+        assert cache_owner.returncode == 0, cache_owner.stderr.decode(errors="replace")
+        assert cache_owner.stdout.decode().strip() == "1000:1000"
         node_modules_owner = _docker_run(built.tag, "stat", "-c", "%u", "/app/node_modules")
         assert node_modules_owner.returncode == 0, node_modules_owner.stderr.decode(
             errors="replace"
@@ -793,11 +798,18 @@ class TestLockfileDependencyLayers:
                     BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml")),
                 ],
             )
+            # The install populates the mounted metadata cache, so a fresh mount of
+            # the same target must already hold files before the offline reinstall.
+            .run_commands(
+                'test -n "$(find /home/node/.cache/pnpm -type f -print -quit)"',
+                mounts=[CacheMount("/home/node/.cache/pnpm")],
+            )
             .run_commands(
                 "rm -rf node_modules && pnpm install --offline --prod "
                 "--frozen-lockfile --store-dir=/pnpm/store",
                 mounts=[
                     CacheMount("/pnpm/store"),
+                    CacheMount("/home/node/.cache/pnpm"),
                     BindMount("/app/package.json", source=str(project / "package.json")),
                     BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml")),
                 ],

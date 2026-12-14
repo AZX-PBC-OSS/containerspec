@@ -334,6 +334,42 @@ class TestDockerfile:
 
         assert "COPY --parents packages/*/pyproject.toml /app/" in spec.to_dockerfile()
 
+    def test_copy_parents_renders_expanded_glob_sources_as_literals(self, tmp_path: Path) -> None:
+        """Expansion is invisible: the directive lists the sorted literal matches."""
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = '{name}'\n")
+        base = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo)
+
+        expanded = base.copy("packages/*/pyproject.toml", "/app/", parents=True)
+        enumerated = base.copy(
+            ("packages/a/pyproject.toml", "packages/b/pyproject.toml"), "/app/", parents=True
+        )
+
+        df = expanded.to_dockerfile()
+        assert "COPY --parents packages/a/pyproject.toml packages/b/pyproject.toml /app/" in df
+        assert (
+            '# copy(["packages/a/pyproject.toml", "packages/b/pyproject.toml"], "/app/", '
+            "parents=True)"
+        ) in df
+        assert df == enumerated.to_dockerfile()
+
+    def test_copy_parents_escapes_glob_characters_of_an_expanded_match(
+        self, tmp_path: Path
+    ) -> None:
+        """A matched file literally named with glob characters is still escaped."""
+        repo = tmp_path / "repo"
+        package = repo / "packages" / "a"
+        package.mkdir(parents=True)
+        (package / "artifact[1].whl").write_bytes(b"wheel")
+        spec = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo).copy(
+            "packages/*/artifact*.whl", "/app/", parents=True
+        )
+
+        assert "COPY --parents packages/a/artifact[[]1].whl /app/" in spec.to_dockerfile()
+
     def test_copy_parents_requires_buildkit(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).copy(
             "packages/a/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True

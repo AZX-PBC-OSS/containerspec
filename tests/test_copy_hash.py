@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from containerspec._staging import hash_staged_copy_sources
+from containerspec.layers import Copy
 from tests.conftest import staged_relative_files
 
 if TYPE_CHECKING:
@@ -498,6 +499,472 @@ class TestParentsCopyCanonicalIdentity:
         assert spec.content_hash(client=None) != base.copy(
             list(reversed(manifests)), "/app/", parents=True
         ).content_hash(client=None)
+
+
+class TestCopyParentsGlobExpansion:
+    """Auto-hashed ``parents=True`` glob sources expand into literals in ``copy()``."""
+
+    @staticmethod
+    def _repo(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = '{name}'\n")
+            (package / "mod.py").write_text("x = 1\n")
+        nested = repo / "packages" / "a" / "nested"
+        nested.mkdir()
+        (nested / "extra.toml").write_text("k = 1\n")
+        return repo
+
+    @staticmethod
+    def _base(context_dir: Path) -> ImageSpec:
+        from containerspec import ImageSpec
+
+        return ImageSpec.from_registry("base", pin_digest=False, context_dir=context_dir)
+
+    @staticmethod
+    def _layer(spec: ImageSpec) -> Copy:
+        layer = spec.layers[0]
+        assert isinstance(layer, Copy)
+        return layer
+
+    def test_glob_expands_to_the_sorted_literal_snapshot(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        globbed = base.copy("packages/*/pyproject.toml", "/app/", parents=True)
+        manual = base.copy(
+            ("packages/a/pyproject.toml", "packages/b/pyproject.toml"), "/app/", parents=True
+        )
+
+        assert self._layer(globbed).src_paths == (
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+        assert globbed.content_hash(client=None) == manual.content_hash(client=None)
+        assert globbed.tag("app", client=None) == manual.tag("app", client=None)
+        assert globbed.to_dockerfile() == manual.to_dockerfile()
+
+    def test_a_single_match_collapses_to_one_source(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        globbed = base.copy("packages/a/*.toml", "/app/", parents=True)
+
+        assert self._layer(globbed).src == "packages/a/pyproject.toml"
+        assert globbed.content_hash(client=None) == base.copy(
+            "packages/a/pyproject.toml", "/app/", parents=True
+        ).content_hash(client=None)
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            pytest.param("packages/[ab]/pyproject.toml", id="character-class"),
+            pytest.param("packages/[a-b]/pyproject.toml", id="character-range"),
+            pytest.param("packages/?/pyproject.toml", id="question-mark"),
+        ],
+    )
+    def test_single_segment_wildcards_match_one_name(self, tmp_path: Path, pattern: str) -> None:
+        spec = self._base(self._repo(tmp_path)).copy(pattern, "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+
+    @pytest.mark.parametrize("pattern", ["packages/**/*.toml", "packages/**/**/*.toml"])
+    def test_recursive_segment_matches_at_every_depth(self, tmp_path: Path, pattern: str) -> None:
+        repo = self._repo(tmp_path)
+        spec = self._base(repo).copy(pattern, "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/nested/extra.toml",
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+
+    def test_recursive_segment_can_match_zero_directories(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "root.toml").write_text("root = 1\n")
+
+        spec = self._base(repo).copy("packages/**/*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/nested/extra.toml",
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+            "packages/root.toml",
+        )
+
+    def test_single_star_matches_dotfiles(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / ".hidden.toml").write_text("hidden = 1\n")
+
+        spec = self._base(repo).copy("packages/a/*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/.hidden.toml",
+            "packages/a/pyproject.toml",
+        )
+
+    def test_trailing_recursive_segment_accepts_its_parent_without_descending(
+        self, tmp_path: Path
+    ) -> None:
+        spec = self._base(self._repo(tmp_path)).copy("packages/**", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("packages",)
+
+    def test_a_whole_recursive_pattern_matches_top_level_entries_only(self, tmp_path: Path) -> None:
+        """``**`` never matches the context root, and a matched directory absorbs its tree."""
+        repo = self._repo(tmp_path)
+        (repo / "README.md").write_text("readme\n")
+        spec = self._base(repo).copy("**", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("README.md", "packages")
+
+    def test_expansion_resolves_against_the_working_directory_without_context_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = self._repo(tmp_path)
+        monkeypatch.chdir(repo)
+
+        cwd_relative = _copy("packages/*/pyproject.toml", "/app/", parents=True)
+        rooted = self._base(repo).copy("packages/*/pyproject.toml", "/app/", parents=True)
+
+        assert self._layer(cwd_relative).src_paths == (
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+        assert self._layer(cwd_relative).context_dir is None
+        assert cwd_relative.content_hash(client=None) == rooted.content_hash(client=None)
+
+    def test_order_follows_the_caller_and_sorts_within_each_source(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        globbed = base.copy(("packages/b/*.toml", "packages/a/*.toml"), "/app/", parents=True)
+        manual = base.copy(
+            ("packages/b/pyproject.toml", "packages/a/pyproject.toml"), "/app/", parents=True
+        )
+
+        assert self._layer(globbed).src_paths == (
+            "packages/b/pyproject.toml",
+            "packages/a/pyproject.toml",
+        )
+        assert globbed.content_hash(client=None) == manual.content_hash(client=None)
+
+    def test_literal_and_glob_sources_keep_their_relative_order(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        spec = self._base(repo).copy(
+            ("packages/b/mod.py", "packages/*/pyproject.toml", "packages/a/mod.py"),
+            "/app/",
+            parents=True,
+        )
+
+        assert self._layer(spec).src_paths == (
+            "packages/b/mod.py",
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+            "packages/a/mod.py",
+        )
+
+    def test_a_path_matched_by_two_sources_is_copied_once(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        overlapping = base.copy(
+            ("packages/*/pyproject.toml", "packages/a/*.toml"), "/app/", parents=True
+        )
+        single = base.copy("packages/*/pyproject.toml", "/app/", parents=True)
+
+        assert self._layer(overlapping).src_paths == self._layer(single).src_paths
+        assert overlapping.content_hash(client=None) == single.content_hash(client=None)
+
+    def test_normalized_deduplication_keeps_the_first_source_spelling(self, tmp_path: Path) -> None:
+        spec = self._base(self._repo(tmp_path)).copy(
+            ("./packages//a/pyproject.toml", "packages/*/pyproject.toml"),
+            "/app/",
+            parents=True,
+        )
+
+        assert self._layer(spec).src_paths == (
+            "./packages//a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+
+    def test_nested_matches_from_different_sources_stay_separate(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        spec = self._base(repo).copy(("packages/*", "packages/a/*.toml"), "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a",
+            "packages/b",
+            "packages/a/pyproject.toml",
+        )
+
+    def test_a_matched_directory_absorbs_its_subtree(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        globbed = base.copy("packages/*", "/app/", parents=True)
+
+        assert self._layer(globbed).src_paths == ("packages/a", "packages/b")
+        assert globbed.content_hash(client=None) == base.copy(
+            ("packages/a", "packages/b"), "/app/", parents=True
+        ).content_hash(client=None)
+
+    def test_trailing_slash_matches_directories_only(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "README.md").write_text("readme\n")
+        base = self._base(repo)
+
+        directories = base.copy("packages/*/", "/app/", parents=True)
+        everything = base.copy("packages/*", "/app/", parents=True)
+
+        assert self._layer(directories).src_paths == ("packages/a", "packages/b")
+        assert self._layer(everything).src_paths == (
+            "packages/README.md",
+            "packages/a",
+            "packages/b",
+        )
+
+    def test_a_literal_name_containing_glob_metacharacters_stays_literal(
+        self, tmp_path: Path
+    ) -> None:
+        """An existing spelling wins over the pattern it would otherwise read as."""
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "artifact[1].toml").write_text("literal = 1\n")
+        (repo / "packages" / "a" / "artifact1.toml").write_text("decoy = 1\n")
+        base = self._base(repo)
+
+        literal = base.copy("packages/a/artifact[1].toml", "/app/", parents=True)
+        decoy = base.copy("packages/a/artifact1.toml", "/app/", parents=True)
+
+        assert self._layer(literal).src_paths == ("packages/a/artifact[1].toml",)
+        assert literal.content_hash(client=None) != decoy.content_hash(client=None)
+
+    def test_a_literal_symlink_error_does_not_fall_back_to_glob_matches(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "target.toml").write_text("target = 1\n")
+        (repo / "packages" / "a" / "artifact[1].toml").symlink_to("target.toml")
+        (repo / "packages" / "a" / "artifact1.toml").write_text("decoy = 1\n")
+
+        with pytest.raises(SpecValidationError, match="is a symlink"):
+            self._base(repo).copy("packages/a/artifact[1].toml", "/app/", parents=True)
+
+    def test_a_literal_directory_containing_glob_metacharacters_stays_literal(
+        self, tmp_path: Path
+    ) -> None:
+        repo = self._repo(tmp_path)
+        literal = repo / "packages" / "a" / "artifact[1]"
+        literal.mkdir()
+        (literal / "literal.toml").write_text("literal = 1\n")
+        decoy = repo / "packages" / "a" / "artifact1"
+        decoy.mkdir()
+        (decoy / "decoy.toml").write_text("decoy = 1\n")
+
+        spec = self._base(repo).copy("packages/a/artifact[1]", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("packages/a/artifact[1]",)
+        assert self._layer(spec).source_patterns == ()
+        assert staged_relative_files(spec) == {"literal.toml"}
+
+    def test_a_glob_matching_nothing_names_the_pattern(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+
+        with pytest.raises(
+            FileNotFoundError,
+            match=re.escape("copy() glob source 'packages/*/missing.toml' matched nothing"),
+        ):
+            self._base(repo).copy("packages/*/missing.toml", "/app/", parents=True)
+
+    @pytest.mark.parametrize(
+        ("pattern", "reason"),
+        [
+            pytest.param("packages/[abc/pyproject.toml", "never closed", id="unclosed-class"),
+            pytest.param(
+                "packages/[]/pyproject.toml", "malformed character class", id="empty-class"
+            ),
+            pytest.param(
+                "packages/[z-a]/pyproject.toml", "bad character range", id="reversed-range"
+            ),
+            pytest.param(
+                "packages/[-a]/pyproject.toml", "malformed character class", id="leading-dash"
+            ),
+            pytest.param(
+                "packages/a**b/pyproject.toml", "whole path segment", id="embedded-recursive"
+            ),
+        ],
+    )
+    def test_malformed_glob_syntax_names_the_copy_source(
+        self, tmp_path: Path, pattern: str, reason: str
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        with pytest.raises(SpecValidationError) as exc_info:
+            self._base(repo).copy(pattern, "/app/", parents=True)
+
+        message = str(exc_info.value)
+        assert f"copy() glob source {pattern!r}" in message
+        assert reason in message
+        assert "Invalid ignore pattern" not in message
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unrelated_sibling_directories_are_never_entered(self, tmp_path: Path) -> None:
+        """An unrelated tree that cannot be read never fails expansion, because no walk enters it."""
+        repo = tmp_path / "repo"
+        (repo / "app-one" / "conf").mkdir(parents=True)
+        (repo / "app-one" / "conf" / "main.toml").write_text("k = 1\n")
+        locked = repo / "locked" / "nested"
+        locked.mkdir(parents=True)
+        (locked / "secret.toml").write_text("secret\n")
+        (repo / "locked").chmod(0o000)
+        try:
+            spec = self._base(repo).copy("app-*/conf/*.toml", "/app/", parents=True)
+            assert self._layer(spec).src_paths == ("app-one/conf/main.toml",)
+        finally:
+            (repo / "locked").chmod(0o755)
+
+    def test_a_wildcard_never_follows_a_symlinked_directory(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "alias").symlink_to("a")
+        spec = self._base(repo).copy("packages/*/pyproject.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+
+    def test_a_literal_prefix_symlink_inside_the_tree_is_followed(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "alias").symlink_to("packages")
+        spec = self._base(repo).copy("alias/a/*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("alias/a/pyproject.toml",)
+
+    def test_a_literal_prefix_symlink_leaving_the_tree_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "pyproject.toml").write_text("name = 'outside'\n")
+        (repo / "alias").symlink_to(os.path.relpath(outside, repo))
+        monkeypatch.chdir(repo)
+
+        with pytest.raises(SpecValidationError, match="cannot be staged inside the copied tree"):
+            _copy("alias/*.toml", "/app/", parents=True)
+
+    def test_a_matched_symlink_source_fails_closed(self, tmp_path: Path) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "link.toml").symlink_to("pyproject.toml")
+
+        with pytest.raises(SpecValidationError, match="is a symlink"):
+            self._base(repo).copy("packages/*/*.toml", "/app/", parents=True)
+
+    def test_a_directory_only_glob_skips_a_symlink_to_a_file(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "link.toml").symlink_to("pyproject.toml")
+        spec = self._base(repo).copy("packages/*/*/", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("packages/a/nested",)
+
+    def test_a_directory_only_glob_rejects_a_symlink_to_a_directory(self, tmp_path: Path) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "alias").symlink_to("nested")
+
+        with pytest.raises(SpecValidationError, match="is a symlink"):
+            self._base(repo).copy("packages/*/*/", "/app/", parents=True)
+
+    def test_a_recursive_glob_never_reads_an_unmatched_symlink(self, tmp_path: Path) -> None:
+        """A link the pattern does not name is neither validated nor followed."""
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "python").symlink_to("/usr/bin/python3")
+        spec = self._base(repo).copy("packages/**/*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/nested/extra.toml",
+            "packages/a/pyproject.toml",
+            "packages/b/pyproject.toml",
+        )
+
+    def test_a_matched_leading_sign_is_prefixed_for_copy_safety(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "+app.toml").write_text("plus = 1\n")
+        (repo / "-app.toml").write_text("minus = 1\n")
+        spec = self._base(repo).copy("*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == ("./+app.toml", "./-app.toml")
+        assert self._layer(spec).canonical_src == ("./+app.toml", "./-app.toml")
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            pytest.param("spaced name.toml", id="whitespace"),
+            pytest.param("directive\nUSER root.toml", id="directive-newline"),
+        ],
+    )
+    def test_a_matched_host_filename_copy_cannot_carry_fails_closed(
+        self, tmp_path: Path, filename: str
+    ) -> None:
+        """An expanded match is validated like any source, so it cannot reach the Dockerfile."""
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / filename).write_text("k = 1\n")
+
+        with pytest.raises(SpecValidationError, match="Invalid copy src"):
+            self._base(repo).copy("packages/a/*.toml", "/app/", parents=True)
+
+    def test_glob_sources_stay_literal_without_parents(self, tmp_path: Path) -> None:
+        """``parents=False`` never expands, and says so instead of reporting a missing file."""
+        repo = self._repo(tmp_path)
+
+        with pytest.raises(FileNotFoundError, match="only expanded for auto-hashed"):
+            self._base(repo).copy("packages/*/pyproject.toml", "/app/")
+
+    def test_explicit_hash_globs_stay_raw(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        spec = self._base(repo).copy(
+            "packages/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=True
+        )
+
+        assert self._layer(spec).src == "packages/*/pyproject.toml"
+        assert self._layer(spec).source_patterns == ()
+
+    def test_expansion_records_the_original_patterns_for_revalidation(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        base = self._base(repo)
+        globbed = base.copy(
+            ("packages/*/pyproject.toml", "packages/a/mod.py"), "/app/", parents=True
+        )
+        manual = base.copy(
+            ("packages/a/pyproject.toml", "packages/b/pyproject.toml", "packages/a/mod.py"),
+            "/app/",
+            parents=True,
+        )
+
+        assert self._layer(globbed).source_patterns == (
+            "packages/*/pyproject.toml",
+            "packages/a/mod.py",
+        )
+        assert self._layer(manual).source_patterns == ()
+        assert "source_patterns" not in globbed._canonical_payload(client=None)["layers"][0]
+        assert globbed.content_hash(client=None) == manual.content_hash(client=None)
+
+    def test_ignore_filters_each_expanded_directory_source(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        spec = self._base(repo).copy("packages/*", "/app/", parents=True, ignore=("*.toml",))
+
+        assert staged_relative_files(spec) == {"packages/a/mod.py", "packages/b/mod.py"}
 
 
 class TestExplicitHashCanonicalIdentity:

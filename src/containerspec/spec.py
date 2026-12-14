@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, cast, overload
 from containerspec import _build, _digests, _graph
 from containerspec._staging import (
     ensure_ignore_has_directory,
+    expand_copy_source_globs,
+    has_glob_meta,
     hash_copy_sources,
     normalize_ignore_patterns,
 )
@@ -1496,27 +1498,42 @@ class ImageSpec:
         ``parents=True`` renders ``COPY --parents``: every source keeps its own
         relative directory chain under ``dest`` instead of being flattened into
         it. That is what copies a set of monorepo workspace manifests without
-        same-named files colliding::
+        same-named files colliding, and a glob source expands to exactly those
+        manifests when ``copy()`` is called::
 
             repo = Path("path/to/monorepo")
-            manifests = sorted(
-                path.relative_to(repo).as_posix()
-                for path in repo.glob("packages/*/pyproject.toml")
+            spec = spec.copy(
+                "packages/*/pyproject.toml", "/app/", context_dir=repo, parents=True
             )
-            spec = spec.copy(manifests, "/app/", context_dir=repo, parents=True)
 
-        The caller owns source discovery: every source is a literal path that is
-        hashed and staged, so an explicit ``content_hash=`` glob pattern keeps
-        its Dockerfile-only meaning. Because each source carries its relative
-        parents, ``dest`` must end in ``/`` even for a single source, and every
-        source must be a literal relative path below the context root: a
-        leading ``/``, ``..`` segments, internal or trailing ``.`` segments, and
-        the context root itself (``.``/``./``) are rejected at construction. A
-        leading ``./`` stays valid. The parent directories are part of image
-        identity, so the same bytes at ``packages/a/pyproject.toml`` and
-        ``packages/b/pyproject.toml`` produce different hashes; so does each
-        preserved directory's mode, because BuildKit copies those directories
-        into the image with it.
+        Auto-hashed glob sources expand deterministically into sorted literal
+        paths, so ``content_hash()``, ``tag()``, ``to_dockerfile()``, and
+        ``build()`` all see the snapshot a manual, ordered enumeration would have
+        produced. ``*`` and ``?`` stay inside one path segment, ``[abc]`` and
+        ``[a-z]`` match one character, a whole-segment ``**`` matches across
+        directories, and a trailing ``/`` matches directories only. Each source is
+        resolved and statted under its literal spelling first, so a real file or
+        directory whose name contains ``*``, ``?``, or ``[`` stays that literal
+        source; only a missing spelling carrying one of those characters expands,
+        and a glob that matches nothing raises ``FileNotFoundError``. Matches keep
+        the caller's source order and sort by relative path within each glob, and a
+        path matched twice is copied once. A matched source that is a symlink, and
+        a literal-prefix directory whose symlink leaves the context, raise
+        ``ValueError``; symlinked directories found through a wildcard are never
+        followed. ``parents=False``, :meth:`copy_from_stage`,
+        :meth:`copy_from_image`, and an explicit ``content_hash=`` stay strictly
+        literal, so a glob spelling there names one path and keeps its
+        Dockerfile-only meaning.
+
+        Because each source carries its relative parents, ``dest`` must end in
+        ``/`` even for a single source, and every source must name a relative path
+        below the context root: a leading ``/``, ``..`` segments, internal or
+        trailing ``.`` segments, and the context root itself (``.``/``./``) are
+        rejected at construction. A leading ``./`` stays valid. The parent
+        directories are part of image identity, so the same bytes at
+        ``packages/a/pyproject.toml`` and ``packages/b/pyproject.toml`` produce
+        different hashes; so does each preserved directory's mode, because
+        BuildKit copies those directories into the image with it.
 
         ``COPY --parents`` is BuildKit-only: :meth:`to_dockerfile` promotes an
         omitted ``syntax=`` to ``docker/dockerfile:1.20``, the first frontend
@@ -1559,8 +1576,9 @@ class ImageSpec:
         ``ignore`` applies only to directory sources and raises ``ValueError``
         when every source is a non-directory (at construction time when
         auto-hashing, or at build-context staging time when ``content_hash=`` is
-        supplied). Multi-source copies that mix directories and regular files
-        filter the directories and copy explicitly named files verbatim.
+        supplied). Glob sources expand first, so ``ignore`` filters each expanded
+        directory source. Multi-source copies that mix directories and regular
+        files filter the directories and copy explicitly named files verbatim.
         Patterns without ``/`` match the entry basename at any depth; patterns
         containing ``/`` match the relative POSIX path from the copied directory
         root, with ``*`` and ``?`` restricted to a single path segment and ``**``
@@ -1603,7 +1621,8 @@ class ImageSpec:
         rendering raises ``ValueError``.
 
         If a file doesn't exist AND no ``content_hash`` is provided, raises
-        ``FileNotFoundError`` with a clear message.
+        ``FileNotFoundError`` with a clear message; an auto-hashed ``parents=True``
+        glob that matches nothing raises ``FileNotFoundError`` naming that pattern.
         """
         ignore_patterns = normalize_ignore_patterns(ignore, label="copy()", field="copy")
 
@@ -1629,6 +1648,14 @@ class ImageSpec:
         )
         if not auto_hashed:
             return self._with(layer)
+        if parents:
+            expansion = expand_copy_source_globs(layer.src_paths, context_dir=layer.context_dir)
+            if expansion.expanded:
+                layer = replace(
+                    layer,
+                    src=_normalize_copy_src(expansion.paths, method="copy"),
+                    source_patterns=layer.src_paths,
+                )
         if ignore_patterns:
             ensure_ignore_has_directory(layer.src_paths, context_dir=layer.context_dir)
         try:
@@ -1640,6 +1667,12 @@ class ImageSpec:
             )
         except FileNotFoundError as exc:
             missing = exc.args[0] if exc.args else f"copy() source '{src}' does not exist."
+            if not parents and any(has_glob_meta(path) for path in layer.src_paths):
+                raise FileNotFoundError(
+                    f"{missing} Glob sources are only expanded for auto-hashed "
+                    "copy(..., parents=True); pass parents=True, list the literal paths, "
+                    "or pass content_hash= explicitly."
+                ) from None
             raise FileNotFoundError(
                 f"{missing} "
                 f"Either provide a local path that exists, or pass content_hash= "

@@ -78,10 +78,13 @@ reuse the same configuration without rebuilding from scratch.
   `--secret` for credentials.
 - **Runtime-only image labels, local aliases, and external caches**:
   `DockerTarget(labels=..., extra_tags=...)` and
-  `RegistryTarget(labels=...)` attach non-hashing labels such as CI metadata;
-  `extra_tags` adds local daemon aliases such as `latest` on both fresh exports
-  and cache hits while `BuiltImage.tag` stays the content-hashed (or explicit)
-  primary reference. An explicit `DockerTarget` tag bypasses the local cache;
+  `RegistryTarget(labels=..., extra_tags=...)` attach non-hashing labels such
+  as CI metadata; `DockerTarget.extra_tags` adds local daemon aliases such as
+  `latest` on both fresh exports and cache hits while `BuiltImage.tag` stays the
+  content-hashed (or explicit) primary reference, and `RegistryTarget.extra_tags`
+  publishes further registry tags from the same Buildx export, all resolving to
+  the manifest or image index `PushedImage` reports. An explicit `DockerTarget`
+  tag bypasses the local cache;
   with `tag=None` the cache honours the image's own `containerspec.image_spec`
   label against `attach_spec_label`, so switching that option rebuilds once
   instead of reusing an image with the wrong label state. A Docker image export
@@ -99,7 +102,8 @@ reuse the same configuration without rebuilding from scratch.
   manifest media type the builder published (or `None` when it reported none).
   A present but malformed descriptor or media type fails the build instead of
   being treated as `None`. Pushes accept an explicit `tag`
-  (default `sha-{hash[:16]}`), `oci_mediatypes` (including a forced single
+  (default `sha-{hash[:16]}`), further `extra_tags` published beside it in the
+  same export, `oci_mediatypes` (including a forced single
   Docker v2 manifest, which fails with `BuildError` when the completed push
   still reports an image index), and `attach_spec_label`;
   `BuildKitBackend(provenance=...,

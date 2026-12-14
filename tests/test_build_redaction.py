@@ -19,9 +19,11 @@ from containerspec import (
     ImageSpec,
     RegistryTarget,
 )
+from containerspec.targets import _PushedImageMetadata
 from tests.conftest import (
     FakeBackend,
     FakeDockerClient,
+    _sha256_digest,
     assert_no_secret_in_logs,
     docker_cache_hit_client,
     log_records,
@@ -1002,6 +1004,61 @@ class TestBuildSecretRedaction:
         assert_no_secret_in_logs(caplog, (label_secret,))
         (backend_failure,) = log_records(caplog, "containerspec.buildx.dockerfile_failed")
         assert label_secret not in str(getattr(backend_failure, "tag", ""))
+
+    @pytest.mark.asyncio
+    async def test_sensitive_registry_extra_tags_are_redacted_from_buildx_and_failure_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        alias_secret = "registry-alias-token-445566"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"API_TOKEN": alias_secret}
+        )
+        target = RegistryTarget(
+            "registry.example.com/app", tag="v1", extra_tags=(alias_secret, "latest")
+        )
+        proc_fail = make_proc(returncode=1, stderr=f"push failed for {alias_secret}\n".encode())
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(target, backend=BuildKitBackend())
+
+        cmd = exc_info.value.cmd
+        assert cmd is not None
+        output = cmd[cmd.index("--output") + 1]
+        # The multi-name record keeps its whole-field CSV quoting and drops the
+        # sensitive alias while retaining the references around it.
+        assert output == (
+            'type=image,"name=registry.example.com/app:v1,registry.example.com/app:<redacted>,'
+            'registry.example.com/app:latest",push=true'
+        )
+        assert_no_secret_in_logs(caplog, (alias_secret,))
+
+    @pytest.mark.asyncio
+    async def test_sensitive_registry_extra_tags_are_redacted_from_pushed_and_complete_events(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        alias_secret = "registry-alias-token-778899"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env(
+            {"API_TOKEN": alias_secret}
+        )
+        target = RegistryTarget("registry.example.com/app", tag="v1", extra_tags=(alias_secret,))
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            patch(
+                "containerspec.targets._read_pushed_image_metadata",
+                return_value=_PushedImageMetadata(digest=_sha256_digest("ab")),
+            ),
+        ):
+            await spec.build(target, backend=FakeBackend())
+
+        for event_name in ("containerspec.build.pushed", "containerspec.build.complete"):
+            (event,) = log_records(caplog, event_name)
+            assert getattr(event, "extra_tags", None) == ["registry.example.com/app:<redacted>"]
+        assert_no_secret_in_logs(caplog, (alias_secret,))
 
     @pytest.mark.parametrize(
         ("cache_from", "cache_secret", "masked_entry"),

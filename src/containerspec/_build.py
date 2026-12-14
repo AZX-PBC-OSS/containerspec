@@ -109,6 +109,7 @@ from containerspec.targets import (
     RegistryTarget,
     apply_docker_extra_tags,
     ensure_docker_extra_tags,
+    extra_tag_log_fields,
     lookup_docker_cache_image,
 )
 from containerspec.validation import (
@@ -767,13 +768,6 @@ def collect_output_redactions(
     return replacements
 
 
-def _extra_tag_log_fields(extra_tags: Sequence[str], *, repository: str) -> dict[str, Any]:
-    """Return the redacted extra local aliases describing a build's image, when any apply."""
-    if not extra_tags:
-        return {}
-    return {"extra_tags": [redact_text(f"{repository}:{extra_tag}") for extra_tag in extra_tags]}
-
-
 def _mark_cache_hit(result: object) -> object:
     """Report a cache hit on a built-in result dataclass returned by a custom target.
 
@@ -1108,8 +1102,12 @@ async def execute_build(
     A ``RegistryTarget`` build resolves its tag through ``resolve_tag()`` so an
     explicit registry tag wins, and rejects a built-in backend that cannot push
     before staging. The single-manifest rule (``oci_mediatypes=False`` requires
-    disabled attestations) is checked in the same pre-staging window. A
-    ``DockerTarget`` build also resolves its tag through ``resolve_tag()``; an
+    disabled attestations) is checked in the same pre-staging window. Effective
+    ``extra_tags`` are forwarded to the backend export as full references, so
+    one push publishes every tag, and reported on
+    ``containerspec.build.pushed`` and ``containerspec.build.complete`` without
+    ever needing a Docker client. A ``DockerTarget`` build also resolves its tag
+    through ``resolve_tag()``; an
     explicit local tag bypasses the local target cache for the same reason,
     because a cached image under a mutable reference would not describe this
     build. A content-hashed ``DockerTarget`` stays cacheable, and its cache lookup
@@ -1332,11 +1330,20 @@ async def execute_build(
             )
             docker_extra_tags: tuple[str, ...] = (
                 # The target owns the one definition of primary-tag overlap; the
-                # build reads it to decide whether a hit needs aliasing and what to log.
+                # build reads it to decide whether a hit needs aliasing and what to
+                # log, and to gate the daemon operations that aliasing needs.
                 resolved_target._effective_extra_tags(tag)  # pyright: ignore[reportPrivateUsage]
                 if isinstance(resolved_target, DockerTarget)
                 else ()
             )
+            effective_extra_tags: tuple[str, ...] = docker_extra_tags
+            if isinstance(resolved_target, RegistryTarget):
+                # A registry push publishes its extra tags through the backend
+                # export rather than a daemon operation, so they never take part
+                # in the client-acquisition decisions below.
+                effective_extra_tags = resolved_target._effective_extra_tags(  # pyright: ignore[reportPrivateUsage]
+                    tag
+                )
             if (
                 defer_docker_client
                 and client is None
@@ -1522,7 +1529,7 @@ async def execute_build(
                             "containerspec.build.cache_hit",
                             extra={
                                 "hash": hash_16,
-                                **_extra_tag_log_fields(
+                                **extra_tag_log_fields(
                                     docker_extra_tags, repository=resolved_target.name
                                 ),
                             },
@@ -1670,7 +1677,7 @@ async def execute_build(
         complete_extra: dict[str, Any] = {
             "hash": hash_16,
             "tag": redact_text(tag),
-            **_extra_tag_log_fields(docker_extra_tags, repository=resolved_target.name),
+            **extra_tag_log_fields(effective_extra_tags, repository=resolved_target.name),
         }
         if isinstance(result, PushedImage):
             complete_extra["digest_ref"] = redact_text(result.digest_ref)

@@ -107,11 +107,14 @@ class BuiltImage:
 class PushedImage:
     """Result of pushing an image to a registry.
 
-    ``tag`` is the full pushed reference (``<name>:<tag>``). ``digest`` is the
-    OCI manifest or image-index digest Buildx reported for the push, and
+    ``tag`` is the full primary pushed reference (``<name>:<tag>``). ``digest``
+    is the OCI manifest or image-index digest Buildx reported for the push, and
     ``digest_ref`` pins that digest as ``<name>@<digest>``. ``spec_hash`` is the
     16-character canonical spec hash the image was built from, so a pushed
-    artifact can be correlated with ``content_hash()``.
+    artifact can be correlated with ``content_hash()``. A push that published
+    ``RegistryTarget.extra_tags`` reports only the primary reference here; every
+    extra tag resolves to the same ``digest``, ``digest_ref``, and
+    ``media_type``.
 
     ``hf_home`` and ``uid`` are resolved from the spec when the image is pushed
     through ``ImageSpec.build()``; both are ``None`` when not enriched and keep
@@ -684,6 +687,29 @@ def _image_tag_refs(image: Any) -> set[str]:
     return {tag for tag in cast(Sequence[object] | Set[object], tags) if isinstance(tag, str)}
 
 
+def _filter_effective_extra_tags(
+    name: str, extra_tags: Sequence[str], primary_tag: str
+) -> tuple[str, ...]:
+    """Return the extra tags that differ from the resolved ``primary_tag``.
+
+    Filtering here rather than at construction handles both a static overlap
+    (``tag="dev", extra_tags=("dev",)``) and a dynamic one where the tag
+    happens to spell the content hash (``extra_tags=(f"sha-{hash_16}",)``).
+    """
+    return tuple(tag for tag in extra_tags if f"{name}:{tag}" != primary_tag)
+
+
+def extra_tag_log_fields(extra_tags: Sequence[str], *, repository: str) -> dict[str, Any]:
+    """Return the redacted full references for a target's effective extra tags.
+
+    Empty when nothing applies, so callers spread the result into a log record
+    without emitting an empty ``extra_tags`` field.
+    """
+    if not extra_tags:
+        return {}
+    return {"extra_tags": [redact_text(f"{repository}:{tag}") for tag in extra_tags]}
+
+
 class DockerAliasError(BuildError):
     """Raised when local ``DockerTarget.extra_tags`` cannot be applied to an image.
 
@@ -912,13 +938,8 @@ class DockerTarget:
         return True
 
     def _effective_extra_tags(self, primary_tag: str) -> tuple[str, ...]:
-        """Return the extra aliases that differ from the resolved ``primary_tag``.
-
-        Filtering here rather than at construction handles both a static overlap
-        (``tag="dev", extra_tags=("dev",)``) and a dynamic one where the alias
-        happens to spell the content hash (``extra_tags=(f"sha-{hash_16}",)``).
-        """
-        return tuple(tag for tag in self.extra_tags if f"{self.name}:{tag}" != primary_tag)
+        """Return the extra aliases that differ from the resolved ``primary_tag``."""
+        return _filter_effective_extra_tags(self.name, self.extra_tags, primary_tag)
 
     def resolve_tag(self, hash_16: str) -> str:
         """Return the local image reference for content-hash prefix ``hash_16``.
@@ -1199,6 +1220,18 @@ class RegistryTarget:
     so a zero-config push behaves like ``DockerTarget`` but publishes to the
     registry instead of the local daemon.
 
+    ``extra_tags`` publishes further OCI tags beside the primary reference from
+    the same Buildx image export, as ``{name}:{extra_tag}``, so one push can
+    publish a content-hashed reference together with a mutable alias such as
+    ``latest`` or a release tag. Every effective tag resolves to the same
+    manifest or image index, so ``PushedImage`` reports the shared digest and
+    media type once for the primary reference. A tag that spells the resolved
+    primary tag is skipped, so one ``extra_tags`` tuple can be shared across
+    targets. Buildx publishes the names one after another at the end of the build, so a failed
+    or cancelled push can leave a subset of the tags updated; ContainerSpec
+    performs no rollback. ``extra_tags`` never enters ``content_hash()``,
+    ``spec_hash``, or the resolved tag.
+
     ``oci_mediatypes`` controls Buildx's ``oci-mediatypes`` output attribute:
     ``None`` keeps Buildx's native media types, ``True`` forces OCI media types,
     and ``False`` forces one Docker v2 manifest. A single manifest cannot carry
@@ -1226,6 +1259,8 @@ class RegistryTarget:
     oci_mediatypes: bool | None = None
     labels: Mapping[str, str] | None = None
     attach_spec_label: bool = True
+    _: KW_ONLY
+    extra_tags: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         validate_repo_name(self.name, field="RegistryTarget name")
@@ -1234,12 +1269,20 @@ class RegistryTarget:
         if self.oci_mediatypes is not None:
             validate_bool(self.oci_mediatypes, field="RegistryTarget oci_mediatypes")
         validate_bool(self.attach_spec_label, field="RegistryTarget attach_spec_label")
+        object.__setattr__(
+            self,
+            "extra_tags",
+            validate_image_tags(self.extra_tags, field="RegistryTarget extra_tags"),
+        )
         object.__setattr__(self, "labels", _freeze_runtime_labels(self.labels))
 
     def __hash__(self) -> int:
         # ``MappingProxyType`` is unhashable, so hash the frozen labels as pairs.
         labels = () if self.labels is None else tuple(self.labels.items())
-        return hash((self.name, self.tag, self.oci_mediatypes, labels, self.attach_spec_label))
+        legacy = (self.name, self.tag, self.oci_mediatypes, labels, self.attach_spec_label)
+        if not self.extra_tags:
+            return hash(legacy)
+        return hash((*legacy, self.extra_tags))
 
     @property
     def needs_client(self) -> bool:
@@ -1252,6 +1295,10 @@ class RegistryTarget:
         ``sha-<hash>`` convention as ``DockerTarget``.
         """
         return _resolve_image_tag(self.name, self.tag, hash_16)
+
+    def _effective_extra_tags(self, primary_tag: str) -> tuple[str, ...]:
+        """Return the extra tags that differ from the resolved ``primary_tag``."""
+        return _filter_effective_extra_tags(self.name, self.extra_tags, primary_tag)
 
     def exists(self, *, hash: str, client: Any | None) -> bool:
         return False
@@ -1275,15 +1322,35 @@ class RegistryTarget:
         no_cache: bool = False,
         no_cache_filter: Sequence[str] = (),
     ) -> PushedImage:
+        """Publish the image and verify the digest Buildx reported for the push.
+
+        ``extra_tags`` are forwarded as full ``{name}:{tag}`` references beside
+        ``tag`` when at least one survives primary-tag filtering, so a single
+        export publishes every reference; the option is omitted when nothing
+        remains so a custom backend written before multi-tag pushes keeps
+        working. ``containerspec.build.pushed`` is emitted before the digest is
+        read back, so either the metadata read or the single-manifest index guard
+        failing after the push still leaves an audit record of the references
+        the registry received. Buildx publishes the names one after another at
+        finalize time, so a failed or cancelled push can leave a subset of the
+        tags updated; no rollback is attempted.
+        """
         ensure_single_manifest_compatibility(backend, oci_mediatypes=self.oci_mediatypes)
         labels = _build_export_labels(
             self.labels,
             attach_spec_label=self.attach_spec_label,
             canonical_json=canonical_json,
         )
+        effective_extra_tags = self._effective_extra_tags(tag)
         export_options: dict[str, Any] = {"push": True}
         if self.oci_mediatypes is not None:
             export_options["oci_mediatypes"] = self.oci_mediatypes
+        if effective_extra_tags:
+            # Omitted when empty so a custom backend written before multi-tag
+            # exports keeps working on every default push.
+            export_options["extra_tags"] = tuple(
+                f"{self.name}:{extra_tag}" for extra_tag in effective_extra_tags
+            )
         spec_hash = hash_canonical_json(canonical_json)[:16]
         meta_dir = tempfile.mkdtemp(prefix=_METADATA_FILE_PREFIX)
         meta_path = Path(meta_dir) / "metadata.json"
@@ -1316,9 +1383,15 @@ class RegistryTarget:
                     no_cache_filter=no_cache_filter,
                 ),
             )
+            # Emitted before the digest is read back so a post-push verification
+            # failure keeps the audit trail of the references already published.
             logger.info(
                 "containerspec.build.pushed",
-                extra={"hash": spec_hash, "tag": redact_text(tag)},
+                extra={
+                    "hash": spec_hash,
+                    "tag": redact_text(tag),
+                    **extra_tag_log_fields(effective_extra_tags, repository=self.name),
+                },
             )
             read_task = asyncio.create_task(_read_metadata())
             try:

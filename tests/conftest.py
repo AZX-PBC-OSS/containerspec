@@ -240,6 +240,55 @@ class LegacyShapeBackend:
             await self._on_export(output_path=output_path)
 
 
+class PreMultiTagBackend:
+    """A registry-push backend double written before multi-tag image exports.
+
+    It supports the push and metadata-record options a registry push has always
+    needed and deliberately omits ``extra_tags``, so a target that forwards an
+    extra reference fails closed with ``TypeError`` exactly as a real custom
+    backend written before that option would.
+    """
+
+    supports_buildkit = True
+
+    def __init__(self, on_export: Callable[..., Awaitable[None]] | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._on_export = on_export
+
+    async def solve_and_export(
+        self,
+        *,
+        dockerfile: str,
+        tag: str,
+        output_type: str,
+        output_path: str | None,
+        labels: dict[str, str],
+        pull: bool,
+        context_path: str = ".",
+        push: bool = False,
+        oci_mediatypes: bool | None = None,
+        metadata_file: str | None = None,
+    ) -> None:
+        call: dict[str, Any] = {
+            "dockerfile": dockerfile,
+            "tag": tag,
+            "output_type": output_type,
+            "output_path": output_path,
+            "labels": labels,
+            "pull": pull,
+            "context_path": context_path,
+        }
+        if push:
+            call["push"] = True
+        if oci_mediatypes is not None:
+            call["oci_mediatypes"] = oci_mediatypes
+        if metadata_file is not None:
+            call["metadata_file"] = metadata_file
+        self.calls.append(call)
+        if self._on_export is not None:
+            await self._on_export(**call)
+
+
 @dataclass
 class FakeDockerImage:
     """Minimal Docker image object returned by ``FakeDockerClient.images.get``.

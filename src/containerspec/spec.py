@@ -2564,6 +2564,18 @@ class ImageSpec:
         ``oci_mediatypes=False`` push that reports an image index or Docker
         manifest list fails closed after the push.
 
+        A ``RegistryTarget`` with ``extra_tags`` publishes those tags in the same
+        export, so one push publishes the primary reference and every extra tag
+        as references to the same manifest or image index. ``PushedImage`` still
+        reports the primary reference once, with the shared ``digest``,
+        ``digest_ref``, and ``media_type``. A tag that spells the resolved primary tag is skipped,
+        and ``extra_tags`` never enters ``content_hash()``, ``spec_hash``, or the
+        resolved tag. Buildx publishes the names one after another when the
+        build finalizes, so a failed or cancelled push can leave a subset of the
+        tags updated and ContainerSpec performs no rollback. The redacted extra
+        references appear on ``containerspec.build.pushed`` and
+        ``containerspec.build.complete``.
+
         A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is
         explicit and ``{name}:sha-{hash[:16]}`` otherwise. An explicit tag is a
         mutable reference the caller owns, so it bypasses the local target cache
@@ -2585,8 +2597,8 @@ class ImageSpec:
         ``target_stage``, ``no_cache``, and ``no_cache_filter`` are omitted from
         both calls when they hold their defaults (``None``, ``False``, and
         empty). A custom backend for ``RegistryTarget`` must also accept and
-        honour ``push=True`` and ``metadata_file``, plus ``oci_mediatypes``
-        when configured.
+        honour ``push=True`` and ``metadata_file``, plus ``oci_mediatypes`` when
+        configured and ``extra_tags`` when the target has effective extras.
 
         ``build_args`` are forwarded to the builder as ``--build-arg`` values
         (or docker-py ``buildargs``) and change the root identity by value only:

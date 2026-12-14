@@ -827,9 +827,9 @@ class BuildKitBackend:
         ``oci_mediatypes``, and therefore omits ``--tag``; every other output type
         keeps the local export form. ``extra_tags`` holds further
         ``<repository>:<tag>`` references to publish from the same build, so all
-        of them resolve to the same image manifest. Buildx exports a multi-tag
-        record at finalize time and publishes the references one after another,
-        so a failed or cancelled push can leave a subset of the tags updated;
+        of them resolve to the same image manifest or image index. Buildx exports
+        a multi-tag record at finalize time and publishes the references one after
+        another, so a failed or cancelled push can leave a subset of the tags updated;
         this backend performs no rollback. Nothing else can consume a second
         reference, so a non-empty value is rejected for any other output type
         before a temporary Dockerfile is written or Buildx runs.

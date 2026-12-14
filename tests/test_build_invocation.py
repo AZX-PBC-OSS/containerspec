@@ -1611,6 +1611,104 @@ class TestRegistryPushBuild:
         assert SPEC_LABEL in call["labels"]
 
     @pytest.mark.asyncio
+    async def test_multi_tag_push_publishes_the_effective_tags_and_reports_them(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", extra_tags=("latest", "v1")
+        )
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(target, backend=backend)
+
+        assert isinstance(result, PushedImage)
+        assert result.tag == "registry.example.com/team/app:v1"
+        # The tag that spells the primary reference never reaches the builder.
+        assert backend.calls[0]["extra_tags"] == ("registry.example.com/team/app:latest",)
+        expected = ["registry.example.com/team/app:latest"]
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "extra_tags", None) == expected
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "extra_tags", None) == expected
+        assert getattr(complete, "digest_ref", None) == result.digest_ref
+
+    @pytest.mark.asyncio
+    async def test_extra_tags_leave_the_content_hash_and_primary_tag_unchanged(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        plain = await spec.build(RegistryTarget("registry.example.com/team/app"), backend=backend)
+        multi = await spec.build(
+            RegistryTarget("registry.example.com/team/app", extra_tags=("latest",)),
+            backend=backend,
+        )
+
+        assert isinstance(plain, PushedImage)
+        assert isinstance(multi, PushedImage)
+        expected_tag = f"registry.example.com/team/app:sha-{spec.content_hash()[:16]}"
+        assert plain.tag == multi.tag == spec.tag("registry.example.com/team/app") == expected_tag
+        assert multi.spec_hash == plain.spec_hash == spec.content_hash()[:16]
+        assert backend.calls[0]["labels"][SPEC_LABEL] == backend.calls[1]["labels"][SPEC_LABEL]
+
+    @pytest.mark.asyncio
+    async def test_content_hashed_primary_tag_is_not_forwarded_as_an_extra(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        name = "registry.example.com/team/app"
+        primary_tag = spec.tag(name)
+        primary_suffix = primary_tag.rsplit(":", 1)[1]
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                RegistryTarget(name, extra_tags=(primary_suffix,)), backend=backend
+            )
+
+        assert result.tag == primary_tag
+        assert "extra_tags" not in backend.calls[0]
+        for event_name in ("containerspec.build.pushed", "containerspec.build.complete"):
+            (event,) = log_records(caplog, event_name)
+            assert not hasattr(event, "extra_tags")
+
+    @pytest.mark.asyncio
+    async def test_push_without_effective_extra_tags_omits_the_option_and_the_log_field(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1", extra_tags=("v1",))
+        backend = FakeBackend(on_export=_write_registry_metadata)
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            await spec.build(target, backend=backend)
+
+        assert "extra_tags" not in backend.calls[0]
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert not hasattr(pushed, "extra_tags")
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert not hasattr(complete, "extra_tags")
+
+    @pytest.mark.asyncio
+    async def test_multi_tag_push_never_opens_a_docker_client(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", extra_tags=("latest",)
+        )
+
+        with patch(
+            "containerspec._build.open_docker_client",
+            side_effect=AssertionError("a Docker client must not be opened"),
+        ) as open_client:
+            result = await spec.build(
+                target, backend=FakeBackend(on_export=_write_registry_metadata)
+            )
+
+        open_client.assert_not_called()
+        assert isinstance(result, PushedImage)
+
+    @pytest.mark.asyncio
     async def test_default_tag_uses_the_content_hash_prefix(self) -> None:
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
         target = RegistryTarget(name="registry.example.com/team/app")
@@ -1937,6 +2035,35 @@ class TestRegistryPushBuild:
         assert log_records(caplog, "containerspec.build.complete") == []
 
     @pytest.mark.asyncio
+    async def test_index_rejection_keeps_the_pushed_extra_tags_audit_trail(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app",
+            tag="v1",
+            oci_mediatypes=False,
+            extra_tags=("latest",),
+        )
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(BuildError, match="oci_mediatypes=False requires a single manifest"),
+        ):
+            await spec.build(
+                target,
+                backend=FakeBackend(
+                    on_export=_registry_metadata_with_media_type(_PUSHED_IMAGE_INDEX)
+                ),
+            )
+
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "extra_tags", None) == ["registry.example.com/team/app:latest"]
+        (failed,) = log_records(caplog, "containerspec.build.failed")
+        assert not hasattr(failed, "extra_tags")
+        assert log_records(caplog, "containerspec.build.complete") == []
+
+    @pytest.mark.asyncio
     async def test_forced_single_manifest_logs_the_reported_v2_media_type(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1964,7 +2091,9 @@ class TestRegistryPushBuild:
     ) -> None:
         secret = "topsecretrepo1234"
         spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
-        target = RegistryTarget(name=f"registry.example.com/{secret}/app", tag="v1")
+        target = RegistryTarget(
+            name=f"registry.example.com/{secret}/app", tag="v1", extra_tags=("latest",)
+        )
         expected_hash = spec.content_hash()[:16]
 
         entered = threading.Event()
@@ -1998,9 +2127,11 @@ class TestRegistryPushBuild:
         (pushed,) = log_records(caplog, "containerspec.build.pushed")
         assert getattr(pushed, "hash", None) == expected_hash
         assert getattr(pushed, "tag", None) == "registry.example.com/<redacted>/app:v1"
+        assert getattr(pushed, "extra_tags", None) == ["registry.example.com/<redacted>/app:latest"]
 
         (cancelled,) = log_records(caplog, "containerspec.build.cancelled")
         assert getattr(cancelled, "hash", None) == expected_hash
+        assert not hasattr(cancelled, "extra_tags")
         assert log_records(caplog, "containerspec.build.complete") == []
 
 

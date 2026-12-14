@@ -68,7 +68,7 @@ print(rootfs.path, rootfs.hash, rootfs.size_mb)
 # 4. Registry push — Buildx publishes the image; nothing is loaded locally.
 pushed = asyncio.run(
     spec.build(
-        RegistryTarget("registry.example.com/team/app", tag="1.4.0"),
+        RegistryTarget("registry.example.com/team/app", tag="1.4.0", extra_tags=("latest",)),
         backend=BuildKitBackend(),
     )
 )
@@ -110,12 +110,19 @@ the buildx CLI is enough for it.
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
 [Installation](installation.md).
 
-`RegistryTarget` returns a `PushedImage` with the full pushed reference `tag`,
-the manifest or image-index `digest` read and validated from an isolated Buildx
-`--metadata-file`, the manifest `media_type` the builder reported (or `None`
-when it reported none), a pullable `digest_ref` (`{name}@{digest}`), and the
-16-character `spec_hash` the image was built from. A present but malformed
+`RegistryTarget` returns a `PushedImage` with the full primary pushed reference
+`tag`, the manifest or image-index `digest` read and validated from an isolated
+Buildx `--metadata-file`, the manifest `media_type` the builder reported (or
+`None` when it reported none), a pullable `digest_ref` (`{name}@{digest}`), and
+the 16-character `spec_hash` the image was built from. A present but malformed
 descriptor or media type fails the build instead of being treated as `None`.
+`extra_tags=(...)` publishes further tags beside the primary reference from the
+same export, as `{name}:{extra_tag}`, so `latest` can follow a release tag and
+both resolve to the reported digest, `digest_ref`, and `media_type`; a tag that
+spells the resolved primary tag is skipped, and `extra_tags` never enters
+`content_hash()`, `spec_hash`, or the resolved tag. Buildx publishes the
+references one after another when the build finalizes, so a failed or cancelled
+push can leave a subset of them updated; ContainerSpec performs no rollback.
 The built-in backends push
 only through `BuildKitBackend`; `auto_detect_backend()` raises an actionable
 `BuildError` rather than falling back to Buildah or the classic Docker builder,

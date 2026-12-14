@@ -852,6 +852,14 @@ class CopySourceExpansion:
     expanded: bool
 
 
+class CopySourceExpansionError(FileNotFoundError):
+    """A glob matched nothing, carrying the paths expanded from earlier sources."""
+
+    def __init__(self, message: str, *, paths: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.paths = paths
+
+
 def expand_copy_source_globs(
     paths: Sequence[str], *, context_dir: str | None, label: str = "copy()"
 ) -> CopySourceExpansion:
@@ -911,10 +919,11 @@ def expand_copy_source_globs(
             )
         matches = _walk_copy_glob(root_real, source, label=label)
         if not matches:
-            raise FileNotFoundError(
+            raise CopySourceExpansionError(
                 f"{label} glob source {source!r} matched nothing under the copy context root "
                 f"{root_real!r}. Check the pattern, or pass the literal paths it should "
-                "expand to."
+                "expand to.",
+                paths=tuple(results),
             )
         expanded = True
         for match in matches:

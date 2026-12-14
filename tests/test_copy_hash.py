@@ -595,6 +595,21 @@ class TestCopyParentsGlobExpansion:
             "packages/root.toml",
         )
 
+    def test_separated_recursive_segments_compose_in_one_pattern(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "nested" / "deep").mkdir()
+        (repo / "packages" / "a" / "nested" / "deep" / "more.toml").write_text("more = 1\n")
+        (repo / "packages" / "nested").mkdir()
+        (repo / "packages" / "nested" / "root.toml").write_text("root = 1\n")
+
+        spec = self._base(repo).copy("packages/**/nested/**/*.toml", "/app/", parents=True)
+
+        assert self._layer(spec).src_paths == (
+            "packages/a/nested/deep/more.toml",
+            "packages/a/nested/extra.toml",
+            "packages/nested/root.toml",
+        )
+
     def test_single_star_matches_dotfiles(self, tmp_path: Path) -> None:
         repo = self._repo(tmp_path)
         (repo / "packages" / "a" / ".hidden.toml").write_text("hidden = 1\n")

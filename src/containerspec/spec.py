@@ -1260,7 +1260,8 @@ class ImageSpec:
                 ``ENV HOME`` is already active. In either
                 case, render-time optional cache mounts are omitted,
                 ``uv_pip_install()`` and ``uv_sync()`` render ``--no-cache``,
-                ``pnpm_install_lockfile()`` omits ``--store-dir``,
+                ``pnpm_install_lockfile()`` omits ``--store-dir`` unless an
+                explicit ``store_dir=`` is passed,
                 ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a
                 statically known literal value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
@@ -1804,6 +1805,7 @@ class ImageSpec:
         prod: bool = False,
         offline: bool = False,
         ignore_scripts: bool = False,
+        store_dir: str | None = None,
         mounts: Sequence[RunMount] = (),
     ) -> ImageSpec:
         """Install a project's locked dependencies with ``pnpm install``.
@@ -1823,6 +1825,16 @@ class ImageSpec:
         ``CacheMount`` on that same directory replaces the derived mount, so its
         ``id``, ``sharing``, and ownership win without duplicating the target.
 
+        ``store_dir`` selects the store explicitly instead of deriving it from
+        the active user's home. It becomes both the cache mount target and the
+        ``--store-dir`` argument, so a later
+        ``run_commands("pnpm --store-dir=...", mounts=[CacheMount(...)])`` layer
+        shares one store and the installed ``node_modules/.modules.yaml`` names
+        it. An explicit store keeps the derived cache mount when the active
+        user's numeric identity is known and always the argument, while a
+        caller ``CacheMount`` on the same target still replaces the derived
+        mount.
+
         Args:
             frozen_lockfile: Install the lockfile exactly as written
                 (``--frozen-lockfile``). When ``False`` the layer passes an
@@ -1833,6 +1845,11 @@ class ImageSpec:
                 (``--offline``).
             ignore_scripts: Do not run package lifecycle scripts
                 (``--ignore-scripts``).
+            store_dir: Absolute container path for the pnpm store, such as
+                ``"/pnpm/store"``. ``None`` keeps the home-derived store. The
+                path is canonicalized, and a non-root install prepares its
+                parent directory only when the parent is inside the active
+                user's home.
             mounts: BuildKit mounts attached to the ``RUN``, rendered in caller
                 order. They behave as they do in :meth:`run_commands`: cache and
                 secret mounts inherit the active non-root user's ownership
@@ -1841,8 +1858,9 @@ class ImageSpec:
                 secret mount requires BuildKit.
 
         Raises:
-            ValueError: If a flag is not a bool or a mount field or source
-                combination is invalid.
+            ValueError: If a flag is not a bool, ``store_dir`` is not an
+                absolute path below ``/`` without ``..`` segments, or a mount
+                field or source combination is invalid.
             TypeError: If ``mounts`` is not a sequence, or a mount is not a
                 :class:`CacheMount`, :class:`SecretMount`, or :class:`BindMount`.
             FileNotFoundError: If a host bind source does not exist when its
@@ -1856,6 +1874,7 @@ class ImageSpec:
                 prod=prod,
                 offline=offline,
                 ignore_scripts=ignore_scripts,
+                store_dir=store_dir,
                 mounts=prepared,
             ),
         )

@@ -301,10 +301,10 @@ def _home_cache_mount(rel_path: str, ctx: RenderContext, *, sharing: str = "lock
     return _cache_mount(target, ctx, sharing=sharing)
 
 
-class _HomeCacheMount(NamedTuple):
-    """The cache mount a run layer resolves for one of its own cache directories."""
+class _ResolvedCacheMount(NamedTuple):
+    """The cache mount a run layer resolves for one of its cache directories."""
 
-    # Normalized target path, or ``None`` when the active user's home is unknown.
+    # Normalized target path, or ``None`` when no target can be resolved.
     target: str | None
     # The derived ``--mount=type=cache`` flag, empty when omitted or replaced.
     flag: str
@@ -324,13 +324,39 @@ def _is_cache_mount_on(mount: RunMount, target: str) -> bool:
     return isinstance(mount, CacheMount) and mount.target == target
 
 
+def _resolve_cache_mount(
+    target: str,
+    ctx: RenderContext,
+    resolved_mounts: Sequence[tuple[RunMount, str]],
+    *,
+    derived_target: str | None,
+) -> _ResolvedCacheMount:
+    """Resolve a cache mount at ``target`` from caller mounts and ``ctx``.
+
+    A caller ``CacheMount`` on ``target`` replaces any derived mount, so its
+    ``id``, sharing mode, and ownership win without rendering the same target
+    twice. ``derived_target`` is the path the layer would mount itself, spelled
+    exactly as it must render (or ``None`` when no mount may be derived).
+    """
+    normalized = normalize_abs_path(target)
+    caller_flags = [
+        flag for mount, flag in resolved_mounts if _is_cache_mount_on(mount, normalized)
+    ]
+    if caller_flags:
+        return _ResolvedCacheMount(normalized, "", any(caller_flags), caller_override=True)
+    if derived_target is None:
+        return _ResolvedCacheMount(normalized, "", False)
+    flag = _cache_mount(derived_target, ctx)
+    return _ResolvedCacheMount(normalized, flag, bool(flag))
+
+
 def _resolve_home_cache_mount(
     rel_path: str,
     ctx: RenderContext,
     resolved_mounts: Sequence[tuple[RunMount, str]],
     *,
     derive: bool = True,
-) -> _HomeCacheMount:
+) -> _ResolvedCacheMount:
     """Resolve a tool's home cache mount from caller mounts and ``ctx``.
 
     A caller ``CacheMount`` on the active user's statically known effective
@@ -344,18 +370,13 @@ def _resolve_home_cache_mount(
     """
     effective_target = _effective_home_cache_target(rel_path, ctx)
     if effective_target is None:
-        return _HomeCacheMount(None, "", False)
-    normalized = normalize_abs_path(effective_target)
-    caller_flags = [
-        flag for mount, flag in resolved_mounts if _is_cache_mount_on(mount, normalized)
-    ]
-    if caller_flags:
-        return _HomeCacheMount(normalized, "", any(caller_flags), caller_override=True)
+        return _ResolvedCacheMount(None, "", False)
+    # The raw home spelling stays the derived target so a legacy unnormalized
+    # ``ENV HOME`` keeps rendering the mount it always has.
     derived_target = _home_cache_target(rel_path, ctx) if derive else None
-    if derived_target is None:
-        return _HomeCacheMount(normalized, "", False)
-    flag = _cache_mount(derived_target, ctx)
-    return _HomeCacheMount(normalized, flag, bool(flag))
+    return _resolve_cache_mount(
+        effective_target, ctx, resolved_mounts, derived_target=derived_target
+    )
 
 
 def _mount_owner_params(uid: int | None, gid: int | None, ctx: RenderContext) -> list[str] | None:
@@ -2481,12 +2502,17 @@ def _render_pnpm_install_lockfile(
 ) -> list[str]:
     """Render ``pnpm install`` as one exec-form RUN with its store cache mount.
 
-    The store directory is derived from the active user's known home, and a caller
-    ``CacheMount`` on that same directory replaces the derived mount so an explicit
-    id, sharing mode, or ownership wins without a duplicate target. When the store
-    is mounted, the command names it with ``--store-dir``: a preceding
-    ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would otherwise move the store back
-    into the image layer.
+    Without ``store_dir`` the store directory is derived from the active user's
+    known home. A caller ``CacheMount`` on the same directory replaces the
+    derived mount so an explicit id, sharing mode, or ownership wins without a
+    duplicate target, and the command names the store with ``--store-dir`` only
+    when it is mounted: a preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root)
+    would otherwise move the store back into the image layer.
+
+    An explicit ``store_dir`` is mounted and named regardless of home discovery,
+    so a later ``pnpm --store-dir=...`` layer and the installed
+    ``node_modules/.modules.yaml`` agree even in portable mode or under an
+    unknown user, where only the argument remains.
     """
     resolved_mounts = _resolved_run_mounts(
         layer.mounts,
@@ -2496,7 +2522,6 @@ def _render_pnpm_install_lockfile(
         canonical_source=canonical_source,
         staged_bind_sources=staged_bind_sources,
     )
-    store = _resolve_home_cache_mount(_PNPM_STORE_REL_PATH, ctx, resolved_mounts)
 
     args = ["pnpm", "install"]
     # Always name the lockfile mode: CI=true makes pnpm default to frozen, so the
@@ -2508,18 +2533,25 @@ def _render_pnpm_install_lockfile(
         args.append("--offline")
     if layer.ignore_scripts:
         args.append("--ignore-scripts")
-    store_dir = store.mounted_target
-    if store_dir is not None:
-        args.extend(("--store-dir", store_dir))
 
-    # BuildKit creates missing parent directories of a cache mount as root, so a
-    # non-root pnpm home must exist before the mounted RUN executes. The guard
-    # derives the directory from the mount target so the two can never disagree.
-    prepare_dirs = (
-        [_exec_run([], ["mkdir", "-p", posixpath.dirname(store_dir)])]
-        if store_dir is not None and not ctx.is_root
-        else []
-    )
+    if layer.store_dir is None:
+        store = _resolve_home_cache_mount(_PNPM_STORE_REL_PATH, ctx, resolved_mounts)
+        mounted_store_dir = store.mounted_target
+        if mounted_store_dir is not None:
+            args.extend(("--store-dir", mounted_store_dir))
+        # BuildKit creates missing parent directories of a cache mount as root,
+        # so a non-root home-mounted store needs its parent before the RUN.
+        prepare_dirs = (
+            [_exec_run([], ["mkdir", "-p", posixpath.dirname(mounted_store_dir)])]
+            if mounted_store_dir is not None and not ctx.is_root
+            else []
+        )
+    else:
+        store = _resolve_cache_mount(
+            layer.store_dir, ctx, resolved_mounts, derived_target=layer.store_dir
+        )
+        args.extend(("--store-dir", layer.store_dir))
+        prepare_dirs = _store_parent_preparation(store.mounted_target, ctx)
 
     mounts_comment = _run_mounts_comment(
         layer.mounts,
@@ -2536,6 +2568,26 @@ def _render_pnpm_install_lockfile(
     ]
 
 
+def _store_parent_preparation(mounted_store_dir: str | None, ctx: RenderContext) -> list[str]:
+    """Prepare the parent of a non-root explicit store mount inside the user's home.
+
+    BuildKit creates a cache mount's missing parent directories as root, so a
+    non-root install writing under its own home hits EACCES on the root-owned
+    parent. Only a parent strictly inside the active user's known home gets the
+    ``mkdir``. A store outside it relies on the mount's ownership, or on the
+    caller preparing it when no mount is rendered; an unknown or ``/``-rooted
+    home gives no safe parent to create, and a sibling such as
+    ``/home/app-other`` must not match ``/home/app``.
+    """
+    if mounted_store_dir is None or ctx.is_root or ctx.known_home is None:
+        return []
+    known_home = normalize_abs_path(ctx.known_home)
+    parent = posixpath.dirname(mounted_store_dir)
+    if known_home == "/" or not parent.startswith(f"{known_home}/"):
+        return []
+    return [_exec_run([], ["mkdir", "-p", parent])]
+
+
 def _pnpm_install_lockfile_comment(layer: PnpmInstallLockfile) -> str:
     """Format the ``pnpm_install_lockfile`` annotation with its non-default options."""
     params: list[str] = []
@@ -2547,6 +2599,8 @@ def _pnpm_install_lockfile_comment(layer: PnpmInstallLockfile) -> str:
         params.append("offline=True")
     if layer.ignore_scripts:
         params.append("ignore_scripts=True")
+    if layer.store_dir is not None:
+        params.append(f"store_dir={json.dumps(layer.store_dir)}")
     return f"# pnpm_install_lockfile({', '.join(params)})"
 
 

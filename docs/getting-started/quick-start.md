@@ -987,7 +987,8 @@ Key portable rendering and user-switching behaviors:
   `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry
   untouched; render-time optional cache
   mounts are omitted, `uv_pip_install()` and `uv_sync()` render `--no-cache`,
-  `pnpm_install_lockfile()` omits `--store-dir`,
+  `pnpm_install_lockfile()` omits `--store-dir` unless an explicit `store_dir=`
+  is passed,
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
   literal value, and the installers that render the home path (`add_python()`,
   `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
@@ -1417,6 +1418,40 @@ The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 the active user's home and named with `--store-dir`, because `PNPM_HOME=/opt/pnpm`
 would otherwise move the store out of the mount and into an image layer.
 
+Pass `store_dir=` to share one store across layers, for example an install
+followed by a command layer naming the same `--store-dir`. The path is
+canonicalized, becomes both the cache mount target and the `--store-dir`
+argument, and needs no statically known home, so it also works after
+`create_home=False` or a numeric `switch_user("1000:1000")`:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .run_commands("install -d -o 1000 -g 1000 /app")
+    .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+    .pnpm_setup(pnpm_version="9.12.3")
+    .copy(("package.json", "pnpm-lock.yaml"), "/app/")
+    .pnpm_install_lockfile(prod=True, store_dir="/pnpm/store")
+    .run_commands(
+        "pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store",
+        mounts=[CacheMount("/pnpm/store")],
+    )
+)
+# RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 \
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store"]
+```
+
+With an explicit `store_dir`, `--store-dir` is passed even when no cache mount
+can be rendered (portable `buildkit=False`, or an unknown non-root user without
+a numeric uid), so the installed `node_modules/.modules.yaml` never disagrees
+with a later `pnpm --store-dir=...` layer; without a mount the store is written
+into the image layer at that path. A non-root install creates the
+store's parent directory only when that parent lies inside the active user's
+known home. It emits no parent preparation for a shared store outside the home,
+such as `/pnpm/store`; when no cache mount is rendered, the caller must prepare
+a writable store location first.
+
 Reuse the account an official Node image already ships with, and install pnpm
 as that user:
 
@@ -1449,14 +1484,20 @@ A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
 and its `npm install -g` bootstrap mounts `{home}/.npm` so npm's `_cacache`
 stays out of the image layer. The `mkdir -p` guard creates the directory that
 holds the cache mount before it is mounted, because BuildKit would otherwise
-create that parent as root and leave it unwritable for the active user.
+create that parent as root and leave it unwritable for the active user. An
+account without a statically known home can still share a store by passing
+`store_dir="/pnpm/store"`, which keeps the cache mount and the `--store-dir`
+argument without deriving either from a home.
 
 ### Without a cache mount
 
 With `buildkit=False`, or with a non-root user whose home is not statically known
 (an unknown numeric user, or `create_home=False` without an opt-in), neither
 layer can derive a cache target: `uv_sync()` passes `--no-cache` and
-`pnpm_install_lockfile()` leaves pnpm's own store default in place.
+`pnpm_install_lockfile()` leaves pnpm's own store default in place unless an
+explicit `store_dir=` is passed. With BuildKit enabled, that keeps the cache
+mount when a numeric owner is known, even without a known home, and it always
+keeps the `--store-dir` argument.
 `uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
 mount even when BuildKit and a known home could provide one. Bind and secret
 mounts fail closed in portable mode, as they do for `run_commands()`. When

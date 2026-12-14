@@ -1144,6 +1144,43 @@ class TestPnpmInstallLockfileHash:
         assert fluent.content_hash(client=None) == direct.content_hash(client=None)
         assert fluent.to_dockerfile() == direct.to_dockerfile()
 
+    def test_an_explicit_store_dir_shares_one_identity_with_the_fluent_method(self) -> None:
+        fluent = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            store_dir="//pnpm/./store"
+        )
+        direct = ImageSpec(
+            base="node:22-slim",
+            pin_digest=False,
+            layers=(PnpmInstallLockfile(store_dir="/pnpm/store"),),
+        )
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
+    def test_default_store_hashes_stay_locked_to_the_release(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
+
+        assert spec.content_hash(client=None) == (
+            "fc0e15dc26886918b853f3718fa4f50a29c2ee1240b553766822ed8a4c557af9"
+        )
+        assert spec.content_hash(client=None, buildkit=False) == (
+            "c15f42c9327c18206dee3857d7c29b12731ed732c335cdc1cefb38681e69c54c"
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_equivalent_store_dir_spellings_share_one_identity(self, buildkit: bool) -> None:
+        def hash_of(store_dir: str) -> str:
+            spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+                store_dir=store_dir
+            )
+            return spec.content_hash(client=None, buildkit=buildkit)
+
+        canonical = hash_of("/pnpm/store")
+
+        assert hash_of("/pnpm/store/") == canonical
+        assert hash_of("//pnpm/./store") == canonical
+        assert hash_of("/pnpm/other/store") != canonical
+
     @pytest.mark.parametrize(
         "configure",
         [
@@ -1156,6 +1193,10 @@ class TestPnpmInstallLockfileHash:
             pytest.param(
                 lambda spec: spec.pnpm_install_lockfile(ignore_scripts=True),
                 id="ignore-scripts",
+            ),
+            pytest.param(
+                lambda spec: spec.pnpm_install_lockfile(store_dir="/pnpm/store"),
+                id="store-dir",
             ),
             pytest.param(
                 lambda spec: spec.pnpm_install_lockfile(mounts=[CacheMount("/var/cache/build")]),

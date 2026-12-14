@@ -187,7 +187,7 @@ For a project that already pins its dependencies in `pyproject.toml` and
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
 | `pnpm_setup(pnpm_version=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and both `/opt/pnpm/bin` and `/opt/pnpm` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix` and puts `{home}/.local/share/pnpm/bin`, `{home}/.local/share/pnpm`, and `{home}/.local/bin` on `PATH`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. A non-root account whose home cannot be resolved fails closed at render time. With BuildKit and a statically known home and owner, the `npm install -g` bootstrap mounts `$HOME/.npm` as a cache, so npm's `_cacache` stays out of the image layer. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted with an explicit `--store-dir` in BuildKit mode, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache too. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
-| `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; a caller `CacheMount` on that same directory replaces the derived mount, and pnpm's own store default applies whenever no store mount is emitted. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, store_dir=None, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; an explicit `store_dir=` names the store directly (independent of home discovery), and a caller `CacheMount` on that same directory replaces the derived mount. pnpm's own store default applies whenever no store mount or `store_dir=` is given. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache in BuildKit mode. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
@@ -1323,7 +1323,8 @@ With `create_home=False`, creation still records `home` in `/etc/passwd`
 (driving runtime `$HOME`), whereas reuse leaves an existing entry untouched;
 render-time consumers treat the account as having no
 statically known home: optional cache mounts are omitted, `uv_pip_install()` and
-`uv_sync()` render `--no-cache`, `pnpm_install_lockfile()` omits `--store-dir`,
+`uv_sync()` render `--no-cache`, `pnpm_install_lockfile()` omits `--store-dir`
+unless an explicit `store_dir=` is passed,
 `BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
 has a statically known literal value, and the installers that render the home path into the Dockerfile —
 `add_python()`, `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
@@ -1797,6 +1798,39 @@ The cache mount targets the pnpm store and the command names the same path with
 the explicit store directory pnpm would write its store into the image layer
 instead of the mount.
 
+Pass `store_dir=` when several layers must share one store, for example an
+install followed by a command layer that names the same `--store-dir`. The path
+is canonicalized, becomes both the cache mount target and the `--store-dir`
+argument, and does not depend on a statically known home, so it also works for
+`create_home=False` accounts and numeric `switch_user("1000:1000")`:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .run_commands("install -d -o 1000 -g 1000 /app")
+    .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+    .pnpm_setup(pnpm_version="9.12.3")
+    .copy(("package.json", "pnpm-lock.yaml"), "/app/")
+    .pnpm_install_lockfile(prod=True, store_dir="/pnpm/store")
+    .run_commands(
+        "pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store",
+        mounts=[CacheMount("/pnpm/store")],
+    )
+)
+# RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store"]
+```
+
+With an explicit `store_dir`, `--store-dir` is passed even when no cache mount
+can be rendered (portable `buildkit=False`, or an unknown non-root user without
+a numeric uid), so the installed `node_modules/.modules.yaml` never disagrees
+with a later `pnpm --store-dir=...` layer; without a mount the store is written
+into the image layer at that path. A non-root install creates the
+store's parent directory only when that parent lies inside the active user's
+known home. It emits no parent preparation for a shared store outside the home,
+such as `/pnpm/store`; when no cache mount is rendered, the caller must prepare
+a writable store location first.
+
 ### Non-root pnpm installs
 
 `node:22-slim` already owns uid/gid 1000, so reuse that account and run both
@@ -1828,7 +1862,10 @@ spec = (
 
 The `mkdir -p` guard creates the directory that holds the cache mount before it
 is mounted, because BuildKit would otherwise create that parent as root and
-leave it unwritable for the active user. A non-root `pnpm_setup()` also installs
+leave it unwritable for the active user. An account without a statically known
+home can still share a store by passing `store_dir="/pnpm/store"`, which keeps
+the cache mount and the `--store-dir` argument without deriving either from a
+home. A non-root `pnpm_setup()` also installs
 `pnpm` under `{home}/.local` with an explicit `--prefix`, so it works on
 `node:*-slim` after `user()` without `nvm_install()`, and its npm bootstrap
 mounts `{home}/.npm` so npm's `_cacache` stays out of the image layer.
@@ -1838,7 +1875,10 @@ mounts `{home}/.npm` so npm's `_cacache` stays out of the image layer.
 With `buildkit=False`, or with a non-root user whose home is not statically
 known (an unknown numeric user, or `create_home=False` without an opt-in),
 there is no cache mount to point at: `uv_sync()` passes `--no-cache` and
-`pnpm_install_lockfile()` leaves pnpm's own store default in place.
+`pnpm_install_lockfile()` leaves pnpm's own store default in place unless an
+explicit `store_dir=` is passed. With BuildKit enabled, that keeps the cache
+mount when a numeric owner is known, even without a known home, and it always
+keeps the `--store-dir` argument.
 `uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
 mount even when BuildKit and a known home could provide one. Bind and secret
 mounts fail closed in portable mode, as they do for `run_commands()`. When

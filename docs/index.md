@@ -150,7 +150,8 @@ reuse the same configuration without rebuilding from scratch.
   overrides cannot redirect it into an image layer); `uv_sync(no_cache=True)`
   opts out on a non-editable sync that installs a local project after its
   source changed, bypassing uv's persistent cache with `--no-cache` so a stale
-  cached wheel cannot be reused.
+  cached wheel cannot be reused, and `pnpm_install_lockfile(store_dir=...)`
+  names one store that later `pnpm --store-dir=...` layers share.
   They name their lockfile mode explicitly (including negative flags
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
@@ -177,7 +178,9 @@ reuse the same configuration without rebuilding from scratch.
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
-  optional home cache mounts, and installers that render the home path fail fast.
+  optional home cache mounts (pass an explicit `store_dir=` to
+  `pnpm_install_lockfile()` to share a store anyway), and installers that render
+  the home path fail fast.
 - **Content-hash caching** — same spec, same hash, no rebuild for local targets.
   Daemon and file targets cache on the spec's content hash; registry pushes
   always export fresh. Hashes match across targets whenever

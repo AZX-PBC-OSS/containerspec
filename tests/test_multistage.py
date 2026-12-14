@@ -1053,6 +1053,110 @@ class TestMultiStagePresentationFormatting:
         assert df.count("FROM python:3.12-slim") == 2
 
 
+class TestStageCommentPlacement:
+    """Each stage's presentation comment renders above its own ``FROM``."""
+
+    def test_each_stage_comment_renders_above_its_own_from(self) -> None:
+        builder = (
+            ImageSpec.from_registry(
+                "python:3.12-slim", pin_digest=False, comment=["Wheel builder.", "Not shipped."]
+            )
+            .run_commands("echo build")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy_from_stage(builder, "/out", "/out")
+            .with_stage("runtime", comment="Shipped runtime.")
+        )
+
+        df = runtime.spec.to_dockerfile(comments=False)
+
+        assert "# Wheel builder.\n# Not shipped.\nFROM python:3.12-slim AS builder\n" in df
+        assert "\n# Shipped runtime.\nFROM python:3.12-slim\n" in df
+        assert df.count("# Shipped runtime.") == 1
+
+    def test_from_stage_does_not_inherit_the_parent_stage_comment(self) -> None:
+        base = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment="Shared base."
+        ).with_stage("base")
+
+        runtime = ImageSpec.from_stage(base).run_commands("echo hi")
+
+        df = runtime.to_dockerfile()
+        assert df.count("# Shared base.") == 1
+        assert "# Shared base." not in df.split("FROM base\n", 1)[1]
+
+    def test_with_stage_comment_overrides_or_keeps_the_spec_comment(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="From registry.")
+
+        kept = spec.with_stage("kept")
+        overridden = spec.with_stage("overridden", comment="Stage rationale.")
+
+        assert kept.spec.to_dockerfile().split("FROM", 1)[0].strip().endswith("# From registry.")
+        assert (
+            overridden.spec.to_dockerfile()
+            .split("FROM", 1)[0]
+            .strip()
+            .endswith("# Stage rationale.")
+        )
+
+    def test_a_composed_dockerfile_preserves_stage_and_instruction_comments(self) -> None:
+        base = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment="Shared base."
+        ).with_stage("base")
+        api = (
+            ImageSpec.from_stage(base, stage_name="suppressed", comment="API target.")
+            .comment("API instruction.")
+            .run_commands("echo api")
+            .with_stage("api")
+        )
+        worker = (
+            ImageSpec.from_stage(base, comment="Worker target.")
+            .run_commands("echo worker")
+            .with_stage("worker")
+        )
+
+        df = DockerfileSpec.from_stages(api, worker)
+
+        rendered = df.to_dockerfile(comments=False)
+        assert "\n# Shared base.\nFROM alpine:3.20 AS base\n" in rendered
+        assert "\n# API target.\nFROM base AS api\n" in rendered
+        assert "# API instruction.\nRUN echo api\n" in rendered
+        assert "\n# Worker target.\nFROM base AS worker\n" in rendered
+
+    def test_identical_stages_differing_only_in_comments_keep_the_first_comment(self) -> None:
+        first = (
+            ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment="First stage rationale."
+            )
+            .run_commands("echo hi")
+            .comment("First rationale.")
+            .with_stage("shared")
+        )
+        second = (
+            ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment="Second stage rationale."
+            )
+            .run_commands("echo hi")
+            .comment("Second rationale.")
+            .with_stage("shared")
+        )
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .copy_from_stage(first, "/first", "/first")
+            .copy_from_stage(second, "/second", "/second")
+        )
+
+        df = runtime.to_dockerfile()
+
+        assert df.count("FROM alpine:3.20 AS shared") == 1
+        assert "# First stage rationale." in df
+        assert "# Second stage rationale." not in df
+        assert "# First rationale." in df
+        assert "# Second rationale." not in df
+
+
 class TestStageInheritedShell:
     def test_a_parent_stage_shell_insulates_built_in_layers_in_both_stages(self) -> None:
         parent = (

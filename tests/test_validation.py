@@ -22,6 +22,7 @@ from containerspec.validation import (
     validate_buildx_attestation,
     validate_buildx_cache_spec,
     validate_cache_mount_id,
+    validate_comment,
     validate_container_file_path,
     validate_copy_dest,
     validate_directive_value,
@@ -2333,6 +2334,64 @@ def test_dockerfile_header_normalizes_every_line_into_a_comment(
     header: object, expected: tuple[str, ...]
 ) -> None:
     assert validate_dockerfile_header(header) == expected
+
+
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        pytest.param("Why this step", ("# Why this step",), id="single-line"),
+        pytest.param(
+            "First reason\nSecond reason",
+            ("# First reason", "# Second reason"),
+            id="multi-line-string",
+        ),
+        pytest.param("Reason\n", ("# Reason",), id="trailing-newline-adds-no-blank-line"),
+        pytest.param("# already a comment", ("# already a comment",), id="already-commented"),
+        pytest.param(" \n#\n", ("#", "#"), id="blank-lines-become-a-bare-hash"),
+        pytest.param(
+            ["Runtime deps.", "Pinned by the lockfile."],
+            ("# Runtime deps.", "# Pinned by the lockfile."),
+            id="sequence",
+        ),
+    ],
+)
+def test_comment_normalizes_every_line_like_a_header(
+    comment: object, expected: tuple[str, ...]
+) -> None:
+    assert validate_comment(comment) == expected
+
+
+@pytest.mark.parametrize("comment", [*rejected_sequence_shapes(), pytest.param(42, id="int")])
+def test_comment_rejects_non_sequence_containers(comment: object) -> None:
+    with pytest.raises(TypeError, match="comment"):
+        validate_comment(comment)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("", id="empty-string"),
+        pytest.param("   ", id="whitespace-string"),
+        pytest.param("\n\t\n", id="blank-lines-only"),
+        pytest.param((), id="empty-tuple"),
+        pytest.param([], id="empty-list"),
+        pytest.param("syntax=docker/dockerfile:1.10", id="bare-syntax-directive"),
+        pytest.param("# syntax=docker/dockerfile:1.10", id="commented-syntax-directive"),
+        pytest.param("# escape=\\", id="escape-directive"),
+        pytest.param("\u3000check=skip=all", id="ideographic-space-check-directive"),
+        pytest.param(["first line", "syntax=x"], id="directive-in-a-later-sequence-element"),
+        pytest.param(["first line", "two\nlines"], id="newline-inside-sequence-element"),
+        pytest.param("a\x00b", id="nul"),
+        pytest.param("a\rb", id="carriage-return"),
+        pytest.param("a\u2028b", id="line-separator"),
+        pytest.param("a\ud800b", id="lone-surrogate"),
+        pytest.param(("ok", 42), id="non-str-line"),
+    ],
+)
+def test_comment_rejects_values_that_cannot_stay_a_comment(comment: object) -> None:
+    with pytest.raises(SpecValidationError, match="comment"):
+        validate_comment(comment)
 
 
 @pytest.mark.parametrize("header", [*rejected_sequence_shapes(), pytest.param(42, id="int")])

@@ -104,6 +104,21 @@ def is_stage_base(spec: ImageSpec) -> bool:
     return spec._base_is_stage  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
 
 
+def presentation_comments(
+    spec: ImageSpec,
+) -> tuple[tuple[str, ...], dict[int, tuple[str, ...]]]:
+    """Read a spec's presentation-only comments without expanding its public API.
+
+    Returns the stage comment rendered above ``FROM`` and the instruction
+    comments indexed by the layer slot they precede (``len(spec.layers)`` holds
+    comments that trail the last instruction). ``ImageSpec`` keeps both private
+    because they are not identity; this renderer is their only reader.
+    """
+    stage_comment = spec._stage_comment  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+    slots = dict(spec._layer_comments)  # pyright: ignore[reportPrivateUsage]  # acyclic model seam
+    return stage_comment, slots
+
+
 def unpinned_image_refs(layer: AnyLayer, *, buildkit: bool) -> tuple[str, ...]:
     """Return the tag-only image references this layer wants pinned.
 
@@ -620,6 +635,7 @@ def _render_stage_body(
     staged_bind_sources: Mapping[int, Mapping[int, str]] | None = None,
     header_lines: Sequence[str] = (),
     comments: bool = True,
+    include_user_comments: bool = False,
     global_args: Sequence[Arg] = (),
 ) -> list[str]:
     """Render the optional file header, ``FROM`` line, and layers for a single stage.
@@ -630,6 +646,15 @@ def _render_stage_body(
     once after the syntax and header and before the first ``FROM``, followed by
     one blank line. ``comments=False`` drops generated layer annotations; a
     layer that renders nothing then adds no separator blank line either.
+
+    ``include_user_comments`` is the fail-closed presentation channel for the
+    stage and instruction comments a spec carries. Only the public
+    ``to_dockerfile()`` renderers enable it, so the canonical payload and the
+    build-context Dockerfile can never observe a comment. A stage comment renders
+    directly above ``FROM``, separated from a non-blank prelude by one blank line
+    and never starting the file with one; instruction comments render directly
+    above the layer they precede, and they stay visible under ``comments=False``
+    because only the generated annotation is suppressed.
     """
     lines: list[str] = []
     if include_header and buildkit and syntax is not None:
@@ -642,6 +667,15 @@ def _render_stage_body(
     if include_header and global_args:
         lines.extend(render_global_arg(arg) for arg in global_args)
         lines.append("")
+
+    stage_comment: tuple[str, ...] = ()
+    slot_comments: Mapping[int, tuple[str, ...]] = {}
+    if include_user_comments:
+        stage_comment, slot_comments = presentation_comments(spec)
+    if stage_comment:
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.extend(stage_comment)
 
     validated_from = validate_image_ref(from_ref, field="base image")
     if stage_as is not None:
@@ -665,10 +699,16 @@ def _render_stage_body(
             ),
             comments=comments,
         )
-        if rendered:
+        user_lines = slot_comments.get(i, ())
+        if user_lines or rendered:
             lines.append("")
+            lines.extend(user_lines)
             lines.extend(rendered)
         ctx.update(layer)
+    trailing_lines = slot_comments.get(len(spec.layers), ())
+    if trailing_lines:
+        lines.append("")
+        lines.extend(trailing_lines)
     return lines
 
 
@@ -682,6 +722,7 @@ def render_stage_sequence(
     staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
     header_lines: Sequence[str] = (),
     comments: bool = True,
+    include_user_comments: bool = False,
     global_args: Sequence[Arg] = (),
 ) -> str:
     """Render ordered ``(spec, stage_as)`` pairs as one Dockerfile body sequence.
@@ -692,6 +733,10 @@ def render_stage_sequence(
     the file-global ``ARG`` prelude. Every other pair starts after a blank
     separator, so a single-stage render and a multi-stage render share exactly
     one layout path.
+
+    ``include_user_comments`` enables the stage and instruction comments each
+    spec carries; it defaults to ``False`` so only the public renderers can
+    surface presentation-only text.
 
     ``staged_copy_sources`` and ``staged_bind_sources`` are indexed by emitted
     position, in the same order as ``stages``.
@@ -717,6 +762,7 @@ def render_stage_sequence(
                 header_lines=header_lines,
                 comments=comments,
                 global_args=global_args,
+                include_user_comments=include_user_comments,
             )
         )
         if index != len(stages) - 1:
@@ -735,6 +781,7 @@ def render_dockerfile(
     staged_bind_sources: Sequence[Mapping[int, Mapping[int, str]]] | None = None,
     header: str | Sequence[str] | None = None,
     comments: bool = True,
+    include_user_comments: bool = False,
 ) -> str:
     """Render the multi-stage Dockerfile for ``spec`` and its collected stages.
 
@@ -744,10 +791,13 @@ def render_dockerfile(
     stage the builder will not build. An untargeted render emits the whole graph
     and the root spec's own ``stage_name``.
 
-    ``header`` and ``comments`` are presentation-only: they are validated and
-    consumed here, and the canonical payload deliberately renders through
-    ``_render_stage_body`` without them, so neither can reach
-    ``content_hash()``, ``tag()``, or ``build()``.
+    ``header``, ``comments``, and ``include_user_comments`` are presentation-only:
+    they are validated and consumed here, and the canonical payload deliberately
+    renders through ``_render_stage_body`` without them, so none of them can reach
+    ``content_hash()``, ``tag()``, or ``build()``. ``include_user_comments``
+    defaults to ``False`` so only the public ``to_dockerfile()`` renderers emit
+    the stage and instruction comments a spec carries, keeping the build-context
+    Dockerfile free of presentation text.
 
     The file-global ``ARG`` prelude is derived from the specs this render emits,
     in emission order, so a targeted render carries the same declarations, and
@@ -770,6 +820,7 @@ def render_dockerfile(
         header_lines=header_lines,
         comments=include_comments,
         global_args=collect_global_args(candidate for candidate, _ in stages),
+        include_user_comments=include_user_comments,
     )
 
 

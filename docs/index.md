@@ -65,8 +65,15 @@ reuse the same configuration without rebuilding from scratch.
 - **Presentation controls** — `to_dockerfile(header=..., comments=False)` prepends
   a validated documentary header and/or suppresses the generated per-layer
   `# ...` annotations, leaving `# syntax=`, the header, and `#`/`#!` lines inside
-  a script body intact. Both options are presentation-only and never change
-  `content_hash()`, `tag()`, or `build()`, and leave the canonical payload unchanged.
+  a script body intact. Stage comments from `from_registry(comment=...)`,
+  `from_stage(comment=...)`, or `with_stage(comment=...)` render above their
+  `FROM`, and `ImageSpec.comment()` attaches rationale above the instruction it
+  precedes; both stay visible under `comments=False`. Every option is
+  presentation-only and never changes `content_hash()`, `tag()`, or `build()`,
+  leaves the canonical payload unchanged, and keeps stage and instruction comments
+  out of the build-context Dockerfile a backend builds. Identical stages differing
+  only in comments deduplicate to one emitted stage, with the first emitted comment
+  winning.
 - **Build parity and invocation controls** — `build(build_args=..., platform=...,
   syntax=..., resolved_digests=..., pull=..., target_stage=..., no_cache=...,
   no_cache_filter=...)` forwards build arguments, platform, and stage selection

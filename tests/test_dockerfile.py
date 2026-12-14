@@ -4521,3 +4521,145 @@ class TestLayerCommentSuppression:
         assert "# entrypoint" not in df
         assert "HEALTHCHECK NONE\n" in df
         assert df.endswith("RUN echo hi\n")
+
+
+class TestStageAndInstructionComments:
+    """Rationale comments render next to their instruction and never reach identity."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+    def test_instruction_comments_render_each_slot_and_a_trailing_comment(self) -> None:
+        spec = (
+            self._spec()
+            .comment("Build tooling only.")
+            .run_commands("echo build")
+            .comment("Runtime rationale.")
+            .comment("Second line of it.")
+            .cmd(["echo", "run"])
+            .comment("Trailing note.")
+        )
+
+        assert spec.to_dockerfile(comments=False).endswith(
+            "FROM alpine:3.20\n"
+            "\n"
+            "# Build tooling only.\n"
+            "RUN echo build\n"
+            "\n"
+            "# Runtime rationale.\n"
+            "# Second line of it.\n"
+            'CMD ["echo", "run"]\n'
+            "\n"
+            "# Trailing note.\n"
+        )
+
+    def test_comments_survive_annotation_suppression_only_as_user_lines(self) -> None:
+        spec = self._spec().comment("Why this step.").run_commands("echo hi")
+
+        assert spec.to_dockerfile() == (
+            "# syntax=docker/dockerfile:1.7\n"
+            "FROM alpine:3.20\n"
+            "\n"
+            "# Why this step.\n"
+            '# run_commands("echo hi")\n'
+            "RUN echo hi\n"
+        )
+        assert spec.to_dockerfile(comments=False) == (
+            "# syntax=docker/dockerfile:1.7\nFROM alpine:3.20\n\n# Why this step.\nRUN echo hi\n"
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_stage_comment_renders_directly_above_from(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment=["Toolchain stage.", "Dropped later."]
+        ).run_commands("echo hi")
+
+        df = spec.to_dockerfile(buildkit=buildkit)
+
+        assert "# Toolchain stage.\n# Dropped later.\nFROM alpine:3.20\n" in df
+        assert df.split("FROM alpine:3.20\n", 1)[1] == '\n# run_commands("echo hi")\nRUN echo hi\n'
+
+    def test_stage_comment_starts_line_one_without_a_prelude(self) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Air-gapped build.")
+
+        assert spec.to_dockerfile(buildkit=False, syntax=None) == (
+            "# Air-gapped build.\nFROM alpine:3.20\n"
+        )
+
+    def test_stage_comment_follows_the_header_and_global_arg_prelude(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .global_arg("APP", "app1")
+            .comment("One step.")
+            .run_commands("echo hi")
+        )
+
+        assert spec.to_dockerfile(header="Owner: platform") == (
+            "# syntax=docker/dockerfile:1.7\n"
+            "# Owner: platform\n"
+            "\n"
+            "ARG APP=app1\n"
+            "\n"
+            "# Stage rationale.\n"
+            "FROM alpine:3.20\n"
+            "\n"
+            "# One step.\n"
+            '# run_commands("echo hi")\n'
+            "RUN echo hi\n"
+        )
+
+    def test_a_comment_cannot_declare_a_parser_directive(self) -> None:
+        with pytest.raises(SpecValidationError, match="parser directive"):
+            ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment="syntax=docker/dockerfile:1.10"
+            )
+        with pytest.raises(SpecValidationError, match="parser directive"):
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False).comment("# escape=\\")
+
+    def test_a_comment_requires_text_to_render(self) -> None:
+        with pytest.raises(SpecValidationError, match="comment cannot be None"):
+            self._spec().comment(None)  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(SpecValidationError, match="comment cannot be empty"):
+            self._spec().comment("   ")
+
+    @pytest.mark.parametrize(
+        "layer_comments",
+        [
+            pytest.param(((2, ("# beyond the last layer",)),), id="slot-past-the-last-layer"),
+            pytest.param(((0, ("# first",)), (0, ("# second",))), id="repeated-slot"),
+            pytest.param(((0, ("RUN evil",)),), id="line-that-is-not-a-comment"),
+            pytest.param(((0, ("# first\nRUN evil",)),), id="comment-line-carrying-a-newline"),
+        ],
+    )
+    def test_comment_metadata_invariants_are_revalidated_at_construction(
+        self, layer_comments: tuple[tuple[int, tuple[str, ...]], ...]
+    ) -> None:
+        commented = self._spec().run_commands("echo hi").comment("Why this step.")
+
+        with pytest.raises(SpecValidationError, match="layer comment"):
+            replace(commented, _layer_comments=layer_comments)
+
+    @pytest.mark.parametrize(
+        "stage_comment",
+        [
+            pytest.param(("RUN evil",), id="not-a-comment"),
+            pytest.param(("# syntax=docker/dockerfile:1.10",), id="parser-directive"),
+            pytest.param(("# lone \ud800 surrogate",), id="lone-surrogate"),
+        ],
+    )
+    def test_stage_comment_metadata_must_hold_normalized_comment_lines(
+        self, stage_comment: tuple[str, ...]
+    ) -> None:
+        with pytest.raises(SpecValidationError, match="stage comment"):
+            replace(self._spec(), _stage_comment=stage_comment)
+
+    def test_instruction_comment_metadata_requires_at_least_one_line(self) -> None:
+        with pytest.raises(SpecValidationError, match="layer comment"):
+            replace(self._spec(), _layer_comments=((0, ()),))
+
+    def test_a_comment_slot_stays_within_the_layers_it_was_attached_to(self) -> None:
+        commented = self._spec().run_commands("echo hi").comment("Why this step.")
+
+        with pytest.raises(SpecValidationError, match="outside the 0 instructions"):
+            replace(commented, layers=())

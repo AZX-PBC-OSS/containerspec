@@ -4539,3 +4539,72 @@ class TestGlobalArgBuildContext:
             assert "AS worker" not in dockerfile
         finally:
             cleanup_build_context(context_dir)
+
+
+class TestPresentationCommentBuildContext:
+    """A build-context Dockerfile never carries presentation-only comments."""
+
+    def test_comments_render_publicly_and_stay_out_of_the_build_context(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .comment("Step rationale.")
+            .run_commands("echo hi")
+            .comment("Trailing rationale.")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert dockerfile == (
+                "# syntax=docker/dockerfile:1.7\n"
+                "FROM alpine:3.20\n"
+                "\n"
+                '# run_commands("echo hi")\n'
+                "RUN echo hi\n"
+            )
+            rendered = spec.to_dockerfile()
+            assert rendered.count("# Stage rationale.") == 1
+            assert rendered.count("# Step rationale.") == 1
+            assert rendered.count("# Trailing rationale.") == 1
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_staged_copy_build_context_omits_every_presentation_comment(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n", encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Stage rationale.")
+            .comment("Copy rationale.")
+            .copy(str(source), "/app/app.py")
+            .comment("Trailing rationale.")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert "Stage rationale." not in dockerfile
+            assert "Copy rationale." not in dockerfile
+            assert "Trailing rationale." not in dockerfile
+            assert (Path(context_dir) / "Dockerfile").read_text(encoding="utf-8") == dockerfile
+            assert "COPY " in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_composed_handle_build_context_omits_every_stage_comment(self) -> None:
+        base = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, comment="Shared base."
+        ).with_stage("base")
+        api = (
+            ImageSpec.from_stage(base, comment="API target.")
+            .run_commands("echo api")
+            .with_stage("api")
+        )
+        handle = DockerfileSpec.from_stages(api).stage("api").spec
+
+        context_dir, dockerfile = handle._prepare_build_context()
+        try:
+            assert "# Shared base." not in dockerfile
+            assert "# API target." not in dockerfile
+            assert "# Shared base." in handle.to_dockerfile()
+        finally:
+            cleanup_build_context(context_dir)

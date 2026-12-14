@@ -1596,6 +1596,49 @@ class TestPresentationOnlyFormattingHash:
         assert spec._canonical_json(client=None) == baseline_json
         assert spec.content_hash(client=None) == baseline_hash
 
+    @pytest.mark.parametrize(
+        ("stage_comment", "instruction_comment"),
+        [
+            pytest.param("Stage rationale.", None, id="stage-comment"),
+            pytest.param(None, ["Step rationale.", "Second line."], id="instruction-comment"),
+            pytest.param("Stage rationale.", "Step rationale.", id="stage-and-instruction"),
+            pytest.param("Edited rationale.", "Other step reason.", id="edited-comments"),
+        ],
+    )
+    def test_stage_and_instruction_comments_change_only_the_rendered_text(
+        self, stage_comment: str | None, instruction_comment: str | list[str] | None
+    ) -> None:
+        plain = self._spec()
+        commented = ImageSpec.from_registry(
+            "base", pin_digest=False, comment=stage_comment
+        ).stopsignal("SIGTERM")
+        if instruction_comment is not None:
+            commented = commented.comment(instruction_comment)
+        commented = commented.run_script("echo hi\n")
+        baseline_json = plain._canonical_json(client=None)
+        baseline_render_sha = plain._canonical_payload(client=None)["render_sha256"]
+
+        assert commented.to_dockerfile() != plain.to_dockerfile()
+        assert commented._canonical_json(client=None) == baseline_json
+        assert commented._canonical_payload(client=None)["render_sha256"] == baseline_render_sha
+        assert commented.content_hash(client=None) == plain.content_hash(client=None)
+        assert commented.tag("app", client=None) == plain.tag("app", client=None)
+
+    def test_a_composed_target_stage_comment_does_not_change_its_identity(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).with_stage("base")
+        api = (
+            ImageSpec.from_stage(base, comment="API target.")
+            .run_commands("echo api")
+            .with_stage("api")
+        )
+        plain = ImageSpec.from_stage(base).run_commands("echo api")
+
+        df = DockerfileSpec.from_stages(api)
+
+        assert "# API target." in df.to_dockerfile()
+        assert df.stage("api").spec.content_hash(client=None) == plain.content_hash(client=None)
+        assert df.stage("api").spec.tag("app", client=None) == plain.tag("app", client=None)
+
 
 class TestAddPythonUvPinHash:
     _PINNED_BASE = "base@sha256:" + "0" * 64

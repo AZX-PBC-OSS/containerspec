@@ -1804,53 +1804,54 @@ def validate_run_script_shell(value: object) -> tuple[str, ...] | None:
     return tuple(validated)
 
 
-def validate_dockerfile_header(header: object) -> tuple[str, ...]:
-    """Validate and normalize a presentation-only Dockerfile header.
+def _validate_comment_lines(value: object, *, field: str) -> tuple[str, ...]:
+    """Split, sanitize, and ``#``-prefix one presentation-only comment value.
 
-    A header is documentary text prepended to the rendered Dockerfile, so each
-    line becomes a ``#`` comment and nothing about it may reach the spec, its
-    hash, or a build. A ``str`` splits on LF (so multi-line headers are one
-    value, with a single trailing LF terminating the last line rather than
-    adding a blank comment); a sequence supplies one line per element and
-    rejects an embedded LF. Blank lines become a bare ``#`` and lines already
-    starting with ``#`` are kept, so a caller can pass a ready-made owner banner
-    unchanged.
+    Shared by ``header=`` and the stage and instruction comment surfaces, so every
+    documentary line reaches a rendered Dockerfile through one rule set. A
+    ``str`` splits on LF (so a multi-line value is one text, with a single
+    trailing LF terminating the last line rather than adding a blank comment); a
+    sequence supplies one line per element and rejects an embedded LF. Blank
+    lines become a bare ``#`` and lines already starting with ``#`` are kept, so
+    a caller can pass a ready-made owner banner unchanged.
 
-    Parser directives are rejected on every line: BuildKit reads ``syntax=``,
-    ``escape=``, and ``check=`` from the leading comment block, so a header line
-    spelling one would change how the Dockerfile is parsed rather than merely
-    document it (use ``syntax=`` on ``to_dockerfile()`` for the real directive).
+    Every line is rejected when it carries a forbidden control character, a
+    Unicode line separator, or a lone surrogate, and when it declares a BuildKit
+    parser directive. Docker reads ``syntax=``, ``escape=``, and ``check=`` from
+    the leading comment block, so a comment spelling one there would change how
+    the file is parsed instead of documenting it (pass ``syntax=`` to
+    ``to_dockerfile()`` for the real directive).
     """
-    if header is None:
-        return ()
-    if isinstance(header, str):
-        if not header.strip():
+    if isinstance(value, str):
+        if not value.strip():
             raise SpecValidationError(
-                "header cannot be empty or whitespace-only; pass header=None to omit it"
+                f"{field} cannot be empty or whitespace-only; omit the {field} instead"
             )
         raw_lines: tuple[object, ...] = tuple(
-            (header[:-1] if header.endswith("\n") else header).split("\n")
+            (value[:-1] if value.endswith("\n") else value).split("\n")
         )
     else:
-        raw_lines = validate_sequence(header, requirement="header must be a str or sequence of str")
+        raw_lines = validate_sequence(
+            value, requirement=f"{field} must be a str or sequence of str"
+        )
         if not raw_lines:
             raise SpecValidationError(
-                "header cannot be an empty sequence; pass header=None to omit it"
+                f"{field} cannot be an empty sequence; omit the {field} instead"
             )
     normalized: list[str] = []
     for index, raw in enumerate(raw_lines):
         if not isinstance(raw, str):
             raise SpecValidationError(
-                f"header line {index} must be a str, got {type(raw).__name__}"
+                f"{field} line {index} must be a str, got {type(raw).__name__}"
             )
         if _has_forbidden_control_character(raw.replace("\t", "")):
             raise SpecValidationError(
-                f"Invalid header line {index}: control characters, newlines, and Unicode "
+                f"Invalid {field} line {index}: control characters, newlines, and Unicode "
                 "line separators are not allowed"
             )
         if _LONE_SURROGATE_RE.search(raw):
             raise SpecValidationError(
-                f"Invalid header line {index}: lone surrogates are not allowed"
+                f"Invalid {field} line {index}: lone surrogates are not allowed"
             )
         stripped = raw.strip()
         if not stripped or stripped == "#":
@@ -1861,11 +1862,110 @@ def validate_dockerfile_header(header: object) -> tuple[str, ...]:
             line = f"# {raw}"
         if _PARSER_DIRECTIVE_RE.match(raw) or _PARSER_DIRECTIVE_RE.match(line):
             raise SpecValidationError(
-                f"Invalid header line {index}: a header line cannot declare a BuildKit parser "
+                f"Invalid {field} line {index}: a comment line cannot declare a BuildKit parser "
                 "directive (syntax=, escape=, check=); pass syntax= to to_dockerfile() instead"
             )
         normalized.append(line)
     return tuple(normalized)
+
+
+def validate_dockerfile_header(header: object) -> tuple[str, ...]:
+    """Validate and normalize a presentation-only Dockerfile header.
+
+    A header is documentary text prepended to the rendered Dockerfile, so each
+    line becomes a ``#`` comment and nothing about it may reach the spec, its
+    hash, or a build. ``None`` means no header; every other value follows the
+    rules in :func:`_validate_comment_lines`.
+    """
+    if header is None:
+        return ()
+    return _validate_comment_lines(header, field="header")
+
+
+def validate_comment(value: object, *, field: str = "comment") -> tuple[str, ...]:
+    """Validate and normalize one presentation-only stage or instruction comment.
+
+    A stage comment renders above its ``FROM`` and an instruction comment above
+    the layer it precedes, so each line is sanitized and ``#``-prefixed exactly
+    like a Dockerfile ``header`` (see :func:`_validate_comment_lines`). ``None``
+    is rejected here rather than treated as "no comment": this boundary is only
+    reached by a caller that supplied text it expects to read back in the
+    rendered file, so dropping it silently would lose the rationale just written.
+
+    Parser directives are rejected on every line. A stage comment renders on line
+    1 when no ``# syntax=``, ``header``, or global ``ARG`` precedes it, and
+    BuildKit reads those directives from the leading comment block.
+    """
+    if value is None:
+        raise SpecValidationError(
+            f"{field} cannot be None; omit the comment instead of passing None"
+        )
+    return _validate_comment_lines(value, field=field)
+
+
+def validate_comment_metadata(
+    stage_comment: object,
+    layer_comments: object,
+    *,
+    layer_count: int,
+) -> None:
+    """Reject malformed presentation-only comment metadata on a constructed spec.
+
+    :meth:`ImageSpec.comment` and the stage constructors normalize text through
+    :func:`validate_comment` before it is stored, so this guards the dataclass
+    invariant instead of re-sanitizing text: a stage comment is a tuple of
+    ready-made comment lines, and instruction comments are ``(slot, lines)``
+    pairs whose slots strictly increase through ``0..layer_count``. A stored line
+    must already be a comment, so a direct constructor call cannot smuggle an
+    instruction through a presentation field.
+    """
+    _validate_stored_comment_lines(stage_comment, field="stage comment")
+    if not isinstance(layer_comments, tuple):
+        raise TypeError(f"layer comments must be a tuple, got {type(layer_comments).__name__}")
+    previous = -1
+    for entry in cast(tuple[object, ...], layer_comments):
+        pair = cast(tuple[object, ...], entry) if isinstance(entry, tuple) else ()
+        if len(pair) != 2:
+            raise TypeError("layer comments must contain (slot, lines) pairs")
+        slot, lines = pair
+        if not isinstance(slot, int) or isinstance(slot, bool):
+            raise TypeError(f"layer comment slot must be an int, got {type(slot).__name__}")
+        if not 0 <= slot <= layer_count:
+            raise SpecValidationError(
+                f"layer comment slot {slot} is outside the {layer_count} instructions this spec has"
+            )
+        if slot <= previous:
+            raise SpecValidationError(
+                f"layer comment slot {slot} must follow slot {previous}; instruction comments keep "
+                "the order they were attached in"
+            )
+        _validate_stored_comment_lines(lines, field=f"layer comment slot {slot}")
+        if not lines:
+            raise SpecValidationError(
+                f"layer comment slot {slot} must contain at least one normalized comment line"
+            )
+        previous = slot
+
+
+def _validate_stored_comment_lines(value: object, *, field: str) -> None:
+    """Reject stored comment metadata that is not a tuple of normalized comment lines."""
+    if not isinstance(value, tuple):
+        raise TypeError(f"{field} must be a tuple of comment lines, got {type(value).__name__}")
+    for index, line in enumerate(cast(tuple[object, ...], value)):
+        if (
+            not isinstance(line, str)
+            or not line.startswith("#")
+            or _has_forbidden_control_character(line.replace("\t", ""))
+            or _LONE_SURROGATE_RE.search(line)
+        ):
+            raise SpecValidationError(
+                f"{field} line {index} must be one normalized comment line starting with '#'"
+            )
+        if _PARSER_DIRECTIVE_RE.match(line):
+            raise SpecValidationError(
+                f"Invalid {field} line {index}: a comment line cannot declare a BuildKit parser "
+                "directive (syntax=, escape=, check=); pass syntax= to to_dockerfile() instead"
+            )
 
 
 def validate_uv_version(value: object, *, field: str = "add_python uv_version") -> str:

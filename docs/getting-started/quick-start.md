@@ -1400,11 +1400,58 @@ as a doc comment. Blank lines become a bare `#`, lines already starting with
 `#` are kept, and every other line is prefixed with `# `. A header cannot
 declare a parser directive: `syntax=`, `escape=`, and `check=` are rejected
 (pass `syntax=` for the real directive). `comments=False` removes only the
-generated annotations; `# syntax=`, the header, and `#`/`#!` lines inside a
-`run_script()` heredoc body stay intact, and an annotation-only layer leaves no
-blank separator behind. Both options are presentation-only: `content_hash()`,
-`tag()`, and `build()` are unaffected, the canonical payload is unchanged, and
-the defaults render byte-identically to previous releases.
+generated annotations; `# syntax=`, the header, stage comments, instruction
+comments, and `#`/`#!` lines inside a `run_script()` heredoc body stay intact,
+and an annotation-only layer leaves no blank separator behind. Every option is
+presentation-only: `content_hash()`, `tag()`, and `build()` are unaffected, the
+canonical payload is unchanged, and the defaults render byte-identically to
+previous releases.
+
+#### Stage and instruction comments
+
+A comment that explains one stage or one instruction belongs next to it. Pass
+`comment=` to `from_registry()`, `from_stage()`, or `with_stage()` for lines above
+that stage's `FROM`, and call `.comment()` before the instruction it explains:
+
+```python
+spec = (
+    ImageSpec.from_registry(
+        "python:3.12-slim",
+        pin_digest=False,
+        comment="Runtime image; the builder stage is not shipped.",
+    )
+    .comment("Stop containers with SIGTERM so workers drain in-flight jobs.")
+    .stopsignal("SIGTERM")
+    .cmd(["python", "-m", "app"])
+)
+print(spec.to_dockerfile(comments=False))
+# # syntax=docker/dockerfile:1.7
+#
+# # Runtime image; the builder stage is not shipped.
+# FROM python:3.12-slim
+#
+# # Stop containers with SIGTERM so workers drain in-flight jobs.
+# STOPSIGNAL SIGTERM
+#
+# CMD ["python", "-m", "app"]
+```
+
+`.comment()` pre-attaches to the next instruction added in the chain, so the
+rationale reads top to bottom next to the step it explains; consecutive calls
+share one slot, and a comment attached after the last layer trails the stage.
+Text is normalized exactly like `header=`, and a line that would declare a
+parser directive (`syntax=`, `escape=`, `check=`) is rejected, because a stage
+comment can land on line 1 when `syntax=None`, `header=None`, and no global
+`ARG` is declared. `from_stage()` never inherits the parent stage's comment, and
+`with_stage(comment=...)` replaces the spec's own comment while `with_stage()`
+keeps it.
+
+Comments are presentation-only: adding, editing, or removing one leaves
+`content_hash()`, `tag()`, and the build-context Dockerfile a backend builds
+byte-identical, and they stay visible under `comments=False`, which suppresses
+only the generated annotations. Two identical stages that differ only in
+comments still deduplicate to one emitted stage, and the first emitted comment
+wins.
 
 ### Build arguments, platform, pull, and pre-resolved digests
 

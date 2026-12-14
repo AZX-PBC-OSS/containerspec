@@ -75,6 +75,8 @@ from containerspec.renderers import (
 from containerspec.validation import (
     SpecValidationError,
     validate_bool,
+    validate_comment,
+    validate_comment_metadata,
     validate_context_dir,
     validate_dockerfile_header,
     validate_env_mapping,
@@ -318,7 +320,10 @@ class DockerfileSpec:
         each ``StageSpec.name`` is the ``--target`` a builder selects. The
         ``syntax``, ``buildkit``, ``resolved_digests``, ``header``, and
         ``comments`` arguments behave exactly as they do for
-        :meth:`ImageSpec.to_dockerfile`, except that an omitted ``syntax=`` is
+        :meth:`ImageSpec.to_dockerfile`, including stage comments declared on a
+        stage's ``with_stage()``, ``from_registry()``, or ``from_stage()`` call
+        and instruction comments declared with ``.comment()``, which render even
+        when ``comments=False``. An omitted ``syntax=`` is
         promoted to ``docker/dockerfile:1.20`` while any emitted stage uses
         ``copy(..., parents=True)``. ``resolved_digests`` must cover every
         eligible unpinned reference in the whole file (extra valid entries are
@@ -351,6 +356,9 @@ class DockerfileSpec:
             header_lines=header_lines,
             comments=include_comments,
             global_args=self.global_args,
+            # Only the public render includes human rationale; a composed
+            # Dockerfile's build context omits these user comments.
+            include_user_comments=True,
         )
 
     async def resolve_digests(
@@ -488,6 +496,16 @@ class ImageSpec:
     # are shared by every stage but never injected into one: an in-stage
     # .arg("NAME") stays the explicit way to bring a global ARG into scope.
     global_args: tuple[Arg, ...] = ()
+    # Presentation-only rationale rendered above this stage's FROM. It is
+    # deliberately outside equality: two stages that differ only in comments
+    # must still deduplicate to one emitted stage.
+    _stage_comment: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    # Presentation-only instruction comments keyed by the layer slot they precede,
+    # or by ``len(layers)`` for comments trailing the last instruction. Same
+    # equality exclusion as the stage comment.
+    _layer_comments: tuple[tuple[int, tuple[str, ...]], ...] = field(
+        default=(), repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
@@ -502,6 +520,9 @@ class ImageSpec:
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
         object.__setattr__(self, "global_args", _graph.validate_global_args(self.global_args))
+        validate_comment_metadata(
+            self._stage_comment, self._layer_comments, layer_count=len(self.layers)
+        )
         for stage in self.stages:
             _require_stage_spec(stage)
 
@@ -514,6 +535,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         stage_name: str | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
 
@@ -533,17 +555,25 @@ class ImageSpec:
                 sources, so a monorepo service directory can be used without changing
                 the process working directory. Inherited by ``from_stage()`` and
                 overridable per ``copy()`` call or bind mount.
+            comment: Presentation-only rationale (a ``str`` or a sequence of lines)
+                rendered above this stage's ``FROM``. See :meth:`comment` for the
+                text rules; the lines never reach ``content_hash()``, ``tag()``, or
+                ``build()``.
 
         Raises:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
                 valid image reference (including a malformed ``@<digest>`` payload);
-                if ``distro`` is not a known distro family name; or if ``context_dir``
-                is empty/whitespace or contains a NUL character.
+                if ``distro`` is not a known distro family name; if ``context_dir``
+                is empty/whitespace or contains a NUL character; or if ``comment``
+                is empty or carries a line a ``#`` comment cannot express.
             TypeError: If ``context_dir`` is not a text path or is a ``bytes`` path.
         """
         validated_base = validate_str(base, field="base image")
         if not validated_base.strip():
             raise SpecValidationError("from_registry requires a non-empty base image reference")
+        stage_comment = (
+            () if comment is None else validate_comment(comment, field="from_registry() comment")
+        )
         return cls(
             base=validated_base,
             pin_digest=pin_digest,
@@ -552,6 +582,7 @@ class ImageSpec:
             distro=distro,
             stage_name=stage_name,
             context_dir=validate_context_dir(context_dir, field="from_registry() context_dir"),
+            _stage_comment=stage_comment,
         )
 
     @classmethod
@@ -563,6 +594,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         pin_digest: bool | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
 
@@ -570,6 +602,10 @@ class ImageSpec:
         of a digest-pinned stage stays pinned and a child of an unpinned stage
         still pulls. Pass an explicit boolean to override either way.
         ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted.
+
+        ``comment`` is this stage's own presentation-only rationale. The parent
+        stage keeps its own comment, so one comment never appears above two
+        ``FROM`` lines; pass ``comment=`` here to explain what this stage adds.
         """
         stage = _require_stage_spec(stage)
         if pin_digest is not None:
@@ -589,6 +625,9 @@ class ImageSpec:
             stage_name=stage_name,
             _base_is_stage=True,
             context_dir=effective_context_dir,
+            _stage_comment=(
+                () if comment is None else validate_comment(comment, field="from_stage() comment")
+            ),
         )
         spec._collect_stages()
         return spec
@@ -1242,6 +1281,45 @@ class ImageSpec:
         exact rendered directive either way.
         """
         return self._with(Label(labels=labels, expand=expand))
+
+    def comment(self, text: str | Sequence[str]) -> ImageSpec:
+        """Attach presentation-only rationale to the instruction that follows.
+
+        The lines render directly above the instruction this call precedes in the
+        fluent chain, so the reason reads next to the step it explains::
+
+            spec = (
+                ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+                .comment("Build tooling only; dropped from the runtime image.")
+                .apt_install("build-essential")
+                .comment(["Runtime dependencies.", "Pinned through the lockfile."])
+                .uv_pip_install("httpx")
+            )
+
+        Consecutive calls attach contiguously to the same slot. A comment attached
+        after the last layer stays at the end of the stage, documenting the
+        image's final state instead of being dropped. ``text`` is a ``str`` or a
+        sequence of lines, normalized exactly like a ``to_dockerfile()`` header:
+        blank lines become a bare ``#``, lines already starting with ``#`` are
+        kept, and every other line is prefixed with ``# ``. A line that would
+        declare a parser directive (``syntax=``, ``escape=``, ``check=``) is
+        rejected.
+
+        Comments survive ``to_dockerfile(comments=False)``, which suppresses only
+        the generated ``# method(...)`` annotations, and they are never part of
+        ``content_hash()``, ``tag()``, ``build()``, the canonical payload, or a
+        build-context Dockerfile. Comment metadata is excluded from spec equality,
+        so identical stages differing only in comments deduplicate to one emitted
+        stage and the first emitted comment wins.
+        """
+        lines = validate_comment(text, field="comment")
+        slot = len(self.layers)
+        attached = list(self._layer_comments)
+        if attached and attached[-1][0] == slot:
+            attached[-1] = (slot, (*attached[-1][1], *lines))
+        else:
+            attached.append((slot, lines))
+        return replace(self, _layer_comments=tuple(attached))
 
     def run_commands(self, *commands: str, mounts: Sequence[RunMount] = ()) -> ImageSpec:
         """Chain commands into one ``RUN`` layer, optionally with BuildKit mounts.
@@ -1982,9 +2060,21 @@ class ImageSpec:
         updated._collect_stages()
         return updated
 
-    def with_stage(self, name: str) -> StageSpec:
-        """Create a named build stage from this spec for use in multi-stage builds."""
-        return StageSpec(name=name, spec=self)
+    def with_stage(self, name: str, *, comment: str | Sequence[str] | None = None) -> StageSpec:
+        """Create a named build stage from this spec for use in multi-stage builds.
+
+        ``comment`` attaches presentation-only comment lines above this stage's
+        ``FROM`` and replaces any stage comment the spec already carries, while
+        ``None`` keeps the one it has. Lines follow the rules in :meth:`comment`.
+        """
+        if comment is None:
+            return StageSpec(name=name, spec=self)
+        return StageSpec(
+            name=name,
+            spec=replace(
+                self, _stage_comment=validate_comment(comment, field="with_stage() comment")
+            ),
+        )
 
     def nvm_install(self, version: str) -> ImageSpec:
         """Install Node.js via nvm. Symlinks node/npm/npx to /usr/local/bin.
@@ -2545,11 +2635,14 @@ class ImageSpec:
         rejected (pass ``syntax=`` for the real directive). ``comments=False``
         drops the generated per-layer ``# ...`` annotations, including layers
         whose only output is that annotation, while keeping ``# syntax=``, the
-        header, and ``#``/``#!`` lines inside a ``run_script()`` body. A
-        :meth:`global_arg` prelude, when declared, renders after the header and
-        before the first ``FROM``, once per Dockerfile. Both options are
-        strictly presentation-only: they never reach ``content_hash()``,
-        ``tag()``, the canonical payload, or ``build()``.
+        header, ``#``/``#!`` lines inside a ``run_script()`` body, stage comments
+        declared on ``from_registry()``, ``from_stage()``, or ``with_stage()``,
+        and instruction comments declared with :meth:`comment`. Stage comments
+        render directly above their ``FROM``; a :meth:`global_arg` prelude, when
+        declared, renders after the header and before the first stage comment,
+        once per Dockerfile. These presentation controls never reach
+        ``content_hash()``, ``tag()``, the canonical payload, ``build()``, or a
+        build-context Dockerfile.
         """
         if syntax is not None:
             validate_image_ref(syntax, field="syntax")
@@ -2586,6 +2679,9 @@ class ImageSpec:
             staged_copy_sources=staged_copy_sources,
             header=header,
             comments=comments,
+            # Only the public render includes human rationale; the canonical
+            # payload and build-context Dockerfile omit these user comments.
+            include_user_comments=True,
         )
 
     def _prepare_build_context(

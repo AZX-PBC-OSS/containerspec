@@ -1521,7 +1521,14 @@ class TestBuildDeferredDockerClient:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("digest_kind", ["pinned-base", "resolved-digests", "unpinned"])
     @pytest.mark.parametrize(
-        "bypass_kind", ["explicit-tag", "overlapping-alias", "no-cache", "no-cache-filter"]
+        "bypass_kind",
+        [
+            "explicit-tag",
+            "overlapping-alias",
+            "dynamic-overlapping-alias",
+            "no-cache",
+            "no-cache-filter",
+        ],
     )
     async def test_client_free_builds_succeed_without_importing_docker(
         self, digest_kind: str, bypass_kind: str, caplog: pytest.LogCaptureFixture
@@ -1538,6 +1545,13 @@ class TestBuildDeferredDockerClient:
             target = DockerTarget(self.name, tag="dev", extra_tags=("dev",))
             build_kwargs = {}
             expected_tag = f"{self.name}:dev"
+        elif bypass_kind == "dynamic-overlapping-alias":
+            expected_tag = spec.tag(self.name, resolved_digests=resolved_digests)
+            target = DockerTarget(
+                self.name,
+                extra_tags=(expected_tag.rsplit(":", 1)[1],),
+            )
+            build_kwargs = {"no_cache": True}
         elif bypass_kind == "no-cache":
             target = DockerTarget(self.name)
             build_kwargs = {"no_cache": True}

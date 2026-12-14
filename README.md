@@ -86,9 +86,10 @@ pip install containerspec[build]   # + Docker image building (docker-py)
 ```
 
 Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
-needed for `DockerTarget` existence checks and `pin_digest=True` digest
-resolution. ContainerSpec also installs `tors`, which backs fast linear-time
-build-output redaction and sensitive-key matching for `ENV`/`ARG` names;
+needed for Docker daemon operations: local target cache lookups, `extra_tags`
+aliasing, `pin_digest=True` digest resolution, and the `DockerBackend`
+classic-builder fallback. ContainerSpec also installs `tors`, which backs fast
+linear-time build-output redaction and sensitive-key matching for `ENV`/`ARG` names;
 prebuilt wheels cover macOS (x86_64 and arm64), Linux (glibc and musl, x86_64
 and aarch64), and Windows (x64 and arm64), while other platforms build it from
 the source distribution and need a Rust toolchain. See

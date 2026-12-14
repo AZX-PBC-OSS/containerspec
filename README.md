@@ -547,7 +547,7 @@ subordinate-UID files and directories. `FirecrackerRootfsTarget` performs that c
 backend's `supports_buildkit` setting (`True` by default for third-party
 `BuildBackend` implementations). Built-in targets omit `build_args`,
 `platform`, `target_stage`, `no_cache`, `no_cache_filter`, `push`,
-`oci_mediatypes`, and `metadata_file` when calling
+`oci_mediatypes`, `metadata_file`, and `extra_tags` when calling
 `BuildBackend.solve_and_export()` unless the target needs them, so existing
 custom backends remain runtime-compatible with the other built-in targets on
 default builds. A `RegistryTarget` always needs `push=True` and a
@@ -557,8 +557,10 @@ implementers under strict static type checking should add optional keyword-only
 `build_args: Mapping[str, str] | None = None`,
 `platform: str | None = None`, `target_stage: str | None = None`,
 `no_cache: bool = False`, `no_cache_filter: Sequence[str] = ()`,
-`push: bool = False`, `oci_mediatypes: bool | None = None`, and
-`metadata_file: str | None = None`.
+`push: bool = False`, `oci_mediatypes: bool | None = None`,
+`metadata_file: str | None = None`, and
+`extra_tags: Sequence[str] = ()`. The last option carries further
+`<repository>:<tag>` references to publish from the same image export.
 For non-Docker targets, `auto_detect_backend()`
 prefers `BuildahBackend`, then `BuildKitBackend` (when `docker buildx version`
 succeeds), then `DockerBackend` (which will error for non-Docker output types —

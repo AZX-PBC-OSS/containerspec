@@ -1091,6 +1091,31 @@ def validate_tagged_image_ref(value: object, *, field: str = "image reference") 
     return value
 
 
+def validate_tagged_image_refs(value: object, *, field: str = "extra_tags") -> tuple[str, ...]:
+    """Validate a sequence of ``<repository>:<tag>`` references into a frozen tuple.
+
+    Each entry carries the same tagged-reference contract as
+    :func:`validate_tagged_image_ref`, so a bare repository, a digest, or an
+    invalid OCI tag fails here rather than reaching a builder or registry.
+
+    The container shape is part of the contract: a lone string is a common way
+    to pass one reference, but iterating it would split the value into
+    per-character references, so text, binary, and other non-sequence containers
+    are rejected with ``TypeError``. References are deduplicated
+    case-sensitively in first-seen caller order and returned as a tuple, which
+    keeps the builder's output record deterministic and isolates the caller's
+    list from later mutation.
+    """
+    entries = validate_sequence(
+        value, requirement=f"{field} must be a sequence of tagged image references"
+    )
+    return tuple(
+        dict.fromkeys(
+            validate_tagged_image_ref(element, field=f"{field} entry") for element in entries
+        )
+    )
+
+
 def validate_artifact_path(value: object, *, field: str = "output path") -> str:
     """Validate a filesystem path that names a build artifact.
 

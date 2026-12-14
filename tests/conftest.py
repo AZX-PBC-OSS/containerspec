@@ -162,6 +162,7 @@ class FakeBackend:
         push: bool = False,
         oci_mediatypes: bool | None = None,
         metadata_file: str | None = None,
+        extra_tags: Sequence[str] = (),
     ) -> None:
         call: dict[str, Any] = {
             "dockerfile": dockerfile,
@@ -189,6 +190,8 @@ class FakeBackend:
             call["oci_mediatypes"] = oci_mediatypes
         if metadata_file is not None:
             call["metadata_file"] = metadata_file
+        if extra_tags:
+            call["extra_tags"] = tuple(extra_tags)
         self.calls.append(call)
         if self._error is not None:
             raise self._error

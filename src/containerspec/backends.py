@@ -43,6 +43,7 @@ from containerspec.validation import (
     validate_buildx_cache_spec,
     validate_platform,
     validate_tagged_image_ref,
+    validate_tagged_image_refs,
     validate_tuple,
 )
 
@@ -183,6 +184,7 @@ class BuildBackend(Protocol):
         push: bool = False,
         oci_mediatypes: bool | None = None,
         metadata_file: str | None = None,
+        extra_tags: Sequence[str] = (),
     ) -> None:
         """Build ``dockerfile`` and export the requested output.
 
@@ -198,6 +200,13 @@ class BuildBackend(Protocol):
         media types or write Buildx's ``--metadata-file`` record. A backend that
         cannot honour a non-default value must reject it rather than silently
         dropping it.
+
+        ``extra_tags`` holds further ``<repository>:<tag>`` references to publish
+        alongside ``tag``, so a multi-tag push reaches every alias through one
+        export. It is a full reference rather than a bare tag suffix because the
+        builder receives references, not names. Built-in backends other than
+        :class:`BuildKitBackend` cannot publish several references from one build
+        and reject a non-empty value before touching the host.
 
         Implementations own the validation of their own capabilities: a backend
         that cannot honour ``no_cache_filter`` must reject a non-empty value
@@ -314,13 +323,15 @@ def ensure_export_options_supported(
     push: bool,
     oci_mediatypes: bool | None,
     metadata_file: str | None,
+    extra_tags: Sequence[str],
 ) -> None:
     """Fail closed when ``backend`` cannot honour image-export options.
 
-    Only a BuildKit backend can push a tagged image with explicit media types or
-    write Buildx's metadata record. Buildah and the classic Docker builder have
-    no equivalent, so they reject the options before any preflight, client, or
-    subprocess work rather than silently ignoring them.
+    Only a BuildKit backend can push a tagged image with explicit media types,
+    write Buildx's metadata record, or publish several references from one
+    build. Buildah and the classic Docker builder have no equivalent, so they
+    reject the options before any preflight, client, or subprocess work rather
+    than silently ignoring them.
     """
     requested = [
         option
@@ -328,6 +339,7 @@ def ensure_export_options_supported(
             ("push", push),
             ("oci_mediatypes", oci_mediatypes is not None),
             ("metadata_file", metadata_file is not None),
+            ("extra_tags", bool(extra_tags)),
         )
         if enabled
     ]
@@ -498,16 +510,26 @@ def _format_buildx_output(output_type: str, output_path: str | None) -> str:
     return buffer.getvalue()
 
 
-def _format_buildx_image_output(*, tag: str, push: bool, oci_mediatypes: bool | None) -> str:
-    """Format a ``type=image`` Buildx ``--output`` record for one tagged reference.
+def _format_buildx_image_output(
+    *, tag: str, extra_tags: Sequence[str], push: bool, oci_mediatypes: bool | None
+) -> str:
+    """Format a ``type=image`` Buildx ``--output`` record for tagged references.
 
-    The image reference travels in the ``name=`` attribute, so the caller must
-    not also pass ``--tag``: Buildx merges that flag into the same attribute
-    and would overwrite the validated reference. ``push=true`` and
-    ``oci-mediatypes`` are emitted only when requested, leaving Buildx's defaults
-    (push off, its native media types) intact.
+    The image references travel together in the ``name=`` attribute, so the
+    caller must not also pass ``--tag``: Buildx merges that flag into the same
+    attribute and would overwrite the validated references. ``tag`` comes first
+    and ``extra_tags`` follow in first-seen order, so the record stays
+    deterministic and a single reference emits the same bytes as before.
+
+    Buildx parses the record as CSV, so several references share the attribute as
+    a comma-separated list that ``csv.writer`` quotes as one field. That produces
+    ``type=image,"name=<ref1>,<ref2>",push=true`` rather than an unquoted field
+    Buildx would split into separate ones. ``push=true`` and ``oci-mediatypes``
+    are emitted only when requested, leaving Buildx's defaults (push off, its
+    native media types) intact.
     """
-    attributes = ["type=image", f"name={tag}"]
+    names = tuple(dict.fromkeys((tag, *extra_tags)))
+    attributes = ["type=image", f"name={','.join(names)}"]
     if push:
         attributes.append("push=true")
     if oci_mediatypes is not None:
@@ -796,13 +818,25 @@ class BuildKitBackend:
         push: bool = False,
         oci_mediatypes: bool | None = None,
         metadata_file: str | None = None,
+        extra_tags: Sequence[str] = (),
     ) -> None:
         """Build ``dockerfile`` with ``docker buildx build``.
 
-        ``output_type="image"`` places the reference named by ``tag`` in the
-        output record, honouring ``push`` and ``oci_mediatypes``, and therefore
-        omits ``--tag``; every other output type keeps the local export form. A
-        ``metadata_file`` writes Buildx's JSON build record to a caller-owned path.
+        ``output_type="image"`` places the references named by ``tag`` and
+        ``extra_tags`` in the output record, honouring ``push`` and
+        ``oci_mediatypes``, and therefore omits ``--tag``; every other output type
+        keeps the local export form. ``extra_tags`` holds further
+        ``<repository>:<tag>`` references to publish from the same build, so all
+        of them resolve to the same image manifest. Buildx exports a multi-tag
+        record at finalize time and publishes the references one after another,
+        so a failed or cancelled push can leave a subset of the tags updated;
+        this backend performs no rollback. Nothing else can consume a second
+        reference, so a non-empty value is rejected for any other output type
+        before a temporary Dockerfile is written or Buildx runs.
+
+        A ``metadata_file`` writes Buildx's JSON build record to a caller-owned
+        path. ``extra_tags`` entries are validated up front alongside every other
+        invocation input, so a malformed reference fails before any host work.
         """
         options = _validated_solve_options(
             build_args=build_args,
@@ -815,6 +849,7 @@ class BuildKitBackend:
             push=push, oci_mediatypes=oci_mediatypes
         )
         validated_metadata_file = _validated_metadata_file(metadata_file)
+        validated_extra_tags = validate_tagged_image_refs(extra_tags)
         if output_type == "image":
             if output_path is not None:
                 raise SpecValidationError(
@@ -828,9 +863,16 @@ class BuildKitBackend:
                 sbom=self.sbom,
             )
             output_val = _format_buildx_image_output(
-                tag=tag, push=validated_push, oci_mediatypes=validated_oci_mediatypes
+                tag=tag,
+                extra_tags=validated_extra_tags,
+                push=validated_push,
+                oci_mediatypes=validated_oci_mediatypes,
             )
         else:
+            if validated_extra_tags:
+                raise SpecValidationError(
+                    f"BuildKitBackend extra_tags requires output_type='image', got {output_type!r}"
+                )
             if validated_push:
                 raise SpecValidationError(
                     f"BuildKitBackend push=True requires output_type='image', got {output_type!r}"
@@ -942,6 +984,7 @@ class BuildahBackend:
         push: bool = False,
         oci_mediatypes: bool | None = None,
         metadata_file: str | None = None,
+        extra_tags: Sequence[str] = (),
     ) -> None:
         """Build ``dockerfile`` and export it through ``buildah``.
 
@@ -957,8 +1000,9 @@ class BuildahBackend:
         ``--no-cache``. A non-empty ``no_cache_filter`` is rejected with
         :class:`SpecValidationError` before ``buildah`` is probed: this backend
         does not enable ``--layers``, which Buildah's per-stage filter requires.
-        Image export options (``push``, ``oci_mediatypes``, ``metadata_file``)
-        are rejected the same way because Buildah has no equivalent.
+        Image export options (``push``, ``oci_mediatypes``, ``metadata_file``,
+        ``extra_tags``) are rejected the same way because Buildah has no
+        equivalent.
         """
         options = _validated_solve_options(
             build_args=build_args,
@@ -970,11 +1014,13 @@ class BuildahBackend:
         validated_push, validated_oci_mediatypes = _validated_export_controls(
             push=push, oci_mediatypes=oci_mediatypes
         )
+        validated_extra_tags = validate_tagged_image_refs(extra_tags)
         ensure_export_options_supported(
             self,
             push=validated_push,
             oci_mediatypes=validated_oci_mediatypes,
             metadata_file=metadata_file,
+            extra_tags=validated_extra_tags,
         )
         ensure_no_cache_filter_supported(self, options.no_cache_filter)
 
@@ -1184,6 +1230,7 @@ class DockerBackend:
         push: bool = False,
         oci_mediatypes: bool | None = None,
         metadata_file: str | None = None,
+        extra_tags: Sequence[str] = (),
         client: Any = None,
     ) -> None:
         """Build ``dockerfile`` with docker-py's classic builder.
@@ -1192,8 +1239,8 @@ class DockerBackend:
         ``nocache=True``. A non-empty ``no_cache_filter`` is rejected with
         :class:`SpecValidationError` before any Docker client is opened: the
         classic builder has no per-stage cache equivalent. Image export options
-        (``push``, ``oci_mediatypes``, ``metadata_file``) are rejected the same
-        way because the classic builder cannot honour them.
+        (``push``, ``oci_mediatypes``, ``metadata_file``, ``extra_tags``) are
+        rejected the same way because the classic builder cannot honour them.
         """
         options = _validated_solve_options(
             build_args=build_args,
@@ -1205,11 +1252,13 @@ class DockerBackend:
         validated_push, validated_oci_mediatypes = _validated_export_controls(
             push=push, oci_mediatypes=oci_mediatypes
         )
+        validated_extra_tags = validate_tagged_image_refs(extra_tags)
         ensure_export_options_supported(
             self,
             push=validated_push,
             oci_mediatypes=validated_oci_mediatypes,
             metadata_file=metadata_file,
+            extra_tags=validated_extra_tags,
         )
         ensure_no_cache_filter_supported(self, options.no_cache_filter)
         if output_type != "docker":

@@ -38,7 +38,7 @@ from containerspec.backends import (
     close_docker_client,
     ensure_copy_parents_supported,
 )
-from tests.conftest import FakeClock, log_records, make_proc
+from tests.conftest import FakeBackend, FakeClock, log_records, make_proc
 
 
 def _ok_proc(*_args: object, **_kwargs: object) -> MagicMock:
@@ -80,6 +80,28 @@ def rootless_buildah() -> Iterator[None]:
         BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=True
     ):
         yield
+
+
+class TestFakeBackend:
+    @pytest.mark.asyncio
+    async def test_records_only_non_empty_extra_tags_and_isolates_the_caller_list(self) -> None:
+        backend = FakeBackend()
+        extra_tags = ["ghcr.io/acme/app:latest"]
+        call = {
+            "dockerfile": "FROM base\n",
+            "tag": "ghcr.io/acme/app:v1",
+            "output_type": "image",
+            "output_path": None,
+            "labels": {},
+            "pull": False,
+        }
+
+        await backend.solve_and_export(**call, extra_tags=extra_tags)
+        extra_tags.append("ghcr.io/acme/app:dev")
+        await backend.solve_and_export(**call, extra_tags=[])
+
+        assert backend.calls[0]["extra_tags"] == ("ghcr.io/acme/app:latest",)
+        assert "extra_tags" not in backend.calls[1]
 
 
 class TestBuildKitBackend:
@@ -874,6 +896,188 @@ class TestBuildKitImageExport:
         assert cmd[cmd.index("--output") + 1] == "type=image,name=ghcr.io/acme/app:v1"
         assert "--tag" not in cmd
 
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_publishes_extra_tags_in_one_quoted_name_field(
+        self, mock_exec: MagicMock
+    ) -> None:
+        import csv
+
+        mock_exec.side_effect = _ok_proc
+        primary = "ghcr.io/acme/app:v1"
+        extras = ("ghcr.io/acme/app:latest", "ghcr.io/acme/app:1.2.3")
+
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag=primary,
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+            push=True,
+            extra_tags=extras,
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        output = cmd[cmd.index("--output") + 1]
+        # Buildx parses the record as CSV, so the whole name field is quoted and
+        # stays one field rather than splitting at the embedded commas.
+        assert list(csv.reader([output])) == [
+            ["type=image", f"name={primary},{extras[0]},{extras[1]}", "push=true"]
+        ]
+        assert output == (
+            'type=image,"name=ghcr.io/acme/app:v1,ghcr.io/acme/app:latest,'
+            'ghcr.io/acme/app:1.2.3",push=true'
+        )
+        assert "--tag" not in cmd
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_collapses_extra_tags_overlapping_the_primary_reference(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="ghcr.io/acme/app:v1",
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+            push=True,
+            extra_tags=("ghcr.io/acme/app:v1", "ghcr.io/acme/app:v1"),
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == "type=image,name=ghcr.io/acme/app:v1,push=true"
+
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_deduplicates_extra_tags_in_first_seen_order(
+        self, mock_exec: MagicMock
+    ) -> None:
+        mock_exec.side_effect = _ok_proc
+
+        await BuildKitBackend().solve_and_export(
+            dockerfile="FROM base\n",
+            tag="ghcr.io/acme/app:v1",
+            output_type="image",
+            output_path=None,
+            labels={},
+            pull=False,
+            extra_tags=(
+                "ghcr.io/acme/app:latest",
+                "ghcr.io/acme/app:zeta",
+                "ghcr.io/acme/app:latest",
+            ),
+        )
+
+        cmd = list(mock_exec.call_args.args)
+        assert cmd[cmd.index("--output") + 1] == (
+            'type=image,"name=ghcr.io/acme/app:v1,ghcr.io/acme/app:latest,ghcr.io/acme/app:zeta"'
+        )
+
+    @pytest.mark.parametrize(
+        "extra_tags",
+        [
+            pytest.param(("ghcr.io/acme/app",), id="untagged"),
+            pytest.param(("ghcr.io/acme/app@sha256:" + "a" * 64,), id="digest"),
+            pytest.param(("ghcr.io/acme/app:v 1",), id="invalid-tag"),
+            pytest.param((123,), id="non-string"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_rejects_a_malformed_extra_tag_before_host_work(
+        self, mock_exec: MagicMock, extra_tags: tuple[object, ...]
+    ) -> None:
+        with (
+            patch(
+                "containerspec.backends._temp_dockerfile",
+                side_effect=AssertionError("temp Dockerfile must not be written"),
+            ) as write_temp,
+            pytest.raises(SpecValidationError, match="extra_tags entry"),
+        ):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+                extra_tags=extra_tags,  # type: ignore[arg-type]
+            )
+
+        write_temp.assert_not_called()
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "extra_tags",
+        [
+            pytest.param("ghcr.io/acme/app:v1", id="bare-string"),
+            pytest.param({"ghcr.io/acme/app:v1"}, id="set"),
+            pytest.param({"ghcr.io/acme/app:v1": "x"}, id="mapping"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_image_output_rejects_a_non_sequence_extra_tags_container(
+        self, mock_exec: MagicMock, extra_tags: object
+    ) -> None:
+        with (
+            patch(
+                "containerspec.backends._temp_dockerfile",
+                side_effect=AssertionError("temp Dockerfile must not be written"),
+            ) as write_temp,
+            pytest.raises(TypeError, match="must be a sequence of tagged image references"),
+        ):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="ghcr.io/acme/app:v1",
+                output_type="image",
+                output_path=None,
+                labels={},
+                pull=False,
+                extra_tags=extra_tags,  # type: ignore[arg-type]
+            )
+
+        write_temp.assert_not_called()
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("output_type", "output_path"),
+        [
+            pytest.param("docker", None, id="docker"),
+            pytest.param("oci", "/tmp/out.tar", id="oci"),
+            pytest.param("local", "/tmp/rootfs", id="local"),
+        ],
+    )
+    @patch("containerspec.backends.asyncio.create_subprocess_exec")
+    @pytest.mark.asyncio
+    async def test_non_image_output_rejects_extra_tags_before_host_work(
+        self, mock_exec: MagicMock, output_type: str, output_path: str | None
+    ) -> None:
+        with (
+            patch(
+                "containerspec.backends._temp_dockerfile",
+                side_effect=AssertionError("temp Dockerfile must not be written"),
+            ) as write_temp,
+            pytest.raises(SpecValidationError, match=r"extra_tags.*output_type='image'"),
+        ):
+            await BuildKitBackend().solve_and_export(
+                dockerfile="FROM base\n",
+                tag="x:sha-abc",
+                output_type=output_type,
+                output_path=output_path,
+                labels={},
+                pull=False,
+                extra_tags=("ghcr.io/acme/app:v1",),
+            )
+
+        write_temp.assert_not_called()
+        mock_exec.assert_not_called()
+
     @pytest.mark.parametrize(
         ("push", "oci_mediatypes", "expected_attributes"),
         [
@@ -1115,14 +1319,46 @@ class TestImageExportOptionsOnLocalBackends:
         ],
     )
     @pytest.mark.parametrize(
-        ("options", "match"),
+        ("options", "error", "match"),
         [
-            pytest.param({"push": True}, "push", id="push"),
-            pytest.param({"oci_mediatypes": True}, "oci_mediatypes", id="oci-true"),
-            pytest.param({"oci_mediatypes": False}, "oci_mediatypes", id="oci-false"),
-            pytest.param({"metadata_file": "/tmp/metadata.json"}, "metadata_file", id="metadata"),
-            pytest.param({"push": 1}, "push", id="push-not-bool"),
-            pytest.param({"oci_mediatypes": "false"}, "oci_mediatypes", id="oci-not-bool"),
+            pytest.param({"push": True}, SpecValidationError, "push", id="push"),
+            pytest.param(
+                {"oci_mediatypes": True}, SpecValidationError, "oci_mediatypes", id="oci-true"
+            ),
+            pytest.param(
+                {"oci_mediatypes": False}, SpecValidationError, "oci_mediatypes", id="oci-false"
+            ),
+            pytest.param(
+                {"metadata_file": "/tmp/metadata.json"},
+                SpecValidationError,
+                "metadata_file",
+                id="metadata",
+            ),
+            pytest.param(
+                {"extra_tags": ("ghcr.io/acme/app:v1",)},
+                SpecValidationError,
+                "extra_tags",
+                id="extra-tags",
+            ),
+            pytest.param(
+                {"extra_tags": ("ghcr.io/acme/app",)},
+                SpecValidationError,
+                "extra_tags entry",
+                id="extra-tags-untagged",
+            ),
+            pytest.param(
+                {"extra_tags": "ghcr.io/acme/app:v1"},
+                TypeError,
+                "must be a sequence of tagged image references",
+                id="extra-tags-bare-string",
+            ),
+            pytest.param({"push": 1}, SpecValidationError, "push", id="push-not-bool"),
+            pytest.param(
+                {"oci_mediatypes": "false"},
+                SpecValidationError,
+                "oci_mediatypes",
+                id="oci-not-bool",
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -1132,6 +1368,7 @@ class TestImageExportOptionsOnLocalBackends:
         output_type: str,
         output_path: str | None,
         options: dict[str, Any],
+        error: type[Exception],
         match: str,
     ) -> None:
         with (
@@ -1147,7 +1384,7 @@ class TestImageExportOptionsOnLocalBackends:
                 "containerspec.backends.asyncio.create_subprocess_exec",
                 side_effect=AssertionError("no subprocess may run"),
             ),
-            pytest.raises(SpecValidationError, match=match),
+            pytest.raises(error, match=match),
         ):
             await backend.solve_and_export(
                 dockerfile="FROM base\n",

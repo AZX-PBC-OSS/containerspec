@@ -1724,7 +1724,7 @@ class TestRegistryTarget:
             name="registry.example.com/team/app", tag="v1", extra_tags=("latest",)
         )
 
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="extra_tags"):
             await target.export(
                 dockerfile="FROM base\n",
                 tag="registry.example.com/team/app:v1",

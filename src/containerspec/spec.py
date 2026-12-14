@@ -2573,8 +2573,9 @@ class ImageSpec:
         resolved tag. Buildx publishes the names one after another when the
         build finalizes, so a failed or cancelled push can leave a subset of the
         tags updated and ContainerSpec performs no rollback. The extra
-        references appear on ``containerspec.build.pushed`` and
-        ``containerspec.build.complete``, each masked where the tag spells a
+        references appear on ``containerspec.build.pushed``,
+        ``containerspec.build.complete``, ``containerspec.build.failed``, and
+        ``containerspec.build.cancelled``, each masked where the tag spells a
         value the build already treats as sensitive.
 
         A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is

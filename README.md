@@ -2367,9 +2367,10 @@ rather than running directly without recreating the build context.
 > author strings stay intact in build logs.
 >
 > An `extra_tags` alias the build has no other reason to treat as sensitive stays
-> readable in `containerspec.build.pushed`, `containerspec.build.complete`, and
-> Buildx argv, because the published tags are the audit trail of which references
-> a push updated. `extra_tags` is not a secret channel.
+> readable in `containerspec.build.pushed`, `containerspec.build.complete`,
+> `containerspec.build.failed`, `containerspec.build.cancelled`, and Buildx
+> argv, because the published tags are the audit trail of which references a
+> push may have updated. `extra_tags` is not a secret channel.
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a

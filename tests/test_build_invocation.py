@@ -2060,7 +2060,7 @@ class TestRegistryPushBuild:
         (pushed,) = log_records(caplog, "containerspec.build.pushed")
         assert getattr(pushed, "extra_tags", None) == ["registry.example.com/team/app:latest"]
         (failed,) = log_records(caplog, "containerspec.build.failed")
-        assert not hasattr(failed, "extra_tags")
+        assert getattr(failed, "extra_tags", None) == ["registry.example.com/team/app:latest"]
         assert log_records(caplog, "containerspec.build.complete") == []
 
     @pytest.mark.asyncio
@@ -2131,8 +2131,75 @@ class TestRegistryPushBuild:
 
         (cancelled,) = log_records(caplog, "containerspec.build.cancelled")
         assert getattr(cancelled, "hash", None) == expected_hash
-        assert not hasattr(cancelled, "extra_tags")
+        assert getattr(cancelled, "extra_tags", None) == [
+            "registry.example.com/<redacted>/app:latest"
+        ]
         assert log_records(caplog, "containerspec.build.complete") == []
+
+    @pytest.mark.asyncio
+    async def test_mid_export_cancellation_logs_cancelled_with_redacted_extra_tags(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "topsecretrepo1234"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        target = RegistryTarget(
+            name=f"registry.example.com/{secret}/app", tag="v1", extra_tags=("latest", "v1")
+        )
+        expected_hash = spec.content_hash()[:16]
+        entered = asyncio.Event()
+
+        async def cancel_mid_export(**_call: object) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            task = asyncio.create_task(
+                spec.build(target, backend=FakeBackend(on_export=cancel_mid_export))
+            )
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert log_records(caplog, "containerspec.build.pushed") == []
+        assert log_records(caplog, "containerspec.build.failed") == []
+        assert log_records(caplog, "containerspec.build.complete") == []
+        (cancelled,) = log_records(caplog, "containerspec.build.cancelled")
+        assert getattr(cancelled, "hash", None) == expected_hash
+        assert getattr(cancelled, "tag", None) == "registry.example.com/<redacted>/app:v1"
+        assert getattr(cancelled, "extra_tags", None) == [
+            "registry.example.com/<redacted>/app:latest"
+        ]
+        assert secret not in str(cancelled.__dict__)
+
+    @pytest.mark.asyncio
+    async def test_non_build_error_export_failure_logs_failed_with_redacted_extra_tags(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "topsecretrepo1234"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        target = RegistryTarget(
+            name=f"registry.example.com/{secret}/app", tag="v1", extra_tags=("latest", "v1")
+        )
+        expected_hash = spec.content_hash()[:16]
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(BuildError, match="registry connection reset"),
+        ):
+            await spec.build(
+                target,
+                backend=FakeBackend(error=RuntimeError("registry connection reset")),
+            )
+
+        assert log_records(caplog, "containerspec.build.pushed") == []
+        assert log_records(caplog, "containerspec.build.complete") == []
+        (failed,) = log_records(caplog, "containerspec.build.failed")
+        assert getattr(failed, "hash", None) == expected_hash
+        assert getattr(failed, "tag", None) == "registry.example.com/<redacted>/app:v1"
+        assert getattr(failed, "extra_tags", None) == ["registry.example.com/<redacted>/app:latest"]
+        assert not hasattr(failed, "cmd")
+        assert secret not in str(failed.__dict__)
 
 
 class TestCacheFilterBackendSupport:

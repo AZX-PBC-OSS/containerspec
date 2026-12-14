@@ -1105,9 +1105,10 @@ async def execute_build(
     disabled attestations) is checked in the same pre-staging window. Effective
     ``extra_tags`` are forwarded to the backend export as full references, so
     one push publishes every tag. The tags are reported on
-    ``containerspec.build.pushed`` and ``containerspec.build.complete`` without
-    ever needing a Docker client. A ``DockerTarget`` build also resolves its tag
-    through ``resolve_tag()``; an
+    ``containerspec.build.pushed``, ``containerspec.build.complete``,
+    ``containerspec.build.failed``, and ``containerspec.build.cancelled``
+    without ever needing a Docker client. A ``DockerTarget`` build also resolves
+    its tag through ``resolve_tag()``; an
     explicit local tag bypasses the local target cache for the same reason,
     because a cached image under a mutable reference would not describe this
     build. A content-hashed ``DockerTarget`` stays cacheable, and its cache lookup
@@ -1115,8 +1116,9 @@ async def execute_build(
     target's ``attach_spec_label`` policy. A ``DockerTarget`` with effective
     ``extra_tags`` applies them to the image a cache hit returns, on a worker
     thread leasing the client, before the hit is reported; a tagging failure is a
-    build failure. ``containerspec.build.cache_hit`` and
-    ``containerspec.build.complete`` carry the extra aliases through output
+    build failure. ``containerspec.build.cache_hit``,
+    ``containerspec.build.complete``, ``containerspec.build.failed``, and
+    ``containerspec.build.cancelled`` carry the extra aliases through output
     redaction only when the target declares effective ones.
 
     Blocking Docker client, digest lookup, cache check, and build-context
@@ -1407,6 +1409,7 @@ async def execute_build(
                     "tag": redact_text(tag),
                     "target": target_name,
                     "error": summary,
+                    **extra_tag_log_fields(effective_extra_tags, repository=resolved_target.name),
                 }
                 if resolved_stage.declared_name is not None:
                     error_extra["target_stage"] = resolved_stage.declared_name
@@ -1659,6 +1662,9 @@ async def execute_build(
                             "hash": hash_16,
                             "tag": redact_text(tag),
                             "target": target_name,
+                            **extra_tag_log_fields(
+                                effective_extra_tags, repository=resolved_target.name
+                            ),
                         },
                     )
                 raise

@@ -21,8 +21,12 @@ reuse the same configuration without rebuilding from scratch.
   `copy_from_image()` for external registry images); stage changes bust the
   runtime cache. Both copy methods take `expand=True` to allow strict `$NAME` /
   `${NAME}` build-time variables in `src` while `dest` and the image reference
-  stay literal. BuildKit expands an unset variable to an empty string rather
-  than failing the build. `build(..., target_stage=...)` builds a single named stage
+  stay literal; declare each variable in the stage with `arg()` (omitting it
+  keeps `--build-arg` out of stage scope), because BuildKit substitutes an empty
+  string for an unset variable and collapses adjacent separators (a mid-path
+  reference like `/app/$APP/dist` -> `/app/dist` can fail when that path is
+  missing, whereas a trailing reference like `/out/$APP` -> `/out/` widens the
+  copy to the entire parent directory). `build(..., target_stage=...)` builds a single named stage
   instead (matched case-insensitively; its tag hashes the selected stage and its
   transitive upstream stages with any suppressed inner `stage_name` removed plus
   the file-global `ARG` prelude, matching a standalone build for the standard

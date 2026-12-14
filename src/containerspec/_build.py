@@ -667,11 +667,13 @@ def collect_output_redactions(
 
     Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
     its transitive stages (a targeted build passes the selected stage's spec, so
-    only stages it can render contribute), the merged file-global ``ARG``
-    prelude, every ``build_args`` value, sensitive runtime target ``labels``
-    (``DockerTarget`` and ``RegistryTarget``), and credential-shaped values in
-    the Buildx CSV values this build passes: external cache specifications and
-    string ``provenance`` / ``sbom`` attestation attributes.
+    only stages it can render contribute, while the merged file-global ``ARG``
+    prelude still includes declarations projected from sibling or downstream
+    stages on a targeted build or ``DockerfileSpec`` handle), every
+    ``build_args`` value, sensitive runtime target ``labels`` (``DockerTarget``
+    and ``RegistryTarget``), and credential-shaped values in the Buildx CSV
+    values this build passes: external cache specifications and string
+    ``provenance`` / ``sbom`` attestation attributes.
 
     Diagnostics are redacted through both recognized directive/flag forms and
     the bare value where the key is credential-shaped or the value is long
@@ -810,8 +812,9 @@ def collect_output_redactions(
                 )
             _add_json_pair("default", arg.default)
 
-    candidates = _graph.collected_specs(spec)
-    for arg in _graph.collect_global_args(candidates):
+    stages = _graph.collect_stages(spec)
+    candidates = (*(stage.spec for stage in stages), spec)
+    for arg in _graph.effective_global_args(spec, stages):
         _add_arg_redaction(arg, include_comment=False)
 
     for candidate in candidates:

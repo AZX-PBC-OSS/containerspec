@@ -956,10 +956,13 @@ runtime = (
 
 The generated `COPY --from=builder /app/$APP/dist ...` line is left verbatim for
 the builder to expand against the `ARG` and `ENV` values in scope before the
-copy. Declare the name with `arg()` and supply a value through
-`build(build_args=...)` or `--build-arg` passed to an external builder. BuildKit
-expands an unset variable to an empty string rather than failing the build, so a
-missing declaration silently narrows the copied path.
+copy. Declare the name in the stage with `arg()` and supply a value through
+`build(build_args=...)` or `--build-arg` passed to an external builder (omitting
+the in-stage `arg()` keeps `--build-arg` out of stage scope). BuildKit expands
+an unset variable to an empty string and collapses adjacent separators: a
+mid-path reference (`/app/$APP/dist` -> `/app/dist`) can fail the build when the
+shortened path does not exist, whereas a trailing reference (`/out/$APP` ->
+`/out/`) widens the copy to the entire parent directory.
 
 `expand=True` is part of the layer's canonical identity: it emits
 `, expand=True` in the generated `# copy_from_stage(...)` annotation and changes

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import (
+    Arg,
     BindMount,
     CacheMount,
     DockerfileSpec,
@@ -1638,6 +1639,67 @@ class TestPresentationOnlyFormattingHash:
         assert "# API target." in df.to_dockerfile()
         assert df.stage("api").spec.content_hash(client=None) == plain.content_hash(client=None)
         assert df.stage("api").spec.tag("app", client=None) == plain.tag("app", client=None)
+
+    def test_upstream_and_downstream_stage_and_instruction_comments_leave_composed_identity_unchanged(
+        self,
+    ) -> None:
+        def compose(
+            *,
+            builder_stage_comment: str | None = None,
+            builder_instruction_comment: str | None = None,
+            runtime_stage_comment: str | None = None,
+            runtime_instruction_comment: str | None = None,
+        ) -> DockerfileSpec:
+            builder = ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment=builder_stage_comment
+            )
+            if builder_instruction_comment is not None:
+                builder = builder.comment(builder_instruction_comment)
+            builder_stage = builder.run_commands("mkdir -p /out/apps/app1").with_stage("builder")
+
+            runtime = ImageSpec.from_registry(
+                "alpine:3.20", pin_digest=False, comment=runtime_stage_comment
+            ).arg("APP")
+            if runtime_instruction_comment is not None:
+                runtime = runtime.comment(runtime_instruction_comment)
+            runtime_stage = (
+                runtime.copy_from_stage(
+                    builder_stage, "/out/apps/$APP/hello.txt", "/srv/", expand=True
+                )
+                .entrypoint([])
+                .with_stage("runtime")
+            )
+            return DockerfileSpec.from_stages(runtime_stage, global_args=[Arg("APP", "app1")])
+
+        plain_df = compose()
+        commented_df = compose(
+            builder_stage_comment="Builder rationale.",
+            builder_instruction_comment="Stage workspace preparation.",
+            runtime_stage_comment="Runtime rationale.",
+            runtime_instruction_comment="Expanded copy rationale.",
+        )
+        edited_df = compose(
+            builder_stage_comment="Edited builder rationale.",
+            builder_instruction_comment="Edited preparation step.",
+            runtime_stage_comment="Edited runtime rationale.",
+            runtime_instruction_comment="Edited copy rationale.",
+        )
+
+        assert plain_df.to_dockerfile(comments=False) != commented_df.to_dockerfile(comments=False)
+        assert commented_df.to_dockerfile(comments=False) != edited_df.to_dockerfile(comments=False)
+
+        plain = plain_df.stage("runtime").spec
+        commented = commented_df.stage("runtime").spec
+        edited = edited_df.stage("runtime").spec
+
+        plain_payload = plain._canonical_payload(client=None)
+        for variant in (commented, edited):
+            variant_payload = variant._canonical_payload(client=None)
+            assert variant._canonical_json(client=None) == plain._canonical_json(client=None)
+            assert variant_payload["stages"] == plain_payload["stages"]
+            assert variant_payload["render_sha256"] == plain_payload["render_sha256"]
+            assert variant.content_hash(client=None) == plain.content_hash(client=None)
+            assert variant.tag("app", client=None) == plain.tag("app", client=None)
 
 
 class TestAddPythonUvPinHash:

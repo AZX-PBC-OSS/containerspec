@@ -201,9 +201,13 @@ Only those two reference forms are accepted; shell expansion modifiers such as
 `${APP:-fallback}`, command substitution, a lone `$`, quotes, backslashes,
 whitespace, and newlines raise `ValueError`. `dest` and a `copy_from_image()`
 image reference always stay literal. Each reference resolves from the `ARG` and
-`ENV` values in scope before the copy; declare it with `arg()` and supply a
-value through `build(build_args=...)`. BuildKit expands an unset variable to an
-empty string, so a missing declaration silently narrows the copied path.
+`ENV` values in scope before the copy; declare it in the stage with `arg()` and
+supply a value through `build(build_args=...)` or `--build-arg` (omitting the
+in-stage `arg()` keeps `--build-arg` out of stage scope). BuildKit expands an
+unset variable to an empty string and collapses adjacent separators: a mid-path
+reference (`/app/$APP/dist` -> `/app/dist`) can fail the build when the
+shortened path does not exist, whereas a trailing reference (`/out/$APP` ->
+`/out/`) widens the copy to the entire parent directory.
 Because `expand=True` is part of the layer's identity, it changes
 `content_hash()` and appears as `, expand=True` in the generated comment, while
 the default `expand=False` keeps existing specs byte-identical.
@@ -359,8 +363,9 @@ assert rebuilt.cached is False
   suppressed inner `stage_name` removed, so a targeted build's tag matches
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
   and matches a standalone build of the stage for the standard `stage_name=None`
-  `.with_stage(...)` idiom (while differing if a nested spec carries its own
-  `stage_name`). The file-global `ARG` prelude is the one shared exception: it
+  `.with_stage(...)` idiom when the file declares no global `ARG` (while
+  differing if a nested spec carries its own `stage_name`). The file-global
+  `ARG` prelude is the one shared exception: it
   belongs to the whole file, so changing a global `ARG` on any stage invalidates
   every target's identity. The targeted build still renders that same prelude,
   so its Dockerfile and hash stay consistent with the committed whole file; the

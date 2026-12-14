@@ -195,10 +195,12 @@ class DockerfileSpec:
     ``global_args`` declares file-global ``ARG`` defaults rendered once before
     the first ``FROM``. Construction merges them with every declaration in the
     emitted stages, stores that merged prelude back on ``global_args``, and
-    binds it to every target handle, so ``df.stage("api").spec.build()``
-    renders the same prelude as ``df.to_dockerfile()``. Declarations are shared
-    but never injected into a stage: use ``ImageSpec.arg()`` inside a stage to
-    bring a global ``ARG`` into its scope.
+    projects it onto every target handle, so ``df.stage("api").spec.build()``
+    renders the same prelude as ``df.to_dockerfile()``. Each target handle keeps
+    its own authored ``ImageSpec.global_args``, so reusing a handle in another
+    composition does not carry sibling or file-level declarations forward.
+    Declarations are shared but never injected into a stage: use
+    ``ImageSpec.arg()`` inside a stage to bring a global ``ARG`` into its scope.
     """
 
     targets: tuple[StageSpec, ...]
@@ -230,7 +232,7 @@ class DockerfileSpec:
         object.__setattr__(
             self,
             "targets",
-            _graph.normalize_emitted_stages(self.targets, global_args=effective_globals),
+            _graph.normalize_emitted_stages(self.targets, projected_global_args=effective_globals),
         )
         object.__setattr__(self, "global_args", effective_globals)
 
@@ -506,6 +508,13 @@ class ImageSpec:
     _layer_comments: tuple[tuple[int, tuple[str, ...]], ...] = field(
         default=(), repr=False, compare=False
     )
+    # File-global ARG prelude projected from an owning DockerfileSpec or
+    # targeted subgraph. Kept separate from authored ``global_args`` and outside
+    # equality so handles render, hash, and redact the originating file's
+    # prelude without leaking sibling declarations when reused elsewhere.
+    _projected_global_args: tuple[Arg, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
@@ -520,6 +529,11 @@ class ImageSpec:
         validate_tuple(self.layers, field="layers")
         validate_tuple(self.stages, field="stages")
         object.__setattr__(self, "global_args", _graph.validate_global_args(self.global_args))
+        object.__setattr__(
+            self,
+            "_projected_global_args",
+            _graph.validate_global_args(self._projected_global_args, field="projected global_args"),
+        )
         validate_comment_metadata(
             self._stage_comment, self._layer_comments, layer_count=len(self.layers)
         )
@@ -633,10 +647,10 @@ class ImageSpec:
         return spec
 
     def _with(self, layer: AnyLayer) -> ImageSpec:
-        return replace(self, layers=(*self.layers, layer))
+        return replace(self, layers=(*self.layers, layer), _projected_global_args=())
 
     def _with_stage(self, stage: StageSpec) -> ImageSpec:
-        return replace(self, stages=(*self.stages, stage))
+        return replace(self, stages=(*self.stages, stage), _projected_global_args=())
 
     def _prepare_run_mounts(
         self,
@@ -681,7 +695,12 @@ class ImageSpec:
                 continue
             seen.add(key)
             unique.append(stage)
-        return replace(staged, stages=tuple(unique), layers=(*self.layers, build_layer(hashed)))
+        return replace(
+            staged,
+            stages=tuple(unique),
+            layers=(*self.layers, build_layer(hashed)),
+            _projected_global_args=(),
+        )
 
     def _inherit_bind_mount_context(self, mount: RunMount) -> RunMount:
         """Resolve a host bind's context root without touching stage or image mounts."""
@@ -1248,6 +1267,7 @@ class ImageSpec:
         updated = replace(
             self,
             global_args=(*self.global_args, Arg(name=name, default=default, expand=expand)),
+            _projected_global_args=(),
         )
         updated._collect_stages()
         return updated
@@ -1298,7 +1318,8 @@ class ImageSpec:
 
         Consecutive calls attach contiguously to the same slot. A comment attached
         after the last layer stays at the end of the stage, documenting the
-        image's final state instead of being dropped. ``text`` is a ``str`` or a
+        image's final state instead of being dropped, and attaches to the next
+        instruction if another layer is chained later. ``text`` is a ``str`` or a
         sequence of lines, normalized exactly like a ``to_dockerfile()`` header:
         blank lines become a bare ``#``, lines already starting with ``#`` are
         kept, and every other line is prefixed with ``# ``. A line that would
@@ -1974,12 +1995,17 @@ class ImageSpec:
         BuildKit, so ``buildkit=False`` rendering raises ``ValueError``.
 
         ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
-        build-time variable expansion, for sources such as ``/dist/$APP``; the
-        stage name and ``dest`` stay literal. Each reference resolves from the
-        ``ARG`` and ``ENV`` values in scope before the copy, so declare it with
-        ``arg()`` and supply a value through ``build(build_args=...)`` or
-        ``--build-arg``. BuildKit expands an unset variable to an empty string,
-        so a missing declaration narrows the copied path rather than failing.
+        build-time variable expansion, for sources such as ``/app/$APP/dist``;
+        the stage name and ``dest`` stay literal. Each reference resolves from
+        the ``ARG`` and ``ENV`` values in scope before the copy, so declare it
+        in the stage with ``arg()`` and supply a value through
+        ``build(build_args=...)`` or ``--build-arg`` (omitting the in-stage
+        ``arg()`` keeps ``--build-arg`` out of stage scope). BuildKit expands an
+        unset variable to an empty string and collapses adjacent separators: a
+        mid-path reference (``/app/$APP/dist`` -> ``/app/dist``) can fail the
+        build when the shortened path does not exist, whereas a trailing
+        reference (``/out/$APP`` -> ``/out/``) widens the copy to the entire
+        parent directory.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -2039,10 +2065,15 @@ class ImageSpec:
         ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
         build-time variable expansion; the image reference and ``dest`` stay
         literal. Each reference resolves from the ``ARG`` and ``ENV`` values in
-        scope before the copy, so declare it with ``arg()`` and supply a value
-        through ``build(build_args=...)`` or ``--build-arg``. BuildKit expands
-        an unset variable to an empty string, so a missing declaration narrows
-        the copied path rather than failing.
+        scope before the copy, so declare it in the stage with ``arg()`` and
+        supply a value through ``build(build_args=...)`` or ``--build-arg``
+        (omitting the in-stage ``arg()`` keeps ``--build-arg`` out of stage
+        scope). BuildKit expands an unset variable to an empty string and
+        collapses adjacent separators: a mid-path reference
+        (``/app/$APP/dist`` -> ``/app/dist``) can fail the build when the
+        shortened path does not exist, whereas a trailing reference
+        (``/out/$APP`` -> ``/out/``) widens the copy to the entire parent
+        directory.
         """
         normalized_src = _normalize_copy_src(src, method="copy_from_image")
         updated = self._with(
@@ -2539,10 +2570,11 @@ class ImageSpec:
         :meth:`content_hash`: the selected stage and its transitive upstream stages
         hash with any suppressed inner ``stage_name`` removed (matching direct
         standalone hashing for the standard ``stage_name=None``
-        ``.with_stage(...)`` idiom, while differing if a nested spec carries its
-        own ``stage_name``), and ignore downstream or sibling layer edits. A
-        file-global ``ARG`` prelude is shared by the whole file, so it joins every
-        targeted identity and a change to it on any stage changes the tag.
+        ``.with_stage(...)`` idiom when the file declares no global ``ARG``,
+        while differing if a nested spec carries its own ``stage_name``), and
+        ignore downstream or sibling layer edits. A file-global ``ARG`` prelude
+        is shared by the whole file, so it joins every targeted identity and a
+        change to it on any stage changes the tag.
         """
         if client is not None and resolved_digests is not None:
             raise SpecValidationError(

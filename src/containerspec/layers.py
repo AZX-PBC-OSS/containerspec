@@ -154,8 +154,8 @@ def _validate_command_sequence(commands: object, *, field: str) -> None:
 def _copy_src_paths(src: object, *, prefix: str, expand: bool = False) -> tuple[str, ...]:
     """Validate a copy layer's ``src`` container shape and return its source paths.
 
-    ``expand`` selects the stricter literal-or-variable source grammar; the
-    default keeps the plain ``COPY`` path allowlist.
+    ``expand=True`` widens the plain ``COPY`` path allowlist to allow strict
+    ``$NAME`` / ``${NAME}`` variable references; the default keeps literal paths.
     """
     raw_paths: tuple[object, ...]
     if isinstance(src, str):
@@ -1590,8 +1590,13 @@ class CopyFromStage(Layer):
 
     The stage name and the shared copy fields are validated at construction.
     ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}`` build-time
-    variable expansion; the stage name and ``dest`` stay literal. BuildKit
-    expands an unset variable to an empty string rather than failing the build.
+    variable expansion; the stage name and ``dest`` stay literal. Declare each
+    referenced variable in the stage with ``arg()`` (omitting it keeps
+    ``--build-arg`` out of stage scope): BuildKit substitutes an empty string
+    for an unset variable and collapses adjacent separators, so a mid-path
+    reference (``/app/$APP/dist`` -> ``/app/dist``) can fail the build when the
+    shortened path does not exist, whereas a trailing reference
+    (``/out/$APP`` -> ``/out/``) widens the copy to the entire parent directory.
     """
 
     stage_name: str
@@ -1621,8 +1626,13 @@ class CopyFromImage(Layer):
 
     The image reference and the shared copy fields are validated at construction.
     ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}`` build-time
-    variable expansion; the image reference and ``dest`` stay literal. BuildKit
-    expands an unset variable to an empty string rather than failing the build.
+    variable expansion; the image reference and ``dest`` stay literal. Declare
+    each referenced variable in the stage with ``arg()`` (omitting it keeps
+    ``--build-arg`` out of stage scope): BuildKit substitutes an empty string
+    for an unset variable and collapses adjacent separators, so a mid-path
+    reference (``/app/$APP/dist`` -> ``/app/dist``) can fail the build when the
+    shortened path does not exist, whereas a trailing reference
+    (``/out/$APP`` -> ``/out/``) widens the copy to the entire parent directory.
     """
 
     image: str

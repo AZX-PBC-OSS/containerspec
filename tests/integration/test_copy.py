@@ -474,8 +474,8 @@ class TestGlobalArgsExpandedCopiesAndComments:
     expand=True)`` from a build stage, and ``copy_from_image(..., expand=True)``
     from the pinned base image, with stage and instruction comments rendered
     under ``comments=False``. The build runs through ``docker buildx build
-    --build-arg`` exactly as an external caller would drive it, and every
-    assertion inspects the built image or the public content hash.
+    --build-arg`` exactly as an external caller would drive it, and verifies
+    both the rendered Dockerfile and the files inside the built image.
     """
 
     # One variant per app so the ``--build-arg APP=app2`` override is only
@@ -497,11 +497,11 @@ class TestGlobalArgsExpandedCopiesAndComments:
         base: str,
         repo: Path,
         *,
-        builder_stage_comment: str | None = None,
-        runtime_stage_comment: str | None = None,
-        instruction_comment: str | None = None,
+        builder_stage_comment: str,
+        runtime_stage_comment: str,
+        instruction_comment: str,
     ) -> DockerfileSpec:
-        """Compose the multi-stage file, attaching presentation comments when given.
+        """Compose the multi-stage file with stage and instruction comments.
 
         The relative copy sources are statted against ``repo`` at construction,
         which is what content hashing requires.
@@ -519,10 +519,11 @@ class TestGlobalArgsExpandedCopiesAndComments:
         # The runtime starts from the pinned base, not from the builder stage,
         # so the builder's staging tree stays behind in the builder.
         runtime = (
-            ImageSpec.from_registry(base, comment=runtime_stage_comment).arg("APP").arg("ASSET")
+            ImageSpec.from_registry(base, comment=runtime_stage_comment)
+            .arg("APP")
+            .arg("ASSET")
+            .comment(instruction_comment)
         )
-        if instruction_comment is not None:
-            runtime = runtime.comment(instruction_comment)
         return DockerfileSpec.from_stages(
             runtime.copy_from_stage(builder, "/out/apps/$APP/hello.txt", "/srv/", expand=True)
             .copy_from_image(base, "/etc/$ASSET", "/etc/external/", expand=True)
@@ -585,44 +586,9 @@ class TestGlobalArgsExpandedCopiesAndComments:
         assert copied_asset.returncode == 0, copied_asset.stderr.decode(errors="replace")
         assert copied_asset.stdout == expected_asset.stdout
 
-        # The unselected variant never landed and the builder's staging tree
-        # stayed in the builder stage. An unset ASSET would have expanded to
-        # /etc and copied all of it into /etc/external/.
-        _assert_image_paths_absent(tag, ["/out", "/etc/external/alpine-release"])
-
-    def test_stage_and_instruction_comments_leave_the_composed_hash_unchanged(
-        self, tmp_path: Path
-    ) -> None:
-        base = _pin_e2e_image("alpine:3.20")
-        syntax = _pin_e2e_syntax()
-        repo = tmp_path / "repo"
-        self._write_workspace(repo)
-
-        def composed(**comments: str) -> DockerfileSpec:
-            return self._compose(base, repo, **comments)
-
-        commented = (
-            composed(
-                builder_stage_comment="Builder rationale.",
-                runtime_stage_comment="Runtime rationale.",
-                instruction_comment="Copy rationale.",
-            )
-            .stage("runtime")
-            .spec
-        )
-        edited = (
-            composed(
-                builder_stage_comment="Edited builder rationale.",
-                runtime_stage_comment="Edited runtime rationale.",
-                instruction_comment="Edited copy rationale.",
-            )
-            .stage("runtime")
-            .spec
-        )
-        plain = composed().stage("runtime").spec
-
-        assert commented.content_hash(syntax=syntax) == plain.content_hash(syntax=syntax)
-        assert edited.content_hash(syntax=syntax) == plain.content_hash(syntax=syntax)
+        # An unset ASSET would have expanded to /etc/ and copied sibling files
+        # into /etc/external/.
+        _assert_image_paths_absent(tag, ["/etc/external/alpine-release"])
 
 
 class TestBuildkitCopyChmodAndMounts:

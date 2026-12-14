@@ -82,16 +82,19 @@ _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # but keep the caller's casing in the emitted Dockerfile.
 _STAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9._-]*", re.ASCII)
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
-_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
+_PATH_FIRST_CHARS: Final[str] = r"[A-Za-z0-9._/~*?\[\]]"
+_PATH_REST_CHARS: Final[str] = r"[A-Za-z0-9._/~*?+\[\]-]"
+_PATH_PATTERN = re.compile(rf"{_PATH_FIRST_CHARS}{_PATH_REST_CHARS}*")
 # An opt-in expandable COPY source: the literal ``COPY`` path alphabet plus
 # strict ``$NAME`` / ``${NAME}`` build-time references. Every alternative
 # consumes a fixed, mutually exclusive run of characters (a ``$`` can only
 # start one of the two reference forms), so matching stays linear with no
 # backtracking. Shell expansion modifiers, command substitution, a lone ``$``,
 # and invalid identifiers are outside the grammar by construction.
+_EXPANDABLE_PATH_VAR: Final[str] = r"\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
 _EXPANDABLE_PATH_PATTERN = re.compile(
-    r"(?:[A-Za-z0-9._/~*?\[\]]|\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})"
-    r"(?:[A-Za-z0-9._/~*?+\[\]-]|\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})*",
+    rf"(?:{_PATH_FIRST_CHARS}|{_EXPANDABLE_PATH_VAR})"
+    rf"(?:{_PATH_REST_CHARS}|{_EXPANDABLE_PATH_VAR})*",
     re.ASCII,
 )
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")

@@ -1478,3 +1478,34 @@ class TestBuildSecretRedaction:
         for text in (err.stderr, str(err), " ".join(err.cmd or [])):
             assert secret not in text
         assert_no_secret_in_logs(caplog, (secret,))
+
+    def test_handle_redacts_projected_sibling_global_while_reusing_it_does_not_inherit_it(
+        self,
+    ) -> None:
+        from containerspec import DockerfileSpec, _build
+        from containerspec._process import bind_output_redaction, redact_text
+
+        secret = "sibling-handle-secret-value"
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
+        api = ImageSpec.from_stage(base).run_commands("echo api").with_stage("api")
+        worker = (
+            ImageSpec.from_stage(base)
+            .global_arg("WORKER_TOKEN", secret)
+            .run_commands("echo worker")
+            .with_stage("worker")
+        )
+        df1 = DockerfileSpec.from_stages(api, worker)
+
+        handle_rules = _build.collect_output_redactions(df1.stage("api").spec)
+        with bind_output_redaction(handle_rules):
+            redacted_handle = redact_text(f"ARG WORKER_TOKEN={secret}\n")
+
+        assert redacted_handle == "ARG WORKER_TOKEN=<redacted>\n"
+        assert secret not in redacted_handle
+
+        reused_root = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_stage(
+            df1.stage("api"), "/out", "/out"
+        )
+        reused_rules = _build.collect_output_redactions(reused_root)
+        assert secret not in reused_rules
+        assert f"ARG WORKER_TOKEN={secret}" not in reused_rules

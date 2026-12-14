@@ -26,6 +26,7 @@ from containerspec import (
     BuildError,
     BuildKitBackend,
     CacheMount,
+    Copy,
     ImageSpec,
     MissingToolError,
     SpecValidationError,
@@ -4184,3 +4185,282 @@ class TestCopyParentsStaging:
                 cleanup_build_context(context_dir)
 
         assert selectors[0] == selectors[1]
+
+
+class TestCopyParentsGlobMatchSet:
+    """A staged glob copy proves the files it matched are still the same files."""
+
+    @staticmethod
+    def _repo(tmp_path: Path) -> Path:
+        root = tmp_path / "repo"
+        for name in ("a", "b"):
+            (root / "packages" / name).mkdir(parents=True)
+            (root / "packages" / name / "pyproject.toml").write_text(
+                f"[project]\nname = '{name}'\n", encoding="utf-8"
+            )
+        return root
+
+    @staticmethod
+    def _spec(root: Path) -> ImageSpec:
+        return ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/*/pyproject.toml", "/app/", parents=True
+        )
+
+    def _assert_match_set_drift(self, spec: ImageSpec, *fragments: str) -> str:
+        """Stage ``spec`` and return the bounded drift error it must raise."""
+        before = _leaked_context_dirs()
+
+        with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+        message = str(exc_info.value)
+        for fragment in fragments:
+            assert fragment in message
+        return message
+
+    def test_an_unchanged_match_set_stages_every_matched_source(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == [
+                "packages/a/pyproject.toml",
+                "packages/b/pyproject.toml",
+            ]
+            assert (Path(context_dir) / "packages" / "a" / "pyproject.toml").read_text(
+                encoding="utf-8"
+            ) == "[project]\nname = 'a'\n"
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_an_expanded_match_with_glob_characters_stages_as_a_literal(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._repo(tmp_path)
+        (root / "packages" / "a" / "artifact[1].toml").write_text("literal = 1\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/*/artifact*.toml", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == ["packages/a/artifact[[]1].toml"]
+            staged = Path(context_dir) / "packages" / "a"
+            assert (staged / "artifact[1].toml").read_text(encoding="utf-8") == "literal = 1\n"
+            assert not (staged / "artifact1.toml").exists()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_file_matching_the_pattern_added_later_is_rejected(self, tmp_path: Path) -> None:
+        """A new workspace manifest must not silently join an already-hashed COPY."""
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        (root / "packages" / "c").mkdir()
+        (root / "packages" / "c" / "pyproject.toml").write_text(
+            "[project]\nname = 'c'\n", encoding="utf-8"
+        )
+
+        message = self._assert_match_set_drift(
+            spec,
+            "packages/*/pyproject.toml",
+            "expected 2 matched path(s), got 3",
+            "packages/c/pyproject.toml",
+        )
+        # Only the first change is reported, never the whole matched set.
+        assert "packages/b/pyproject.toml" not in message
+
+    def test_a_matched_file_removed_later_is_rejected(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        (root / "packages" / "b" / "pyproject.toml").unlink()
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 2 matched path(s), got 1",
+            "packages/b/pyproject.toml' is no longer matched",
+        )
+
+    def test_a_matched_file_renamed_later_is_rejected(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        (root / "packages" / "b").rename(root / "packages" / "renamed")
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 2 matched path(s), got 2",
+            "expected 'packages/b/pyproject.toml', got 'packages/renamed/pyproject.toml'",
+        )
+
+    def test_a_pattern_matching_nothing_at_build_time_is_rejected(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        shutil.rmtree(root / "packages")
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 2 matched path(s), got 0",
+            "copy() glob source 'packages/*/pyproject.toml' matched nothing",
+        )
+
+    def test_a_later_zero_match_reports_matches_from_earlier_patterns(self, tmp_path: Path) -> None:
+        root = self._repo(tmp_path)
+        (root / "services" / "a").mkdir(parents=True)
+        (root / "services" / "a" / "pyproject.toml").write_text(
+            "[project]\nname = 'service'\n", encoding="utf-8"
+        )
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ("packages/*/pyproject.toml", "services/*/pyproject.toml"),
+            "/app/",
+            parents=True,
+        )
+        shutil.rmtree(root / "services")
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 3 matched path(s), got 2",
+            "first differing path 'services/a/pyproject.toml' is no longer matched",
+        )
+
+    def test_a_matched_source_replaced_by_a_symlink_is_rejected(self, tmp_path: Path) -> None:
+        """Re-expansion keeps the symlink containment rule the snapshot was built with."""
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        manifest = root / "packages" / "b" / "pyproject.toml"
+        manifest.unlink()
+        manifest.symlink_to(root / "packages" / "a" / "pyproject.toml")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(SpecValidationError, match="is a symlink"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    def test_drift_is_rejected_without_an_explicit_context_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Revalidate a ``context_dir=None`` glob against the active working directory.
+
+        Build staging re-expands the pattern against the current working directory
+        and rejects match-set drift.
+        """
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+            "packages/*/pyproject.toml", "/app/", parents=True
+        )
+        (root / "packages" / "c").mkdir()
+        (root / "packages" / "c" / "pyproject.toml").write_text(
+            "[project]\nname = 'c'\n", encoding="utf-8"
+        )
+
+        self._assert_match_set_drift(spec, "expected 2 matched path(s), got 3")
+
+    @pytest.mark.parametrize("parents", [False, True], ids=["without-parents", "with-parents"])
+    def test_an_explicit_hash_glob_advises_the_expanding_spelling(
+        self, tmp_path: Path, parents: bool
+    ) -> None:
+        """``content_hash=`` keeps a glob raw, so staging names the way to expand it."""
+        root = self._repo(tmp_path)
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=parents
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time") as exc_info:
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+        message = str(exc_info.value)
+        assert "list the literal paths it should match" in message
+        assert "drop content_hash= and pass parents=True" in message
+
+    def test_mixed_literal_and_glob_sources_keep_literal_first_revalidation(
+        self, tmp_path: Path
+    ) -> None:
+        """A literal metacharacter path is not expanded beside a real glob source."""
+        root = self._repo(tmp_path)
+        (root / "packages" / "a" / "artifact[1].toml").write_text("literal\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            ("packages/a/artifact[1].toml", "packages/*/pyproject.toml"),
+            "/app/",
+            parents=True,
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, Copy)
+        assert layer.source_patterns == (
+            "packages/a/artifact[1].toml",
+            "packages/*/pyproject.toml",
+        )
+        (root / "packages" / "a" / "artifact1.toml").write_text("lookalike\n", encoding="utf-8")
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == [
+                "packages/a/artifact[[]1].toml",
+                "packages/a/pyproject.toml",
+                "packages/b/pyproject.toml",
+            ]
+            assert (Path(context_dir) / "packages" / "a" / "artifact[1].toml").is_file()
+            assert not (Path(context_dir) / "packages" / "a" / "artifact1.toml").exists()
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_changed_contents_are_rejected_when_the_match_set_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """Match-set revalidation complements rather than replaces byte verification."""
+        root = self._repo(tmp_path)
+        spec = self._spec(root)
+        (root / "packages" / "b" / "pyproject.toml").write_text(
+            "[project]\nname = 'changed'\n", encoding="utf-8"
+        )
+
+        before = _leaked_context_dirs()
+        with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+        assert "copy() glob source(s)" not in str(exc_info.value)
+
+    def test_a_literal_path_appearing_later_supersedes_its_glob_interpretation(
+        self, tmp_path: Path
+    ) -> None:
+        """Literal-first revalidation catches a new exact spelling of an expanded pattern."""
+        root = self._repo(tmp_path)
+        pattern = "packages/a/artifact[1].toml"
+        matched = root / "packages" / "a" / "artifact1.toml"
+        matched.write_text("glob match\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            pattern, "/app/", parents=True
+        )
+        (root / "packages" / "a" / "artifact[1].toml").write_text(
+            "literal match\n", encoding="utf-8"
+        )
+
+        self._assert_match_set_drift(
+            spec,
+            "expected 1 matched path(s), got 1",
+            f"expected 'packages/a/artifact1.toml', got '{pattern}'",
+        )
+
+    def test_an_unexpanded_literal_glob_spelling_is_not_revalidated(self, tmp_path: Path) -> None:
+        """A literal-only layer keeps its missing-source behavior instead of expanding."""
+        root = self._repo(tmp_path)
+        literal = root / "packages" / "a" / "artifact[1].toml"
+        literal.write_text("literal\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/a/artifact[1].toml", "/app/", parents=True
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, Copy)
+        assert layer.source_patterns == ()
+        literal.unlink()
+        (root / "packages" / "a" / "artifact1.toml").write_text("lookalike\n", encoding="utf-8")
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before

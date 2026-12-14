@@ -658,6 +658,74 @@ class TestBuildCopyParents:
         )
         assert staged_manifests == {"a": "name = 'a'\n", "b": "name = 'b'\n"}
 
+    @pytest.mark.asyncio
+    async def test_glob_expanded_sources_stage_and_verify_like_enumerated_literals(
+        self, tmp_path: Path
+    ) -> None:
+        """Expansion happens before hashing, so build-time re-verification agrees with it."""
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = '{name}'\n")
+        base = ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+        globbed = base.copy("packages/*/pyproject.toml", "/app/", parents=True)
+        enumerated = base.copy(
+            ("packages/a/pyproject.toml", "packages/b/pyproject.toml"), "/app/", parents=True
+        )
+        staged_manifests: dict[str, str] = {}
+
+        async def inspect_staged_context(**kwargs: object) -> None:
+            context = Path(str(kwargs["context_path"]))
+            for name in ("a", "b"):
+                staged_manifests[name] = (
+                    context / "packages" / name / "pyproject.toml"
+                ).read_text()
+
+        client = FakeDockerClient()
+        backend = FakeBackend(on_export=inspect_staged_context)
+
+        result = await globbed.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == enumerated.tag("warden/test", client=client)
+        assert (
+            "COPY --parents packages/a/pyproject.toml packages/b/pyproject.toml /app/"
+            in backend.calls[0]["dockerfile"]
+        )
+        assert staged_manifests == {"a": "name = 'a'\n", "b": "name = 'b'\n"}
+
+    @pytest.mark.asyncio
+    async def test_warm_cache_hit_skips_glob_revalidation_and_staging(self, tmp_path: Path) -> None:
+        """Warm cache hits return the cached artifact without revalidating or staging globs."""
+        repo = tmp_path / "repo"
+        for name in ("a", "b"):
+            package = repo / "packages" / name
+            package.mkdir(parents=True)
+            (package / "pyproject.toml").write_text(f"name = '{name}'\n")
+        spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo).copy(
+            "packages/*/pyproject.toml", "/app/", parents=True
+        )
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
+        backend = FakeBackend()
+
+        (repo / "packages" / "c").mkdir()
+        (repo / "packages" / "c" / "pyproject.toml").write_text("name = 'c'\n")
+
+        with patch.object(
+            ImageSpec,
+            "_prepare_build_context",
+            autospec=True,
+            side_effect=AssertionError("staging must not run"),
+        ):
+            result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert result.tag == spec.tag("warden/test", client=client)
+        assert result.digest == "sha256:cached"
+        assert backend.calls == []
+
 
 class TestBuildContextCleanup:
     @pytest.mark.asyncio

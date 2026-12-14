@@ -297,6 +297,17 @@ def _docker_inspect(tag: str, *, timeout: int = 30) -> list[dict[str, object]]:
     return json.loads(result.stdout.decode())
 
 
+def _docker_image_exists(tag: str, *, timeout: int = 30) -> bool:
+    """Whether the daemon holds an image under ``tag``."""
+    result = _docker("image", "inspect", tag, timeout=timeout)
+    if result.returncode == 0:
+        return True
+    detail = result.stderr.decode(errors="replace").strip()
+    if "No such image" in detail or "No such object" in detail:
+        return False
+    pytest.fail(f"`docker image inspect {tag}` failed: {detail}")
+
+
 def _local_image_id(ref: str) -> str:
     """Return the daemon image ID a local reference currently resolves to."""
     (inspected,) = _docker_inspect(ref)

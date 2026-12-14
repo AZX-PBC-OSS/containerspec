@@ -2738,6 +2738,113 @@ class TestCopyParentsLayer:
         require_buildkit_for_layer(layer, buildkit=True)
 
 
+class TestCopySourcePatterns:
+    """Glob spellings expanded into ``src`` survive as revalidation provenance."""
+
+    @staticmethod
+    def _layer(patterns: tuple[str, ...]) -> Copy:
+        return Copy(
+            src="packages/a/pyproject.toml",
+            dest="/app/",
+            parents=True,
+            auto_hashed=True,
+            source_patterns=patterns,
+        )
+
+    def test_is_an_empty_keyword_only_field_by_default(self) -> None:
+        layer = Copy(src="packages/a/pyproject.toml", dest="/app/", parents=True)
+
+        assert layer.source_patterns == ()
+        assert Copy.__dataclass_fields__["source_patterns"].kw_only is True
+        assert Copy.__dataclass_fields__["source_patterns"].repr is False
+
+    def test_rejects_a_non_tuple_container(self) -> None:
+        with pytest.raises(TypeError, match="copy source_patterns must be a tuple"):
+            Copy(
+                src="packages/a/pyproject.toml",
+                dest="/app/",
+                parents=True,
+                auto_hashed=True,
+                source_patterns=["packages/*"],  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_rejects_a_non_str_pattern(self) -> None:
+        with pytest.raises(SpecValidationError, match=r"copy source_patterns\[0\] must be a str"):
+            Copy(
+                src="packages/a/pyproject.toml",
+                dest="/app/",
+                parents=True,
+                auto_hashed=True,
+                source_patterns=(1,),  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    @pytest.mark.parametrize(
+        ("pattern", "reason"),
+        [
+            pytest.param("packages/./a", "must not contain a '.' segment", id="inner-dot"),
+            pytest.param("/packages/a", "must be relative for copy parents=True", id="absolute"),
+            pytest.param("../a", "must not contain a '..' segment", id="parent-segment"),
+            pytest.param(".", "is the context root", id="context-root"),
+        ],
+    )
+    def test_validates_every_pattern_as_a_parents_source(self, pattern: str, reason: str) -> None:
+        with pytest.raises(SpecValidationError, match=reason):
+            self._layer((pattern,))
+
+    @pytest.mark.parametrize(
+        ("auto_hashed", "parents"),
+        [
+            pytest.param(False, True, id="explicit-hash"),
+            pytest.param(True, False, id="flat-copy"),
+            pytest.param(False, False, id="explicit-hash-flat-copy"),
+        ],
+    )
+    def test_requires_auto_hashing_with_parents(self, auto_hashed: bool, parents: bool) -> None:
+        with pytest.raises(SpecValidationError, match="source_patterns must be empty unless"):
+            Copy(
+                src="packages/a/pyproject.toml",
+                dest="/app/",
+                parents=parents,
+                auto_hashed=auto_hashed,
+                source_patterns=("packages/*",),
+            )
+
+    def test_stays_out_of_the_canonical_payload(self) -> None:
+        payload = layer_payload(self._layer(("packages/*",)))
+
+        assert payload["src"] == "packages/a/pyproject.toml"
+        assert "source_patterns" not in payload
+
+    def test_participates_in_equality(self) -> None:
+        assert self._layer(("packages/*",)) == self._layer(("packages/*",))
+        assert self._layer(()) != self._layer(("packages/*",))
+        assert self._layer(("packages/*",)) != self._layer(("packages/[a]",))
+
+    def test_differing_provenance_keeps_two_stages_distinct(self, tmp_path: Path) -> None:
+        """Two stages with the same expanded sources still differ in revalidation state."""
+        repo = tmp_path / "repo"
+        (repo / "packages" / "a").mkdir(parents=True)
+        (repo / "packages" / "a" / "pyproject.toml").write_text("name = 'a'\n")
+        base = ImageSpec.from_registry("base", pin_digest=False, context_dir=repo)
+        globbed = base.copy("packages/*/pyproject.toml", "/app/", parents=True).with_stage(
+            "builder"
+        )
+        literal = base.copy("packages/a/pyproject.toml", "/app/", parents=True).with_stage(
+            "builder"
+        )
+        expanded, direct = globbed.spec.layers[0], literal.spec.layers[0]
+        assert isinstance(expanded, Copy)
+        assert isinstance(direct, Copy)
+        assert expanded.src_paths == direct.src_paths
+        assert expanded.source_patterns != direct.source_patterns
+        runtime = ImageSpec.from_registry("runtime", pin_digest=False).copy_from_stage(
+            globbed, "/app/", "/first/"
+        )
+
+        with pytest.raises(ValueError, match="Conflicting duplicate stage name 'builder'"):
+            runtime.copy_from_stage(literal, "/app/", "/second/")
+
+
 class TestCopyFromStageLayerValidation:
     def test_rejects_an_invalid_stage_name(self) -> None:
         with pytest.raises(ValueError, match="Invalid copy_from_stage stage name"):

@@ -601,26 +601,58 @@ Plain `COPY` flattens basenames into the destination, so one layer holding
 directories under the destination:
 
 ```python
-from pathlib import Path
-
 from containerspec import ImageSpec
 
-repo = "./repo"
-manifest_paths = (Path(repo) / "packages").glob("*/pyproject.toml")
-manifests = sorted(path.relative_to(repo).as_posix() for path in manifest_paths)
 spec = (
-    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir=repo)
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, context_dir="./repo")
     .workdir("/app")
-    .copy(manifests, "./", parents=True)
+    .copy("packages/*/pyproject.toml", "./", parents=True)
 )
 ```
 
-The rendered instruction is `COPY --parents packages/a/pyproject.toml ... ./`,
-so both manifests keep their workspace paths. `--parents` needs a directory
-destination ending in `/` even for one source, and every source must be a
-relative path below the context root: absolute paths, `..` segments,
-an internal or trailing `.` segment, and the context root itself (`.`/`./`)
-raise `ValueError`, while a leading `./` stays valid and normalizes away.
+A glob source expands at construction time against the copy context root, so the
+rendered instruction is `COPY --parents packages/a/pyproject.toml
+packages/b/pyproject.toml ./` and both manifests keep their workspace paths.
+Sources keep the caller's order, each glob's matches sort by relative path, and
+a path matched by two sources is copied once, so the hash, tag, and Dockerfile
+are the same as passing the matched literals in that order. A glob that matches
+nothing raises `FileNotFoundError` naming the pattern.
+
+The supported syntax is `*` for any run of characters inside one path segment
+(dotfiles included), `?` for exactly one character, `[abc]` and `[a-z]` for a
+character class, a whole `**` segment for zero or more directories, and a
+trailing `/` for directories only. `src/**/*.toml` therefore matches manifests at
+every depth, and a matched directory brings its own subtree, so `packages/**`
+selects `packages` rather than every file below it. An embedded `**` and a
+malformed character class raise `ValueError` naming the source. Symlinked
+directories reached through a wildcard are never followed; name any symlinked
+workspace root explicitly as a literal path instead of relying on a wildcard to
+traverse it.
+
+Expansion is literal first: a source that exists under its exact spelling stays
+literal even when its name contains `*`, `?`, or `[`, so a file named
+`artifact[1].whl` is copied as itself, and only a spelling that does not exist
+enters glob matching. `ignore=` then applies to the expanded paths exactly as it
+does to literal ones. `parents=False` sources never expand.
+
+On a cache-miss build, `build()` re-runs each glob-expanded layer's recorded
+patterns while it assembles the build context and fails closed with `ValueError`
+before the builder runs when a file was added, removed, or renamed after
+construction, naming the pattern, the expected and actual match counts, and the
+first differing path; warm cache hits return the cached artifact for the
+construction-time hash without disk I/O. Without `context_dir=`, glob
+revalidation (like literal copy staging) resolves relative to the working
+directory at build time; pass `context_dir=` for working-directory-independent
+builds. An explicit `content_hash=` instead keeps its glob spelling raw in
+`to_dockerfile()`, so rendering stays disk-free, and `build()` fails with
+`FileNotFoundError` when no source exists under that literal spelling. Omit
+`content_hash=` for automatic expansion, or enumerate the literal paths yourself.
+
+`--parents` needs a directory destination ending in `/` even for one source, and
+every source must be a relative path below the context root: absolute paths,
+`..` segments, an internal or trailing `.` segment, and the context root itself
+(`.`/`./`) raise `ValueError`, while a leading `./` stays valid and normalizes
+away.
 
 `--parents` is stable from `docker/dockerfile:1.20`, so an omitted `syntax=`
 promotes the `# syntax=` directive to that frontend across `to_dockerfile()`,

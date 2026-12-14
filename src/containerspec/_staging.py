@@ -1,4 +1,4 @@
-"""Build-context hashing, ignore matching, ``.dockerignore`` loading, symlink validation, context layout planning, staging handoff, and cleanup."""
+"""Build-context hashing, ignore matching, ``.dockerignore`` loading, copy-source glob expansion, symlink validation, context layout planning, staging handoff, and cleanup."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import stat
 import struct
 import threading
 from bisect import bisect_left
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -104,7 +104,7 @@ def canonical_copy_src(
         return f"./{relative}" if relative.startswith(("-", "+")) else relative
     if is_dir:
         return "."
-    if is_glob and any(char in src for char in "*?["):
+    if is_glob and has_glob_meta(src):
         return src
     name = PurePosixPath(src.rstrip("/")).name
     if name in ("", ".", ".."):
@@ -273,39 +273,40 @@ def _parse_char_class(pattern: str, start: int, *, strict_docker: bool) -> tuple
 
 
 def _glob_regex(pattern: str, *, strict_docker: bool = False) -> str:
-    """Translate a normalized segment-aware glob into an anchored regular expression."""
+    """Translate a normalized segment-aware glob into an anchored regular expression.
+
+    A malformed character class raises :class:`SpecValidationError` naming the
+    construct; each caller adds the pattern context its own surface reports.
+    """
     i = 0
     n = len(pattern)
     parts: list[str] = ["^"]
-    try:
-        while i < n:
-            ch = pattern[i]
-            if ch == "*":
-                if i + 1 < n and pattern[i + 1] == "*":
-                    j = i + 2
-                    while j < n and pattern[j] == "*":
-                        j += 1
-                    if j < n and pattern[j] == "/":
-                        parts.append("(?:.*/)?")
-                        i = j + 1
-                    else:
-                        parts.append(".*")
-                        i = j
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                j = i + 2
+                while j < n and pattern[j] == "*":
+                    j += 1
+                if j < n and pattern[j] == "/":
+                    parts.append("(?:.*/)?")
+                    i = j + 1
                 else:
-                    parts.append("[^/]*")
-                    i += 1
-            elif ch == "?":
-                parts.append("[^/]")
-                i += 1
-            elif ch == "[":
-                fragment, i = _parse_char_class(pattern, i, strict_docker=strict_docker)
-                parts.append(fragment)
+                    parts.append(".*")
+                    i = j
             else:
-                parts.append(re.escape(ch))
+                parts.append("[^/]*")
                 i += 1
-        parts.append("$")
-    except (ValueError, re.error) as exc:
-        raise SpecValidationError(f"Invalid ignore pattern {pattern!r}: {exc}") from exc
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            fragment, i = _parse_char_class(pattern, i, strict_docker=strict_docker)
+            parts.append(fragment)
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
     return "".join(parts)
 
 
@@ -351,14 +352,19 @@ def _prefix_segments(pattern: str, *, strict_docker: bool) -> tuple[re.Pattern[s
 def _compile_ignore_rule(pattern: str, *, strict_docker: bool = False) -> _CompiledIgnoreRule:
     """Compile one ignore pattern into a reusable, order-preserving rule."""
     clean_pat, dir_only, root_anchored, negated = normalize_glob_pattern(pattern)
+    try:
+        regex = re.compile(_glob_regex(clean_pat, strict_docker=strict_docker))
+        prefix_segments = (
+            _prefix_segments(clean_pat, strict_docker=strict_docker) if root_anchored else ()
+        )
+    except (ValueError, re.error) as exc:
+        raise SpecValidationError(f"Invalid ignore pattern {clean_pat!r}: {exc}") from exc
     return _CompiledIgnoreRule(
-        regex=re.compile(_glob_regex(clean_pat, strict_docker=strict_docker)),
+        regex=regex,
         dir_only=dir_only,
         root_anchored=root_anchored,
         negated=negated,
-        prefix_segments=(
-            _prefix_segments(clean_pat, strict_docker=strict_docker) if root_anchored else ()
-        ),
+        prefix_segments=prefix_segments,
     )
 
 
@@ -582,8 +588,12 @@ def _parse_dockerignore_subdir(subdir: object) -> tuple[str, ...]:
     return segments
 
 
-def _epsilon_closure(states: set[int], segments: Sequence[str]) -> set[int]:
-    """Add every state reachable from ``states`` by matching zero segments through ``**``."""
+def _epsilon_closure(states: set[int], segments: Sequence[str | re.Pattern[str]]) -> set[int]:
+    """Add every state reachable from ``states`` by matching zero segments through ``**``.
+
+    ``segments`` holds the recursive ``**`` marker or a per-segment matcher; only
+    the marker consumes no path segment and is therefore walked here.
+    """
     closure = set(states)
     pending = list(states)
     while pending:
@@ -812,6 +822,294 @@ def validate_intra_tree_symlink(
             f"it resolves to {resolved!r}, outside the copied directory",
             label=label,
         )
+
+
+_GLOB_META_CHARS: Final[frozenset[str]] = frozenset("*?[")
+
+
+# One compiled copy() glob segment: the whole-segment ``**`` marker, a literal name,
+# or a compiled matcher for a segment containing ``*``, ``?``, or a character class.
+# A literal name can never equal ``**``, because any name containing ``*`` compiles.
+type _GlobSegment = str | re.Pattern[str]
+
+
+def has_glob_meta(path: str) -> bool:
+    """Whether a path spelling contains a glob metacharacter."""
+    return any(char in _GLOB_META_CHARS for char in path)
+
+
+@dataclass(frozen=True, slots=True)
+class CopySourceExpansion:
+    """The literal sources of one ``copy()`` call and whether any glob expanded.
+
+    ``paths`` is the caller's tuple untouched when nothing expanded, so an
+    all-literal call keeps its exact spelling, order, and identity. ``expanded``
+    says whether at least one glob produced matches, which is what decides whether
+    the caller records the original spellings for later revalidation.
+    """
+
+    paths: tuple[str, ...]
+    expanded: bool
+
+
+class CopySourceExpansionError(FileNotFoundError):
+    """A glob matched nothing, carrying the paths expanded from earlier sources."""
+
+    def __init__(self, message: str, *, paths: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.paths = paths
+
+
+def expand_copy_source_globs(
+    paths: Sequence[str], *, context_dir: str | None, label: str = "copy()"
+) -> CopySourceExpansion:
+    """Expand the glob sources of an auto-hashed ``parents=True`` copy into literal paths.
+
+    A spelling with no glob metacharacter is carried through unchanged, so an
+    all-literal call returns the caller's tuple untouched and byte-identical to
+    before globs were supported. A spelling that does contain one is resolved and
+    statted under its literal spelling first, so a real file or directory whose
+    name contains ``*``, ``?``, or ``[`` stays that literal source and keeps its
+    identity; only a missing spelling expands.
+
+    Matches keep the caller's source order and sort within each glob by their
+    relative path bytes, so the same tree always expands the same way. A relative
+    path matched twice is kept once, while nested matches from different sources
+    stay separate. A glob that matches nothing raises ``FileNotFoundError`` naming
+    the pattern instead of being masked by a sibling source. A source that resolves
+    outside ``context_dir``, a literal-prefix symlink that leaves the copied tree,
+    and a literal or matched source that is a symlink all fail closed with
+    :class:`SpecValidationError`.
+
+    Args:
+        paths: The caller's sources, in caller order.
+        context_dir: The host root every source resolves against, or ``None`` to
+            resolve against the process working directory.
+        label: The caller named in diagnostics.
+
+    Returns:
+        The literal paths to use, and whether any glob expanded.
+    """
+    expanded = False
+    root_real: str | None = None
+    results: list[str] = []
+    seen: set[str] = set()
+
+    def _keep(path: str) -> None:
+        relative = context_relative_path(path)
+        if relative not in seen:
+            seen.add(relative)
+            results.append(path)
+
+    for source in paths:
+        # A spelling with no glob metacharacter is always literal, so the common
+        # all-literal call keeps its exact identity and costs no extra stat.
+        if not has_glob_meta(source):
+            _keep(source)
+            continue
+        literal_stat = _lstat_entry(str(resolve_copy_host_path(source, context_dir, label=label)))
+        if literal_stat is not None:
+            if stat.S_ISLNK(literal_stat.st_mode):
+                raise symlinked_source_error(source, label=label)
+            _keep(source)
+            continue
+        if root_real is None:
+            root_real = (
+                _require_context_dir(context_dir, label=label)
+                if context_dir is not None
+                else os.path.realpath(os.getcwd())
+            )
+        matches = _walk_copy_glob(root_real, source, label=label)
+        if not matches:
+            raise CopySourceExpansionError(
+                f"{label} glob source {source!r} matched nothing under the copy context root "
+                f"{root_real!r}. Check the pattern, or pass the literal paths it should "
+                "expand to.",
+                paths=tuple(results),
+            )
+        expanded = True
+        for match in matches:
+            # A leading sign would read as a COPY option; ``./`` keeps it a path,
+            # exactly as literal parents=True sources are canonicalised.
+            _keep(f"./{match}" if match.startswith(("-", "+")) else match)
+    if not expanded:
+        return CopySourceExpansion(paths=tuple(paths), expanded=False)
+    return CopySourceExpansion(paths=tuple(results), expanded=True)
+
+
+def _compile_copy_glob_segments(source: str, *, label: str) -> tuple[_GlobSegment, ...]:
+    """Compile one ``copy()`` glob source into its per-segment match tokens.
+
+    Empty and ``.`` segments normalize away, matching ``context_relative_path()``,
+    and repeated ``**`` segments collapse into one. An embedded ``**`` is rejected
+    because the traversal would otherwise silently match across directories, and a
+    malformed character class is rejected with the caller's ``copy()`` source named
+    rather than as an ignore pattern.
+    """
+    try:
+        raw_segments = _split_glob_segments(source.rstrip("/"), strict_docker=True)
+        segments: list[_GlobSegment] = []
+        for raw in raw_segments:
+            if raw in ("", "."):
+                continue
+            if raw == "**":
+                if not segments or segments[-1] != "**":
+                    segments.append(raw)
+                continue
+            if "**" in raw:
+                raise SpecValidationError(f"'**' must be a whole path segment, not part of {raw!r}")
+            if has_glob_meta(raw):
+                segments.append(re.compile(_glob_regex(raw, strict_docker=True)))
+            else:
+                segments.append(raw)
+    except SpecValidationError as exc:
+        raise SpecValidationError(f"{label} glob source {source!r}: {exc}") from exc
+    return tuple(segments)
+
+
+def _walk_copy_glob(root_real: str, source: str, *, label: str) -> list[str]:
+    """Every context-relative path matching one ``copy()`` glob source, sorted by bytes.
+
+    Segments are matched left to right by a small NFA whose ``**`` state consumes a
+    directory and stays available, so a recursive pattern needs no special case.
+    While every active state names a literal segment, only those unique child names
+    are probed, so unrelated sibling trees are never listed. A directory that
+    matches is accepted without descending into it, because that source already
+    brings its own subtree.
+    """
+    dir_only = source.endswith("/")
+    segments = _compile_copy_glob_segments(source, label=label)
+    total = len(segments)
+    matches: list[str] = []
+    # Depth-first work items: relative path, absolute path, active states, and
+    # whether every segment consumed so far was literal (a symlinked directory is
+    # followed only inside such a prefix).
+    pending: list[tuple[str, str, set[int], bool]] = [
+        ("", root_real, _epsilon_closure({0}, segments), True)
+    ]
+    while pending:
+        rel_dir, dir_abs, states, literal_prefix = pending.pop()
+        for name, next_states, wildcard in _matching_children(dir_abs, states, segments):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            child = os.path.join(dir_abs, name)
+            child_st = _lstat_entry(child)
+            if child_st is None:
+                continue
+            is_link = stat.S_ISLNK(child_st.st_mode)
+            is_dir = stat.S_ISDIR(child_st.st_mode)
+            if total in next_states:
+                if is_link:
+                    # A matched source that is itself a symlink cannot be staged into
+                    # the build context. A directory-only pattern first lets a link to
+                    # a file or to nothing simply not match.
+                    if not dir_only:
+                        raise symlinked_source_error(rel, label=label)
+                    target_st = _contained_symlink_target(root_real, rel, child, label=label)
+                    if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+                        raise symlinked_source_error(rel, label=label)
+                    continue
+                if not dir_only or is_dir:
+                    matches.append(rel)
+                continue
+            if is_dir:
+                pending.append((rel, child, next_states, literal_prefix and not wildcard))
+                continue
+            if is_link and literal_prefix and not wildcard:
+                # A symlinked directory is followed only when the pattern names it
+                # literally and it stays inside the copied tree; crossing a wildcard
+                # never follows one.
+                target_st = _contained_symlink_target(root_real, rel, child, label=label)
+                if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+                    pending.append((rel, child, next_states, True))
+    matches.sort(key=os.fsencode)
+    return matches
+
+
+def _matching_children(
+    dir_abs: str, states: set[int], segments: Sequence[_GlobSegment]
+) -> Iterator[tuple[str, set[int], bool]]:
+    """Yield ``(name, next_states, wildcard)`` for every child name that advances a match.
+
+    While every active state names a literal segment, only those unique names are
+    visited, so an unrelated sibling tree such as ``node_modules`` is never listed,
+    entered, or failed on when it is unreadable. Otherwise the directory is listed
+    once and a name no state consumes is dropped before any ``lstat``. ``wildcard``
+    reports whether a wildcard state consumed the name, which decides whether a
+    symlinked directory below it may be followed.
+    """
+    total = len(segments)
+    literal_names: set[str] = set()
+    has_wildcard_state = False
+    for state in states:
+        if state == total:
+            continue
+        segment = segments[state]
+        if isinstance(segment, str) and segment != "**":
+            literal_names.add(segment)
+        else:
+            has_wildcard_state = True
+    if has_wildcard_state:
+        with os.scandir(dir_abs) as scan:
+            names = [entry.name for entry in scan]
+    else:
+        names = list(literal_names)
+    for name in names:
+        next_states, wildcard = _advance_glob_states(states, segments, name)
+        if next_states:
+            yield name, next_states, wildcard
+
+
+def _advance_glob_states(
+    states: set[int], segments: Sequence[_GlobSegment], name: str
+) -> tuple[set[int], bool]:
+    """Consume one path segment and close over the zero-width ``**`` transitions.
+
+    ``**`` consumes the segment and stays available for deeper paths, so it never
+    advances past itself. The returned flag says whether any state that consumed
+    the name was a wildcard.
+    """
+    total = len(segments)
+    advanced: set[int] = set()
+    wildcard = False
+    for state in states:
+        if state == total:
+            continue
+        segment = segments[state]
+        if segment == "**":
+            advanced.add(state)
+            wildcard = True
+        elif isinstance(segment, str):
+            if segment == name:
+                advanced.add(state + 1)
+        elif segment.fullmatch(name):
+            advanced.add(state + 1)
+            wildcard = True
+    return _epsilon_closure(advanced, segments), wildcard
+
+
+def _lstat_entry(path: str) -> os.stat_result | None:
+    """``lstat`` a traversal candidate, treating a vanished entry as absent."""
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _contained_symlink_target(
+    root_real: str, rel_posix: str, link_path: str, *, label: str
+) -> os.stat_result | None:
+    """Validate a symlink on the traversal path and return the target's stat.
+
+    Returns ``None`` when the target is missing, which is how a dangling link fails
+    to advance a match. Containment is checked first, so a link that leaves the
+    copied tree fails closed instead of being skipped.
+    """
+    path = Path(link_path)
+    validate_intra_tree_symlink(root_real, rel_posix, path, os.readlink(path), label=label)
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _directory_state(

@@ -1253,6 +1253,12 @@ class Copy(Layer):
     ``./`` stays valid. The flag requires BuildKit: an omitted ``syntax=``
     argument promotes the directive to ``docker/dockerfile:1.20``, while
     ``buildkit=False`` rejects the layer.
+
+    :meth:`ImageSpec.copy` expands auto-hashed ``parents=True`` glob sources into
+    ``src`` before constructing this layer and, when at least one source expands,
+    records the original source tuple in ``source_patterns``. That tuple is
+    revalidation provenance rather than identity: it is excluded from the canonical
+    payload while equality keeps it.
     """
 
     src: str | tuple[str, ...]
@@ -1281,6 +1287,12 @@ class Copy(Layer):
     # ``COPY --parents`` keeps each source's relative parent directories, so the
     # relative path joins image identity, rendering, and build-context staging.
     parents: bool = field(default=False, kw_only=True)
+    # Original source spellings for a layer where at least one glob expanded into
+    # ``src``, kept verbatim so a later build can prove the matched set is unchanged.
+    # This is provenance rather than identity: it never reaches the canonical
+    # payload, while equality keeps it so two stages cannot compare equal with
+    # different provenance.
+    source_patterns: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         context_dir = validate_context_dir(self.context_dir, field="copy context_dir")
@@ -1310,6 +1322,15 @@ class Copy(Layer):
         validate_tuple(self.src_hashes, field="copy src_hashes")
         for index, src_hash in enumerate(self.src_hashes):
             validate_str(src_hash, field=f"copy src_hashes[{index}]")
+        validate_tuple(self.source_patterns, field="copy source_patterns")
+        for index, pattern in enumerate(self.source_patterns):
+            field = f"copy source_patterns[{index}]"
+            validate_parents_copy_src(validate_path(pattern, field=field), field=field)
+        if self.source_patterns and not (self.auto_hashed and self.parents):
+            raise SpecValidationError(
+                f"copy source_patterns must be empty unless the layer is auto-hashed with "
+                f"parents=True, got {len(self.source_patterns)} pattern(s)"
+            )
 
     @property
     def src_paths(self) -> tuple[str, ...]:

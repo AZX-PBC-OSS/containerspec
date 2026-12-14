@@ -46,9 +46,12 @@ from containerspec._process import (
 from containerspec._staging import (
     ContextPlacement,
     ContextSource,
+    CopySourceExpansionError,
     StagingHandoff,
     bind_staging_handoff,
     context_relative_path,
+    expand_copy_source_globs,
+    has_glob_meta,
     hash_staged_copy_sources,
     iter_tree_entries,
     plan_context_layout,
@@ -479,21 +482,96 @@ def _staging_request(
     )
 
 
+_GLOB_DRIFT_HINT = "Reconstruct the ImageSpec to include the updated files."
+
+
+def _missing_copy_source_message(layer: Copy, source: str) -> str:
+    """Explain a ``copy()`` source that is missing when the build context is staged.
+
+    An unexpanded glob pattern reaches staging only through an explicit
+    ``content_hash=``, because an auto-hashed ``parents=True`` call expands its
+    globs at construction time, so that case names the two spellings that do stage
+    the intended files.
+    """
+    message = (
+        f"copy() source {source!r} does not exist at build time. build() stages "
+        "every copy() source into the build context, so each one must exist locally."
+    )
+    if has_glob_meta(source) and not layer.auto_hashed:
+        return (
+            f"{message} A glob source expands only for an auto-hashed "
+            "copy(..., parents=True), so list the literal paths it should match, or "
+            "drop content_hash= and pass parents=True."
+        )
+    if layer.auto_hashed:
+        return (
+            f"{message} Either provide a local path that exists, or pass content_hash= "
+            "to render a Dockerfile without local sources."
+        )
+    return message
+
+
+def _require_unchanged_glob_match_set(layer: Copy) -> None:
+    """Fail when the files matching a layer's recorded glob sources moved since hashing.
+
+    ``Copy.src`` is the literal snapshot the spec hashed and ``Copy.source_patterns``
+    the spellings that produced it. Re-expanding those spellings before anything is
+    staged turns a file added, removed, or renamed in between into one bounded error
+    instead of a silently different build context. A change that keeps the match set
+    identical stays invisible here on purpose: the staged bytes are re-verified
+    against the recorded hash afterwards.
+    """
+    if not layer.source_patterns:
+        return
+    patterns = layer.source_patterns
+    summary = (
+        f"copy() glob source(s) {patterns!r} changed after spec construction: "
+        f"expected {len(layer.src_paths)} matched path(s)"
+    )
+    try:
+        current = expand_copy_source_globs(patterns, context_dir=layer.context_dir)
+    except CopySourceExpansionError as exc:
+        # The cause names the pattern and root that no longer match anything, and a
+        # build failure log carries only this message, not the chained traceback.
+        difference = _first_match_set_difference(layer.src_paths, exc.paths)
+        raise ValueError(
+            f"{summary}, got {len(exc.paths)}; {difference}. {exc} {_GLOB_DRIFT_HINT}"
+        ) from exc
+    except FileNotFoundError as exc:
+        raise ValueError(f"{summary}, got 0 because {exc} {_GLOB_DRIFT_HINT}") from exc
+    if current.paths == layer.src_paths:
+        return
+    raise ValueError(
+        f"{summary}, got {len(current.paths)}; "
+        f"{_first_match_set_difference(layer.src_paths, current.paths)}. {_GLOB_DRIFT_HINT}"
+    )
+
+
+def _first_match_set_difference(expected: tuple[str, ...], current: tuple[str, ...]) -> str:
+    """Describe the first difference between a snapshot and a fresh expansion.
+
+    Walking both ordered tuples in step locates the first changed, added, or
+    removed path. Reporting only that path keeps the diagnostic bounded however
+    large the matched set grows.
+    """
+    for want, got in zip(expected, current, strict=False):
+        if want != got:
+            return f"first differing path expected {want!r}, got {got!r}"
+    if len(current) > len(expected):
+        return f"first differing path {current[len(expected)]!r} is newly matched"
+    return f"first differing path {expected[len(current)]!r} is no longer matched"
+
+
 def _copy_requests(layer: Copy, *, walked_trees: _WalkedTreeCache) -> list[_StagingRequest]:
     """Resolve every source of one ``Copy`` layer into a staging request."""
+    _require_unchanged_glob_match_set(layer)
     requests: list[_StagingRequest] = []
     for source_index, source in enumerate(layer.src_paths):
         try:
             host_path = resolve_copy_host_path(source, layer.context_dir)
             source_stat = os.lstat(host_path)
         except (FileNotFoundError, NotADirectoryError):
-            raise FileNotFoundError(
-                f"copy() source {source!r} does not exist at build time. "
-                "build() stages every copy() source into the build context, so "
-                "each one must exist locally; only ignore= accepts glob "
-                "patterns. Use content_hash= to render a Dockerfile without "
-                "local sources."
-            ) from None
+            raise FileNotFoundError(_missing_copy_source_message(layer, source)) from None
         requests.append(
             _staging_request(
                 source=source,
@@ -822,7 +900,8 @@ def prepare_build_context(
     Collects ``Copy`` layers and host ``BindMount`` mounts from the specs this
     build emits, copies their local sources into one temp context directory
     (preserving intra-tree symlinks so staged bytes match what was hashed),
-    verifies auto-hashed sources have not changed since spec construction, and
+    verifies auto-hashed sources, including the files each auto-hashed glob matched,
+    have not changed since spec construction, and
     renders the build Dockerfile directly from the domain model with those staged
     context-relative source paths.
 

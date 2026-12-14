@@ -742,7 +742,8 @@ class ImageSpec:
         rendered before the declaration stays cached. BuildKit also rebuilds the
         later ``RUN`` steps of the stage, so declare the ``ARG`` directly above
         the update. A name that is undeclared, declared only in a parent stage,
-        or shadowed by an active ``ENV`` raises ``SpecValidationError`` here.
+        or shadowed by an ``ENV`` layer of the same name raises
+        ``SpecValidationError`` here.
         """
         return self._system_update("apt", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 

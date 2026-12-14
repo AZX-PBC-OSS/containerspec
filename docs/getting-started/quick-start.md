@@ -336,9 +336,9 @@ assert "${SECURITY_UPDATE}" in spec.to_dockerfile()
   so an earlier `shell()` cannot break or hijack it.
   Buildah and classic Docker (`buildkit=False`) reset `ARG` scope at `FROM`, so a
   stage building `FROM` another stage redeclares `.arg("SECURITY_UPDATE")`; a
-  missing declaration, one declared only in the parent stage, or an active `ENV`
-  of the same name all raise `SpecValidationError` from the update method
-  itself.
+  missing declaration, one declared only in the parent stage, or an `ENV` layer
+  of the same name declared before the update all raise `SpecValidationError`
+  from the update method itself.
 - **`no_cache=True`** runs the update as a self-cleaning layer with no BuildKit
   cache mounts and without the prelude that disables the base image's own
   cleanup (apt's `docker-clean` hook, pacman's cleanup hook, zypper's repository
@@ -346,9 +346,7 @@ assert "${SECURITY_UPDATE}" in spec.to_dockerfile()
   base image's packaging policy:
 
 ```python
-spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update(
-    no_cache=True
-)
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update(no_cache=True)
 ```
 
 `no_cache` applies only to the layer that sets it. It cannot restore a file an

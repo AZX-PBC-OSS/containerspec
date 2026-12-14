@@ -383,6 +383,35 @@ class TestSystemUpdateCacheBustScope:
 
         assert r": \"${SECURITY_UPDATE}\" && " in spec.to_dockerfile()
 
+    def test_direct_layer_rejects_an_arg_declared_only_after_the_update(self) -> None:
+        spec = replace(
+            ImageSpec.from_registry("base", pin_digest=False),
+            layers=(
+                SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),
+                Arg("SECURITY_UPDATE"),
+            ),
+        )
+
+        with pytest.raises(
+            SpecValidationError, match="cache_bust_arg 'SECURITY_UPDATE' is not declared"
+        ):
+            spec.to_dockerfile()
+
+    def test_direct_layer_ignores_an_env_declared_only_after_the_update(self) -> None:
+        spec = replace(
+            ImageSpec.from_registry("base", pin_digest=False),
+            layers=(
+                Arg("SECURITY_UPDATE"),
+                SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),
+                Env({"SECURITY_UPDATE": "later"}),
+            ),
+        )
+
+        dockerfile = spec.to_dockerfile()
+
+        assert r": \"${SECURITY_UPDATE}\" && " in dockerfile
+        assert "ENV SECURITY_UPDATE=later" in dockerfile
+
 
 class TestRenderContextChownSandwich:
     def test_chown_after_user_has_root_sandwich(self) -> None:

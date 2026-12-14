@@ -2223,6 +2223,13 @@ class TestBindMountValidation:
 
 
 class TestSystemUpdateLayerValidation:
+    def test_cache_options_are_keyword_only_and_manager_stays_positional(self) -> None:
+        layer = SystemUpdate("apt")
+
+        assert layer.manager == "apt"
+        with pytest.raises(TypeError):
+            SystemUpdate("apt", True)  # type: ignore[misc]  # keyword-only contract
+
     def test_rejects_an_unknown_manager(self) -> None:
         with pytest.raises(ValueError, match="system_update manager must be one of"):
             SystemUpdate(manager="yum")  # type: ignore[arg-type]  # runtime type boundary

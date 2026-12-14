@@ -1190,6 +1190,14 @@ class TestFluentEagerValidation:
         assert base.layers == ()
 
     @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_cache_options_are_keyword_only(self, manager: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(TypeError):
+            getattr(base, f"{manager}_update")(True)  # type: ignore[misc]  # keyword-only contract
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
     def test_update_cache_bust_rejects_an_arg_missing_from_the_current_stage(
         self, manager: str
     ) -> None:

@@ -215,8 +215,8 @@ built = asyncio.run(spec.build("myapp", build_args={"SECURITY_UPDATE": "2026-12-
   Buildah and classic Docker (`buildkit=False`), so a stage that builds `FROM`
   another stage must redeclare `.arg("NAME")`; a name that is undeclared, or
   declared only in a parent stage, raises `SpecValidationError` when the update
-  method is called. An active `ENV` of the same name shadows the `ARG` inside
-  `RUN` and is rejected the same way.
+  method is called. An `ENV` layer of the same name declared before the update
+  shadows the `ARG` inside `RUN` and is rejected the same way.
 - **`no_cache=True`** leaves BuildKit cache mounts out entirely and skips the
   cache-enabling prelude, so the base image's own cleanup hooks stay intact
   (`/etc/apt/apt.conf.d/docker-clean`, pacman's `package-cleanup.hook`, zypper's

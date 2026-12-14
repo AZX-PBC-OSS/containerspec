@@ -878,7 +878,7 @@ def expand_copy_source_globs(
     stay separate. A glob that matches nothing raises ``FileNotFoundError`` naming
     the pattern instead of being masked by a sibling source. A source that resolves
     outside ``context_dir``, a literal-prefix symlink that leaves the copied tree,
-    and a matched source that is a symlink all fail closed with
+    and a literal or matched source that is a symlink all fail closed with
     :class:`SpecValidationError`.
 
     Args:
@@ -909,6 +909,8 @@ def expand_copy_source_globs(
             continue
         literal_stat = _lstat_entry(str(resolve_copy_host_path(source, context_dir, label=label)))
         if literal_stat is not None:
+            if stat.S_ISLNK(literal_stat.st_mode):
+                raise symlinked_source_error(source, label=label)
             _keep(source)
             continue
         if root_real is None:

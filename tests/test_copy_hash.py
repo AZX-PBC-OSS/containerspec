@@ -767,6 +767,25 @@ class TestCopyParentsGlobExpansion:
         with pytest.raises(SpecValidationError, match="is a symlink"):
             self._base(repo).copy("packages/a/artifact[1].toml", "/app/", parents=True)
 
+    def test_a_literal_symlink_error_precedes_a_later_glob_zero_match(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        repo = self._repo(tmp_path)
+        (repo / "packages" / "a" / "artifact[1].toml").symlink_to("pyproject.toml")
+        monkeypatch.chdir(repo)
+
+        with pytest.raises(SpecValidationError, match=r"artifact\[1\]\.toml.*is a symlink"):
+            _copy(
+                (
+                    "packages/a/artifact[1].toml",
+                    "packages/*/missing.toml",
+                ),
+                "/app/",
+                parents=True,
+            )
+
     def test_a_literal_directory_containing_glob_metacharacters_stays_literal(
         self, tmp_path: Path
     ) -> None:

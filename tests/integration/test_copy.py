@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
+import tarfile
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -15,6 +17,7 @@ from tests.integration.helpers import (
     _CACHE_MARKER_COMMAND,
     _buildx_build_rendered_dockerfile,
     _default_buildkit_backend,
+    _docker_image_exists,
     _docker_run,
     _e2e_syntax_for_backend,
     _make_backend,
@@ -33,8 +36,9 @@ class TestCopyParentsBuildkitSemantics:
     """Real Docker BuildKit builds for ``Copy(parents=True)``.
 
     The syntax frontend is pinned to ``docker/dockerfile:1.20``, the first
-    stable frontend for ``COPY --parents``. Every assertion inspects the files
-    inside the built image, never the rendered Dockerfile.
+    stable frontend for ``COPY --parents``. Assertions inspect the files inside
+    the built image, or a rejection raised before any image is built, never the
+    rendered Dockerfile.
     """
 
     # Same-basename manifests, a nested directory tree, and a filename Docker's
@@ -50,6 +54,9 @@ class TestCopyParentsBuildkitSemantics:
     _IMAGE_FILES: ClassVar[Mapping[str, str]] = {
         f"/app/{path}": content for path, content in _MONOREPO_FILES.items()
     }
+    # A sibling inside a matched package, so a glob source can prove it selects
+    # the file it matched rather than the directory that contains it.
+    _SIBLING_DECOY: ClassVar[str] = "packages/a/workspace.py"
 
     @classmethod
     def _write_monorepo_workspace(cls, root: Path) -> None:
@@ -57,6 +64,7 @@ class TestCopyParentsBuildkitSemantics:
             destination = root / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(content, encoding="utf-8")
+        (root / cls._SIBLING_DECOY).write_text("x = 1\n", encoding="utf-8")
 
     @staticmethod
     def _monorepo_spec(base: ImageSpec) -> ImageSpec:
@@ -74,13 +82,56 @@ class TestCopyParentsBuildkitSemantics:
     @classmethod
     def _assert_preserved_image_contents(cls, tag: str) -> None:
         """Every copied source sits at its preserved relative path, bytes intact."""
-        for path, content in cls._IMAGE_FILES.items():
+        cls._assert_image_files(tag, cls._IMAGE_FILES)
+        assert cls._synthetic_prefix_leaks(tag) == [], "the staging prefix reached the image"
+
+    @staticmethod
+    def _assert_image_files(tag: str, expected: Mapping[str, str]) -> None:
+        """Every expected file holds its exact bytes at its image path."""
+        for path, content in expected.items():
             result = _docker_run(tag, "cat", path, timeout=30)
             assert result.returncode == 0, f"{path}: {result.stderr.decode(errors='replace')}"
             assert result.stdout.decode() == content, path
-        leak = _docker_run(tag, "find", "/app", "-name", "ctx_*", timeout=30)
-        assert leak.returncode == 0, leak.stderr.decode(errors="replace")
-        assert leak.stdout.decode().strip() == "", leak.stdout.decode()
+
+    @staticmethod
+    def _assert_image_paths_absent(tag: str, paths: list[str]) -> None:
+        """None of the image paths exist, proving a source was not copied."""
+        script = (
+            'for path in "$@"; do if [ -e "$path" ]; then '
+            'echo "unexpected $path" >&2; exit 1; fi; done'
+        )
+        result = _docker_run(tag, "sh", "-c", script, "sh", *paths, timeout=30)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+    @staticmethod
+    def _synthetic_prefix_leaks(tag: str) -> list[str]:
+        """Paths under ``/app`` that still carry a staging ``ctx_`` prefix."""
+        found = _docker_run(tag, "find", "/app", "-name", "ctx_*", timeout=30)
+        assert found.returncode == 0, found.stderr.decode(errors="replace")
+        return found.stdout.decode().split()
+
+    @staticmethod
+    def _image_tree(tag: str) -> dict[str, tuple[str, int, bytes]]:
+        """Every entry under ``/app`` keyed by path, with kind, mode, and file bytes."""
+        archived = _docker_run(tag, "tar", "-C", "/app", "-cf", "-", ".", timeout=60)
+        assert archived.returncode == 0, archived.stderr.decode(errors="replace")
+        entries: dict[str, tuple[str, int, bytes]] = {}
+        with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:") as tree:
+            for member in tree.getmembers():
+                if member.name in (".", "./"):
+                    continue
+                payload = b""
+                if member.isfile():
+                    extracted = tree.extractfile(member)
+                    assert extracted is not None, member.name
+                    with extracted:
+                        payload = extracted.read()
+                entries[member.name] = (
+                    "dir" if member.isdir() else "file",
+                    member.mode,
+                    payload,
+                )
+        return entries
 
     @pytest.mark.asyncio
     async def test_copy_parents_directory_modes_match_a_raw_buildx_build(
@@ -117,6 +168,115 @@ class TestCopyParentsBuildkitSemantics:
             assert staged_mode.returncode == 0, staged_mode.stderr.decode(errors="replace")
             assert raw_mode.returncode == 0, raw_mode.stderr.decode(errors="replace")
             assert staged_mode.stdout == raw_mode.stdout, path
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_glob_source_builds_matched_manifests_at_their_paths(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("packages/*/pyproject.toml", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-glob"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_image("docker/dockerfile:1.20"),
+        )
+
+        self._assert_image_files(
+            built.tag,
+            {
+                "/app/packages/a/pyproject.toml": self._MONOREPO_FILES["packages/a/pyproject.toml"],
+                "/app/packages/b/pyproject.toml": self._MONOREPO_FILES["packages/b/pyproject.toml"],
+            },
+        )
+        # The glob selects the two manifests only, so nothing else in the tree lands.
+        self._assert_image_paths_absent(
+            built.tag, ["/app/src", "/app/[draft].txt", f"/app/{self._SIBLING_DECOY}"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_glob_synthetic_fallback_build_keeps_preserved_paths(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        # No context root: expansion resolves against the working directory and
+        # every matched manifest stages under a synthetic ctx_<sha256> prefix that
+        # BuildKit strips at the /./ pivot.
+        monkeypatch.chdir(repo)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"))
+            .copy("packages/*/pyproject.toml", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-glob-fallback"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_image("docker/dockerfile:1.20"),
+        )
+
+        self._assert_image_files(
+            built.tag,
+            {
+                "/app/packages/a/pyproject.toml": self._MONOREPO_FILES["packages/a/pyproject.toml"],
+                "/app/packages/b/pyproject.toml": self._MONOREPO_FILES["packages/b/pyproject.toml"],
+            },
+        )
+        assert self._synthetic_prefix_leaks(built.tag) == [], "the staging prefix reached the image"
+        self._assert_image_paths_absent(built.tag, [f"/app/{self._SIBLING_DECOY}"])
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_recursive_glob_builds_nested_files_at_their_paths(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        workspace: Mapping[str, str] = {
+            "src/config.toml": "level = 'root'\n",
+            "src/lib/settings.toml": "level = 'lib'\n",
+            "src/lib/nested/deep.toml": "level = 'deep'\n",
+            "src/lib/notes.md": "not a manifest\n",
+        }
+        for path, content in workspace.items():
+            destination = repo / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("src/**/*.toml", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-recursive-glob"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_image("docker/dockerfile:1.20"),
+        )
+
+        self._assert_image_files(
+            built.tag,
+            {
+                f"/app/{path}": content
+                for path, content in workspace.items()
+                if path.endswith(".toml")
+            },
+        )
+        # The recursive glob selects manifests at every depth and nothing else.
+        self._assert_image_paths_absent(built.tag, ["/app/src/lib/notes.md"])
 
     @pytest.mark.asyncio
     async def test_copy_parents_repo_relative_build_preserves_monorepo_paths(
@@ -162,6 +322,76 @@ class TestCopyParentsBuildkitSemantics:
         )
 
         self._assert_preserved_image_contents(built.tag)
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_glob_build_matches_a_raw_buildx_build(
+        self, tmp_path: Path, docker_tag_factory: Callable[[str], str]
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        syntax = _pin_e2e_image("docker/dockerfile:1.20")
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("packages/*/pyproject.toml", "/app/", parents=True)
+            .entrypoint([])
+        )
+
+        staged = await spec.build(
+            docker_tag_factory("containerspec-test-copy-parents-glob-staged"),
+            backend=_default_buildkit_backend(),
+            syntax=syntax,
+        )
+        raw_tag = docker_tag_factory("containerspec-test-copy-parents-glob-raw")
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(spec.to_dockerfile(syntax=syntax))
+        raw = _buildx_build_rendered_dockerfile(context=repo, dockerfile=dockerfile, tag=raw_tag)
+        assert raw.returncode == 0, raw.stderr.decode(errors="replace")
+
+        # Paths, kinds, directory modes, and file bytes must agree: an expanded
+        # glob has to render and stage exactly like the literals it matched.
+        assert self._image_tree(staged.tag) == self._image_tree(raw_tag)
+
+    @pytest.mark.asyncio
+    async def test_copy_parents_glob_match_set_drift_is_rejected_before_the_build(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        repo = tmp_path / "repo"
+        self._write_monorepo_workspace(repo)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("alpine:3.20"), context_dir=repo)
+            .copy("packages/*/pyproject.toml", "/app/", parents=True)
+            .entrypoint([])
+        )
+        added = repo / "packages" / "c" / "pyproject.toml"
+        added.parent.mkdir()
+        added.write_text("[project]\nname = 'c'\n", encoding="utf-8")
+        repository = docker_tag_factory("containerspec-test-copy-parents-glob-drift")
+        backend = _default_buildkit_backend()
+        syntax = _pin_e2e_image("docker/dockerfile:1.20")
+        expected_tag = spec.tag(repository, client=None, syntax=syntax)
+
+        async def reject_docker_cli(*args: object, **kwargs: object) -> None:
+            pytest.fail("a drifted glob match set reached the Docker CLI")
+
+        monkeypatch.setattr("containerspec.backends.run_command", reject_docker_cli)
+        with pytest.raises(ValueError, match="changed after spec construction") as exc_info:
+            await spec.build(repository, backend=backend, syntax=syntax)
+
+        message = str(exc_info.value)
+        assert "packages/*/pyproject.toml" in message
+        assert "expected 2 matched path(s)" in message
+        assert "got 3" in message
+        assert "packages/c/pyproject.toml" in message
+        assert not _docker_image_exists(expected_tag), (
+            "a drifted glob match set still produced an image"
+        )
 
     @pytest.mark.asyncio
     async def test_copy_parents_manifest_layer_cache_survives_a_source_only_edit(

@@ -1517,13 +1517,18 @@ class ImageSpec:
         source; only a missing spelling carrying one of those characters expands,
         and a glob that matches nothing raises ``FileNotFoundError``. Matches keep
         the caller's source order and sort by relative path within each glob, and a
-        path matched twice is copied once. A matched source that is a symlink, and
-        a literal-prefix directory whose symlink leaves the context, raise
+        path matched twice is copied once. A literal or matched source that is a
+        symlink, and a literal-prefix directory whose symlink leaves the context, raise
         ``ValueError``; symlinked directories found through a wildcard are never
         followed. ``parents=False``, :meth:`copy_from_stage`,
         :meth:`copy_from_image`, and an explicit ``content_hash=`` stay strictly
         literal, so a glob spelling there names one path and keeps its
         Dockerfile-only meaning.
+
+        When ``build()`` stages a glob-expanded layer, it re-runs the recorded
+        source patterns and raises ``ValueError`` if the matched paths changed
+        after construction. Changes to their contents or modes are caught by the
+        staged-byte verification described below.
 
         Because each source carries its relative parents, ``dest`` must end in
         ``/`` even for a single source, and every source must name a relative path

@@ -4235,6 +4235,24 @@ class TestCopyParentsGlobMatchSet:
         finally:
             cleanup_build_context(context_dir)
 
+    def test_an_expanded_match_with_glob_characters_stages_as_a_literal(
+        self, tmp_path: Path
+    ) -> None:
+        root = self._repo(tmp_path)
+        (root / "packages" / "a" / "artifact[1].toml").write_text("literal = 1\n", encoding="utf-8")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
+            "packages/*/artifact*.toml", "/app/", parents=True
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert _copy_parents_sources(dockerfile, "/app/") == ["packages/a/artifact[[]1].toml"]
+            staged = Path(context_dir) / "packages" / "a"
+            assert (staged / "artifact[1].toml").read_text(encoding="utf-8") == "literal = 1\n"
+            assert not (staged / "artifact1.toml").exists()
+        finally:
+            cleanup_build_context(context_dir)
+
     def test_a_file_matching_the_pattern_added_later_is_rejected(self, tmp_path: Path) -> None:
         """A new workspace manifest must not silently join an already-hashed COPY."""
         root = self._repo(tmp_path)

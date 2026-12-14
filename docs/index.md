@@ -126,8 +126,12 @@ reuse the same configuration without rebuilding from scratch.
   staged names, and Dockerfiles stay independent of where the checkout lives.
   `copy(parents=True)` renders BuildKit's `COPY --parents` so same-named files
   under different workspace directories keep their relative paths instead of
-  colliding, promotes an omitted `syntax=` to `docker/dockerfile:1.20`, and
-  fails closed under `buildkit=False` and `BuildahBackend`.
+  colliding, expands a glob source such as `packages/*/pyproject.toml` into the
+  deterministic sorted list of files it matches at construction time (literal
+  names stay literal, and a build fails closed when that match set changes
+  after construction), promotes an omitted `syntax=` to
+  `docker/dockerfile:1.20`, and fails closed under `buildkit=False` and
+  `BuildahBackend`.
 - **Dependabot-maintained digest pins** — `load_dockerfile_pins(path)` and
   `parse_dockerfile_pins(text)` read `@sha256:` pins out of `FROM`,
   `COPY --from=`, and `RUN --mount=...,from=` instructions into the

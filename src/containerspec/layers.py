@@ -1255,9 +1255,10 @@ class Copy(Layer):
     ``buildkit=False`` rejects the layer.
 
     :meth:`ImageSpec.copy` expands auto-hashed ``parents=True`` glob sources into
-    ``src`` before constructing this layer and records the spellings it expanded in
-    ``source_patterns``, which is revalidation provenance rather than identity: the
-    tuple is excluded from the canonical payload while equality keeps it.
+    ``src`` before constructing this layer and, when at least one source expands,
+    records the original source tuple in ``source_patterns``. That tuple is
+    revalidation provenance rather than identity: it is excluded from the canonical
+    payload while equality keeps it.
     """
 
     src: str | tuple[str, ...]
@@ -1286,10 +1287,11 @@ class Copy(Layer):
     # ``COPY --parents`` keeps each source's relative parent directories, so the
     # relative path joins image identity, rendering, and build-context staging.
     parents: bool = field(default=False, kw_only=True)
-    # Glob spellings that were expanded into ``src`` before this layer was built,
-    # kept verbatim so a later build can prove the matched set is unchanged. This is
-    # provenance rather than identity: it never reaches the canonical payload, while
-    # equality keeps it so two stages cannot compare equal with different provenance.
+    # Original source spellings for a layer where at least one glob expanded into
+    # ``src``, kept verbatim so a later build can prove the matched set is unchanged.
+    # This is provenance rather than identity: it never reaches the canonical
+    # payload, while equality keeps it so two stages cannot compare equal with
+    # different provenance.
     source_patterns: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
 
     def __post_init__(self) -> None:

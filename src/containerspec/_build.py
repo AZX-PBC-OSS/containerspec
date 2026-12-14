@@ -1128,6 +1128,19 @@ async def execute_build(
     Cancelling mid-build still removes a staged context: whichever of the caller
     and the staging worker finishes second owns that removal.
 
+    Backend auto-detection and the detected backend's compatibility preflights
+    run before any internal Docker client is opened, so a backend rejected at
+    that point fails without touching the daemon. The built-in ``DockerTarget``
+    with ``BuildKitBackend`` then defers client acquisition to the first daemon
+    operation the build really needs: resolving tag-only registry references, a
+    local cache lookup, or applying ``extra_tags``. A build with no digest
+    resolution to perform (all references pinned or supplied, or
+    ``pin_digest=False``), a bypassed local cache (an explicit tag, ``no_cache``,
+    or ``no_cache_filter``), and no effective ``extra_tags`` never imports
+    ``docker`` and reports ``BuiltImage(tag=..., digest=None)``.
+    Custom targets and backends, and subclasses of either built-in type, keep
+    the conservative ``needs_client`` contract instead.
+
     When no ``client`` is supplied, the client this function creates for a
     client-requiring target is closed on every exit path, after any in-flight
     Docker worker still leasing it has finished. A ``DockerBackend(client=...)``
@@ -1213,15 +1226,28 @@ async def execute_build(
     ):
         client_owner: DockerClientOwner | None = None
         primary_failed = False
+
+        async def _ensure_client() -> None:
+            """Acquire the internal Docker client once, when a daemon operation needs it.
+
+            A client the caller supplied is already present, and a
+            ``DockerBackend``-held connection is reused instead of opening a second
+            one. Any client opened here is owned and closed by the outer teardown.
+            """
+            nonlocal client, client_owner
+            if client is not None:
+                return
+            if isinstance(backend, DockerBackend) and backend.client is not None:
+                client = backend.client
+            else:
+                client = await open_docker_client()
+                client_owner = DockerClientOwner(client)
+
         try:
-            if client is None and resolved_target.needs_client:
-                if isinstance(backend, DockerBackend) and backend.client is not None:
-                    # Reuse the backend's daemon connection rather than opening a second one.
-                    client = backend.client
-                else:
-                    client = await open_docker_client()
-                    client_owner = DockerClientOwner(client)
             if backend is None:
+                # Detection and its compatibility preflights are CLI-only for the
+                # built-in backends, so they run before any client is opened and a
+                # rejected backend fails without ever touching the daemon.
                 backend = await run_with_lease(
                     None,
                     functools.partial(auto_detect_backend, target=resolved_target, client=client),
@@ -1231,8 +1257,7 @@ async def execute_build(
                 ensure_compatible_docker_clients(backend.client, client)
             # Auto-detection may have selected a backend without per-stage cache
             # support, registry push support, or attestation support for this target;
-            # reject before digest resolution or staging. The self-created client is
-            # closed by the outer finally on this exit path.
+            # reject before digest resolution or staging.
             ensure_no_cache_filter_supported(backend, validated_no_cache_filter)
             ensure_copy_parents_supported(backend, uses_copy_parents=copy_parents)
             _ensure_registry_push_supported(resolved_target, backend)
@@ -1244,11 +1269,34 @@ async def execute_build(
                 cache_bypass_reasons.append("attestations")
             cache_bypass_reason = "+".join(cache_bypass_reasons) or None
 
+            # The exact built-in pair opens a daemon connection only for a daemon
+            # operation this build actually runs, so a Buildx export that resolves
+            # nothing and has no aliases or cache to consult needs no ``docker``
+            # package at all. Subclasses and custom backends keep the conservative
+            # ``needs_client`` contract.
+            defer_docker_client = (
+                type(resolved_target) is DockerTarget and type(backend) is BuildKitBackend
+            )
             use_buildkit = bool(getattr(backend, "supports_buildkit", True))
             if prevalidated_digests is not None:
                 _digests.require_complete_resolved_digests(
                     resolved_stage, prevalidated_digests, buildkit=use_buildkit
                 )
+            if defer_docker_client:
+                if (
+                    client is None
+                    and prevalidated_digests is None
+                    and _digests.collect_unpinned_refs(
+                        _graph.collected_specs(resolved_stage.spec), buildkit=use_buildkit
+                    )
+                ):
+                    # Only a tag-only registry reference the caller did not pin
+                    # itself needs a daemon lookup here.
+                    await _ensure_client()
+            elif resolved_target.needs_client:
+                await _ensure_client()
+
+            if prevalidated_digests is not None:
                 effective_digests: dict[str, str] | None = prevalidated_digests
             else:
                 effective_digests = (
@@ -1289,6 +1337,15 @@ async def execute_build(
                 if isinstance(resolved_target, DockerTarget)
                 else ()
             )
+            if (
+                defer_docker_client
+                and client is None
+                and (cache_bypass_reason is None or bool(docker_extra_tags))
+            ):
+                # A local cache lookup and an extra-alias tag are the remaining
+                # daemon operations; an advisory digest lookup alone never opens a
+                # client, so a fresh export without aliases reports ``digest=None``.
+                await _ensure_client()
             target_name = type(resolved_target).__name__
 
             logger.info(
@@ -1617,5 +1674,7 @@ async def execute_build(
         }
         if isinstance(result, PushedImage):
             complete_extra["digest_ref"] = redact_text(result.digest_ref)
+            if result.media_type is not None:
+                complete_extra["media_type"] = redact_text(result.media_type)
         logger.info("containerspec.build.complete", extra=complete_extra)
         return result

@@ -56,6 +56,7 @@ from containerspec.validation import (
     validate_image_tags,
     validate_label_mapping,
     validate_oci_digest,
+    validate_oci_media_type,
     validate_platform,
     validate_repo_name,
 )
@@ -80,7 +81,9 @@ class BuiltImage:
     """Result of building a Docker target.
 
     ``digest`` is the built image's ID in the local Docker daemon (``sha256:...``),
-    not a registry digest; it is ``None`` when the daemon did not report one.
+    not a registry digest; it is ``None`` when the daemon did not report one,
+    including a build that opened no docker-py client and therefore never asked
+    for the ID through docker-py.
 
     ``hf_home`` and ``uid`` are resolved from the spec when the image is built
     through ``ImageSpec.build()``; both are ``None`` when not enriched. ``hf_home``
@@ -114,6 +117,13 @@ class PushedImage:
     through ``ImageSpec.build()``; both are ``None`` when not enriched and keep
     the same ``None`` semantics as ``BuiltImage``.
 
+    ``media_type`` is the manifest media type the builder reported for the push,
+    or ``None`` when it reported none (older Buildx releases and custom backends
+    may omit it). It keeps the builder's spelling and is validated as an ASCII
+    RFC 6838 media type, so a caller can tell a single image manifest from an
+    image index without querying the registry. A present but malformed descriptor
+    or media type fails the build instead of being treated as ``None``.
+
     ``cached`` reports whether the result was served from an existing artifact
     (``True``) or exported fresh (``False``). A registry push is never served
     from ContainerSpec's local target cache, so built-in flows always report
@@ -127,9 +137,12 @@ class PushedImage:
     hf_home: str | None = None
     uid: int | None = None
     cached: bool = False
+    media_type: str | None = None
 
     def __post_init__(self) -> None:
         validate_oci_digest(self.digest, field="PushedImage digest")
+        if self.media_type is not None:
+            validate_oci_media_type(self.media_type, field="PushedImage media_type")
 
 
 @dataclass(frozen=True)
@@ -845,6 +858,17 @@ class DockerTarget:
 
     A Docker image export needs ``BuildKitBackend`` or ``DockerBackend``;
     ``BuildahBackend`` does not support ``output_type="docker"``.
+
+    ``needs_client`` stays ``True`` for every Docker target, because a daemon
+    connection is what its cache and alias operations need and subclasses may
+    depend on it. ``ImageSpec.build()`` still defers that acquisition for the
+    exact built-in ``DockerTarget`` + ``BuildKitBackend`` pair, opening a client
+    only for a daemon operation the build performs: resolving tag-only registry
+    references, a local cache lookup, or applying ``extra_tags``. A build with no
+    digest resolution to perform (all references pinned or supplied, or
+    ``pin_digest=False``), that bypasses the local cache, and that has no
+    effective aliases returns ``BuiltImage(tag=..., digest=None)`` without
+    importing ``docker``.
     """
 
     name: str
@@ -878,6 +902,13 @@ class DockerTarget:
 
     @property
     def needs_client(self) -> bool:
+        """Whether a build may need a Docker daemon connection.
+
+        Kept conservative at ``True`` so subclasses and custom backends never run
+        without the client they may rely on; ``ImageSpec.build()`` defers the
+        actual acquisition of a daemon connection for the exact built-in
+        ``DockerTarget`` + ``BuildKitBackend`` pair.
+        """
         return True
 
     def _effective_extra_tags(self, primary_tag: str) -> tuple[str, ...]:
@@ -939,9 +970,11 @@ class DockerTarget:
         leased daemon lookup, so backends stay unaware of them. When ``client``
         is ``None`` and ``backend`` is a ``DockerBackend``, ``export()`` uses
         ``backend.client`` for alias tagging and advisory local-digest lookup.
-        Without effective extras that lookup stays advisory: a daemon that cannot
-        report the image ID yields ``digest=None`` instead of failing a completed
-        build. With extras it is part of the export contract and fails closed.
+        Without a client there is nothing to look the image up with, so the
+        result reports ``digest=None`` without a worker hop. Without effective
+        extras that lookup stays advisory: a daemon that cannot report the image
+        ID yields ``digest=None`` instead of failing a completed build. With
+        extras it is part of the export contract and fails closed.
         """
         from containerspec.backends import DockerBackend, docker_client_lease
 
@@ -992,12 +1025,16 @@ class DockerTarget:
                 ),
                 abandoned_extra={"operation": "apply_extra_tags"},
             )
-        else:
+        elif effective_client is not None:
             digest = await run_with_lease(
                 docker_client_lease(effective_client),
                 functools.partial(_resolve_local_image_digest, effective_client, tag),
                 abandoned_extra={"operation": "resolve_local_digest"},
             )
+        else:
+            # No client and no aliases: the local image ID is unknowable, so a
+            # worker hop could only return ``None``.
+            digest = None
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:
@@ -1024,15 +1061,42 @@ def _metadata_verification_error(reason: str) -> BuildError:
     )
 
 
-def _read_pushed_image_digest(meta_path: Path) -> str:
-    """Read and validate the manifest digest Buildx reported in ``meta_path``.
+def _metadata_descriptor_error(reason: str) -> BuildError:
+    """Build the failure a push reports when its descriptor metadata is unusable.
+
+    The digest is already verified on this path, so the message names the
+    metadata and makes no claim about the digest. Nothing read from the file is
+    included.
+    """
+    return BuildError(
+        f"Could not verify the pushed image metadata: {reason}. "
+        "The image may have been pushed to the registry"
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PushedImageMetadata:
+    """The manifest digest and optional media type Buildx reported for one push."""
+
+    digest: str
+    media_type: str | None = None
+
+
+def _read_pushed_image_metadata(meta_path: Path) -> _PushedImageMetadata:
+    """Read the manifest digest and media type Buildx reported in ``meta_path``.
 
     The file is builder-written, so it is parsed as untrusted input: the read is
     bounded before parsing, the root must be a JSON object carrying a string
     ``containerimage.digest``, and that value must be an OCI digest. The config
     digest is deliberately not a fallback because it identifies the image
-    configuration rather than the pushed manifest. Nothing read from the file is
-    included in an error message.
+    configuration rather than the pushed manifest.
+
+    ``containerimage.descriptor`` is optional because older Buildx releases and
+    custom backends may omit it, and its ``mediaType`` is optional within it. An
+    absent descriptor or absent ``mediaType`` yields ``media_type=None``, while a
+    present descriptor that is not a JSON object or a ``mediaType`` that is not a
+    valid media type string fails closed before the push result is returned.
+    Nothing read from the file is included in an error message or its cause.
     """
     try:
         with meta_path.open("rb") as metadata_file:
@@ -1045,8 +1109,13 @@ def _read_pushed_image_digest(meta_path: Path) -> str:
         )
     try:
         raw: object = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise _metadata_verification_error("the build metadata file is not valid JSON") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # JSONDecodeError retains the document and UnicodeDecodeError quotes the
+        # offending byte, so chain only a fixed validation error at this boundary.
+        safe_cause = SpecValidationError("build metadata file is not valid JSON")
+        raise _metadata_verification_error(
+            "the build metadata file is not valid JSON"
+        ) from safe_cause
     if not isinstance(raw, dict):
         raise _metadata_verification_error("the build metadata file does not contain a JSON object")
     metadata = cast(dict[str, object], raw)
@@ -1056,7 +1125,7 @@ def _read_pushed_image_digest(meta_path: Path) -> str:
             "the build metadata file has no string 'containerimage.digest'"
         )
     try:
-        return validate_oci_digest(digest, field="containerimage.digest")
+        validated_digest = validate_oci_digest(digest, field="containerimage.digest")
     except SpecValidationError:
         # The validator's own message quotes the invalid value. Keep a useful
         # exception chain without exposing builder-controlled metadata in tracebacks.
@@ -1064,6 +1133,61 @@ def _read_pushed_image_digest(meta_path: Path) -> str:
         raise _metadata_verification_error(
             "the build metadata file's 'containerimage.digest' is not a valid OCI digest"
         ) from safe_cause
+
+    if "containerimage.descriptor" not in metadata:
+        return _PushedImageMetadata(digest=validated_digest)
+    descriptor = metadata["containerimage.descriptor"]
+    if not isinstance(descriptor, dict):
+        raise _metadata_descriptor_error(
+            "the build metadata file's 'containerimage.descriptor' is not a JSON object"
+        )
+    descriptor_fields = cast(dict[str, object], descriptor)
+    if "mediaType" not in descriptor_fields:
+        return _PushedImageMetadata(digest=validated_digest)
+    media_type = descriptor_fields["mediaType"]
+    if not isinstance(media_type, str):
+        raise _metadata_descriptor_error(
+            "the build metadata file's 'containerimage.descriptor.mediaType' is not a string"
+        )
+    try:
+        validated_media_type = validate_oci_media_type(
+            media_type, field="containerimage.descriptor.mediaType"
+        )
+    except SpecValidationError:
+        raise _metadata_descriptor_error(
+            "the build metadata file's 'containerimage.descriptor.mediaType' is not a valid "
+            "OCI media type"
+        ) from SpecValidationError(
+            "containerimage.descriptor.mediaType is not a valid OCI media type"
+        )
+    return _PushedImageMetadata(digest=validated_digest, media_type=validated_media_type)
+
+
+# Media types that identify an image index rather than a single image manifest.
+# These are the canonical closed-set spellings the single-manifest guard quotes.
+_IMAGE_INDEX_MEDIA_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    }
+)
+
+
+def _require_single_manifest_media_type(media_type: str) -> None:
+    """Fail a ``oci_mediatypes=False`` push that published an image index.
+
+    Media types are case-insensitive, so the reported spelling is folded before
+    the closed-set check, and only the closed-set literal is quoted: the builder's
+    raw spelling never reaches the message.
+    """
+    canonical = media_type.lower()
+    if canonical not in _IMAGE_INDEX_MEDIA_TYPES:
+        return
+    raise BuildError(
+        "oci_mediatypes=False requires a single manifest, but the push published the image "
+        f"as {canonical}; the image may already have been pushed to the registry as an "
+        "image index instead of a single manifest"
+    )
 
 
 @dataclass(frozen=True)
@@ -1079,7 +1203,10 @@ class RegistryTarget:
     ``None`` keeps Buildx's native media types, ``True`` forces OCI media types,
     and ``False`` forces one Docker v2 manifest. A single manifest cannot carry
     attestations, so ``False`` requires ``BuildKitBackend(provenance=False,
-    sbom=False)``.
+    sbom=False)``. ``False`` also fails closed after the push when the builder
+    reports ``application/vnd.oci.image.index.v1+json`` or
+    ``application/vnd.docker.distribution.manifest.list.v2+json``, because the
+    export asked for one manifest and cannot undo a push that published an index.
 
     ``labels`` attach runtime-only image labels such as CI metadata. They are
     applied to the pushed image config and never enter ``content_hash()``,
@@ -1088,9 +1215,10 @@ class RegistryTarget:
     canonical spec label is attached last and made unoverridable; ``False``
     publishes only ``labels``.
 
-    The pushed manifest digest is read from an isolated Buildx
-    ``--metadata-file`` that is removed on success, error, and cancellation.
-    A push is never served from ContainerSpec's local target cache.
+    The pushed manifest digest and media type are read from an isolated Buildx
+    ``--metadata-file`` that is removed on success, error, and cancellation, and
+    malformed builder metadata fails the push closed. A push is never served from
+    ContainerSpec's local target cache.
     """
 
     name: str
@@ -1162,9 +1290,9 @@ class RegistryTarget:
         primary_failed = False
         metadata_read_abandoned = False
 
-        async def _read_metadata() -> str:
+        async def _read_metadata() -> _PushedImageMetadata:
             try:
-                return await asyncio.to_thread(_read_pushed_image_digest, meta_path)
+                return await asyncio.to_thread(_read_pushed_image_metadata, meta_path)
             finally:
                 if metadata_read_abandoned:
                     await remove_tree_async(meta_dir, event_prefix="containerspec.metadata")
@@ -1194,7 +1322,7 @@ class RegistryTarget:
             )
             read_task = asyncio.create_task(_read_metadata())
             try:
-                digest = await asyncio.shield(read_task)
+                metadata = await asyncio.shield(read_task)
             except BaseException as exc:
                 # A cancelled caller cannot stop the reader thread. Whichever side
                 # finishes second removes the directory, so cleanup never races an
@@ -1206,11 +1334,14 @@ class RegistryTarget:
                     extra={"path": str(meta_path)},
                 )
                 raise
+            if self.oci_mediatypes is False and metadata.media_type is not None:
+                _require_single_manifest_media_type(metadata.media_type)
             return PushedImage(
                 tag=tag,
-                digest=digest,
-                digest_ref=f"{self.name}@{digest}",
+                digest=metadata.digest,
+                digest_ref=f"{self.name}@{metadata.digest}",
                 spec_hash=spec_hash,
+                media_type=metadata.media_type,
             )
         except BaseException:
             primary_failed = True

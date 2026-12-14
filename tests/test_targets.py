@@ -74,6 +74,11 @@ ROOTFS_CLEANUP_LABEL = "buildah.rootfs_cleanup"
 
 _DIGEST = _sha256_digest("ab")
 
+_OCI_IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+_OCI_IMAGE_INDEX = "application/vnd.oci.image.index.v1+json"
+_DOCKER_V2_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
+_DOCKER_MANIFEST_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
+
 # A canonical spec payload and the content hash a cached image carries for it.
 _SPEC_JSON = '{"base": {"ref": "python:3.12"}}'
 _SPEC_HASH_16 = hash_canonical_json(_SPEC_JSON)[:16]
@@ -99,6 +104,23 @@ async def _write_metadata(**call: Any) -> None:
         json.dumps({"containerimage.digest": _DIGEST}),
         encoding="utf-8",
     )
+
+
+def _metadata_with_media_type(media_type: object) -> bytes:
+    """Build a metadata record whose descriptor reports ``media_type``."""
+    return json.dumps(
+        {
+            "containerimage.digest": _DIGEST,
+            "containerimage.descriptor": {"mediaType": media_type},
+        }
+    ).encode()
+
+
+def _metadata_with_descriptor(descriptor: object) -> bytes:
+    """Build a metadata record whose ``containerimage.descriptor`` is ``descriptor``."""
+    return json.dumps(
+        {"containerimage.digest": _DIGEST, "containerimage.descriptor": descriptor}
+    ).encode()
 
 
 def _metadata_payload_writer(payload: bytes) -> Any:
@@ -1229,6 +1251,12 @@ class TestDockerTarget:
     async def test_export_without_a_docker_client_reports_no_digest(self) -> None:
         with (
             patch(
+                # No client and no aliases: the export must not schedule a lookup
+                # that could only return ``None``.
+                "containerspec.targets._resolve_local_image_digest",
+                side_effect=AssertionError("a local digest lookup needs a client"),
+            ),
+            patch(
                 "containerspec.backends.asyncio.create_subprocess_exec",
                 side_effect=lambda *_args, **_kwargs: make_proc(),
             ),
@@ -1284,6 +1312,76 @@ class TestPushedImage:
                 digest="not-a-digest",
                 digest_ref="registry.example.com/app@not-a-digest",
                 spec_hash="abc123def4567890",
+            )
+
+    def test_keeps_positional_construction_and_existing_field_order(self) -> None:
+        pushed = PushedImage(
+            "registry.example.com/app:v1",
+            _DIGEST,
+            f"registry.example.com/app@{_DIGEST}",
+            "abc123def4567890",
+            "/home/app/.cache/huggingface",
+            1000,
+            True,
+        )
+
+        assert pushed.media_type is None
+        assert pushed.uid == 1000
+        assert pushed.cached is True
+        assert dataclasses.replace(pushed, cached=False).media_type is None
+
+    def test_preserves_a_media_type_through_construction_and_replacement(self) -> None:
+        pushed = PushedImage(
+            tag="registry.example.com/app:v1",
+            digest=_DIGEST,
+            digest_ref=f"registry.example.com/app@{_DIGEST}",
+            spec_hash="abc123def4567890",
+            media_type=_OCI_IMAGE_INDEX,
+        )
+
+        assert pushed.media_type == _OCI_IMAGE_INDEX
+        assert dataclasses.replace(pushed, uid=1000).media_type == _OCI_IMAGE_INDEX
+
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            pytest.param(_OCI_IMAGE_MANIFEST, id="oci-image-manifest"),
+            pytest.param(_DOCKER_V2_MANIFEST, id="docker-v2-manifest"),
+            pytest.param(_OCI_IMAGE_INDEX, id="oci-image-index"),
+            pytest.param(_DOCKER_MANIFEST_LIST, id="docker-manifest-list"),
+            pytest.param("Application/VND.OCI.Image.Index.V1+JSON", id="preserved-casing"),
+        ],
+    )
+    def test_accepts_any_valid_media_type(self, media_type: str) -> None:
+        pushed = PushedImage(
+            tag="registry.example.com/app:v1",
+            digest=_DIGEST,
+            digest_ref=f"registry.example.com/app@{_DIGEST}",
+            spec_hash="abc123def4567890",
+            media_type=media_type,
+        )
+
+        assert pushed.media_type == media_type
+
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("text/plain; charset=utf-8", id="mime-parameters"),
+            pytest.param("not-a-media-type", id="missing-separator"),
+            pytest.param("text/plain/extra", id="extra-separator"),
+            pytest.param("t\nxt/plain", id="control-character"),
+            pytest.param(7, id="not-a-string"),
+        ],
+    )
+    def test_rejects_a_malformed_media_type(self, media_type: Any) -> None:
+        with pytest.raises(SpecValidationError, match="PushedImage media_type"):
+            PushedImage(
+                tag="registry.example.com/app:v1",
+                digest=_DIGEST,
+                digest_ref=f"registry.example.com/app@{_DIGEST}",
+                spec_hash="abc123def4567890",
+                media_type=media_type,
             )
 
 
@@ -1560,6 +1658,13 @@ class TestRegistryTarget:
                 "not a valid OCI digest",
                 id="invalid-digest",
             ),
+            pytest.param(
+                json.dumps(
+                    {"containerimage.digest": "not-a-digest", "containerimage.descriptor": None}
+                ).encode(),
+                "not a valid OCI digest",
+                id="invalid-digest-before-descriptor",
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -1583,6 +1688,41 @@ class TestRegistryTarget:
         assert reason in message
         assert "may have been pushed" in message
         assert payload.decode(errors="replace") not in message
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(b'{"containerimage.digest":"metadata-secret",}', id="malformed-json"),
+            pytest.param(
+                b'{"containerimage.digest":"metadata-secret","value":"\xff"}',
+                id="invalid-encoding",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_invalid_json_is_not_echoed_through_the_exception_chain(
+        self, payload: bytes
+    ) -> None:
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+
+        with pytest.raises(BuildError) as exc_info:
+            await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        assert str(exc_info.value).startswith("Could not verify the pushed image digest")
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, SpecValidationError)
+        assert str(cause) == "build metadata file is not valid JSON"
+        rendered_exception = "".join(traceback.format_exception(exc_info.value))
+        assert "0xff" not in rendered_exception
+        assert "metadata-secret" not in rendered_exception
         assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
 
     @pytest.mark.asyncio
@@ -1633,13 +1773,13 @@ class TestRegistryTarget:
     async def test_export_reads_the_metadata_off_the_event_loop_thread(self) -> None:
         loop_thread = threading.get_ident()
         read_threads: list[int] = []
-        real_read = targets_mod._read_pushed_image_digest
+        real_read = targets_mod._read_pushed_image_metadata
 
-        def record_thread(meta_path: Path) -> str:
+        def record_thread(meta_path: Path) -> targets_mod._PushedImageMetadata:
             read_threads.append(threading.get_ident())
             return real_read(meta_path)
 
-        with patch.object(targets_mod, "_read_pushed_image_digest", side_effect=record_thread):
+        with patch.object(targets_mod, "_read_pushed_image_metadata", side_effect=record_thread):
             result = await RegistryTarget(name="registry.example.com/team/app").export(
                 dockerfile="FROM base\n",
                 tag="registry.example.com/team/app:v1",
@@ -1690,11 +1830,11 @@ class TestRegistryTarget:
         cleanup_done = threading.Event()
         real_remove_tree_async = targets_mod.remove_tree_async
 
-        def blocking_read(meta_path: Path) -> str:
+        def blocking_read(meta_path: Path) -> targets_mod._PushedImageMetadata:
             with meta_path.open("rb"):
                 read_started.set()
                 assert release_read.wait(timeout=5), "test did not release the metadata read"
-            return _DIGEST
+            return targets_mod._PushedImageMetadata(digest=_DIGEST)
 
         async def record_cleanup(*args: Any, **kwargs: Any) -> None:
             await real_remove_tree_async(*args, **kwargs)
@@ -1703,7 +1843,7 @@ class TestRegistryTarget:
         backend = FakeBackend(on_export=_write_metadata)
         target = RegistryTarget(name="registry.example.com/team/app")
         with (
-            patch.object(targets_mod, "_read_pushed_image_digest", side_effect=blocking_read),
+            patch.object(targets_mod, "_read_pushed_image_metadata", side_effect=blocking_read),
             patch.object(targets_mod, "remove_tree_async", side_effect=record_cleanup),
         ):
             task = asyncio.create_task(
@@ -1803,7 +1943,11 @@ class TestRegistryTarget:
                 "containerspec.backends.asyncio.create_subprocess_exec",
                 side_effect=lambda *_args, **_kwargs: make_proc(),
             ) as execute,
-            patch.object(targets_mod, "_read_pushed_image_digest", return_value=_DIGEST),
+            patch.object(
+                targets_mod,
+                "_read_pushed_image_metadata",
+                return_value=targets_mod._PushedImageMetadata(digest=_DIGEST),
+            ),
         ):
             result = await target.export(
                 dockerfile="FROM base\n",
@@ -1819,6 +1963,240 @@ class TestRegistryTarget:
         assert "oci-mediatypes=false" in output
         assert "--provenance=false" in cmd
         assert result.digest == _DIGEST
+        assert result.media_type is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            pytest.param(_OCI_IMAGE_MANIFEST, id="oci-image-manifest"),
+            pytest.param(_DOCKER_V2_MANIFEST, id="docker-v2-manifest"),
+            pytest.param(_OCI_IMAGE_INDEX, id="oci-image-index"),
+            pytest.param(_DOCKER_MANIFEST_LIST, id="docker-manifest-list"),
+            pytest.param("application/vnd.example.artifact.v2+json", id="unregistered"),
+            pytest.param("Application/VND.OCI.Image.Index.V1+JSON", id="preserved-casing"),
+        ],
+    )
+    async def test_export_reports_the_descriptor_media_type_verbatim(self, media_type: str) -> None:
+        backend = FakeBackend(
+            on_export=_metadata_payload_writer(_metadata_with_media_type(media_type))
+        )
+
+        result = await RegistryTarget(name="registry.example.com/team/app").export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert result.media_type == media_type
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(json.dumps({"containerimage.digest": _DIGEST}).encode(), id="no-key"),
+            pytest.param(
+                _metadata_with_descriptor({"digest": _DIGEST, "size": 1234}),
+                id="descriptor-without-media-type",
+            ),
+        ],
+    )
+    async def test_export_reports_no_media_type_when_the_builder_reports_none(
+        self, payload: bytes
+    ) -> None:
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+
+        result = await RegistryTarget(name="registry.example.com/team/app").export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert result.media_type is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "reason"),
+        [
+            pytest.param(
+                _metadata_with_descriptor(None),
+                "'containerimage.descriptor' is not a JSON object",
+                id="null-descriptor",
+            ),
+            pytest.param(
+                _metadata_with_descriptor([_OCI_IMAGE_MANIFEST]),
+                "'containerimage.descriptor' is not a JSON object",
+                id="list-descriptor",
+            ),
+            pytest.param(
+                _metadata_with_descriptor("descriptor-secret"),
+                "'containerimage.descriptor' is not a JSON object",
+                id="string-descriptor",
+            ),
+            pytest.param(
+                _metadata_with_descriptor({"mediaType": None}),
+                "'containerimage.descriptor.mediaType' is not a string",
+                id="null-media-type",
+            ),
+            pytest.param(
+                _metadata_with_descriptor({"mediaType": 42}),
+                "'containerimage.descriptor.mediaType' is not a string",
+                id="numeric-media-type",
+            ),
+            pytest.param(
+                _metadata_with_media_type("text/plain; charset=utf-8"),
+                "'containerimage.descriptor.mediaType' is not a valid OCI media type",
+                id="mime-parameters",
+            ),
+            pytest.param(
+                _metadata_with_media_type("not-a-media-type"),
+                "'containerimage.descriptor.mediaType' is not a valid OCI media type",
+                id="missing-separator",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("oci_mediatypes", [None, True, False], ids=lambda v: f"oci={v}")
+    async def test_export_rejects_unusable_descriptor_metadata_without_echoing_it(
+        self, payload: bytes, reason: str, oci_mediatypes: bool | None
+    ) -> None:
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=oci_mediatypes)
+
+        with pytest.raises(BuildError) as exc_info:
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        message = str(exc_info.value)
+        assert message.startswith("Could not verify the pushed image metadata")
+        assert reason in message
+        assert "may have been pushed" in message
+        # The digest was verified; only the descriptor metadata was unusable.
+        assert "digest could not be verified" not in message
+        assert payload.decode(errors="replace") not in message
+        assert payload.decode(errors="replace") not in "".join(
+            traceback.format_exception(exc_info.value)
+        )
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    async def test_invalid_media_type_has_a_safe_validation_cause(self) -> None:
+        secret = "registry-token-0123456789"
+        payload = _metadata_with_media_type(f"{secret}/plain; charset=utf-8")
+        backend = FakeBackend(on_export=_metadata_payload_writer(payload))
+
+        with pytest.raises(BuildError) as exc_info:
+            await RegistryTarget(name="registry.example.com/team/app").export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, SpecValidationError)
+        assert str(cause) == "containerimage.descriptor.mediaType is not a valid OCI media type"
+        assert secret not in "".join(traceback.format_exception(exc_info.value))
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            pytest.param(_OCI_IMAGE_INDEX, id="oci-image-index"),
+            pytest.param(_DOCKER_MANIFEST_LIST, id="docker-manifest-list"),
+            pytest.param("Application/VND.OCI.Image.Index.V1+JSON", id="mixed-casing"),
+        ],
+    )
+    async def test_export_rejects_an_image_index_for_a_single_manifest_request(
+        self, media_type: str
+    ) -> None:
+        backend = FakeBackend(
+            on_export=_metadata_payload_writer(_metadata_with_media_type(media_type))
+        )
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        with pytest.raises(BuildError) as exc_info:
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=backend,
+                pull=False,
+            )
+
+        message = str(exc_info.value)
+        assert "oci_mediatypes=False requires a single manifest" in message
+        assert "may already have been pushed to the registry as an image index" in message
+        # Only the closed-set canonical spelling is quoted, never the builder's casing.
+        assert f"the image as {media_type.lower()}" in message
+        if media_type != media_type.lower():
+            assert media_type not in message
+        assert not Path(backend.calls[0]["metadata_file"]).parent.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("oci_mediatypes", [None, True], ids=lambda v: f"oci={v}")
+    async def test_export_preserves_an_image_index_when_media_types_are_not_forced(
+        self, oci_mediatypes: bool | None
+    ) -> None:
+        backend = FakeBackend(
+            on_export=_metadata_payload_writer(_metadata_with_media_type(_OCI_IMAGE_INDEX))
+        )
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=oci_mediatypes)
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert result.media_type == _OCI_IMAGE_INDEX
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            pytest.param(_DOCKER_V2_MANIFEST, id="docker-v2-manifest"),
+            pytest.param(_OCI_IMAGE_MANIFEST, id="oci-image-manifest"),
+            pytest.param("application/vnd.example.artifact.v2+json", id="unregistered"),
+        ],
+    )
+    async def test_single_manifest_request_accepts_non_index_media_types(
+        self, media_type: str
+    ) -> None:
+        backend = FakeBackend(
+            on_export=_metadata_payload_writer(_metadata_with_media_type(media_type))
+        )
+        target = RegistryTarget(name="registry.example.com/team/app", oci_mediatypes=False)
+
+        result = await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        assert result.media_type == media_type
 
 
 class TestFirecrackerRootfsTarget:

@@ -6,8 +6,13 @@ pip install containerspec[build]   # + Docker image building (docker-py)
 ```
 
 Requires Python 3.12+. The `build` extra installs `docker>=7.2.0` (docker-py),
-needed for `DockerTarget` existence checks and `pin_digest=True` digest
-resolution.
+needed for Docker daemon operations: local target cache lookups, `extra_tags`
+aliasing, `pin_digest=True` digest resolution, and the `DockerBackend`
+classic-builder fallback. A built-in `DockerTarget` build with
+`BuildKitBackend` that needs no digest resolution (all references are pinned or
+supplied through `resolved_digests=`, or `pin_digest=False`), bypasses the local
+cache, and has no effective `extra_tags` needs only the buildx CLI and does not
+import `docker` at all.
 
 ## Python dependencies
 
@@ -28,7 +33,7 @@ external tools depending on the target and backend.
 | Operation | Requires | Docker daemon? |
 |-----------|----------|----------------|
 | `to_dockerfile()`, `content_hash()`, `tag()` | In-process (no Docker, no buildx) | No |
-| `build(str)` / `build(DockerTarget)` | `containerspec[build]` (docker-py) + `docker buildx` CLI (docker-py build is the fallback) | Yes (image is loaded into the daemon) |
+| `build(str)` / `build(DockerTarget)` | `docker buildx` CLI; `containerspec[build]` (docker-py) for daemon operations (cache lookup, `extra_tags`, digest resolution) and the classic-builder fallback | Yes (image is loaded into the daemon) |
 | `build(RegistryTarget)` | `docker buildx` CLI (BuildKit) + credentials for the destination registry | A local builder needs one; a remote builder does not. No image is loaded locally |
 | `build(FirecrackerRootfsTarget)` with `converter="mke2fs"` | `e2fsprogs` (`mke2fs`) + a build backend (`buildah` or `docker buildx`) | No |
 | `build(FirecrackerRootfsTarget)` with `converter="oci2rootfs"` | Docker daemon + `oci2rootfs` container image (default `oci2rootfs:latest`) | Yes |

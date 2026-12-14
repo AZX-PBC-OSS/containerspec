@@ -128,6 +128,15 @@ _OCI_DIGEST_HEX_LENGTHS: Final[Mapping[str, int]] = {
     "blake3": 64,
 }
 _LOWERCASE_HEX_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-f0-9]+", re.ASCII)
+# RFC 6838 Section 4.2 restricted-name grammar: ``<type>/<subtype>`` with at most
+# 127 characters per side. Parameters, whitespace, non-ASCII characters, and extra
+# separators are outside the grammar, so one linear ``fullmatch`` rejects every
+# malformed shape without a separate reject-list scan. ``re.ASCII`` documents that
+# the character classes are ASCII-only.
+_MEDIA_TYPE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}",
+    re.ASCII,
+)
 # User/group specs (USER / COPY --chown): user, uid, user:group, uid:gid.
 _USER_SPEC_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 # Go-style duration strings (HEALTHCHECK --interval/--timeout/--start-period/--start-interval).
@@ -1483,6 +1492,27 @@ def validate_oci_digest(value: object, *, field: str = "digest") -> str:
         raise SpecValidationError(
             f"Invalid {field}: {value!r}. Algorithm {algorithm!r} requires exactly "
             f"{expected_length} lowercase hex characters ([a-f0-9])"
+        )
+    return value
+
+
+def validate_oci_media_type(value: object, *, field: str = "media_type") -> str:
+    """Validate an OCI descriptor media type and preserve its spelling verbatim.
+
+    Every OCI descriptor media type is an RFC 6838 Section 4.2 restricted name,
+    ``<type>/<subtype>``. Media types are case-insensitive, so valid casing is kept
+    rather than normalized and callers that match a closed set compare case-folded.
+    A MIME parameter list, whitespace, control characters, or an absent or extra
+    ``/`` cannot be carried by a media type, so each is rejected here instead of at
+    the registry. Messages never echo the value, because descriptor metadata read
+    from a builder is untrusted and may quote registry credentials.
+    """
+    if not isinstance(value, str):
+        raise SpecValidationError(f"{field} must be a str, got {type(value).__name__}")
+    if not _MEDIA_TYPE_PATTERN.fullmatch(value):
+        raise SpecValidationError(
+            f"Invalid {field}: must be an ASCII '<type>/<subtype>' media type with no "
+            "parameters, each side 1 to 127 characters"
         )
     return value
 

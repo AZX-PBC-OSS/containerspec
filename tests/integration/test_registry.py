@@ -14,6 +14,7 @@ import pytest
 
 from tests.integration.helpers import (
     _CACHE_MARKER_COMMAND,
+    _DOCKER_MANIFEST_LIST,
     _DOCKER_V2_MANIFEST,
     _OCI_IMAGE_INDEX,
     _docker,
@@ -179,6 +180,7 @@ class TestRegistryPushIntegration:
         assert manifest.content_type == _DOCKER_V2_MANIFEST
         document = _json_object(manifest.body, context="pushed manifest")
         assert document.get("mediaType") == _DOCKER_V2_MANIFEST
+        assert pushed.media_type == _DOCKER_V2_MANIFEST
         assert "manifests" not in document
         assert manifest.digest == f"sha256:{hashlib.sha256(manifest.body).hexdigest()}"
         assert pushed.digest == manifest.digest
@@ -227,6 +229,7 @@ class TestRegistryPushIntegration:
         index = _json_object(manifest.body, context="pushed image index")
         assert index.get("mediaType") == _OCI_IMAGE_INDEX
         assert pushed.digest == manifest.digest
+        assert pushed.media_type == _OCI_IMAGE_INDEX
 
         descriptors = index.get("manifests")
         assert isinstance(descriptors, list), "image index has no manifests list"
@@ -301,6 +304,42 @@ class TestRegistryPushIntegration:
         spec_label = labels.get(SPEC_LABEL)
         assert isinstance(spec_label, str), "pushed image config has no canonical spec label"
         assert hashlib.sha256(spec_label.encode()).hexdigest()[:16] == pushed.spec_hash
+
+    @pytest.mark.asyncio
+    async def test_single_manifest_request_rejects_a_pushed_manifest_list(
+        self, ephemeral_registry: _EphemeralRegistry
+    ) -> None:
+        from containerspec import BuildError, BuildKitBackend, ImageSpec, RegistryTarget
+
+        spec = ImageSpec.from_registry("scratch", pin_digest=False).entrypoint([])
+        target = RegistryTarget(
+            name=ephemeral_registry.image_ref("forced-index"),
+            tag=f"ci-{uuid.uuid4().hex[:8]}",
+            oci_mediatypes=False,
+        )
+
+        # BuildKit publishes an index wrapper for this push even though the
+        # export asked for one manifest, so the guard must fail closed afterwards.
+        with pytest.raises(
+            BuildError, match="oci_mediatypes=False requires a single manifest"
+        ) as exc_info:
+            await spec.build(
+                target,
+                backend=BuildKitBackend(
+                    builder=ephemeral_registry.builder, provenance=False, sbom=False
+                ),
+                build_args={"BUILDKIT_MULTI_PLATFORM": "1"},
+                syntax=_pin_e2e_syntax(),
+                pull=False,
+            )
+
+        manifest = ephemeral_registry.manifest(f"{target.name}:{target.tag}")
+        document = _json_object(manifest.body, context="pushed manifest list")
+        assert isinstance(document.get("manifests"), list), "the push published no image index"
+        assert manifest.content_type in (_DOCKER_MANIFEST_LIST, _OCI_IMAGE_INDEX)
+        assert document.get("mediaType") == manifest.content_type
+        # The guard quotes the canonical media type the registry actually published.
+        assert manifest.content_type in str(exc_info.value)
 
 
 class TestSpecLabelInheritance:

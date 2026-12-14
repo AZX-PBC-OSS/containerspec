@@ -2553,11 +2553,16 @@ class ImageSpec:
 
         A ``RegistryTarget`` pushes one image to an OCI registry instead of
         loading it locally and returns a ``PushedImage`` whose ``digest`` was
-        verified from the builder's metadata file. Stage-aware enrichment applies
-        to it exactly as for ``BuiltImage``. A built-in backend that cannot push
+        verified from the builder's metadata file and whose ``media_type``
+        reports the manifest media type the builder published (``None`` when it
+        reported none). A present but malformed descriptor or media type fails
+        the build instead of being treated as ``None``. Stage-aware enrichment
+        applies to it exactly as for ``BuiltImage``. A built-in backend that cannot push
         (``BuildahBackend`` or ``DockerBackend``) and an
         ``oci_mediatypes=False`` single-manifest request without disabled
-        attestations fail closed before staging.
+        attestations fail closed before staging, and an
+        ``oci_mediatypes=False`` push that reports an image index or Docker
+        manifest list fails closed after the push.
 
         A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is
         explicit and ``{name}:sha-{hash[:16]}`` otherwise. An explicit tag is a
@@ -2641,7 +2646,21 @@ class ImageSpec:
         Docker worker still leasing it has finished. A
         ``DockerBackend(client=...)`` is reused instead of opening a second daemon
         connection, and a conflicting ``client`` plus ``DockerBackend(client=...)``
-        raises ``ValueError``.
+        raises ``ValueError``. Backend detection and the detected backend's
+        compatibility preflights run first and need no daemon connection, so a
+        rejected auto-detected backend fails before anything is opened.
+
+        The built-in ``DockerTarget`` built with ``BuildKitBackend`` opens a
+        client only for a daemon operation that build performs: resolving
+        tag-only registry references, a local cache lookup, or applying
+        ``extra_tags``. With no unpinned image reference to resolve
+        (``pin_digest=False``, all image references digest-pinned, or a complete
+        ``resolved_digests`` mapping), the local cache bypassed (an explicit
+        ``tag``, ``no_cache``, or ``no_cache_filter``), and no effective
+        ``extra_tags``, the build imports no ``docker`` package at all and
+        returns ``BuiltImage(tag=..., digest=None)``. Subclasses of
+        ``DockerTarget`` or ``BuildKitBackend``, custom targets, and custom
+        backends keep the conservative ``needs_client`` contract.
         """
         return self._enrich_result(
             await _build.execute_build(

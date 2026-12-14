@@ -35,6 +35,7 @@ from containerspec import (
     SecretMount,
     SpecValidationError,
 )
+from containerspec.targets import _PushedImageMetadata
 from tests.conftest import (
     OCI_ARCHIVE_BYTES,
     FakeBackend,
@@ -139,6 +140,9 @@ def _buildah_recording(observed: list[tuple[tuple[str, ...], str | None]]) -> An
 
 
 _PUSH_DIGEST = _sha256_digest("cd")
+_PUSHED_IMAGE_INDEX = "application/vnd.oci.image.index.v1+json"
+_PUSHED_DOCKER_V2 = "application/vnd.docker.distribution.manifest.v2+json"
+_PUSHED_METADATA = _PushedImageMetadata(digest=_PUSH_DIGEST)
 
 
 async def _write_registry_metadata(**call: Any) -> None:
@@ -148,6 +152,24 @@ async def _write_registry_metadata(**call: Any) -> None:
         json.dumps({"containerimage.digest": _PUSH_DIGEST}),
         encoding="utf-8",
     )
+
+
+def _registry_metadata_with_media_type(media_type: str) -> Any:
+    """Return a metadata writer reporting ``media_type`` for the pushed manifest."""
+
+    async def write(**call: Any) -> None:
+        await asyncio.to_thread(
+            Path(call["metadata_file"]).write_text,
+            json.dumps(
+                {
+                    "containerimage.digest": _PUSH_DIGEST,
+                    "containerimage.descriptor": {"mediaType": media_type},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    return write
 
 
 class TestBuildInvocationIdentity:
@@ -1759,7 +1781,9 @@ class TestRegistryPushBuild:
                 "containerspec.backends.asyncio.create_subprocess_exec",
                 side_effect=lambda *_args, **_kwargs: make_proc(),
             ) as execute,
-            patch("containerspec.targets._read_pushed_image_digest", return_value=_PUSH_DIGEST),
+            patch(
+                "containerspec.targets._read_pushed_image_metadata", return_value=_PUSHED_METADATA
+            ),
         ):
             result = await spec.build(target, backend=BuildKitBackend(provenance=False, sbom=False))
 
@@ -1801,6 +1825,7 @@ class TestRegistryPushBuild:
                     digest=_PUSH_DIGEST,
                     digest_ref=f"registry.example.com/team/app@{_PUSH_DIGEST}",
                     spec_hash=hash,
+                    media_type=_PUSHED_IMAGE_INDEX,
                 )
 
             async def export(self, **kwargs: Any) -> PushedImage:
@@ -1813,6 +1838,7 @@ class TestRegistryPushBuild:
         assert isinstance(result, PushedImage)
         assert result.cached is True
         assert result.digest == _PUSH_DIGEST
+        assert result.media_type == _PUSHED_IMAGE_INDEX
 
     @pytest.mark.asyncio
     async def test_push_logs_pushed_and_complete_events_with_redaction(
@@ -1839,6 +1865,98 @@ class TestRegistryPushBuild:
         assert getattr(complete, "hash", None) == result.spec_hash
         assert getattr(complete, "tag", None) == expected_tag
         assert getattr(complete, "digest_ref", None) == expected_digest_ref
+        assert not hasattr(complete, "media_type")
+
+    @pytest.mark.asyncio
+    async def test_complete_log_reports_the_media_type_the_push_published(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1")
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                target,
+                backend=FakeBackend(
+                    on_export=_registry_metadata_with_media_type(_PUSHED_IMAGE_INDEX)
+                ),
+            )
+
+        assert isinstance(result, PushedImage)
+        assert result.media_type == _PUSHED_IMAGE_INDEX
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert not hasattr(pushed, "media_type")
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "media_type", None) == _PUSHED_IMAGE_INDEX
+
+    @pytest.mark.asyncio
+    async def test_complete_log_redacts_a_sensitive_media_type(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "topsecretmedia1234"
+        media_type = f"application/{secret}"
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).env({"API_TOKEN": secret})
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1")
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                target,
+                backend=FakeBackend(on_export=_registry_metadata_with_media_type(media_type)),
+            )
+
+        assert isinstance(result, PushedImage)
+        assert result.media_type == media_type
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "media_type", None) == "application/<redacted>"
+        assert secret not in str(complete.__dict__)
+
+    @pytest.mark.asyncio
+    async def test_index_rejection_logs_pushed_and_failed_without_complete(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", oci_mediatypes=False
+        )
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(BuildError, match="oci_mediatypes=False requires a single manifest"),
+        ):
+            await spec.build(
+                target,
+                backend=FakeBackend(
+                    on_export=_registry_metadata_with_media_type(_PUSHED_IMAGE_INDEX)
+                ),
+            )
+
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "tag", None) == "registry.example.com/team/app:v1"
+        (failed,) = log_records(caplog, "containerspec.build.failed")
+        assert "single manifest" in getattr(failed, "error", "")
+        assert log_records(caplog, "containerspec.build.complete") == []
+
+    @pytest.mark.asyncio
+    async def test_forced_single_manifest_logs_the_reported_v2_media_type(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", oci_mediatypes=False
+        )
+
+        with caplog.at_level(logging.INFO, logger="containerspec"):
+            result = await spec.build(
+                target,
+                backend=FakeBackend(
+                    on_export=_registry_metadata_with_media_type(_PUSHED_DOCKER_V2)
+                ),
+            )
+
+        assert isinstance(result, PushedImage)
+        assert result.media_type == _PUSHED_DOCKER_V2
+        (complete,) = log_records(caplog, "containerspec.build.complete")
+        assert getattr(complete, "media_type", None) == _PUSHED_DOCKER_V2
 
     @pytest.mark.asyncio
     async def test_post_push_cancellation_logs_pushed_and_cancelled_without_complete(
@@ -1853,17 +1971,17 @@ class TestRegistryPushBuild:
         release = threading.Event()
         finished = threading.Event()
 
-        def blocking_read(_meta_path: Path) -> str:
+        def blocking_read(_meta_path: Path) -> _PushedImageMetadata:
             entered.set()
             try:
                 release.wait(timeout=5.0)
-                return _PUSH_DIGEST
+                return _PUSHED_METADATA
             finally:
                 finished.set()
 
         with (
             caplog.at_level(logging.INFO, logger="containerspec"),
-            patch("containerspec.targets._read_pushed_image_digest", side_effect=blocking_read),
+            patch("containerspec.targets._read_pushed_image_metadata", side_effect=blocking_read),
         ):
             task = asyncio.create_task(
                 spec.build(target, backend=FakeBackend(on_export=_write_registry_metadata))
@@ -1915,16 +2033,16 @@ class TestCacheFilterBackendSupport:
             await spec.build("warden/test", backend=backend_type(), no_cache_filter=("builder",))
 
     @pytest.mark.asyncio
-    async def test_auto_detected_docker_backend_rejects_the_filter_and_closes_its_client(
+    async def test_auto_detected_docker_backend_rejects_the_filter_before_opening_a_client(
         self,
     ) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True, stage_name="runtime")
-        client = FakeDockerClient(
-            registry_error=AssertionError("digest resolution must not run"),
-        )
 
         with (
-            patch("containerspec._build.open_docker_client", return_value=client),
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
             patch(
                 "containerspec._build.auto_detect_backend", return_value=DockerBackend()
             ) as detect,
@@ -1938,9 +2056,6 @@ class TestCacheFilterBackendSupport:
             await spec.build("warden/test", no_cache_filter=("runtime",))
 
         assert detect.call_count == 1
-        assert client.images.registry_calls == []
-        assert client.images.get_calls == []
-        assert client.closed is True
 
     @pytest.mark.asyncio
     async def test_auto_detected_buildah_backend_rejects_the_filter_before_staging(

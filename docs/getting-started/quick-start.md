@@ -77,7 +77,9 @@ print(pushed.tag, pushed.digest, pushed.digest_ref, pushed.spec_hash)
 
 `DockerTarget` returns a `BuiltImage` with `tag`, `digest` (the built image's ID
 in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
-report one), `hf_home` (`str | None`, resolved from a statically known `HF_HOME`
+report one, including a build that opened no docker-py client and therefore
+never asked for the ID through docker-py), `hf_home` (`str | None`, resolved
+from a statically known `HF_HOME`
 else `{home}/.cache/huggingface` for the active user; `None` when the winning
 `HF_HOME` uses variable expansion or a non-root user's home directory is not
 statically known, including accounts created with `create_home=False`), and `uid`
@@ -94,14 +96,27 @@ aliases such as `latest` beside the primary tag, and
 on export without stripping labels inherited from a parent image. See
 [Caching](#caching) for the full cache behaviour.
 
+`DockerTarget.needs_client` stays `True`, but `build()` opens the docker-py
+client only for a daemon operation it actually performs: resolving tag-only
+image references, a local cache lookup, or applying `extra_tags`. A build that
+needs no digest resolution (all references are pinned or supplied through
+`resolved_digests=`, or `pin_digest=False`), has a bypassed local cache (an
+explicit `tag`, `no_cache=True`, or `no_cache_filter=...`), and has no effective
+`extra_tags` never imports `docker` and returns
+`BuiltImage(tag=..., digest=None)`; the installed `containerspec` package plus
+the buildx CLI is enough for it.
+
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
 [Installation](installation.md).
 
 `RegistryTarget` returns a `PushedImage` with the full pushed reference `tag`,
 the manifest or image-index `digest` read and validated from an isolated Buildx
-`--metadata-file`, a pullable `digest_ref` (`{name}@{digest}`), and the
-16-character `spec_hash` the image was built from. The built-in backends push
+`--metadata-file`, the manifest `media_type` the builder reported (or `None`
+when it reported none), a pullable `digest_ref` (`{name}@{digest}`), and the
+16-character `spec_hash` the image was built from. A present but malformed
+descriptor or media type fails the build instead of being treated as `None`.
+The built-in backends push
 only through `BuildKitBackend`; `auto_detect_backend()` raises an actionable
 `BuildError` rather than falling back to Buildah or the classic Docker builder,
 and a push is never served from ContainerSpec's local cache. `RegistryTarget`
@@ -109,7 +124,10 @@ does not open a Docker client (`needs_client=False`), so `pin_digest=True`
 degrades to the tag string unless `resolved_digests=` or `client=` is supplied.
 Omit `tag=` to push as `sha-{hash[:16]}`; `oci_mediatypes=False` forces a single
 Docker v2 manifest and therefore requires
-`BuildKitBackend(provenance=False, sbom=False)`, while enabling `provenance` or
+`BuildKitBackend(provenance=False, sbom=False)`, and a push that reports an
+image index or Docker manifest list anyway (for example from a build that sets
+`BUILDKIT_MULTI_PLATFORM`) fails with `BuildError` after the registry has
+already received it, while enabling `provenance` or
 `sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
 and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`) and
 bypasses local target caching without changing `content_hash()` or `tag()`

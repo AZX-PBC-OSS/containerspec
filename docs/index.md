@@ -94,10 +94,15 @@ reuse the same configuration without rebuilding from scratch.
   hit.
 - **Direct registry push with verified digests** — `RegistryTarget` pushes the
   image to an OCI registry without loading it into the local daemon and returns
-  a `PushedImage` whose `digest` Buildx reported for the push and whose
-  `digest_ref` pins it as `{name}@{digest}`. Pushes accept an explicit `tag`
+  a `PushedImage` whose `digest` Buildx reported for the push, whose
+  `digest_ref` pins it as `{name}@{digest}`, and whose `media_type` reports the
+  manifest media type the builder published (or `None` when it reported none).
+  A present but malformed descriptor or media type fails the build instead of
+  being treated as `None`. Pushes accept an explicit `tag`
   (default `sha-{hash[:16]}`), `oci_mediatypes` (including a forced single
-  Docker v2 manifest), and `attach_spec_label`; `BuildKitBackend(provenance=...,
+  Docker v2 manifest, which fails with `BuildError` when the completed push
+  still reports an image index), and `attach_spec_label`;
+  `BuildKitBackend(provenance=...,
   sbom=...)` controls the Buildx attestation flags: enabling `provenance` or
   `sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
   and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`)

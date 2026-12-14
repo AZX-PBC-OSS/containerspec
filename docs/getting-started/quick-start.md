@@ -874,9 +874,7 @@ different tag. That splits the two Dependabot shapes cleanly:
 from containerspec import ImageSpec, load_dockerfile_pins, match_dockerfile_pin
 
 pins = load_dockerfile_pins("Dockerfile")
-base = match_dockerfile_pin(
-    pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim"
-)
+base = match_dockerfile_pin(pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim")
 spec = ImageSpec.from_registry(base)
 print(spec.to_dockerfile(resolved_digests=pins))
 ```

@@ -1017,14 +1017,33 @@ class TestPnpmInstallLockfileStoreDir:
         assert "target=/pnpm/store,sharing=locked" in df
         assert '"--store-dir", "/pnpm/store"' in df
 
-    def test_renders_the_store_dir_after_ignore_scripts_in_the_comment(self) -> None:
+    def test_store_dir_follows_the_other_options_in_the_comment_and_command(self) -> None:
         df = (
             self._spec()
-            .pnpm_install_lockfile(store_dir=self._STORE, ignore_scripts=True)
+            .pnpm_install_lockfile(
+                frozen_lockfile=False,
+                prod=True,
+                offline=True,
+                ignore_scripts=True,
+                store_dir=self._STORE,
+            )
             .to_dockerfile()
         )
 
-        assert '# pnpm_install_lockfile(ignore_scripts=True, store_dir="/pnpm/store")' in df
+        assert (
+            "# pnpm_install_lockfile(frozen_lockfile=False, prod=True, offline=True, "
+            'ignore_scripts=True, store_dir="/pnpm/store")'
+        ) in df
+        assert single_run(df) == [
+            "pnpm",
+            "install",
+            "--no-frozen-lockfile",
+            "--prod",
+            "--offline",
+            "--ignore-scripts",
+            "--store-dir",
+            self._STORE,
+        ]
 
     def test_a_caller_cache_mount_on_the_store_replaces_the_derived_mount(self) -> None:
         df = (
@@ -1032,8 +1051,8 @@ class TestPnpmInstallLockfileStoreDir:
             .pnpm_install_lockfile(
                 store_dir=self._STORE,
                 mounts=[
-                    CacheMount(self._STORE, sharing="shared", id="team/pnpm"),
                     CacheMount("/var/cache/build"),
+                    CacheMount(self._STORE, sharing="shared", id="team/pnpm", uid=1000, gid=1000),
                 ],
             )
             .to_dockerfile()
@@ -1041,8 +1060,9 @@ class TestPnpmInstallLockfileStoreDir:
 
         assert df.count("--mount=type=cache") == 2
         assert (
-            "RUN --mount=type=cache,target=/pnpm/store,sharing=shared,id=team/pnpm "
-            "--mount=type=cache,target=/var/cache/build,sharing=locked "
+            "RUN --mount=type=cache,target=/var/cache/build,sharing=locked "
+            "--mount=type=cache,target=/pnpm/store,sharing=shared,id=team/pnpm,"
+            "uid=1000,gid=1000 "
             '["pnpm", "install", "--frozen-lockfile", "--store-dir", "/pnpm/store"]'
         ) in df
 

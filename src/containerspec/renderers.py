@@ -2343,10 +2343,13 @@ def _format_copy_parts(
     chmod: str | None,
     *,
     parents: bool = False,
+    expand: bool = False,
 ) -> tuple[str, str, str]:
     """Format already-validated COPY sources, flags, and comment args.
 
     Emits flags in canonical order: ``--parents``, ``--chown``, ``--chmod``.
+    ``expand`` only annotates the generated comment; the source tokens stay
+    verbatim because BuildKit applies variable expansion to them itself.
     """
     raw_srcs = (src,) if isinstance(src, str) else src
     srcs_str = " ".join(raw_srcs)
@@ -2359,6 +2362,8 @@ def _format_copy_parts(
     if chmod is not None:
         flags += f"--chmod={chmod} "
         comment_opts += f', chmod="{chmod}"'
+    if expand:
+        comment_opts += ", expand=True"
     return srcs_str, flags, f'{src_repr}, "{dest}"{comment_opts}'
 
 
@@ -2407,7 +2412,7 @@ def _render_copy(
 
 def _render_copy_from_stage(layer: CopyFromStage) -> list[str]:
     srcs_str, copy_flags, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, layer.chmod
+        layer.src, layer.dest, layer.chown, layer.chmod, expand=layer.expand
     )
     return [
         f'# copy_from_stage("{layer.stage_name}", {comment_args})',
@@ -2429,7 +2434,7 @@ def _render_copy_from_image(
         field="copy_from_image image",
     )
     srcs_str, copy_flags, comment_args = _format_copy_parts(
-        layer.src, layer.dest, layer.chown, layer.chmod
+        layer.src, layer.dest, layer.chown, layer.chmod, expand=layer.expand
     )
     return [
         f'# copy_from_image("{image}", {comment_args})',

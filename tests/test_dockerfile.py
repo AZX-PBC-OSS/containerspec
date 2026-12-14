@@ -451,6 +451,82 @@ class TestDockerfile:
         with pytest.raises(ValueError, match="COPY chmod='0755' requires BuildKit"):
             spec.to_dockerfile(buildkit=False)
 
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_copy_from_stage_renders_expandable_sources_verbatim(self, buildkit: bool) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/$APP/dist", "/srv/", expand=True
+        )
+
+        dockerfile = runtime.to_dockerfile(buildkit=buildkit)
+
+        assert '# copy_from_stage("builder", "/app/$APP/dist", "/srv/", expand=True)' in dockerfile
+        assert "COPY --from=builder /app/$APP/dist /srv/" in dockerfile
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_copy_from_image_renders_expandable_sources_verbatim(self, buildkit: bool) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True
+        )
+
+        dockerfile = spec.to_dockerfile(buildkit=buildkit)
+
+        assert (
+            '# copy_from_image("ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True)'
+            in dockerfile
+        )
+        assert "COPY --from=ghcr.io/acme/tools:1.2 /bin/${SERVICE} /opt/" in dockerfile
+
+    def test_expanded_copy_survives_comments_false(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/${SERVICE}", "/opt/", expand=True
+        )
+
+        dockerfile = spec.to_dockerfile(comments=False)
+
+        assert "COPY --from=ghcr.io/acme/tools:1.2 /bin/${SERVICE} /opt/" in dockerfile
+        assert "copy_from_image(" not in dockerfile
+
+    def test_copy_comment_omits_expand_when_not_opted_in(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage, "/app/dist", "/srv/"
+        )
+
+        dockerfile = runtime.to_dockerfile()
+
+        assert '# copy_from_stage("builder", "/app/dist", "/srv/")' in dockerfile
+        assert "expand=True" not in dockerfile
+
+    def test_copy_from_image_comment_omits_expand_when_not_opted_in(self) -> None:
+        spec = ImageSpec.from_registry("base", pin_digest=False).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/tool", "/opt/"
+        )
+
+        dockerfile = spec.to_dockerfile()
+
+        assert '# copy_from_image("ghcr.io/acme/tools:1.2", "/bin/tool", "/opt/")' in dockerfile
+        assert "expand=True" not in dockerfile
+
+    def test_multi_source_expand_comment_orders_options(self) -> None:
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        runtime = ImageSpec.from_registry("base", pin_digest=False).copy_from_stage(
+            stage,
+            ["/a/$APP", "/b/${LIB}/"],
+            "/srv/",
+            chown="0:0",
+            chmod="755",
+            expand=True,
+        )
+
+        dockerfile = runtime.to_dockerfile()
+
+        assert (
+            '# copy_from_stage("builder", ["/a/$APP", "/b/${LIB}/"], "/srv/", '
+            'chown="0:0", chmod="0755", expand=True)'
+        ) in dockerfile
+        assert "COPY --from=builder --chown=0:0 --chmod=0755 /a/$APP /b/${LIB}/ /srv/" in dockerfile
+
     def test_cmd_none_renders_comment_only(self) -> None:
         spec = ImageSpec.from_registry("base", pin_digest=False).cmd(None)
         df = spec.to_dockerfile()

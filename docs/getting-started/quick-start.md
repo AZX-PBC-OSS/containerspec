@@ -184,6 +184,30 @@ files from an external registry image without registering a build stage, use
 `copy_from_image()`, which also pins external image digests when
 `pin_digest=True` and a Docker client is available.
 
+### Build-time variables in copied sources
+
+Pass `expand=True` to `copy_from_stage()` or `copy_from_image()` to allow strict
+`$NAME` and `${NAME}` build-time variable references in `src`:
+
+```python
+runtime = (
+    ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+    .arg("APP")
+    .copy_from_stage(builder_stage, "/app/$APP/dist", "/usr/share/nginx/html", expand=True)
+)
+```
+
+Only those two reference forms are accepted; shell expansion modifiers such as
+`${APP:-fallback}`, command substitution, a lone `$`, quotes, backslashes,
+whitespace, and newlines raise `ValueError`. `dest` and a `copy_from_image()`
+image reference always stay literal. Each reference resolves from the `ARG` and
+`ENV` values in scope before the copy; declare it with `arg()` and supply a
+value through `build(build_args=...)`. BuildKit expands an unset variable to an
+empty string, so a missing declaration silently narrows the copied path.
+Because `expand=True` is part of the layer's identity, it changes
+`content_hash()` and appears as `, expand=True` in the generated comment, while
+the default `expand=False` keeps existing specs byte-identical.
+
 ### Multi-target Dockerfiles
 
 Sibling images that share upstream stages (an `api` and a `worker` built from

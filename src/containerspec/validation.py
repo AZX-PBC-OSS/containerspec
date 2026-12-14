@@ -83,6 +83,17 @@ _NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _STAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9._-]*", re.ASCII)
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]*")
 _PATH_PATTERN = re.compile(r"[A-Za-z0-9._/~*?\[\]][A-Za-z0-9._/~*?+\[\]-]*")
+# An opt-in expandable COPY source: the literal ``COPY`` path alphabet plus
+# strict ``$NAME`` / ``${NAME}`` build-time references. Every alternative
+# consumes a fixed, mutually exclusive run of characters (a ``$`` can only
+# start one of the two reference forms), so matching stays linear with no
+# backtracking. Shell expansion modifiers, command substitution, a lone ``$``,
+# and invalid identifiers are outside the grammar by construction.
+_EXPANDABLE_PATH_PATTERN = re.compile(
+    r"(?:[A-Za-z0-9._/~*?\[\]]|\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})"
+    r"(?:[A-Za-z0-9._/~*?+\[\]-]|\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})*",
+    re.ASCII,
+)
 _FS_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/+-]*")
 # Env var names: allow a leading underscore (``_JAVA_OPTIONS``).
 _ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -636,6 +647,19 @@ def validate_version(value: str, *, field: str) -> str:
 def validate_path(value: object, *, field: str) -> str:
     """Validate a COPY path (globbing allowed) against shell/directive injection."""
     return _validate(value, field=field, pattern=_PATH_PATTERN)
+
+
+def validate_expandable_path(value: object, *, field: str) -> str:
+    """Validate an opt-in expandable COPY source against shell/directive injection.
+
+    Accepts the literal :func:`validate_path` alphabet plus strict ``$NAME`` and
+    ``${NAME}`` references to build-time variables. Anything else a shell could
+    interpret is rejected: expansion modifiers such as ``${APP:-x}``, command
+    substitution, a lone ``$``, invalid identifiers, quotes, backslashes,
+    whitespace, newlines, and separators. The pattern is a single bounded
+    alternation, so validation is linear in the length of the value.
+    """
+    return _validate(value, field=field, pattern=_EXPANDABLE_PATH_PATTERN)
 
 
 def validate_context_dir(value: object, *, field: str = "context_dir") -> str | None:

@@ -300,8 +300,8 @@ CLI on its own and `pnpm_install_lockfile()` installs the lockfile (see
 | `stopsignal(signal)` | `ImageSpec` | `STOPSIGNAL`. Accepts a Linux signal name (`"SIGTERM"`, `"term"`, optional single `SIG` prefix, case-insensitive) or an integer `1..64`; names and numbers are never cross-mapped (use the spelling the runtime expects). Rejects `bool`, `0`, `"09"`, `"SIGSIGTERM"`, `RTMIN+16`, Unicode digits, and control characters at construction. |
 | `shell(commands)` | `ImageSpec` | `SHELL` as an exec-form JSON argv, applied to later shell-form `RUN` steps; its final argument must consume the command string (such as `"-c"` or `"/C"`). Built-in POSIX layers (`add_python()`, `chown()`, `user()`) are insulated from `Shell` layers declared in the spec or an ancestor stage: once one is active they render as an explicit `["/bin/sh", "-c", ...]` exec form, so a non-POSIX shell never breaks account creation or ownership fixes (base-image `Config.Shell` is not inspected). |
 | `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); an auto-hashed `parents=True` source may also be a glob (`*`, `?`, `[abc]`/`[a-z]`, a whole-segment `**`, and a trailing `/` matching directories only) that expands at construction time into the sorted, deduplicated literal paths it matches, so `copy("packages/*/pyproject.toml", "/app/", parents=True)` caches the matched manifests, a spelling that exists on disk stays literal, a glob that matches nothing raises `FileNotFoundError`, and cache-miss builds revalidate the match set before staging while warm cache hits return the cached artifact for the construction-time hash without disk I/O; sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
-| `copy_from_stage(stage, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. Raises `TypeError` if `stage` is not a `StageSpec`; a `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
-| `copy_from_image(image, src, dest, *, chown=None, chmod=None)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
+| `copy_from_stage(stage, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and the stage name stay literal). Raises `TypeError` if `stage` is not a `StageSpec`; a `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
+| `copy_from_image(image, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and `image` stay literal). Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
 #### Introspection / build
 
@@ -916,6 +916,44 @@ runtime_b = ImageSpec.from_registry("nginx:alpine", pin_digest=False).copy_from_
 
 assert runtime_a.content_hash(client=None) != runtime_b.content_hash(client=None)
 ```
+
+### Build-time variables in copied sources
+
+`copy_from_stage()` and `copy_from_image()` accept `expand=True` to allow
+strict `$NAME` and `${NAME}` build-time variable references in `src`, for
+example `/workspace/apps/$APP/dist` or `/artifacts/${SERVICE}/bin`. Only the
+unbraced and braced variable forms are accepted: shell expansion modifiers
+(`${APP:-fallback}`), command substitution, a lone `$`, invalid identifiers,
+quotes, backslashes, whitespace, and newlines are rejected with `ValueError`,
+and `dest` and a `copy_from_image()` image reference always stay literal.
+
+```python
+from containerspec import ImageSpec
+
+builder = (
+    ImageSpec.from_registry("node:22", pin_digest=False)
+    .workdir("/app")
+    .run_commands("npm run build")
+    .with_stage("builder")
+)
+runtime = (
+    ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+    .arg("APP")
+    .copy_from_stage(builder, "/app/$APP/dist", "/usr/share/nginx/html", expand=True)
+)
+```
+
+The generated `COPY --from=builder /app/$APP/dist ...` line is left verbatim for
+the builder to expand against the `ARG` and `ENV` values in scope before the
+copy. Declare the name with `arg()` and supply a value through
+`build(build_args=...)` or `--build-arg` passed to an external builder. BuildKit
+expands an unset variable to an empty string rather than failing the build, so a
+missing declaration silently narrows the copied path.
+
+`expand=True` is part of the layer's canonical identity: it emits
+`, expand=True` in the generated `# copy_from_stage(...)` annotation and changes
+`content_hash()`, while `expand=False` (the default) keeps every existing spec
+byte-identical in rendering and hashing.
 
 To build one named stage instead of the full runtime image, pass `target_stage=`
 to `build()`; see [Stage targeting and cache

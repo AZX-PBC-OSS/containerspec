@@ -46,6 +46,7 @@ from containerspec.validation import (
     validate_duration,
     validate_env_key,
     validate_env_mapping,
+    validate_expandable_path,
     validate_fs_path,
     validate_image_ref,
     validate_int,
@@ -150,8 +151,12 @@ def _validate_command_sequence(commands: object, *, field: str) -> None:
             )
 
 
-def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
-    """Validate a copy layer's ``src`` container shape and return its source paths."""
+def _copy_src_paths(src: object, *, prefix: str, expand: bool = False) -> tuple[str, ...]:
+    """Validate a copy layer's ``src`` container shape and return its source paths.
+
+    ``expand`` selects the stricter literal-or-variable source grammar; the
+    default keeps the plain ``COPY`` path allowlist.
+    """
     raw_paths: tuple[object, ...]
     if isinstance(src, str):
         raw_paths = (src,)
@@ -161,7 +166,8 @@ def _copy_src_paths(src: object, *, prefix: str) -> tuple[str, ...]:
         raw_paths = cast(tuple[object, ...], src)
     else:
         raise TypeError(f"{prefix} src must be a str or tuple of str, got {type(src).__name__}")
-    return tuple(validate_path(path, field=f"{prefix} src") for path in raw_paths)
+    validate_source = validate_expandable_path if expand else validate_path
+    return tuple(validate_source(path, field=f"{prefix} src") for path in raw_paths)
 
 
 def _validate_copy_fields(
@@ -170,6 +176,7 @@ def _validate_copy_fields(
     prefix: str,
     context_dir: str | None = None,
     parents: bool = False,
+    expand: bool = False,
 ) -> str | None:
     """Validate the fields shared by every copy layer; return the canonical ``chmod``.
 
@@ -177,9 +184,10 @@ def _validate_copy_fields(
     one set every source must stay inside it. Stage and image copies read build
     state instead of the host, so they never pass one. ``parents`` marks a
     ``COPY --parents`` layer, whose sources must name a relative path below the
-    context root and whose destination must be a directory.
+    context root and whose destination must be a directory. ``expand`` allows
+    strict build-time variable references in ``src`` for the layers that opt in.
     """
-    src_paths = _copy_src_paths(layer.src, prefix=prefix)
+    src_paths = _copy_src_paths(layer.src, prefix=prefix, expand=expand)
     validate_copy_dest(
         layer.dest, field=f"{prefix} dest", source_count=len(src_paths), parents=parents
     )
@@ -1581,6 +1589,9 @@ class CopyFromStage(Layer):
     """Copy from a named build stage (``COPY --from=<stage>``).
 
     The stage name and the shared copy fields are validated at construction.
+    ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}`` build-time
+    variable expansion; the stage name and ``dest`` stay literal. BuildKit
+    expands an unset variable to an empty string rather than failing the build.
     """
 
     stage_name: str
@@ -1588,10 +1599,16 @@ class CopyFromStage(Layer):
     dest: str
     chown: str | None = None
     chmod: str | None = None
+    expand: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_stage_name(self.stage_name, field="copy_from_stage stage name")
-        object.__setattr__(self, "chmod", _validate_copy_fields(self, prefix="copy_from_stage"))
+        validate_bool(self.expand, field="copy_from_stage expand")
+        object.__setattr__(
+            self,
+            "chmod",
+            _validate_copy_fields(self, prefix="copy_from_stage", expand=self.expand),
+        )
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -1603,6 +1620,9 @@ class CopyFromImage(Layer):
     """Copy from an external image (``COPY --from=<image>``).
 
     The image reference and the shared copy fields are validated at construction.
+    ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}`` build-time
+    variable expansion; the image reference and ``dest`` stay literal. BuildKit
+    expands an unset variable to an empty string rather than failing the build.
     """
 
     image: str
@@ -1610,10 +1630,16 @@ class CopyFromImage(Layer):
     dest: str
     chown: str | None = None
     chmod: str | None = None
+    expand: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.image, field="copy_from_image image")
-        object.__setattr__(self, "chmod", _validate_copy_fields(self, prefix="copy_from_image"))
+        validate_bool(self.expand, field="copy_from_image expand")
+        object.__setattr__(
+            self,
+            "chmod",
+            _validate_copy_fields(self, prefix="copy_from_image", expand=self.expand),
+        )
 
     @property
     def src_paths(self) -> tuple[str, ...]:
@@ -2131,6 +2157,8 @@ def _layer_base_payload(
                 stage_copy_payload["chown"] = layer.chown
             if layer.chmod is not None:
                 stage_copy_payload["chmod"] = layer.chmod
+            if layer.expand:
+                stage_copy_payload["expand"] = True
             return stage_copy_payload
         case CopyFromImage():
             image_copy_payload: dict[str, Any] = {
@@ -2150,6 +2178,8 @@ def _layer_base_payload(
                 image_copy_payload["chown"] = layer.chown
             if layer.chmod is not None:
                 image_copy_payload["chmod"] = layer.chmod
+            if layer.expand:
+                image_copy_payload["expand"] = True
             return image_copy_payload
         case _:
             assert_never(layer)

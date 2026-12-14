@@ -1779,10 +1779,11 @@ class ImageSpec:
         *,
         chown: str | None = None,
         chmod: str | None = None,
+        expand: bool = False,
     ) -> ImageSpec:
         """Copy from a named build stage into this image (COPY --from=<stage>).
 
-        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        A multi-source copy requires ``dest`` to end in ``/``. ``docker build``
         treats any other destination as a single file name and rejects the copy.
         ``stage`` must be a ``StageSpec``; a stage name string, ``None``, or an
         ``ImageSpec`` raises ``TypeError`` before ``src``/``dest`` are validated.
@@ -1790,6 +1791,14 @@ class ImageSpec:
         constructed, before the stage graph is collected. ``chmod`` takes three
         or four octal digits and renders ``COPY --chmod=0755``; it requires
         BuildKit, so ``buildkit=False`` rendering raises ``ValueError``.
+
+        ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
+        build-time variable expansion, for sources such as ``/dist/$APP``; the
+        stage name and ``dest`` stay literal. Each reference resolves from the
+        ``ARG`` and ``ENV`` values in scope before the copy, so declare it with
+        ``arg()`` and supply a value through ``build(build_args=...)`` or
+        ``--build-arg``. BuildKit expands an unset variable to an empty string,
+        so a missing declaration narrows the copied path rather than failing.
 
         The stage's content hash is included in the canonical payload, so changes
         to the stage's spec bust the cache. Identical duplicate stages are
@@ -1804,6 +1813,7 @@ class ImageSpec:
             dest=dest,
             chown=chown,
             chmod=chmod,
+            expand=expand,
         )
         with_layer = self._with(layer)
         updated = with_layer._with_stage(stage)
@@ -1823,6 +1833,7 @@ class ImageSpec:
         *,
         chown: str | None = None,
         chmod: str | None = None,
+        expand: bool = False,
     ) -> ImageSpec:
         """Copy files from an external image reference without registering a stage.
 
@@ -1834,7 +1845,7 @@ class ImageSpec:
         ``DockerBackend``), but rejected by remote builders that disallow
         external-image ``COPY --from``.
 
-        A multi-source copy requires ``dest`` to end in ``/`` — ``docker build``
+        A multi-source copy requires ``dest`` to end in ``/``. ``docker build``
         treats any other destination as a single file name and rejects the copy.
         The image reference and copy fields are validated when the layer is
         constructed, so an invalid reference, destination, or ``chmod`` fails
@@ -1843,10 +1854,25 @@ class ImageSpec:
         rendering raises ``ValueError``.
         An ``image`` matching a defined stage name is rejected to prevent
         stage/registry ambiguity; use ``copy_from_stage()``.
+
+        ``expand=True`` opts ``src`` into strict ``$NAME`` / ``${NAME}``
+        build-time variable expansion; the image reference and ``dest`` stay
+        literal. Each reference resolves from the ``ARG`` and ``ENV`` values in
+        scope before the copy, so declare it with ``arg()`` and supply a value
+        through ``build(build_args=...)`` or ``--build-arg``. BuildKit expands
+        an unset variable to an empty string, so a missing declaration narrows
+        the copied path rather than failing.
         """
         normalized_src = _normalize_copy_src(src, method="copy_from_image")
         updated = self._with(
-            CopyFromImage(image=image, src=normalized_src, dest=dest, chown=chown, chmod=chmod)
+            CopyFromImage(
+                image=image,
+                src=normalized_src,
+                dest=dest,
+                chown=chown,
+                chmod=chmod,
+                expand=expand,
+            )
         )
         # A bare copy_from_image() image that matches a stage name is ambiguous,
         # so reject it as soon as the graph is known.

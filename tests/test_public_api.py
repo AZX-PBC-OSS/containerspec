@@ -142,6 +142,9 @@ class TestPublicApi:
             assert name not in containerspec.__all__
             assert not hasattr(containerspec, name)
 
+    def test_expandable_path_validator_stays_internal(self) -> None:
+        assert not hasattr(containerspec, "validate_expandable_path")
+
     def test_user_switch_spelling_stays_internal(self) -> None:
         assert "UserSwitch" not in containerspec.__all__
         assert not hasattr(containerspec, "UserSwitch")

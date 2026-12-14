@@ -19,7 +19,10 @@ reuse the same configuration without rebuilding from scratch.
 - **Multi-stage builds** — `with_stage()`, `from_stage()`, and
   `copy_from_stage()` compose build stages into a runtime image (with
   `copy_from_image()` for external registry images); stage changes bust the
-  runtime cache. `build(..., target_stage=...)` builds a single named stage
+  runtime cache. Both copy methods take `expand=True` to allow strict `$NAME` /
+  `${NAME}` build-time variables in `src` while `dest` and the image reference
+  stay literal. BuildKit expands an unset variable to an empty string rather
+  than failing the build. `build(..., target_stage=...)` builds a single named stage
   instead (matched case-insensitively; its tag hashes the selected stage and its
   transitive upstream stages with any suppressed inner `stage_name` removed,
   matching a standalone build for the standard `stage_name=None`

@@ -465,6 +465,23 @@ class TestImageSpecHash:
 
         assert spec.content_hash(client=None, buildkit=False) != before
 
+    def test_copy_source_expansion_flag_participates_in_identity(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        stage = ImageSpec.from_registry("node:22", pin_digest=False).with_stage("builder")
+        literal_image = base.copy_from_image("ghcr.io/acme/tools:1.2", "/tool", "/bin/")
+        expanded_image = base.copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/tool", "/bin/", expand=True
+        )
+        literal_stage = base.copy_from_stage(stage, "/dist", "/srv")
+        expanded_stage = base.copy_from_stage(stage, "/dist", "/srv", expand=True)
+
+        assert "expand" not in literal_image._canonical_payload(client=None)["layers"][0]
+        assert expanded_image._canonical_payload(client=None)["layers"][0]["expand"] is True
+        assert "expand" not in literal_stage._canonical_payload(client=None)["layers"][0]
+        assert expanded_stage._canonical_payload(client=None)["layers"][0]["expand"] is True
+        assert literal_image.content_hash(client=None) != expanded_image.content_hash(client=None)
+        assert literal_stage.content_hash(client=None) != expanded_stage.content_hash(client=None)
+
     def test_copy_from_image_pins_digest_in_payload_and_hash(self) -> None:
         assets_digest = _sha256_digest("a5")
         digests = {

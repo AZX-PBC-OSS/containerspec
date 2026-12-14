@@ -203,20 +203,25 @@ built = asyncio.run(spec.build("myapp", build_args={"SECURITY_UPDATE": "2026-12-
 ```
 
 - **`cache_bust_arg="NAME"`** requires `NAME` to be declared with `.arg()` in the
-  same stage that calls the update. The rendered `RUN` expands it as a no-op
-  `: "${NAME}"` command ahead of the update script, so the layer's cache key
-  follows the value. BuildKit also gives every later `RUN` step in the stage the
-  ARGs declared so far, so a new value rebuilds those `RUN` steps too, while a
-  `COPY` in between keeps its cache. `.arg("NAME")` therefore belongs directly
-  above the update. Everything before it in that stage stays cached; parent
-  stages follow the same rule if they also declare the same ARG. The no-op
-  command runs under an explicit `/bin/sh -c` exec form, so a
-  custom `SHELL` cannot break or hijack it. `ARG` scope resets at `FROM` in
-  Buildah and classic Docker (`buildkit=False`), so a stage that builds `FROM`
-  another stage must redeclare `.arg("NAME")`; a name that is undeclared, or
-  declared only in a parent stage, raises `SpecValidationError` when the update
-  method is called. An `ENV` layer of the same name declared before the update
-  shadows the `ARG` inside `RUN` and is rejected the same way.
+  same stage that calls the update. Docker and BuildKit include active in-stage
+  `ARG` values in subsequent `RUN` cache keys, and the rendered `RUN` leads with
+  a `: "${NAME}"` no-op to make that dependency explicit (and avoid unused-`ARG`
+  linter warnings). Because active in-stage `ARG` values also reach later `RUN`
+  steps in the stage, a new value rebuilds those `RUN` steps too, while a `COPY`
+  in between keeps its cache. `.arg("NAME")` therefore belongs directly above
+  the update: everything before it in that stage stays cached, and parent stages
+  follow the same rule if they also declare the same `ARG`. The no-op command
+  runs under an explicit `/bin/sh -c` exec form, so a custom `SHELL` cannot
+  break or hijack it. `ARG` scope resets at `FROM` in Buildah and classic Docker
+  (`buildkit=False`), so a stage that builds `FROM` another stage must redeclare
+  `.arg("NAME")`; a name that is undeclared, or declared only in a parent stage,
+  raises `SpecValidationError` when the update method is called. Any active
+  `ENV` of the same name emitted before the update (whether from `.env()` or
+  from another layer such as `uv_pip_install()` or `add_python()`) shadows the
+  `ARG` inside `RUN` and is rejected the same way. Offline validation cannot
+  inspect an external base image's `Config.Env`, so use a dedicated token name
+  not set by the base image (a base-image `ENV` of the same name shadows the
+  `ARG` and can leave the update cached).
 - **`no_cache=True`** leaves BuildKit cache mounts out entirely and skips the
   cache-enabling prelude, so the base image's own cleanup hooks stay intact
   (`/etc/apt/apt.conf.d/docker-clean`, pacman's `package-cleanup.hook`, zypper's
@@ -224,9 +229,9 @@ built = asyncio.run(spec.build("myapp", build_args={"SECURITY_UPDATE": "2026-12-
   update chains a same-layer cache clean instead. It is local to the layer that
   sets it: it cannot restore a file an earlier layer already removed, so an
   earlier mounted apt update in the same image has already deleted
-  `docker-clean`. `no_cache=True` also cannot see an external base image's own
-  `Config.Env` or config files, because those live in the registry image rather
-  than in the spec.
+  `docker-clean`. `no_cache=True` also cannot inspect an external base image's
+  own package-manager config files, because those live in the registry image
+  rather than in the spec.
 Both options keep their keys out of the canonical payload and off the rendered
 comment when they stay at their defaults, so existing specs keep their `v0.8.1`
 hashes and build caches.
@@ -1565,6 +1570,7 @@ spec = (
     .user(uid=1000, gid=1000, name="app", switch="name")
     .chown("/data")
 )
+# ...
 # USER app
 # USER root
 # RUN mkdir -p /data && chown -R 1000:1000 /data

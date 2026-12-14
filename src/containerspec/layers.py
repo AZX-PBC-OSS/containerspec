@@ -251,12 +251,17 @@ class SystemUpdate(Layer):
     preludes, so the update runs as a self-cleaning unmounted layer that keeps
     the base image's own cache-cleanup hooks. This is not retroactive when an
     earlier layer already removed a hook, and offline rendering cannot inspect an
-    external base image's ``Config.Env`` or package-manager configuration.
+    external base image's package-manager configuration.
     ``cache_bust_arg`` names an ``ARG`` already declared in the current stage:
-    the rendered ``RUN`` reads it first, so a new builder value re-runs the
-    update while every layer rendered before the declaration stays cached.
-    BuildKit also rebuilds the later ``RUN`` steps
-    of that stage, so declare the ``ARG`` directly above the update.
+    Docker and BuildKit include active in-stage ``ARG`` values in subsequent
+    ``RUN`` cache keys, and the rendered ``RUN`` leads with a ``: "${NAME}"``
+    no-op to make that dependency explicit. A new builder value re-runs the
+    update (and subsequent ``RUN`` steps in the stage) while every layer
+    rendered before the declaration stays cached, so declare the ``ARG``
+    directly above the update. Active ``ENV`` variables from explicit ``.env()``
+    layers or earlier renderers are rejected because ``ENV`` shadows ``ARG``
+    inside ``RUN``; offline rendering cannot inspect an external base image's
+    ``Config.Env``, so choose a dedicated token name not set by the base image.
     """
 
     manager: PackageManager

@@ -599,8 +599,10 @@ class RenderContext:
     # so the two sets are kept apart to explain a missing declaration precisely.
     stage_args: set[str] = field(default_factory=_empty_str_set)
     inherited_args: set[str] = field(default_factory=_empty_str_set)
-    # Every ``ENV`` variable name in scope, whatever its value or ``expand`` flag:
-    # an ``ENV`` shadows an ``ARG`` of the same name in every later ``RUN``.
+    # Every ``ENV`` variable name in scope (from explicit ``Env`` layers and
+    # from layers that emit ``ENV`` directives), whatever its value or
+    # ``expand`` flag: an ``ENV`` shadows an ``ARG`` of the same name in every
+    # later ``RUN``.
     env_names: set[str] = field(default_factory=_empty_str_set)
 
     @property
@@ -906,6 +908,7 @@ class RenderContext:
                 if _reuse_emits_env_home(layer, self):
                     self.env_home_set = True
                     self.env_home = layer.effective_home
+                    self.env_names.add("HOME")
             else:
                 identity = _KnownUser(
                     uid=layer.uid,
@@ -949,6 +952,23 @@ class RenderContext:
             self.shell = layer.commands
         elif isinstance(layer, RustInstall):
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
+            self.env_names.update(("CARGO_HOME", "RUSTUP_HOME", "PATH"))
+        elif isinstance(layer, AddPython):
+            self.env_names.update(("UV_PYTHON_INSTALL_DIR", "PATH", "VIRTUAL_ENV"))
+        elif isinstance(layer, UvPipInstall):
+            self.env_names.add("UV_LINK_MODE")
+        elif isinstance(layer, NvmInstall):
+            self.env_names.add("NVM_DIR")
+            if not self.is_root:
+                self.env_names.add("PATH")
+        elif isinstance(layer, PnpmInstall | PnpmSetup):
+            self.env_names.update(("PNPM_HOME", "PATH"))
+        elif isinstance(layer, BrewInstall):
+            self.env_names.add("PATH")
+        elif isinstance(layer, UvxInstall):
+            self.env_names.update(("UV_TOOL_DIR", "UV_TOOL_BIN_DIR"))
+            if not self.is_root:
+                self.env_names.add("PATH")
         elif isinstance(layer, SystemUpdate):
             self.inferred_distro = _PACKAGE_MANAGER_RENDERS[layer.manager].distro
         elif isinstance(layer, AptInstall | DnfInstall | PacmanInstall | ZypperInstall):
@@ -1386,11 +1406,11 @@ def _render_package_manager(
     cache_mounted = bool(mounts) and all(mounts)
     commands: list[str] = []
     if cache_bust_arg is not None:
-        # Read the ARG in a no-op command at the head of the chained script so the
-        # update depends on the value under every builder: BuildKit already keys a
-        # RUN on the ARGs declared before it, while classic Docker drops the cache
-        # at the first use of a changed value. The explicit ``/bin/sh -c`` exec
-        # form below keeps this insulated from a custom SHELL.
+        # Docker and BuildKit already include active in-stage ARG values in
+        # subsequent RUN cache keys; this leading no-op makes that cache-bust
+        # dependency explicit in the rendered RUN and avoids unused-ARG linter
+        # warnings. The explicit ``/bin/sh -c`` exec form below keeps it
+        # insulated from a custom SHELL.
         commands.append(f': "${{{cache_bust_arg}}}"')
     if cache_mounted and render.prelude:
         commands.append(render.prelude)

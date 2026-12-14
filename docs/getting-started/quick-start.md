@@ -320,25 +320,31 @@ spec = (
 )
 
 # Only the apt update re-runs for a new token: the COPY above keeps its cache,
-# and the update RUN reads the value inside its explicit /bin/sh -c argv.
+# and the update RUN makes the ARG dependency explicit inside its /bin/sh -c argv.
 assert "${SECURITY_UPDATE}" in spec.to_dockerfile()
 ```
 
 - **`cache_bust_arg`** names an `ARG` declared with `.arg()` in the same stage as
-  the update. The no-op `: "${NAME}"` command leads the update script, so the
-  layer's cache key follows the value, and BuildKit also passes the ARGs
-  declared so far to every later `RUN` step, so a new token rebuilds those `RUN`
-  steps as well, while a `COPY` rendered between the declaration and the update
-  keeps its cache. Declaring `.arg("SECURITY_UPDATE")` directly above the update
-  therefore confines a new token to that layer and leaves everything before it
-  in this stage cached. Parent stages follow the same rule if they also declare
-  the same ARG. The no-op command runs under an explicit `/bin/sh -c` exec form,
-  so an earlier `shell()` cannot break or hijack it.
-  Buildah and classic Docker (`buildkit=False`) reset `ARG` scope at `FROM`, so a
-  stage building `FROM` another stage redeclares `.arg("SECURITY_UPDATE")`; a
-  missing declaration, one declared only in the parent stage, or an `ENV` layer
-  of the same name declared before the update all raise `SpecValidationError`
-  from the update method itself.
+  the update. Docker and BuildKit include active in-stage `ARG` values in
+  subsequent `RUN` cache keys, and the leading `: "${NAME}"` no-op makes that
+  dependency explicit in the rendered `RUN` (and satisfies unused-`ARG` linters).
+  Because active in-stage `ARG` values also reach later `RUN` steps in the
+  stage, a new token rebuilds those `RUN` steps as well, while a `COPY` rendered
+  between the declaration and the update keeps its cache. Declaring
+  `.arg("SECURITY_UPDATE")` directly above the update therefore confines a new
+  token to that layer and leaves everything before it in this stage cached.
+  Parent stages follow the same rule if they also declare the same `ARG`. The
+  no-op command runs under an explicit `/bin/sh -c` exec form, so an earlier
+  `shell()` cannot break or hijack it. Buildah and classic Docker
+  (`buildkit=False`) reset `ARG` scope at `FROM`, so a stage building `FROM`
+  another stage redeclares `.arg("SECURITY_UPDATE")`; a missing declaration, one
+  declared only in the parent stage, or an active `ENV` of the same name emitted
+  before the update (from `.env()` or another layer such as `uv_pip_install()`
+  or `add_python()`) all raise `SpecValidationError` from the update method
+  itself. Offline validation cannot inspect an external base image's
+  `Config.Env`, so choose a dedicated token name not set by the base image (a
+  base-image `ENV` of the same name shadows the `ARG` and can leave the update
+  cached).
 - **`no_cache=True`** runs the update as a self-cleaning layer with no BuildKit
   cache mounts and without the prelude that disables the base image's own
   cleanup (apt's `docker-clean` hook, pacman's cleanup hook, zypper's repository
@@ -352,7 +358,7 @@ spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_upd
 `no_cache` applies only to the layer that sets it. It cannot restore a file an
 earlier layer already removed, so an earlier mounted apt update in the same
 image has already deleted `docker-clean`, and an external base image's own
-`Config.Env` and config files cannot be inspected from the spec. Both options
+package-manager config files cannot be inspected from the spec. Both options
 stay out of the rendered comment and the content hash at their defaults, so
 existing specs keep their tags and build caches. Neither is
 `build(no_cache=True)`, which bypasses the build cache for the whole build.

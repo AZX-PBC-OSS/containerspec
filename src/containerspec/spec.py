@@ -735,15 +735,20 @@ class ImageSpec:
         removal, leaving the base image's cleanup hooks intact and chaining a
         same-layer ``apt-get clean`` instead. This is not retroactive when an
         earlier layer already removed the hook, and offline rendering cannot
-        inspect an external base image's ``Config.Env`` or apt configuration.
-        ``cache_bust_arg`` names an ``ARG`` declared in this stage: the rendered
-        ``RUN`` reads it first, so a new
-        value passed with ``build_args=`` re-runs the update while every layer
-        rendered before the declaration stays cached. BuildKit also rebuilds the
-        later ``RUN`` steps of the stage, so declare the ``ARG`` directly above
-        the update. A name that is undeclared, declared only in a parent stage,
-        or shadowed by an ``ENV`` layer of the same name raises
-        ``SpecValidationError`` here.
+        inspect an external base image's apt configuration.
+        ``cache_bust_arg`` names an ``ARG`` declared in this stage: Docker and
+        BuildKit include active in-stage ``ARG`` values in subsequent ``RUN``
+        cache keys, and the rendered ``RUN`` leads with a ``: "${NAME}"`` no-op
+        to make that dependency explicit. Passing a new value with
+        ``build_args=`` re-runs the update (and subsequent ``RUN`` steps in the
+        stage) while every layer rendered before the declaration stays cached,
+        so declare the ``ARG`` directly above the update. A name that is
+        undeclared, declared only in a parent stage, or shadowed by an active
+        ``ENV`` of the same name (from ``.env()`` or an earlier layer) raises
+        ``SpecValidationError`` here. Offline rendering cannot inspect an
+        external base image's ``Config.Env``, so choose a dedicated token name
+        not set by the base image (a base-image ``ENV`` of the same name shadows
+        the ``ARG`` and can keep the update cached).
         """
         return self._system_update("apt", no_cache=no_cache, cache_bust_arg=cache_bust_arg)
 

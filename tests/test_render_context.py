@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from containerspec import Arg, CacheMount, Env, ImageSpec, SecretMount, SpecValidationError
-from containerspec.layers import SystemUpdate
+from containerspec.layers import AddPython, PnpmSetup, SystemUpdate, UvPipInstall
 from containerspec.renderers import RenderContext, build_render_context
 
 
@@ -411,6 +411,246 @@ class TestSystemUpdateCacheBustScope:
 
         assert r": \"${SECURITY_UPDATE}\" && " in dockerfile
         assert "ENV SECURITY_UPDATE=later" in dockerfile
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    @pytest.mark.parametrize(
+        ("builder", "expected_env_names"),
+        [
+            pytest.param(
+                lambda base: base.add_python("3.12"),
+                {"UV_PYTHON_INSTALL_DIR", "PATH", "VIRTUAL_ENV"},
+                id="add-python-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").add_python("3.12"),
+                {"UV_PYTHON_INSTALL_DIR", "PATH", "VIRTUAL_ENV"},
+                id="add-python-non-root",
+            ),
+            pytest.param(
+                lambda base: base.uv_pip_install("httpx"),
+                {"UV_LINK_MODE"},
+                id="uv-pip-install",
+            ),
+            pytest.param(
+                lambda base: base.nvm_install("22"),
+                {"NVM_DIR"},
+                id="nvm-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").nvm_install("22"),
+                {"NVM_DIR", "PATH"},
+                id="nvm-non-root",
+            ),
+            pytest.param(
+                lambda base: base.pnpm_setup(),
+                {"PNPM_HOME", "PATH"},
+                id="pnpm-setup-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").pnpm_setup(),
+                {"PNPM_HOME", "PATH"},
+                id="pnpm-setup-non-root",
+            ),
+            pytest.param(
+                lambda base: base.pnpm_install("typescript"),
+                {"PNPM_HOME", "PATH"},
+                id="pnpm-install-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").pnpm_install("typescript"),
+                {"PNPM_HOME", "PATH"},
+                id="pnpm-install-non-root",
+            ),
+            pytest.param(
+                lambda base: base.brew_install("jq"),
+                {"PATH"},
+                id="brew-install",
+            ),
+            pytest.param(
+                lambda base: base.rust_install(),
+                {"CARGO_HOME", "RUSTUP_HOME", "PATH"},
+                id="rust-install-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").rust_install(),
+                {"CARGO_HOME", "RUSTUP_HOME", "PATH"},
+                id="rust-install-non-root",
+            ),
+            pytest.param(
+                lambda base: base.uvx_install("ruff"),
+                {"UV_TOOL_DIR", "UV_TOOL_BIN_DIR"},
+                id="uvx-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").uvx_install("ruff"),
+                {"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "PATH"},
+                id="uvx-non-root",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", on_conflict="reuse"),
+                {"HOME"},
+                id="user-reuse-direct",
+            ),
+            pytest.param(
+                lambda base: base.user(
+                    uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False
+                ),
+                set(),
+                id="user-reuse-deferred",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app"),
+                set(),
+                id="user-create-no-env",
+            ),
+        ],
+    )
+    def test_context_env_names_matches_every_rendered_env_directive(
+        self,
+        buildkit: bool,
+        builder: Callable[[ImageSpec], ImageSpec],
+        expected_env_names: set[str],
+    ) -> None:
+        spec = builder(ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False))
+        rendered_env_names = {
+            line.removeprefix("ENV ").split("=", 1)[0]
+            for line in spec.to_dockerfile(buildkit=buildkit).splitlines()
+            if line.startswith("ENV ")
+        }
+        ctx = build_render_context(spec, buildkit=buildkit)
+
+        assert ctx.env_names == expected_env_names
+        assert ctx.env_names == rendered_env_names
+
+    @pytest.mark.parametrize(
+        ("builder", "arg_name"),
+        [
+            pytest.param(
+                lambda base: base.uv_pip_install("httpx"),
+                "UV_LINK_MODE",
+                id="uv-pip-install-uv-link-mode",
+            ),
+            pytest.param(
+                lambda base: base.add_python("3.12"),
+                "PATH",
+                id="add-python-path",
+            ),
+            pytest.param(
+                lambda base: base.add_python("3.12"),
+                "VIRTUAL_ENV",
+                id="add-python-virtual-env",
+            ),
+            pytest.param(
+                lambda base: base.pnpm_setup(),
+                "PNPM_HOME",
+                id="pnpm-setup-pnpm-home",
+            ),
+            pytest.param(
+                lambda base: base.pnpm_install("typescript"),
+                "PNPM_HOME",
+                id="pnpm-install-pnpm-home",
+            ),
+            pytest.param(
+                lambda base: base.rust_install(),
+                "CARGO_HOME",
+                id="rust-install-cargo-home",
+            ),
+            pytest.param(
+                lambda base: base.brew_install("jq"),
+                "PATH",
+                id="brew-install-path",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").nvm_install("22"),
+                "PATH",
+                id="nvm-non-root-path",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app").uvx_install("ruff"),
+                "PATH",
+                id="uvx-non-root-path",
+            ),
+            pytest.param(
+                lambda base: base.user(uid=1000, gid=1000, name="app", on_conflict="reuse"),
+                "HOME",
+                id="user-reuse-env-home",
+            ),
+        ],
+    )
+    def test_fluent_update_rejects_cache_bust_arg_shadowed_by_renderer_env(
+        self,
+        builder: Callable[[ImageSpec], ImageSpec],
+        arg_name: str,
+    ) -> None:
+        base = builder(ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)).arg(
+            arg_name
+        )
+
+        with pytest.raises(
+            SpecValidationError,
+            match=f"cache_bust_arg '{arg_name}' is shadowed by an active ENV",
+        ):
+            base.apt_update(cache_bust_arg=arg_name)
+
+    def test_conditional_emitters_do_not_reject_unemitted_env_names(self) -> None:
+        for spec in (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .nvm_install("22")
+            .arg("PATH")
+            .apt_update(cache_bust_arg="PATH"),
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .uvx_install("ruff")
+            .arg("PATH")
+            .apt_update(cache_bust_arg="PATH"),
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .user(uid=1000, gid=1000, name="app", on_conflict="reuse", switch=False)
+            .arg("HOME")
+            .apt_update(cache_bust_arg="HOME"),
+        ):
+            assert "ENV PATH=" not in spec.to_dockerfile()
+            assert "ENV HOME=" not in spec.to_dockerfile()
+
+    def test_from_stage_inherits_renderer_emitted_env_names(self) -> None:
+        parent = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .uv_pip_install("httpx")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(parent).arg("UV_LINK_MODE")
+
+        with pytest.raises(
+            SpecValidationError,
+            match="cache_bust_arg 'UV_LINK_MODE' is shadowed by an active ENV",
+        ):
+            child.apt_update(cache_bust_arg="UV_LINK_MODE")
+
+    @pytest.mark.parametrize(
+        ("emitter_layer", "arg_name"),
+        [
+            pytest.param(UvPipInstall(("httpx",)), "UV_LINK_MODE", id="uv-pip-install"),
+            pytest.param(AddPython("3.12"), "PATH", id="add-python"),
+            pytest.param(PnpmSetup(), "PNPM_HOME", id="pnpm-setup"),
+        ],
+    )
+    def test_direct_layer_rejects_cache_bust_arg_shadowed_by_renderer_env(
+        self,
+        emitter_layer: UvPipInstall | AddPython | PnpmSetup,
+        arg_name: str,
+    ) -> None:
+        spec = replace(
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False),
+            layers=(
+                emitter_layer,
+                Arg(arg_name),
+                SystemUpdate(manager="apt", cache_bust_arg=arg_name),
+            ),
+        )
+
+        with pytest.raises(
+            SpecValidationError,
+            match=f"cache_bust_arg '{arg_name}' is shadowed by an active ENV",
+        ):
+            spec.to_dockerfile()
 
 
 class TestRenderContextChownSandwich:

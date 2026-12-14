@@ -515,11 +515,19 @@ class ImageSpec:
     _projected_global_args: tuple[Arg, ...] = field(
         default=(), repr=False, compare=False, kw_only=True
     )
+    # Construction policy: whether auto-hashed ``copy()`` sources and host
+    # ``BindMount`` sources are read from disk while the spec is constructed. It
+    # never reaches equality, the canonical payload, or a rendered instruction, so
+    # a disk-free spec is byte-identical to one spelling ``content_hash=""``
+    # explicitly. The layers it produced are immutable history: ``from_stage()``
+    # inherits the policy and may override it in either direction.
+    hash_copies: bool = field(default=True, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_image_ref(self.base, field="base image")
         validate_bool(self.pin_digest, field="pin_digest")
         validate_bool(self._base_is_stage, field="base stage flag")
+        validate_bool(self.hash_copies, field="hash_copies")
         object.__setattr__(
             self, "context_dir", validate_context_dir(self.context_dir, field="context_dir")
         )
@@ -549,6 +557,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         stage_name: str | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        hash_copies: bool = True,
         comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec from a base image.
@@ -569,6 +578,15 @@ class ImageSpec:
                 sources, so a monorepo service directory can be used without changing
                 the process working directory. Inherited by ``from_stage()`` and
                 overridable per ``copy()`` call or bind mount.
+            hash_copies: When False, auto-hashed ``copy()`` sources and host
+                ``BindMount`` sources are never read from disk while the spec is
+                constructed, rendered, hashed, or tagged. Each such layer records
+                an empty content hash, so source edits do not bust identity and a
+                warm cache hit can return the earlier artifact. A cache-miss
+                ``build()`` still stages local sources, so literal paths must
+                exist and raw globs must be replaced with their literal matches.
+                Inherited by ``from_stage()`` and overridable there in either
+                direction.
             comment: Presentation-only rationale (a ``str`` or a sequence of lines)
                 rendered above this stage's ``FROM``. See :meth:`comment` for the
                 text rules; the lines never reach ``content_hash()``, ``tag()``, or
@@ -578,7 +596,8 @@ class ImageSpec:
             ValueError: If ``base`` is not a ``str``, is empty/whitespace, or is not a
                 valid image reference (including a malformed ``@<digest>`` payload);
                 if ``distro`` is not a known distro family name; if ``context_dir``
-                is empty/whitespace or contains a NUL character; or if ``comment``
+                is empty/whitespace or contains a NUL character; if ``hash_copies``
+                is not a ``bool``; or if ``comment``
                 is empty or carries a line a ``#`` comment cannot express.
             TypeError: If ``context_dir`` is not a text path or is a ``bytes`` path.
         """
@@ -596,6 +615,7 @@ class ImageSpec:
             distro=distro,
             stage_name=stage_name,
             context_dir=validate_context_dir(context_dir, field="from_registry() context_dir"),
+            hash_copies=hash_copies,
             _stage_comment=stage_comment,
         )
 
@@ -608,6 +628,7 @@ class ImageSpec:
         distro: DistroName | None = None,
         pin_digest: bool | None = None,
         context_dir: str | os.PathLike[str] | None = None,
+        hash_copies: bool | None = None,
         comment: str | Sequence[str] | None = None,
     ) -> ImageSpec:
         """Create an ImageSpec whose base is an earlier named build stage.
@@ -615,7 +636,11 @@ class ImageSpec:
         ``pin_digest`` inherits ``stage.spec.pin_digest`` when omitted, so a child
         of a digest-pinned stage stays pinned and a child of an unpinned stage
         still pulls. Pass an explicit boolean to override either way.
-        ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted.
+        ``context_dir`` likewise inherits ``stage.spec.context_dir`` when omitted,
+        and ``hash_copies`` inherits ``stage.spec.hash_copies``. The parent stage's
+        layers are already built history and are never rewritten: an explicit
+        ``hash_copies=True`` re-enables host hashing for this stage's own copies
+        and binds without changing the parent.
 
         ``comment`` is this stage's own presentation-only rationale. The parent
         stage keeps its own comment, so one comment never appears above two
@@ -624,6 +649,8 @@ class ImageSpec:
         stage = _require_stage_spec(stage)
         if pin_digest is not None:
             validate_bool(pin_digest, field="pin_digest")
+        if hash_copies is not None:
+            validate_bool(hash_copies, field="hash_copies")
         effective_distro = distro if distro is not None else stage.spec.distro
         effective_context_dir = (
             stage.spec.context_dir
@@ -639,6 +666,7 @@ class ImageSpec:
             stage_name=stage_name,
             _base_is_stage=True,
             context_dir=effective_context_dir,
+            hash_copies=stage.spec.hash_copies if hash_copies is None else hash_copies,
             _stage_comment=(
                 () if comment is None else validate_comment(comment, field="from_stage() comment")
             ),
@@ -721,6 +749,11 @@ class ImageSpec:
             return mount
         if mount.content_hash is not None:
             return mount
+        if not self.hash_copies:
+            # Disk-free construction records the same empty hash an explicit
+            # ``content_hash=""`` yields, so the layer is byte-identical while
+            # build staging still requires the source to exist locally.
+            return replace(mount, content_hash="")
         source = mount.source
         if source is None:  # pragma: no cover - construction requires a host source
             return mount
@@ -740,7 +773,8 @@ class ImageSpec:
                 f"{exc.args[0] if exc.args else ''} {method}() hashes host bind sources so "
                 "changes bust the image cache; pass content_hash= explicitly to "
                 f"BindMount({mount.target!r}, source={source!r}, "
-                "content_hash='sha256:...') to render without local files."
+                "content_hash='sha256:...') to render without local files, or "
+                "construct the spec with hash_copies=False to skip host hashing."
             ) from None
         return replace(
             mount,
@@ -1124,8 +1158,9 @@ class ImageSpec:
                 order. They behave as they do in :meth:`run_commands`: cache and
                 secret mounts inherit the active non-root user's ownership
                 unless ``uid``/``gid`` is set, a bind mount's host source is
-                hashed when attached and staged by :meth:`build`, and a bind or
-                secret mount requires BuildKit.
+                hashed when attached unless the spec sets ``hash_copies=False``
+                and staged by :meth:`build`, and a bind or secret mount requires
+                BuildKit.
 
         Raises:
             ValueError: If a flag is not a bool, a group, extra, or workspace
@@ -1368,8 +1403,9 @@ class ImageSpec:
                 and makes portable rendering raise ``ValueError``.
                 A :class:`BindMount` exposes host files, an earlier build stage,
                 or another image to this one command without baking them into a
-                layer; a host source is hashed when the mount is attached, and
-                its content is staged into the build context by :meth:`build`.
+                layer; a host source is hashed when the mount is attached unless
+                the spec sets ``hash_copies=False``, and its content is staged
+                into the build context by :meth:`build`.
                 Bind mounts require BuildKit, so portable rendering raises
                 ``ValueError`` rather than silently dropping the mount.
                 :meth:`build` does not forward build secrets and raises
@@ -1440,8 +1476,9 @@ class ImageSpec:
                 :class:`SecretMount` requires BuildKit because :meth:`build` does
                 not forward build secrets. A :class:`BindMount` exposes host
                 files, an earlier build stage, or another image to this script;
-                host content is hashed when the mount is attached, and bind
-                mounts require BuildKit.
+                host content is hashed when the mount is attached unless the
+                spec sets ``hash_copies=False``, and bind mounts require
+                BuildKit.
 
         Raises:
             TypeError: If ``shell`` is a bare ``bytes``/``bytearray``/``memoryview``
@@ -1837,13 +1874,13 @@ class ImageSpec:
         A symlinked source, or a symlinked intermediate directory that resolves
         outside the root, raises ``ValueError``; the root itself may be a symlink.
 
-        For cache busting, the source content is hashed and included in the
-        canonical payload. The hash covers source content, kind, and the name
+        With hashing enabled, the source content is hashed and included in the
+        canonical payload for cache busting. The hash covers source content, kind, and the name
         each file contributes to the image, but never the host parent directory
         a source happens to live in — nor, with ``context_dir``, the root the
         source was resolved from — so identical inputs staged from a fresh
         scratch directory per run share a cache key, while distinct file
-        basenames still produce distinct ones. Two modes:
+        basenames still produce distinct ones. Three modes:
 
         1. Local source exists: ``copy("./app.py", "/app/app.py")`` — hashes the
            file or directory content automatically, and ``build()`` re-verifies the
@@ -1853,8 +1890,18 @@ class ImageSpec:
            pre-computed digests, large trees, or Dockerfile-only rendering.
            ``content_hash()``, ``tag()``, and ``to_dockerfile()`` then never touch
            the disk. The supplied hash is trusted rather than recomputed at build
-           time, but ``build()`` still stages every source, so each path must exist
-           locally when the spec is built.
+           time, but a cache-miss ``build()`` still stages every source, so each path
+           must exist locally for that export.
+
+        3. Spec-wide disk-free rendering: ``hash_copies=False`` is the same escape
+           hatch for every copy at once: an auto-hashed call behaves exactly like an
+           explicit ``content_hash=""``, so construction never reads the host
+           filesystem and the rendered instruction, canonical payload, and content
+           hash match the manual spelling. Eager argument validation still runs, an
+           explicit ``content_hash=`` still wins. Source edits do not bust identity,
+           so a warm cache hit can return the earlier artifact without staging them.
+           A cache-miss ``build()`` still stages local sources, so paths must exist
+           and a raw glob must be replaced with the literal paths it should match.
 
         Optional ``ignore`` filters entries inside copied directories using
         segment-aware glob patterns (e.g.
@@ -1862,7 +1909,8 @@ class ImageSpec:
         ``ignore`` applies only to directory sources and raises ``ValueError``
         when every source is a non-directory (at construction time when
         auto-hashing, or at build-context staging time when ``content_hash=`` is
-        supplied). Glob sources expand first, so ``ignore`` filters each expanded
+        supplied or the spec sets ``hash_copies=False``). Glob sources expand
+        first, so ``ignore`` filters each expanded
         directory source. Multi-source copies that mix directories and regular
         files filter the directories and copy explicitly named files verbatim.
         Patterns without ``/`` match the entry basename at any depth; patterns
@@ -1906,14 +1954,20 @@ class ImageSpec:
         ``COPY --chmod=0755``; it requires BuildKit, so ``buildkit=False``
         rendering raises ``ValueError``.
 
-        If a file doesn't exist AND no ``content_hash`` is provided, raises
-        ``FileNotFoundError`` with a clear message; an auto-hashed ``parents=True``
+        With hashing enabled, if a file doesn't exist AND no ``content_hash`` is
+        provided, raises ``FileNotFoundError`` with a clear message; an auto-hashed
+        ``parents=True``
         glob that matches nothing raises ``FileNotFoundError`` naming that pattern.
+        A ``hash_copies=False`` spec never reads sources at construction, so those
+        failures surface when ``build()`` stages the sources.
         """
         ignore_patterns = normalize_ignore_patterns(ignore, label="copy()", field="copy")
 
         normalized_src = _normalize_copy_src(src, method="copy")
-        auto_hashed = content_hash is None
+        # A disk-free spec skips every host read below while keeping the same
+        # syntactic validation, producing the layer an explicit
+        # ``content_hash=""`` would have produced.
+        auto_hashed = self.hash_copies and content_hash is None
         # Construct and validate the layer before any stat/hash so an invalid
         # source, destination, chown, ignore pattern, or content_hash fails fast
         # without touching the filesystem.
@@ -1957,12 +2011,14 @@ class ImageSpec:
                 raise FileNotFoundError(
                     f"{missing} Glob sources are only expanded for auto-hashed "
                     "copy(..., parents=True); pass parents=True, list the literal paths, "
-                    "or pass content_hash= explicitly."
+                    "or pass content_hash= explicitly. Constructing the spec with "
+                    "hash_copies=False also skips host hashing."
                 ) from None
             raise FileNotFoundError(
                 f"{missing} "
-                f"Either provide a local path that exists, or pass content_hash= "
-                f"explicitly: copy({src!r}, {dest!r}, content_hash='sha256:...')"
+                f"Provide a local path that exists, pass content_hash= "
+                f"explicitly: copy({src!r}, {dest!r}, content_hash='sha256:...'), "
+                "or construct the spec with hash_copies=False to skip host hashing."
             ) from None
         return self._with(
             replace(
@@ -2243,8 +2299,9 @@ class ImageSpec:
                 order. They behave as they do in :meth:`run_commands`: cache and
                 secret mounts inherit the active non-root user's ownership
                 unless ``uid``/``gid`` is set, a bind mount's host source is
-                hashed when attached and staged by :meth:`build`, and a bind or
-                secret mount requires BuildKit.
+                hashed when attached unless the spec sets ``hash_copies=False``
+                and staged by :meth:`build`, and a bind or secret mount requires
+                BuildKit.
 
         Raises:
             ValueError: If a flag is not a bool, ``store_dir`` is not an

@@ -118,8 +118,8 @@ package operands are never echoed in the error message.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None, comment=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string when no client or `resolved_digests` is provided). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources and host `BindMount` sources resolve against, so a monorepo service directory can be used without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call or bind mount (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference (including a malformed `@<digest>` payload) or if `distro` is not a known family. `comment` attaches presentation-only rationale lines rendered directly above this stage's `FROM`; see [Stage and instruction comments](#stage-and-instruction-comments). |
-| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None, comment=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / `BindMount(from_image=...)` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. `comment` attaches this stage's own rationale above its `FROM` and never inherits the parent stage's comment, so one comment never labels two `FROM` lines. Raises `TypeError` if `stage` is not a `StageSpec`. |
+| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None, hash_copies=True, comment=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string when no client or `resolved_digests` is provided). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources and host `BindMount` sources resolve against, so a monorepo service directory can be used without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call or bind mount (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). `hash_copies=False` skips construction-time host hashing for every auto-hashed `copy()` and host `BindMount(source=...)`, so a spec can be constructed and rendered without the local files (see [copy() with content hashing](#copy-with-content-hashing)); it is inherited by `from_stage()` and overridable there. Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference (including a malformed `@<digest>` payload) or if `distro` is not a known family. `comment` attaches presentation-only rationale lines rendered directly above this stage's `FROM`; see [Stage and instruction comments](#stage-and-instruction-comments). |
+| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None, hash_copies=None, comment=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / `BindMount(from_image=...)` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. `hash_copies` likewise inherits `stage.spec.hash_copies`, and an explicit boolean overrides it in either direction without rewriting the parent stage's layers. `comment` attaches this stage's own rationale above its `FROM` and never inherits the parent stage's comment, so one comment never labels two `FROM` lines. Raises `TypeError` if `stage` is not a `StageSpec`. |
 | `with_stage(name, *, comment=None)` | `StageSpec` | Create a named build stage (`StageSpec`) from this spec for use in multi-stage builds. `comment` attaches presentation-only rationale above the stage's `FROM`, replacing any stage comment the spec already carries; `None` keeps it. See [Multi-stage builds](#multi-stage-builds) and [Stage and instruction comments](#stage-and-instruction-comments). |
 
 #### Package managers / system installs
@@ -301,7 +301,7 @@ CLI on its own and `pnpm_install_lockfile()` installs the lockfile (see
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
 | `stopsignal(signal)` | `ImageSpec` | `STOPSIGNAL`. Accepts a Linux signal name (`"SIGTERM"`, `"term"`, optional single `SIG` prefix, case-insensitive) or an integer `1..64`; names and numbers are never cross-mapped (use the spelling the runtime expects). Rejects `bool`, `0`, `"09"`, `"SIGSIGTERM"`, `RTMIN+16`, Unicode digits, and control characters at construction. |
 | `shell(commands)` | `ImageSpec` | `SHELL` as an exec-form JSON argv, applied to later shell-form `RUN` steps; its final argument must consume the command string (such as `"-c"` or `"/C"`). Built-in POSIX layers (`add_python()`, `chown()`, `user()`) are insulated from `Shell` layers declared in the spec or an ancestor stage: once one is active they render as an explicit `["/bin/sh", "-c", ...]` exec form, so a non-POSIX shell never breaks account creation or ownership fixes (base-image `Config.Shell` is not inspected). |
-| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); an auto-hashed `parents=True` source may also be a glob (`*`, `?`, `[abc]`/`[a-z]`, a whole-segment `**`, and a trailing `/` matching directories only) that expands at construction time into the sorted, deduplicated literal paths it matches, so `copy("packages/*/pyproject.toml", "/app/", parents=True)` caches the matched manifests, a spelling that exists on disk stays literal, a glob that matches nothing raises `FileNotFoundError`, and cache-miss builds revalidate the match set before staging while warm cache hits return the cached artifact for the construction-time hash without disk I/O; sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
+| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally for a cache-miss build. A spec constructed with `hash_copies=False` records an empty content hash for each auto-hashed source instead of reading it, so construction, rendering, hashing, and tagging never touch the disk (see [copy() with content hashing](#copy-with-content-hashing)). Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); an auto-hashed `parents=True` source may also be a glob (`*`, `?`, `[abc]`/`[a-z]`, a whole-segment `**`, and a trailing `/` matching directories only) that expands at construction time into the sorted, deduplicated literal paths it matches, so `copy("packages/*/pyproject.toml", "/app/", parents=True)` caches the matched manifests, a spelling that exists on disk stays literal, a glob that matches nothing raises `FileNotFoundError`, and cache-miss builds revalidate the match set before staging while warm cache hits return the cached artifact for the construction-time hash without disk I/O; sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
 | `copy_from_stage(stage, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and the stage name stay literal). Raises `TypeError` if `stage` is not a `StageSpec`; a `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and `image` stay literal). Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -1147,11 +1147,11 @@ Dependabot coverage.
 
 ## copy() with content hashing
 
-`copy()` hashes local sources at spec construction time and includes the hash in
-the canonical payload, so changing a copied file busts the cache automatically.
+By default, `copy()` hashes local sources at spec construction time and includes
+the hash in the canonical payload, so changing a copied file busts the cache automatically.
 For auto-hashed sources, `build()` re-verifies staged sources against that
 recorded hash and fails loudly if files mutated after spec construction so stale
-tags are never built with different bytes. Two modes:
+tags are never built with different bytes. Three modes:
 
 **1. Local file exists** — `copy()` hashes the file (or directory, recursively)
 for you:
@@ -1183,7 +1183,7 @@ files or directories from both content hashing and build-context staging:
   `scripts/build`) and symlinks intact.
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
-  `content_hash=` skips hashing).
+  `content_hash=` or `hash_copies=False` skips hashing).
 - A leading `!` negates a pattern and rules apply in the order given with the
   last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
   excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
@@ -1219,13 +1219,13 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 
 `content_hash=` skips the construction-time hash, and the supplied value is
 trusted rather than recomputed at build time. `to_dockerfile()`,
-`content_hash()`, and `tag()` stay pure in-memory operations. `build()` still
-stages local sources into the build context, so every `copy()` source must exist
-on disk at build time.
+`content_hash()`, and `tag()` stay pure in-memory operations. On a cache-miss
+build, `build()` still stages local sources into the build context, so every
+`copy()` source must exist on disk for that export.
 
-If the source path does not exist **and** no `content_hash` is provided,
-`copy()` raises `FileNotFoundError` with a message pointing at the
-`content_hash=` escape hatch:
+With hashing enabled, if the source path does not exist **and** no `content_hash`
+is provided, `copy()` raises `FileNotFoundError` with a message pointing at both escape
+hatches:
 
 ```python
 from containerspec import ImageSpec
@@ -1234,10 +1234,42 @@ try:
     ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app/x")
 except FileNotFoundError as e:
     print(e)
-    # copy() source '/nonexistent' does not exist. Either provide a local path
-    # that exists, or pass content_hash= explicitly: copy('/nonexistent',
-    # '/app/x', content_hash='sha256:...')
+    # copy() source '/nonexistent' does not exist. Provide a local path that
+    # exists, pass content_hash= explicitly: copy('/nonexistent', '/app/x',
+    # content_hash='sha256:...'), or construct the spec with hash_copies=False
+    # to skip host hashing.
 ```
+
+**3. Disk-free spec.** `hash_copies=False` applies the same escape hatch to
+every copy and host bind at once. It is the switch for specs generated for a
+remote CI builder, a dry-run render, or a build context that is not checked out
+locally:
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, hash_copies=False)
+    .copy("./app", "/app")
+    .copy("dist/*.whl", "/wheels/")
+    .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="./uv.lock")])
+)
+
+print(spec.to_dockerfile())  # never reads the local filesystem
+```
+
+Each auto-hashed `copy()` and host `BindMount(source=...)` records an empty
+content hash, so the spec is byte-identical to spelling `content_hash=""` on
+every one of them: the same layers, Dockerfile, canonical payload,
+`content_hash()`, and `tag()`. Argument validation still runs eagerly, an
+explicit `content_hash=` still wins. On a cache-miss local build, `build()` still
+stages sources, so literal paths must exist and raw globs must be replaced with
+the literal paths they should match. Source edits do not change this spec's
+identity, and a warm ContainerSpec cache hit returns the earlier artifact without
+staging them. Pass `no_cache=True` to force a fresh export of changed bytes, or
+leave hashing enabled when edits should bust the cache automatically.
+`from_stage()` inherits the policy, and either direction can override it without
+rewriting the parent stage's layers.
 
 ### Host-path-independent source identity
 
@@ -1329,8 +1361,8 @@ spec = (
 )
 ```
 
-A glob source expands at construction time against the copy context root, so the
-rendered instruction is `COPY --parents packages/a/pyproject.toml
+With hashing enabled, a glob source expands at construction time against the copy
+context root, so the rendered instruction is `COPY --parents packages/a/pyproject.toml
 packages/b/pyproject.toml ./` and both manifests keep their workspace paths.
 Expansion is deterministic: sources keep the caller's order, each glob's matches
 sort by relative path, and a path matched by two sources is copied once, so
@@ -1828,8 +1860,8 @@ source=None, from_stage=None, from_image=None, rw=False, content_hash=None,
 ignore=(), context_dir=None)` attaches `--mount=type=bind`, so one `RUN` can
 read files that never become image layers. A host bind names a host file or
 directory; `run_commands()`, `run_script()`, `uv_sync()`, and
-`pnpm_install_lockfile()` hash it at construction time and `build()` stages it
-into the isolated build context:
+`pnpm_install_lockfile()` hash it at construction time unless the spec sets
+`hash_copies=False`, and `build()` stages it into the isolated build context:
 
 ```python
 from containerspec import BindMount, ImageSpec
@@ -1847,10 +1879,10 @@ print(spec.to_dockerfile())
 ```
 
 A host `source` may be a file or directory and resolves against `context_dir=`
-or the process working directory. Editing it changes the image hash; pass
-`content_hash=` to skip construction-time hashing when the bytes are only
-available later, though `build()` still needs those bytes locally to stage
-them. `ignore=` filters entries inside a directory source with the same glob
+or the process working directory. With hashing enabled, editing it changes the
+image hash; pass `content_hash=` to skip construction-time hashing when the bytes
+are only available later, though a cache-miss `build()` still needs those bytes
+locally to stage them. `ignore=` filters entries inside a directory source with the same glob
 rules as `copy()`. Host binds are read-only unless `rw=True`; writes are then
 allowed during the `RUN` but never reach the final image or the original host
 source.
@@ -1976,8 +2008,10 @@ constructed. `no_dev`, `no_install_project`, `no_install_workspace`,
 `no_editable`, and `compile_bytecode` map to the matching `uv sync` flags.
 
 The bind mounts above keep the manifests out of the final image while
-`uv sync` still reads them. Host bind sources are hashed into the spec, so
-editing either file rebuilds the layer.
+`uv sync` still reads them. Host bind sources are hashed into the spec unless
+the spec sets `hash_copies=False`. With hashing enabled, editing either file
+rebuilds the layer; with hashing disabled, those edits do not independently bust
+identity.
 
 A two-stage non-editable install caches the third-party dependencies, then
 installs the local project after its source is copied in. Pass `no_cache=True`

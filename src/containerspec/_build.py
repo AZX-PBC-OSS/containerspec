@@ -488,10 +488,10 @@ _GLOB_DRIFT_HINT = "Reconstruct the ImageSpec to include the updated files."
 def _missing_copy_source_message(layer: Copy, source: str) -> str:
     """Explain a ``copy()`` source that is missing when the build context is staged.
 
-    An unexpanded glob pattern reaches staging only through an explicit
-    ``content_hash=``, because an auto-hashed ``parents=True`` call expands its
-    globs at construction time, so that case names the two spellings that do stage
-    the intended files.
+    An unexpanded glob pattern reaches staging only when hashing was skipped
+    through an explicit ``content_hash=`` or ``hash_copies=False``, because an
+    auto-hashed ``parents=True`` call expands its globs at construction time. The
+    diagnostic names the spellings that do stage the intended files.
     """
     message = (
         f"copy() source {source!r} does not exist at build time. build() stages "
@@ -501,7 +501,7 @@ def _missing_copy_source_message(layer: Copy, source: str) -> str:
         return (
             f"{message} A glob source expands only for an auto-hashed "
             "copy(..., parents=True), so list the literal paths it should match, or "
-            "drop content_hash= and pass parents=True."
+            "drop content_hash= and pass parents=True (with hash_copies=True)."
         )
     if layer.auto_hashed:
         return (

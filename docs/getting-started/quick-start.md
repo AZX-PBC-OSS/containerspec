@@ -562,7 +562,8 @@ only, never to script bodies.
 
 `BindMount` exposes build inputs to one `RUN` without copying them into the
 image. A host bind names a host file or directory, is hashed at construction
-time, and is staged into the isolated build context by `build()`:
+time unless the spec sets `hash_copies=False`, and is staged into the isolated
+build context by `build()`:
 
 ```python
 from containerspec import BindMount, ImageSpec
@@ -578,9 +579,9 @@ print(spec.to_dockerfile())
 `source=` accepts a file or directory relative to `context_dir=` or the process
 working directory. `ignore=` filters entries inside a directory source with the
 same glob rules as `copy()`, and `content_hash=` skips construction-time
-hashing when the bytes are only available later (a build still needs those
-bytes locally to stage them). Host binds are read-only unless `rw=True`; writes
-are then allowed during the `RUN` but never reach the final image or the
+hashing when the bytes are only available later (a cache-miss build still needs
+those bytes locally to stage them). Host binds are read-only unless `rw=True`;
+writes are then allowed during the `RUN` but never reach the final image or the
 original host source.
 
 `from_stage=` mounts a path from an earlier stage, `from_image=` mounts a
@@ -626,9 +627,9 @@ Dockerfile can be audited without the spec:
 
 ## copy() with content hashing
 
-`copy()` hashes local sources at spec construction time and includes the hash
-in the canonical payload, so editing a copied file and rebuilding produces a new
-hash (no stale cache). For auto-hashed sources, `build()` re-verifies staged
+By default, `copy()` hashes local sources at spec construction time and includes
+the hash in the canonical payload, so editing a copied file and rebuilding produces
+a new hash (no stale cache). For auto-hashed sources, `build()` re-verifies staged
 sources against that recorded hash and fails loudly if files mutated after spec
 construction so stale tags are never built with different bytes:
 
@@ -653,7 +654,7 @@ build artifacts or caches from both content hashing and build-context staging:
   `scripts/build`) and symlinks intact.
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
-  `content_hash=` skips hashing).
+  `content_hash=` or `hash_copies=False` skips hashing).
 - A leading `!` negates a pattern and rules apply in the order given with the
   last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
   excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
@@ -687,10 +688,39 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 
 `to_dockerfile()`, `content_hash()`, and `tag()` remain pure in-memory
 operations with `content_hash=`. The supplied hash is trusted rather than
-recomputed at build time, but `build()` still stages every source into the build
-context, so each path must exist on disk at build time. If a source path
-does not exist and no `content_hash` is provided, `copy()` raises
-`FileNotFoundError` pointing at the `content_hash=` escape hatch.
+recomputed at build time, but a cache-miss `build()` still stages every source
+into the build context, so each path must exist on disk for that export. With
+hashing enabled, if a source path does not exist and no `content_hash` is
+provided, `copy()` raises
+`FileNotFoundError` pointing at both the `content_hash=` and `hash_copies=False`
+escape hatches.
+
+When no copy source or host bind is available locally at all, set
+`hash_copies=False` once on the spec instead of spelling `content_hash=` on every
+call:
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, hash_copies=False)
+    .copy("./app", "/app")
+    .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="./uv.lock")])
+)
+```
+
+Construction, `to_dockerfile()`, `content_hash()`, and `tag()` then never read
+the host filesystem. Each layer records an empty content hash, so the spec is
+byte-identical to passing `content_hash=""` to every `copy()` and `BindMount`:
+same Dockerfile, canonical payload, content hash, and tag. Argument validation
+stays eager and an explicit `content_hash=` still wins. On a cache-miss local
+build, `build()` still stages sources, so literal paths must exist and raw globs
+must be replaced with the literal paths they should match. Source edits do not
+change this spec's identity, and a warm ContainerSpec cache hit returns the
+earlier artifact without staging them. Pass `no_cache=True` to force a fresh
+export of changed bytes, or leave hashing enabled when edits should bust the
+cache automatically. `from_stage()` inherits the policy, and an explicit
+`hash_copies=` overrides it in either direction.
 
 Symlinks inside a copied directory are staged verbatim and must use a relative
 target that stays inside the copied tree (`link -> target.txt`). Absolute
@@ -766,8 +796,8 @@ spec = (
 )
 ```
 
-A glob source expands at construction time against the copy context root, so the
-rendered instruction is `COPY --parents packages/a/pyproject.toml
+With hashing enabled, a glob source expands at construction time against the copy
+context root, so the rendered instruction is `COPY --parents packages/a/pyproject.toml
 packages/b/pyproject.toml ./` and both manifests keep their workspace paths.
 Sources keep the caller's order, each glob's matches sort by relative path, and
 a path matched by two sources is copied once, so the hash, tag, and Dockerfile
@@ -1657,8 +1687,9 @@ with `only_group`, `extra` with `all_extras`, `package` with `all_packages`) are
 rejected when the layer is built.
 
 The bind mounts keep both manifests out of the final image while `uv sync` still
-reads them, and their host bytes are hashed into the spec, so editing either
-file rebuilds the layer.
+reads them, and their host bytes are hashed into the spec unless the spec sets
+`hash_copies=False`. With hashing enabled, editing either file rebuilds the
+layer; with hashing disabled, those edits do not independently bust identity.
 
 A two-stage non-editable install caches the third-party dependencies and then
 installs the local project once its source is copied in. Pass `no_cache=True` on

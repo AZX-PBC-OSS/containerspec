@@ -461,7 +461,8 @@ class BindMount:
     into an image layer. Host sources are hashed when attached through
     :meth:`ImageSpec.run_commands`, :meth:`ImageSpec.run_script`,
     :meth:`ImageSpec.uv_sync`, or :meth:`ImageSpec.pnpm_install_lockfile`, and
-    :meth:`ImageSpec.build` stages them into an isolated build context.
+    :meth:`ImageSpec.build` stages them into an isolated build context. A spec
+    built with ``hash_copies=False`` records an empty host digest instead.
 
     Args:
         target: Container path where the files appear. Absolute paths and paths
@@ -644,8 +645,8 @@ class BindMount:
                 f"BindMount({self.target!r}) with a host source has no recorded content "
                 "hash. Attach it with ImageSpec.run_commands(mounts=[...]), "
                 "ImageSpec.run_script(mounts=[...]), ImageSpec.uv_sync(mounts=[...]), "
-                "or ImageSpec.pnpm_install_lockfile(mounts=[...]) so its source is "
-                "hashed, or pass content_hash= explicitly."
+                "or ImageSpec.pnpm_install_lockfile(mounts=[...]) so the owning spec "
+                "records its content hash, or pass content_hash= explicitly."
             )
         return self.content_hash
 
@@ -705,8 +706,8 @@ class RunCommands(Layer):
         commands: Non-empty tuple of command strings, chained with ``&&`` in
             caller order. A command may not carry a raw ``--mount`` or
             ``--mount=...`` option in its leading Dockerfile ``RUN`` option
-            region; pass mounts through ``mounts=`` so they are validated,
-            hashed, and staged.
+            region; pass mounts through ``mounts=`` so they are validated and
+            staged, with host sources hashed by default.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values. Caller order is preserved because builders
             parse mount flags from left to right and overlapping targets are
@@ -862,8 +863,9 @@ class UvSync(Layer):
             valid alongside it.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
-            sources are hashed when attached and staged into the build context
-            by :meth:`ImageSpec.build`.
+            sources are hashed when attached unless the owning spec sets
+            ``hash_copies=False``, and staged into the build context by
+            :meth:`ImageSpec.build`.
 
     Raises:
         SpecValidationError: If a flag is not a bool, a group, extra, or
@@ -1007,8 +1009,9 @@ class PnpmInstallLockfile(Layer):
             directory only when the parent lies inside the active user's home.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
-            sources are hashed when attached and staged into the build context
-            by :meth:`ImageSpec.build`.
+            sources are hashed when attached unless the owning spec sets
+            ``hash_copies=False``, and staged into the build context by
+            :meth:`ImageSpec.build`.
 
     Raises:
         SpecValidationError: If a flag is not a bool, ``store_dir`` is not an
@@ -1321,7 +1324,10 @@ class Healthcheck(Layer):
 
 @dataclass(frozen=True)
 class Copy(Layer):
-    """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
+    """Copy local sources into the image.
+
+    :meth:`ImageSpec.copy` hashes sources unless ``content_hash`` is supplied or
+    the owning spec sets ``hash_copies=False``.
 
     Every field is validated at construction, so an invalid source, destination,
     chown, chmod, ignore pattern, context directory, or boolean flag raises before

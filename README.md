@@ -2864,7 +2864,10 @@ has exited and no build or abandoned worker is running.
   owned, or a `create_home=False` account without `store_dir=` or
   `XDG_CACHE_HOME`), are unchanged. An empty `ENV XDG_CACHE_HOME` falls back to
   the home cache as pnpm does, and an expanded or otherwise unsafe value omits
-  the metadata mount rather than guessing.
+  the metadata mount rather than guessing. A caller bind or secret mount on the
+  store target now suppresses the derived store cache while keeping
+  `--store-dir` and the global-virtual-store safeguard, avoiding a duplicate
+  mount target.
 - **Mounted `pnpm_install_lockfile()` hash and tag recalculation:** when a
   BuildKit cache mount is rendered for the pnpm store (either the default
   home-derived store or an explicit `store_dir=`), `pnpm_install_lockfile()` now

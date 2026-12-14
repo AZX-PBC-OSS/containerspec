@@ -1826,9 +1826,9 @@ earlier `pnpm_setup(package_json=...)` to keep `pnpm_install()` pinned.
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
 `CI=true` cannot silently force a frozen install. `--prod`, `--offline`, and
-`--ignore-scripts` are added when requested. The pnpm store and pnpm's registry
-metadata cache are mounted under the active user's home, and the store is named
-with `--store-dir` alongside `--config.enable-global-virtual-store=false`,
+`--ignore-scripts` are added when requested. By default, the pnpm store and
+pnpm's registry metadata cache are mounted under the active user's home. The
+store is named with `--store-dir` alongside `--config.enable-global-virtual-store=false`,
 because `PNPM_HOME=/opt/pnpm` would otherwise move the store out of the mount
 and into an image layer, fetched registry responses would otherwise land in a
 layer, and a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11

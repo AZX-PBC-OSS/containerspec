@@ -2941,6 +2941,18 @@ class TestHashCopiesConstructionPolicy:
         assert len(content_hash) == 64
         assert tag.startswith("app:sha-")
 
+    def test_disk_free_copy_still_validates_the_layer_before_returning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        calls = _record_stat_calls(monkeypatch)
+
+        with pytest.raises(SpecValidationError, match="requires a directory destination"):
+            _disk_free_spec().copy(("first.py", "second.py"), "/app/not-a-directory")
+
+        assert calls == []
+
     @pytest.mark.parametrize("method", _HOST_BIND_METHODS)
     def test_a_host_bind_records_an_empty_hash_without_reading_the_source(
         self, method: str, monkeypatch: pytest.MonkeyPatch

@@ -51,6 +51,7 @@ from tests.conftest import (
     FakeDockerClient,
     FakeDockerImage,
     LegacyShapeBackend,
+    PreMultiTagBackend,
     _sha256_digest,
     export_staging_dirs,
     integrity_reasons,
@@ -1403,6 +1404,96 @@ class TestRegistryTarget:
 
         assert target.resolve_tag("abc123def4567890") == "registry.example.com/team/app:v1.2.3"
 
+    def test_keeps_five_positional_arguments_and_rejects_a_sixth(self) -> None:
+        target = RegistryTarget(
+            "registry.example.com/team/app", "v1", False, {"com.example.ci": "42"}, False
+        )
+
+        assert (target.name, target.tag, target.oci_mediatypes) == (
+            "registry.example.com/team/app",
+            "v1",
+            False,
+        )
+        assert dict(target.labels or {}) == {"com.example.ci": "42"}
+        assert target.attach_spec_label is False
+        assert target.extra_tags == ()
+
+        with pytest.raises(TypeError):
+            # A sixth positional argument is rejected now that the options after
+            # ``attach_spec_label`` are keyword-only.
+            RegistryTarget("registry.example.com/team/app", "v1", False, None, False, ())  # pyright: ignore[reportCallIssue]
+
+    @pytest.mark.parametrize(
+        "extra_tags",
+        [
+            pytest.param(None, id="none"),
+            pytest.param("latest", id="bare-string"),
+            *rejected_sequence_shapes(),
+        ],
+    )
+    def test_extra_tags_reject_non_sequence_containers(self, extra_tags: object) -> None:
+        with pytest.raises(TypeError, match="RegistryTarget extra_tags"):
+            RegistryTarget(
+                name="registry.example.com/team/app",
+                extra_tags=extra_tags,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("has space", id="space"),
+            pytest.param("a/b", id="slash"),
+            pytest.param("-leading", id="leading-dash"),
+            pytest.param("a" * 129, id="too-long"),
+            pytest.param(123, id="non-string"),
+        ],
+    )
+    def test_extra_tags_reject_invalid_entries(self, entry: object) -> None:
+        with pytest.raises(SpecValidationError, match=r"RegistryTarget extra_tags entry"):
+            RegistryTarget(
+                name="registry.example.com/team/app",
+                extra_tags=[entry],  # type: ignore[list-item]  # runtime type boundary
+            )
+
+    def test_extra_tags_deduplicate_case_sensitively_in_caller_order(self) -> None:
+        target = RegistryTarget(
+            name="registry.example.com/team/app",
+            extra_tags=["latest", "Latest", "latest", "ci-scan"],
+        )
+
+        assert target.extra_tags == ("latest", "Latest", "ci-scan")
+        assert isinstance(target.extra_tags, tuple)
+
+    def test_extra_tags_isolate_the_caller_sequence(self) -> None:
+        caller_tags = ["latest"]
+        target = RegistryTarget(name="registry.example.com/team/app", extra_tags=caller_tags)
+
+        caller_tags.append("ci-scan")
+
+        assert target.extra_tags == ("latest",)
+
+    def test_extra_tags_preserve_primary_overlap_until_tag_resolution(self) -> None:
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", extra_tags=("v1", "latest")
+        )
+
+        assert target.extra_tags == ("v1", "latest")
+
+    def test_legacy_hash_shape_survives_the_default_extra_tags(self) -> None:
+        name = "registry.example.com/team/app"
+
+        assert hash(RegistryTarget(name)) == hash((name, None, None, (), True))
+        assert RegistryTarget(name, extra_tags=()) == RegistryTarget(name)
+
+    def test_extra_tags_distinguish_otherwise_identical_targets(self) -> None:
+        name = "registry.example.com/team/app"
+        aliased = RegistryTarget(name, extra_tags=("latest",))
+
+        assert len({RegistryTarget(name), aliased}) == 2
+        assert aliased == RegistryTarget(name, extra_tags=("latest",))
+        assert hash(aliased) == hash((name, None, None, (), True, ("latest",)))
+
     def test_exists_is_always_false(self) -> None:
         assert (
             RegistryTarget(name="registry.example.com/team/app").exists(hash="abc123", client=None)
@@ -1545,6 +1636,7 @@ class TestRegistryTarget:
         assert call["output_path"] is None
         assert call["push"] is True
         assert "oci_mediatypes" not in call
+        assert "extra_tags" not in call
         assert Path(call["metadata_file"]).name == "metadata.json"
         assert list(call["labels"].items()) == [
             ("a.example", "first"),
@@ -1581,6 +1673,91 @@ class TestRegistryTarget:
         )
 
         assert backend.calls[0]["labels"] == {"com.example.ci": "42"}
+
+    @pytest.mark.asyncio
+    async def test_export_publishes_effective_extra_tags_as_full_references(self) -> None:
+        backend = FakeBackend(on_export=_write_metadata)
+        target = RegistryTarget(
+            name="registry.example.com/team/app",
+            tag="v1",
+            extra_tags=("latest", "v1", "release"),
+        )
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=backend,
+            pull=False,
+        )
+
+        # The tag that spells the primary reference is skipped, and the rest keep
+        # their caller order as full references.
+        assert backend.calls[0]["extra_tags"] == (
+            "registry.example.com/team/app:latest",
+            "registry.example.com/team/app:release",
+        )
+
+    @pytest.mark.asyncio
+    async def test_export_omits_extra_tags_when_every_tag_spells_the_primary(self) -> None:
+        backend = PreMultiTagBackend(on_export=_write_metadata)
+        target = RegistryTarget(name="registry.example.com/team/app", tag="v1", extra_tags=("v1",))
+
+        await target.export(
+            dockerfile="FROM base\n",
+            tag="registry.example.com/team/app:v1",
+            canonical_json='{"base": {}}',
+            client=None,
+            backend=cast(BuildBackend, backend),
+            pull=False,
+        )
+
+        # Nothing survives primary-tag filtering, so a backend written before
+        # multi-tag pushes receives no ``extra_tags`` keyword at all.
+        assert "extra_tags" not in backend.calls[0]
+
+    @pytest.mark.asyncio
+    async def test_export_fails_closed_when_the_backend_predates_extra_tags(self) -> None:
+        backend = PreMultiTagBackend()
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", extra_tags=("latest",)
+        )
+
+        with pytest.raises(TypeError, match="extra_tags"):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=cast(BuildBackend, backend),
+                pull=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_export_logs_pushed_extra_tags_before_the_digest_is_read(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        target = RegistryTarget(
+            name="registry.example.com/team/app", tag="v1", extra_tags=("latest",)
+        )
+
+        with (
+            caplog.at_level(logging.INFO, logger="containerspec"),
+            pytest.raises(BuildError, match="may have been pushed"),
+        ):
+            await target.export(
+                dockerfile="FROM base\n",
+                tag="registry.example.com/team/app:v1",
+                canonical_json='{"base": {}}',
+                client=None,
+                backend=FakeBackend(),
+                pull=False,
+            )
+
+        (pushed,) = log_records(caplog, "containerspec.build.pushed")
+        assert getattr(pushed, "tag", None) == "registry.example.com/team/app:v1"
+        assert getattr(pushed, "extra_tags", None) == ["registry.example.com/team/app:latest"]
 
     @pytest.mark.asyncio
     async def test_export_forwards_oci_mediatypes_and_invocation_options(self) -> None:
@@ -3901,6 +4078,18 @@ class TestResultTypes:
     def test_targets_and_results_are_immutable(self, result: object, field: str) -> None:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(result, field, "changed")
+
+    def test_pushed_image_fields(self) -> None:
+        assert [field.name for field in dataclasses.fields(PushedImage)] == [
+            "tag",
+            "digest",
+            "digest_ref",
+            "spec_hash",
+            "hf_home",
+            "uid",
+            "cached",
+            "media_type",
+        ]
 
     def test_built_image_fields(self) -> None:
         r = BuiltImage(tag="x:sha-abc")

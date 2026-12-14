@@ -137,6 +137,11 @@ class TestPublicApi:
     def test_no_validator_helpers_leak_into_the_public_api(self) -> None:
         assert [name for name in containerspec.__all__ if name.startswith("validate_")] == []
 
+    def test_multi_tag_helpers_stay_internal(self) -> None:
+        for name in ("validate_tagged_image_refs", "extra_tag_log_fields"):
+            assert name not in containerspec.__all__
+            assert not hasattr(containerspec, name)
+
     def test_exports_the_spec_label_and_validation_error_contracts(self) -> None:
         assert containerspec.SPEC_LABEL == "containerspec.image_spec"
         assert issubclass(SpecValidationError, ValueError)
@@ -285,6 +290,10 @@ class TestPublicApi:
             pytest.param(
                 lambda: containerspec.DockerTarget("app", extra_tags=["not a tag"]),
                 id="target-extra-tags",
+            ),
+            pytest.param(
+                lambda: containerspec.RegistryTarget("app", extra_tags=["not a tag"]),
+                id="registry-target-extra-tags",
             ),
             pytest.param(
                 lambda: ImageSpec.from_registry("base").stopsignal("SIGSIGTERM"),

@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -21,6 +21,7 @@ from tests.integration.helpers import (
     _EphemeralRegistry,
     _FailOnRebuildBackend,
     _local_image_labels,
+    _ManifestResponse,
     _pin_e2e_image,
     _pin_e2e_syntax,
     _provisioned_registry,
@@ -123,11 +124,54 @@ def _image_manifest_descriptor(index: dict[str, object]) -> dict[str, object]:
     return image_entries[0]
 
 
+def _manifest_shared_by_every_tag(
+    registry: _EphemeralRegistry, name: str, primary_ref: str, extra_tags: Sequence[str]
+) -> _ManifestResponse:
+    """Return the primary tag's manifest, requiring every extra tag to serve it exactly.
+
+    A multi-tag Buildx export must point every published name at one manifest,
+    so each extra tag must serve the same content type, digest header, and raw
+    bytes as the primary reference or the push did not share one export.
+    """
+    primary = registry.manifest(primary_ref)
+    for extra_tag in extra_tags:
+        served = registry.manifest(f"{name}:{extra_tag}")
+        assert served.digest == primary.digest, (
+            f"extra tag {extra_tag!r} serves {served.digest}, not the primary {primary.digest}"
+        )
+        assert served.content_type == primary.content_type, (
+            f"extra tag {extra_tag!r} serves {served.content_type}, "
+            f"not the primary {primary.content_type}"
+        )
+        assert served.body == primary.body, (
+            f"extra tag {extra_tag!r} serves different manifest bytes"
+        )
+    return primary
+
+
+def _attestation_descriptors(index: dict[str, object]) -> list[dict[str, object]]:
+    """Return the attestation-manifest descriptors listed in a pushed image index."""
+    descriptors = index.get("manifests")
+    assert isinstance(descriptors, list), "image index has no manifests list"
+    return [
+        cast("dict[str, object]", descriptor)
+        for descriptor in descriptors
+        if isinstance(descriptor, dict)
+        and _is_attestation_descriptor(cast("dict[str, object]", descriptor))
+    ]
+
+
 def _local_docker_tags() -> set[str]:
     """Return every ``repository:tag`` reference loaded in the local Docker daemon."""
     listing = _docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", timeout=30)
     _require_docker_ok(listing, action="`docker image ls`")
     return set(listing.stdout.decode().splitlines())
+
+
+def _assert_refs_not_loaded_locally(refs: set[str]) -> None:
+    """Require pushed registry references to stay out of the local Docker daemon."""
+    loaded = refs & _local_docker_tags()
+    assert not loaded, f"pushed references were loaded into local Docker: {sorted(loaded)}"
 
 
 @pytest.fixture(scope="module")
@@ -340,6 +384,106 @@ class TestRegistryPushIntegration:
         assert document.get("mediaType") == manifest.content_type
         # The guard quotes the canonical media type the registry actually published.
         assert manifest.content_type in str(exc_info.value)
+
+
+class TestMultiTagRegistryPush:
+    """Multi-tag pushes through the production entry point against a real registry.
+
+    These prove what subprocess doubles cannot: that a real ``docker buildx
+    build`` parses the quoted multi-name export option and publishes one
+    manifest for every tag, both as a single Docker v2 manifest and as an
+    attested OCI image index, and that no tag is loaded into the local daemon.
+    """
+
+    @pytest.mark.asyncio
+    async def test_multi_tag_push_publishes_one_docker_v2_manifest_on_every_tag(
+        self, ephemeral_registry: _EphemeralRegistry
+    ) -> None:
+        from containerspec import BuildKitBackend, ImageSpec, RegistryTarget
+
+        extra_tags = ("latest", f"ci-{uuid.uuid4().hex[:8]}")
+        spec = ImageSpec.from_registry("scratch", pin_digest=False).entrypoint([])
+        target = RegistryTarget(
+            name=ephemeral_registry.image_ref("multi-tag-single-manifest"),
+            tag=f"ci-{uuid.uuid4().hex[:8]}",
+            oci_mediatypes=False,
+            attach_spec_label=False,
+            extra_tags=extra_tags,
+        )
+
+        pushed = await spec.build(
+            target,
+            backend=BuildKitBackend(
+                builder=ephemeral_registry.builder, provenance=False, sbom=False
+            ),
+            syntax=_pin_e2e_syntax(),
+            pull=False,
+        )
+
+        assert pushed.tag == f"{target.name}:{target.tag}"
+        manifest = _manifest_shared_by_every_tag(
+            ephemeral_registry, target.name, pushed.tag, extra_tags
+        )
+        assert manifest.content_type == _DOCKER_V2_MANIFEST
+        document = _json_object(manifest.body, context="pushed manifest")
+        assert document.get("mediaType") == _DOCKER_V2_MANIFEST
+        assert "manifests" not in document
+        assert manifest.digest == f"sha256:{hashlib.sha256(manifest.body).hexdigest()}"
+        assert pushed.digest == manifest.digest
+        assert pushed.digest_ref == f"{target.name}@{pushed.digest}"
+        assert pushed.media_type == _DOCKER_V2_MANIFEST
+
+        pushed_refs = {pushed.tag, *(f"{target.name}:{tag}" for tag in extra_tags)}
+        _assert_refs_not_loaded_locally(pushed_refs)
+
+    @pytest.mark.asyncio
+    async def test_multi_tag_attested_push_publishes_one_oci_image_index_on_every_tag(
+        self, ephemeral_registry: _EphemeralRegistry, tmp_path: Path
+    ) -> None:
+        from containerspec import BuildKitBackend, ImageSpec, RegistryTarget
+
+        marker = tmp_path / "multi-tag-attested"
+        marker.write_text("attested\n", encoding="utf-8")
+        extra_tags = ("latest", f"ci-{uuid.uuid4().hex[:8]}")
+        syntax = _pin_e2e_syntax()
+        spec = (
+            ImageSpec.from_registry("scratch", pin_digest=False)
+            .copy(str(marker), "/attested")
+            .entrypoint([])
+        )
+        target = RegistryTarget(
+            name=ephemeral_registry.image_ref("multi-tag-attested"),
+            oci_mediatypes=None,
+            extra_tags=extra_tags,
+        )
+
+        pushed = await spec.build(
+            target,
+            backend=BuildKitBackend(builder=ephemeral_registry.builder, provenance=True),
+            syntax=syntax,
+            pull=False,
+        )
+
+        # With no explicit tag the pushed reference follows the content hash.
+        assert pushed.tag == spec.tag(target.name, syntax=syntax)
+        manifest = _manifest_shared_by_every_tag(
+            ephemeral_registry, target.name, pushed.tag, extra_tags
+        )
+        assert manifest.content_type == _OCI_IMAGE_INDEX
+        index = _json_object(manifest.body, context="pushed image index")
+        assert index.get("mediaType") == _OCI_IMAGE_INDEX
+        assert pushed.digest == manifest.digest
+        assert pushed.digest_ref == f"{target.name}@{pushed.digest}"
+        assert pushed.media_type == _OCI_IMAGE_INDEX
+        attestation_descriptors = _attestation_descriptors(index)
+        assert attestation_descriptors, "provenance published no attestation manifest"
+        for descriptor in attestation_descriptors:
+            digest = _descriptor_digest(descriptor, context="attestation descriptor")
+            attestation = ephemeral_registry.manifest_by_digest(pushed.tag, digest)
+            assert attestation.digest == digest
+
+        pushed_refs = {pushed.tag, *(f"{target.name}:{tag}" for tag in extra_tags)}
+        _assert_refs_not_loaded_locally(pushed_refs)
 
 
 class TestSpecLabelInheritance:

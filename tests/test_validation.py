@@ -56,6 +56,7 @@ from containerspec.validation import (
     validate_stopsignal,
     validate_str,
     validate_tagged_image_ref,
+    validate_tagged_image_refs,
     validate_target_stage,
     validate_tuple,
     validate_user_spec,
@@ -1560,6 +1561,56 @@ def test_tagged_image_ref_accepts_an_explicitly_tagged_repository(ref: str) -> N
 def test_tagged_image_ref_rejects_untagged_digest_and_malformed_refs(ref: Any, match: str) -> None:
     with pytest.raises(SpecValidationError, match=match):
         validate_tagged_image_ref(ref)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("myapp:latest", id="bare-string"),
+        *rejected_sequence_shapes(),
+    ],
+)
+def test_tagged_image_refs_rejects_non_sequence_containers(value: Any) -> None:
+    with pytest.raises(TypeError, match="must be a sequence of tagged image references"):
+        validate_tagged_image_refs(value)
+
+
+def test_tagged_image_refs_validates_deduplicates_and_keeps_caller_order() -> None:
+    assert validate_tagged_image_refs(
+        ["ghcr.io/acme/app:v1", "ghcr.io/acme/app:V1", "ghcr.io/acme/app:v1", "myapp:latest"]
+    ) == ("ghcr.io/acme/app:v1", "ghcr.io/acme/app:V1", "myapp:latest")
+
+
+@pytest.mark.parametrize(
+    ("ref", "match"),
+    [
+        pytest.param("ghcr.io/acme/app", "explicit ':tag'", id="untagged"),
+        pytest.param(
+            "ghcr.io/acme/app@sha256:" + "a" * 64,
+            "not a digest reference",
+            id="digest",
+        ),
+        pytest.param("ghcr.io/acme/app:v 1", "Invalid extra_tags entry tag", id="invalid-tag"),
+        pytest.param(123, "must be a str", id="non-string"),
+    ],
+)
+def test_tagged_image_refs_rejects_an_invalid_entry_with_its_field(ref: Any, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_tagged_image_refs(["myapp:latest", ref])
+
+
+def test_tagged_image_refs_accepts_an_empty_sequence() -> None:
+    assert validate_tagged_image_refs([]) == ()
+
+
+def test_tagged_image_refs_isolates_the_caller_sequence() -> None:
+    source = ["myapp:latest"]
+
+    validated = validate_tagged_image_refs(source)
+    source.append("myapp:dev")
+
+    assert validated == ("myapp:latest",)
 
 
 @pytest.mark.parametrize(

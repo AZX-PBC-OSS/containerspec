@@ -309,7 +309,7 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 | Target | Constructor | Result type | Fields |
 |--------|-------------|-------------|--------|
 | `DockerTarget` | `DockerTarget(name, labels=None, *, tag=None, extra_tags=(), attach_spec_label=True)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
-| `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True)` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached`, `media_type` |
+| `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True, *, extra_tags=())` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached`, `media_type` |
 | `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb`, `cached` |
 | `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash`, `cached` |
 
@@ -320,7 +320,8 @@ non-sequence container is rejected), its `attach_spec_label` must be a bool, and
 its optional runtime `labels` must be a
 valid label mapping outside the reserved `containerspec*` namespace,
 `RegistryTarget.name` must be an untagged repository name (a registry host and
-`:port` are allowed), its optional `tag` must be a valid OCI tag, `path` must be a
+`:port` are allowed), its optional `tag` must be a valid OCI tag, its
+`extra_tags` must be a sequence of valid OCI tags, and `path` must be a
 non-blank artifact path whose final component is not `.` or `..` and that
 contains no NUL/CR/LF characters, and
 `FirecrackerRootfsTarget.converter_image` must be a valid image reference. On a
@@ -360,6 +361,15 @@ cache. An alias already pointing at the image costs no tag request, an alias
 that spells the resolved primary tag is skipped, and a failed tag fails the
 build rather than returning a partly tagged image. `BuiltImage.tag` stays the
 primary reference, and `extra_tags` never enters `content_hash()` or `tag()`.
+
+`RegistryTarget.extra_tags` publishes further registry tags beside the resolved
+primary reference from the same Buildx image export. Each `{name}:{extra_tag}`
+resolves to the same manifest or image index, so `PushedImage` reports one
+`digest`, `digest_ref`, and `media_type` for the primary reference and every extra tag. A
+tag that spells the resolved primary tag is skipped, and `extra_tags` never
+enters `content_hash()`, `spec_hash`, or the resolved tag. Buildx publishes the
+references one after another when the build finalizes, so a failed or cancelled
+push can leave a subset of the tags updated; ContainerSpec performs no rollback.
 
 The local cache decision follows `tag` and `attach_spec_label`:
 
@@ -424,6 +434,7 @@ pushed = asyncio.run(
         RegistryTarget(
             "registry.example.com/team/app",
             tag="1.4.0",
+            extra_tags=("latest",),
             oci_mediatypes=False,
             labels={"org.opencontainers.image.revision": "3f9a1c"},
         ),
@@ -437,6 +448,9 @@ print(pushed.digest_ref)  # registry.example.com/team/app@sha256:...
 print(pushed.media_type)  # application/vnd.docker.distribution.manifest.v2+json
 ```
 
+`extra_tags=("latest",)` publishes `latest` beside `1.4.0` in the same export,
+so every published reference resolves to the reported digest and `digest_ref`.
+
 - **Backend**: through the built-in backends, a registry push runs only on
   `BuildKitBackend` (`docker buildx`).
   `auto_detect_backend()` selects it when `docker buildx version` succeeds and
@@ -445,6 +459,15 @@ print(pushed.media_type)  # application/vnd.docker.distribution.manifest.v2+json
 - **Tag**: `tag=` names the pushed reference explicitly. When it is omitted the
   image is pushed as `sha-{hash[:16]}`, matching `DockerTarget`'s naming, and
   `PushedImage.tag` is the full pushed reference either way.
+- **`extra_tags`**: publishes further tags beside the primary reference, as full
+  `{name}:{extra_tag}` references in the same Buildx export, so a
+  content-hashed primary tag and a mutable alias such as `latest` share one
+  manifest or image index. `PushedImage` still reports the primary `tag` once,
+  and every published tag resolves to the same `digest`, `digest_ref`, and `media_type`. A
+  tag that spells the resolved primary tag is skipped. Buildx publishes the
+  references one after another when the build finalizes, so a failed or
+  cancelled push can leave a subset of them updated and ContainerSpec performs
+  no rollback.
 - **`oci_mediatypes`**: `None` (the default) keeps Buildx's media types, `True`
   forces OCI media types, and `False` forces a single Docker v2 manifest. A
   single manifest cannot carry attestations, so `oci_mediatypes=False` requires
@@ -547,18 +570,21 @@ subordinate-UID files and directories. `FirecrackerRootfsTarget` performs that c
 backend's `supports_buildkit` setting (`True` by default for third-party
 `BuildBackend` implementations). Built-in targets omit `build_args`,
 `platform`, `target_stage`, `no_cache`, `no_cache_filter`, `push`,
-`oci_mediatypes`, and `metadata_file` when calling
+`oci_mediatypes`, `metadata_file`, and `extra_tags` when calling
 `BuildBackend.solve_and_export()` unless the target needs them, so existing
 custom backends remain runtime-compatible with the other built-in targets on
 default builds. A `RegistryTarget` always needs `push=True` and a
-`metadata_file`, and passes `oci_mediatypes` when configured; a custom backend
+`metadata_file`, passes `oci_mediatypes` when configured, and passes
+`extra_tags` only when the target has effective extras; a custom backend
 for registry pushes must accept and honour those options. Custom `BuildBackend`
 implementers under strict static type checking should add optional keyword-only
 `build_args: Mapping[str, str] | None = None`,
 `platform: str | None = None`, `target_stage: str | None = None`,
 `no_cache: bool = False`, `no_cache_filter: Sequence[str] = ()`,
-`push: bool = False`, `oci_mediatypes: bool | None = None`, and
-`metadata_file: str | None = None`.
+`push: bool = False`, `oci_mediatypes: bool | None = None`,
+`metadata_file: str | None = None`, and
+`extra_tags: Sequence[str] = ()`. The last option carries further
+`<repository>:<tag>` references to publish from the same image export.
 For non-Docker targets, `auto_detect_backend()`
 prefers `BuildahBackend`, then `BuildKitBackend` (when `docker buildx version`
 succeeds), then `DockerBackend` (which will error for non-Docker output types —
@@ -2323,8 +2349,11 @@ rather than running directly without recreating the build context.
 > and sensitive `--cache-from`/`--cache-to`/`--output`/`--provenance`/`--sbom`
 > option values. Build stderr and `BuildError` diagnostics scrub `build_args`
 > values (including `--build-arg KEY=VALUE`, `KEY=VALUE`, `ARG KEY=VALUE`, and
-> JSON forms), sensitive `DockerTarget.labels` and `RegistryTarget.labels`, and
-> credential-shaped Buildx CSV values;
+> JSON forms), sensitive `DockerTarget.labels` and `RegistryTarget.labels`,
+> credential-shaped Buildx CSV values, and `extra_tags` references whose tag
+> spells a value the build already treats as sensitive from another channel
+> (`ENV`, `ARG`, `build_args`, or a sensitive label), including inside the
+> multi-name `name=` field of the Buildx `--output` record;
 > bare `ENV`/`ARG` values echoed outside directive lines are scrubbed when the
 > variable name contains, ASCII case-insensitively, one of `secret`, `token`,
 > `key`, `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie`
@@ -2336,6 +2365,12 @@ rather than running directly without recreating the build context.
 > (excluding `org.opencontainers.image.authors`) are redacted, so standard OCI
 > metadata such as version tags, 40-character git SHAs, repository URLs, and
 > author strings stay intact in build logs.
+>
+> An `extra_tags` alias the build has no other reason to treat as sensitive stays
+> readable in `containerspec.build.pushed`, `containerspec.build.complete`,
+> `containerspec.build.failed`, `containerspec.build.cancelled`, and Buildx
+> argv, because the published tags are the audit trail of which references a
+> push may have updated. `extra_tags` is not a secret channel.
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a

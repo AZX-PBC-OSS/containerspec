@@ -23,6 +23,7 @@ from containerspec._process import (
     bind_output_redaction,
     communicate_and_check,
     observe_abandoned_task,
+    redact_buildx_csv_value,
     redact_cmd,
     redact_error,
     redact_text,
@@ -882,6 +883,13 @@ class TestOutputRedaction:
             ),
             pytest.param(
                 "--output",
+                'type=image,"name=ghcr.io/acme/app:v1,ghcr.io/acme/app:latest",push=true',
+                'type=image,"name=ghcr.io/acme/app:v1,ghcr.io/acme/app:latest",push=true',
+                (),
+                id="output-multi-name",
+            ),
+            pytest.param(
+                "--output",
                 'type=local,"dest=/tmp/with,comma"',
                 'type=local,"dest=/tmp/with,comma"',
                 (),
@@ -908,6 +916,36 @@ class TestOutputRedaction:
         assert twice == once
         for secret in forbidden:
             assert secret not in " ".join(once)
+
+    def test_redact_cmd_masks_secrets_inside_a_multi_name_image_output_field(self) -> None:
+        secret = "registry-secret"
+        value = f'type=image,"name=ghcr.io/acme/app:v1,{secret}.example/app:v1",push=true'
+        expected = 'type=image,"name=ghcr.io/acme/app:v1,<redacted>.example/app:v1",push=true'
+
+        with bind_output_redaction({secret: "<redacted>"}):
+            once = redact_cmd(["--output", value])
+            twice = redact_cmd(once)
+
+        assert once == ["--output", expected]
+        assert twice == once
+
+    def test_redact_buildx_csv_value_keeps_a_multi_name_field_intact(self) -> None:
+        from containerspec.validation import parse_buildx_csv_fields
+
+        secret = "registry-secret"
+        value = f'type=image,"name=ghcr.io/acme/app:v1,{secret}.example/app:v1",push=true'
+
+        with bind_output_redaction({secret: "<redacted>"}):
+            redacted = redact_buildx_csv_value(value, apply_active=True)
+            reapplied = redact_buildx_csv_value(redacted, apply_active=True)
+
+        assert parse_buildx_csv_fields(redacted) == (
+            ("type", "image"),
+            ("name", "ghcr.io/acme/app:v1,<redacted>.example/app:v1"),
+            ("push", "true"),
+        )
+        assert secret not in redacted
+        assert reapplied == redacted
 
     @pytest.mark.parametrize("flag", ["--output", "--provenance", "--sbom"])
     def test_redact_cmd_masks_a_whole_unparseable_buildx_csv_value(self, flag: str) -> None:

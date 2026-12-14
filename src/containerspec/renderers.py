@@ -12,7 +12,7 @@ import posixpath
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, assert_never
+from typing import TYPE_CHECKING, Final, NamedTuple, assert_never
 
 from containerspec._uv_pins import DEFAULT_UV_PIN, uv_image_ref
 from containerspec.distros import (
@@ -257,6 +257,17 @@ def _cache_mount(
 _UV_CACHE_REL_PATH = ".cache/uv"
 _NPM_CACHE_REL_PATH = ".npm"
 _PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
+
+# The npm bootstrap installs a package manager globally. Suppressing the funding
+# and audit reports keeps the build log readable and avoids the audit request,
+# which needs registry metadata the bootstrap does not otherwise fetch.
+_NPM_GLOBAL_INSTALL_ARGS: Final[tuple[str, ...]] = (
+    "npm",
+    "install",
+    "-g",
+    "--no-fund",
+    "--no-audit",
+)
 
 
 def _home_cache_target(rel_path: str, ctx: RenderContext) -> str | None:
@@ -2430,6 +2441,59 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
     ]
 
 
+# Derive the pnpm release from an image-local ``package.json`` and install it.
+#
+# Runs as one shell-free ``node -e`` command so the manifest path and the install
+# prefix reach the script as literal argv entries. The script reads the manifest
+# the image carries, rejects anything but an exact ``pnpm@<semver>`` release
+# before touching npm, then installs that release and checks the binary reports
+# the same version. The install repeats the quiet ``--no-fund --no-audit`` flags
+# the pinned bootstrap passes, so both release sources render an equally quiet
+# build. Corepack's ``+sha256``/``+sha512`` integrity suffix is
+# syntax-checked and stripped: npm resolves by version and enforces the
+# packument integrity itself. The two environment overrides stop npm's package
+# manager version management and pnpm's own mismatch check from rejecting the
+# release this script just installed. Validation diagnostics never echo the
+# packageManager value because an invalid URL can carry registry credentials.
+_PNPM_PACKAGE_JSON_SCRIPT: Final[str] = " ".join(
+    (
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const { execFileSync } = require('child_process');",
+        "const pkgPath = process.argv[1];",
+        "const prefix = process.argv[2] || '';",
+        "const fail = (message) => { console.error('pnpm_setup: ' + pkgPath + ': ' + message);"
+        " process.exit(1); };",
+        "let raw;",
+        "try { raw = fs.readFileSync(pkgPath, 'utf8'); }"
+        " catch (err) { fail('cannot read package.json: ' + err.message); }",
+        "if (raw.charCodeAt(0) === 0xfeff) { raw = raw.slice(1); }",
+        "let manifest;",
+        "try { manifest = JSON.parse(raw); } catch (err) { fail('invalid JSON: ' + err.message); }",
+        "if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest))"
+        " { fail('expected a JSON object'); }",
+        "const packageManager = manifest.packageManager;",
+        "if (typeof packageManager !== 'string')"
+        " { fail('expected a string packageManager field'); }",
+        r"const match = /^pnpm@((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+        r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+        r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+        r")(?:\+sha256\.[0-9a-f]{64}|\+sha512\.[0-9a-f]{128})?$/.exec(packageManager);",
+        "if (!match || match[0] !== packageManager)"
+        " { fail('unsupported packageManager; expected an exact pnpm@<semver> release'); }",
+        "const version = match[1];",
+        "execFileSync('npm', ['install', '-g', '--no-fund', '--no-audit',"
+        " ...(prefix ? ['--prefix', prefix] : []), 'pnpm@' + version], { stdio: 'inherit' });",
+        "const launcher = prefix ? path.join(prefix, 'bin', 'pnpm') : 'pnpm';",
+        "const installed = execFileSync(launcher, ['--version'], { encoding: 'utf8',"
+        " env: { ...process.env, npm_config_manage_package_manager_versions: 'false',"
+        " pnpm_config_pm_on_fail: 'ignore' } }).trim();",
+        "if (installed !== version)"
+        " { fail(launcher + ' reports ' + JSON.stringify(installed) + ', expected ' + version); }",
+    )
+)
+
+
 def _pnpm_bootstrap_lines(
     pnpm_home: str,
     version: str | None,
@@ -2437,6 +2501,7 @@ def _pnpm_bootstrap_lines(
     ctx: RenderContext,
     install_prefix: str | None = None,
     extra_path_dirs: Sequence[str] = (),
+    package_json: str | None = None,
 ) -> list[str]:
     """Render the npm bootstrap and environment that make pnpm usable.
 
@@ -2448,11 +2513,20 @@ def _pnpm_bootstrap_lines(
     launcher to. BuildKit mounts the active user's npm cache on the bootstrap
     ``RUN`` when that home and ownership are statically known, keeping npm's
     ``_cacache`` out of the image layer.
+
+    ``version`` pins the release to install. ``package_json`` instead derives it
+    inside the build from a manifest already in the image; the two are mutually
+    exclusive, which :class:`PnpmSetup` enforces at construction.
     """
-    args = ["npm", "install", "-g"]
-    if install_prefix is not None:
-        args.extend(("--prefix", install_prefix))
-    args.append(_global_package_spec("pnpm", version))
+    if package_json is None:
+        args = [*_NPM_GLOBAL_INSTALL_ARGS]
+        if install_prefix is not None:
+            args.extend(("--prefix", install_prefix))
+        args.append(_global_package_spec("pnpm", version))
+    else:
+        args = ["node", "-e", _PNPM_PACKAGE_JSON_SCRIPT, "--", package_json]
+        if install_prefix is not None:
+            args.append(install_prefix)
     path_entries = [f"{pnpm_home}/bin", *extra_path_dirs, "$PATH"]
     return [
         _exec_run([_home_cache_mount(_NPM_CACHE_REL_PATH, ctx)], args),
@@ -2462,8 +2536,7 @@ def _pnpm_bootstrap_lines(
 
 
 def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
-    version_arg = "" if layer.pnpm_version is None else json.dumps(layer.pnpm_version)
-    comment = f"# pnpm_setup({version_arg})"
+    comment = _pnpm_setup_comment(layer)
     if ctx.is_root:
         return [
             comment,
@@ -2472,6 +2545,7 @@ def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
                 layer.pnpm_version,
                 ctx=ctx,
                 extra_path_dirs=("/opt/pnpm",),
+                package_json=layer.package_json,
             ),
         ]
     # A non-root user cannot write the image's root-owned npm global prefix, so
@@ -2487,8 +2561,17 @@ def _render_pnpm_setup(layer: PnpmSetup, ctx: RenderContext) -> list[str]:
             ctx=ctx,
             install_prefix=f"{home}/.local",
             extra_path_dirs=(pnpm_home, f"{home}/.local/bin"),
+            package_json=layer.package_json,
         ),
     ]
+
+
+def _pnpm_setup_comment(layer: PnpmSetup) -> str:
+    """Format the ``pnpm_setup`` annotation with its selected release source."""
+    if layer.package_json is not None:
+        return f"# pnpm_setup(package_json={json.dumps(layer.package_json)})"
+    version_arg = "" if layer.pnpm_version is None else json.dumps(layer.pnpm_version)
+    return f"# pnpm_setup({version_arg})"
 
 
 def _render_pnpm_install_lockfile(

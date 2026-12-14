@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from tests.integration.helpers import (
+    _build_failing,
     _default_buildkit_backend,
     _docker,
     _docker_run,
@@ -201,6 +202,60 @@ snapshots:
 """,
 }
 
+_PNPM_SHA256 = "a" * 64
+_PNPM_SHA512 = "b" * 128
+_NPM_INVOCATION_MARKER = "npm must not run for an invalid manifest"
+_INVALID_MANIFEST_NPM = f"""\
+#!/bin/sh
+echo '{_NPM_INVOCATION_MARKER}' >&2
+exit 97
+"""
+_MISMATCHED_PNPM_NPM = """\
+#!/bin/sh
+prefix=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix=$2
+    shift 2
+  else
+    shift
+  fi
+done
+if [ -n "$prefix" ]; then
+  mkdir -p "$prefix/bin"
+  launcher="$prefix/bin/pnpm"
+else
+  launcher=/tmp/manifest-bin/pnpm
+fi
+printf '#!/bin/sh\\nif [ "$npm_config_manage_package_manager_versions" != "false" ] || [ "$pnpm_config_pm_on_fail" != "ignore" ]; then\\n  echo "missing version-check overrides" >&2\\n  exit 96\\nfi\\necho 0.0.0\\n' > "$launcher"
+chmod +x "$launcher"
+"""
+
+# The manifest the image carries when the release is derived in the build. It
+# declares a production and a development dependency so the install that follows
+# proves both selections work without a bootstrap pin in the spec.
+_PNPM_MANIFEST = """\
+{{
+  "name": "app",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "{package_manager}",
+  "dependencies": {{
+    "is-number": "7.0.0"
+  }},
+  "devDependencies": {{
+    "is-odd": "3.0.1"
+  }}
+}}
+"""
+
+
+def _pnpm_manifest(package_manager: str, *, bom: bool = False) -> str:
+    """Build a pnpm manifest declaring ``package_manager``, optionally BOM-prefixed."""
+    manifest = _PNPM_MANIFEST.format(package_manager=package_manager)
+    return f"\ufeff{manifest}" if bom else manifest
+
+
 _UV_WORKSPACE_MEMBER_PYPROJECT = """\
 [project]
 name = "{name}"
@@ -267,8 +322,18 @@ def _write_project_files(root: Path, files: Mapping[str, str]) -> Path:
     return root
 
 
-def _assert_pnpm_lockfile_install(built_tag: str, *, home: str) -> None:
-    """Assert a real pnpm lockfile install is usable and keeps its store out of the image."""
+def _assert_pnpm_lockfile_install(
+    built_tag: str,
+    *,
+    home: str,
+    absent_paths: Sequence[str] = ("/app/package.json", "/app/pnpm-lock.yaml"),
+) -> None:
+    """Assert a real pnpm lockfile install is usable and keeps its store out of the image.
+
+    ``absent_paths`` names the project files the build bind-mounted, which must
+    never enter the image layer. A project whose manifest the image legitimately
+    carries passes only the mounted paths.
+    """
     installed = _docker_run(
         built_tag,
         "sh",
@@ -291,14 +356,13 @@ def _assert_pnpm_lockfile_install(built_tag: str, *, home: str) -> None:
     # The store lives only in the BuildKit cache mount, never under PNPM_HOME or
     # the active home, npm's bootstrap cache stays in its own mount, and the
     # bind-mounted project files never enter the image.
-    leftover = _docker_run(
-        built_tag,
-        "sh",
-        "-c",
-        f"test ! -e {home}/.local/share/pnpm/store && test ! -e /opt/pnpm/store && "
-        f"test ! -e {home}/.npm/_cacache && "
-        "test ! -e /app/package.json && test ! -e /app/pnpm-lock.yaml",
-    )
+    leftovers = [
+        f"test ! -e {home}/.local/share/pnpm/store",
+        "test ! -e /opt/pnpm/store",
+        f"test ! -e {home}/.npm/_cacache",
+        *(f"test ! -e {path}" for path in absent_paths),
+    ]
+    leftover = _docker_run(built_tag, "sh", "-c", " && ".join(leftovers))
     assert leftover.returncode == 0, leftover.stderr.decode(errors="replace")
 
 
@@ -899,3 +963,230 @@ class TestLockfileDependencyLayers:
         ran = _docker_run(built.tag, "demo-cli", timeout=60)
         assert ran.returncode == 0, ran.stderr.decode(errors="replace")
         assert ran.stdout.decode().strip() == "demo-cli-ok"
+
+
+class TestPnpmManifestBootstrap:
+    """``pnpm_setup(package_json=...)`` derives its release from an image-local manifest."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("as_non_root", "integrity"),
+        [
+            pytest.param(False, f"+sha256.{_PNPM_SHA256}", id="root-sha256"),
+            pytest.param(True, f"+sha512.{_PNPM_SHA512}", id="non-root-sha512"),
+        ],
+    )
+    async def test_installs_the_release_declared_by_the_container_package_json(
+        self,
+        as_non_root: bool,
+        integrity: str,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import BindMount, ImageSpec
+
+        project = _write_project_files(
+            tmp_path / "project",
+            {
+                "package.json": _pnpm_manifest(f"pnpm@9.12.3{integrity}", bom=True),
+                "pnpm-lock.yaml": _PNPM_PROJECT_FILES["pnpm-lock.yaml"],
+            },
+        )
+        home = "/home/node" if as_non_root else "/root"
+        spec = ImageSpec.from_registry(_pin_e2e_image("node:22-slim")).workdir("/app")
+        if as_non_root:
+            spec = spec.run_commands("install -d -o 1000 -g 1000 /app").user(
+                uid=1000, gid=1000, name="node", on_conflict="reuse"
+            )
+        spec = (
+            spec.copy("package.json", "/app/package.json", context_dir=str(project))
+            .pnpm_setup(package_json="/app/package.json")
+            .pnpm_install_lockfile(
+                prod=True,
+                mounts=[BindMount("/app/pnpm-lock.yaml", source=str(project / "pnpm-lock.yaml"))],
+            )
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-package-json"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        # The manifest the image carries is the only source of the release, and
+        # the install that follows runs on the binary it produced.
+        _assert_pnpm_lockfile_install(built.tag, home=home, absent_paths=("/app/pnpm-lock.yaml",))
+
+    @pytest.mark.asyncio
+    async def test_package_json_bootstrap_supports_node26_package_manager_configuration(
+        self,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        project = _write_project_files(
+            tmp_path / "project",
+            {"package.json": _pnpm_manifest(f"pnpm@9.12.3+sha256.{_PNPM_SHA256}")},
+        )
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("node:26-slim"))
+            .workdir("/app")
+            .copy("package.json", "/app/package.json", context_dir=str(project))
+            .env(
+                {
+                    "npm_config_manage_package_manager_versions": "true",
+                    "pnpm_config_pm_on_fail": "error",
+                }
+            )
+            .pnpm_setup(package_json="/app/package.json")
+            .entrypoint([])
+        )
+        built = await spec.build(
+            docker_tag_factory("containerspec-test-pnpm-package-json-node26"),
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+        )
+
+        version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
+        assert version.returncode == 0, version.stderr.decode(errors="replace")
+        assert version.stdout.decode().strip() == "9.12.3"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("manifest", "expected"),
+        [
+            pytest.param(None, "cannot read package.json", id="unreadable-file"),
+            pytest.param(
+                '{"packageManager": "pnpm@https://registry-user:registry-token@example.test", }',
+                "invalid JSON",
+                id="malformed-json",
+            ),
+            pytest.param("[]", "expected a JSON object", id="non-object-manifest"),
+            pytest.param(
+                '{"name": "app"}',
+                "expected a string packageManager field",
+                id="missing-package-manager",
+            ),
+            pytest.param(
+                '{"packageManager": 9}',
+                "expected a string packageManager field",
+                id="non-string-package-manager",
+            ),
+            pytest.param(
+                '{"packageManager": "yarn@1.22.22"}',
+                "unsupported packageManager",
+                id="other-package-manager",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@^9.12.3"}',
+                "unsupported packageManager",
+                id="version-range",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@latest"}',
+                "unsupported packageManager",
+                id="dist-tag",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@https://example.com/pnpm-9.12.3.tgz"}',
+                "unsupported packageManager",
+                id="tarball-url",
+            ),
+            pytest.param(
+                '{"packageManager": '
+                '"pnpm@https://registry-user:registry-token@example.test/pnpm-9.12.3.tgz"}',
+                "unsupported packageManager",
+                id="url-credentials",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@9.12.3+build.1"}',
+                "unsupported packageManager",
+                id="arbitrary-build-metadata",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@9.12.3+sha256.' + "a" * 63 + '"}',
+                "unsupported packageManager",
+                id="short-integrity",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@9.12.3+sha256.' + "A" * 64 + '"}',
+                "unsupported packageManager",
+                id="uppercase-integrity",
+            ),
+            pytest.param(
+                '{"packageManager": "pnpm@9.12.3\\n"}',
+                "unsupported packageManager",
+                id="trailing-newline",
+            ),
+        ],
+    )
+    async def test_rejects_a_container_package_json_that_does_not_pin_an_exact_release(
+        self,
+        manifest: str | None,
+        expected: str,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        project_files = {"npm": _INVALID_MANIFEST_NPM}
+        if manifest is not None:
+            project_files["package.json"] = manifest
+        project = _write_project_files(tmp_path / "project", project_files)
+        spec = (
+            ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+            .workdir("/app")
+            .copy("npm", "/tmp/manifest-bin/npm", context_dir=str(project), chmod="0755")
+            .env({"PATH": "/tmp/manifest-bin:$PATH"}, expand=True)
+        )
+        if manifest is not None:
+            spec = spec.copy("package.json", "/app/package.json", context_dir=str(project))
+        spec = spec.pnpm_setup(package_json="/app/package.json").entrypoint([])
+
+        error = await _build_failing(
+            spec, docker_tag_factory("containerspec-test-pnpm-package-json-rejected")
+        )
+
+        assert error.stderr is not None
+        assert "pnpm_setup: /app/package.json: " in error.stderr
+        assert expected in error.stderr
+        assert _NPM_INVOCATION_MARKER not in error.stderr
+        assert "registry-token" not in error.stderr
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_non_root", [False, True], ids=["root", "non-root"])
+    async def test_package_json_rejects_an_installed_launcher_whose_version_does_not_match(
+        self,
+        as_non_root: bool,
+        tmp_path: Path,
+        docker_tag_factory: Callable[[str], str],
+    ) -> None:
+        from containerspec import ImageSpec
+
+        project = _write_project_files(
+            tmp_path / "project",
+            {
+                "package.json": _pnpm_manifest("pnpm@9.12.3"),
+                "npm": _MISMATCHED_PNPM_NPM,
+            },
+        )
+        spec = ImageSpec.from_registry(_pin_e2e_image("node:22-slim"))
+        if as_non_root:
+            spec = spec.user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+        spec = (
+            spec.workdir("/app")
+            .copy("package.json", "/app/package.json", context_dir=str(project))
+            .copy("npm", "/tmp/manifest-bin/npm", context_dir=str(project), chmod="0755")
+            .env({"PATH": "/tmp/manifest-bin:$PATH"}, expand=True)
+            .pnpm_setup(package_json="/app/package.json")
+            .entrypoint([])
+        )
+
+        error = await _build_failing(
+            spec, docker_tag_factory("containerspec-test-pnpm-package-json-mismatched")
+        )
+
+        assert error.stderr is not None
+        assert "pnpm_setup: /app/package.json: " in error.stderr
+        assert 'reports "0.0.0", expected 9.12.3' in error.stderr

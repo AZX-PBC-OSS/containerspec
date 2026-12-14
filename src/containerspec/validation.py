@@ -841,6 +841,39 @@ def validate_mount_target(value: object, *, field: str = "mount target") -> str:
     return normalized
 
 
+def validate_container_file_path(value: object, *, field: str) -> str:
+    """Validate a file path inside the container image and normalize it.
+
+    The value names one file the build reads, which a renderer passes to an
+    exec-form command as a literal argument. Redundant separators and ``.``
+    segments are normalized away so equivalent spellings render and hash
+    identically, while a trailing separator, a ``..`` segment, a trailing ``.``
+    segment, and a path that normalizes to the filesystem root or the current
+    directory are rejected: each would name something other than one file.
+    Host existence is never checked.
+    """
+    validated = validate_fs_path(value, field=field)
+    if validated.endswith("/"):
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must name a file, not a directory ending in '/'"
+        )
+    segments = validated.split("/")
+    if ".." in segments:
+        raise SpecValidationError(
+            f"Invalid {field}: {validated!r}. Must not contain a '..' segment"
+        )
+    if segments[-1] == ".":
+        raise SpecValidationError(f"Invalid {field}: {validated!r}. Must name a file, not '.'")
+    normalized = (
+        normalize_abs_path(validated)
+        if validated.startswith("/")
+        else posixpath.normpath(validated)
+    )
+    if normalized in (".", "/"):
+        raise SpecValidationError(f"Invalid {field}: {validated!r}. Must name a file")
+    return normalized
+
+
 def validate_bind_mount_target(value: object, *, field: str = "bind mount target") -> str:
     """Validate a bind mount target: an absolute or relative literal container path.
 

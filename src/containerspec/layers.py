@@ -38,6 +38,7 @@ from containerspec.validation import (
     validate_bind_mount_target,
     validate_bool,
     validate_cache_mount_id,
+    validate_container_file_path,
     validate_context_copy_src,
     validate_context_dir,
     validate_copy_dest,
@@ -1384,21 +1385,46 @@ class PnpmSetup(Layer):
     bootstraps. Portable rendering and a non-root owner whose numeric ``uid`` is
     not statically known omit the mount.
 
+    The bootstrap always passes ``--no-fund --no-audit`` so the install produces
+    no funding or audit report and makes no audit request.
+
     Args:
         pnpm_version: Exact SemVer 2.0.0 release of pnpm to install, such as
             ``"9.12.0"``. ``None`` installs the latest release.
+        package_json: Path of a ``package.json`` already inside the image whose
+            ``packageManager`` field names the exact pnpm release to install,
+            such as ``"/app/package.json"``. The path is resolved against the
+            image's active ``WORKDIR`` when it is relative, and is never read
+            from the build host. Use this to keep the version pinned in the
+            manifest instead of repeating it in the spec. Mutually exclusive
+            with ``pnpm_version``.
 
     Raises:
         SpecValidationError: If ``pnpm_version`` is not an exact SemVer 2.0.0
-            release. Rendering also raises when a non-root user's home cannot be
-            resolved.
+            release, if ``package_json`` is not a container file path, if both
+            are given, or, at render time, when a non-root user's home cannot be
+            resolved. A build also fails when the named ``package.json`` is
+            unreadable, malformed, or declares a ``packageManager`` that is not
+            an exact ``pnpm@<semver>`` release.
     """
 
     pnpm_version: str | None = None
+    _: KW_ONLY
+    package_json: str | None = None
 
     def __post_init__(self) -> None:
+        if self.pnpm_version is not None and self.package_json is not None:
+            raise SpecValidationError(
+                "pnpm_setup takes either pnpm_version or package_json, not both"
+            )
         if self.pnpm_version is not None:
             validate_npm_version(self.pnpm_version, field="pnpm_setup pnpm_version")
+        if self.package_json is not None:
+            object.__setattr__(
+                self,
+                "package_json",
+                validate_container_file_path(self.package_json, field="pnpm_setup package_json"),
+            )
 
 
 @dataclass(frozen=True)
@@ -1959,6 +1985,8 @@ def _layer_base_payload(
             setup_payload: dict[str, Any] = {"type": "pnpm_setup"}
             if layer.pnpm_version is not None:
                 setup_payload["pnpm_version"] = layer.pnpm_version
+            if layer.package_json is not None:
+                setup_payload["package_json"] = layer.package_json
             return setup_payload
         case BrewInstall():
             return {"type": "brew_install", "packages": list(layer.packages)}

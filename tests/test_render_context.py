@@ -492,7 +492,7 @@ class TestRenderContextToolPaths:
         bootstrap_line = next(line for line in df.split("\n") if '"npm", "install", "-g"' in line)
         assert bootstrap_line == (
             "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-            '["npm", "install", "-g", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]'
         )
         pnpm_add_line = next(line for line in df.split("\n") if '"pnpm", "add"' in line)
         assert pnpm_add_line.startswith(
@@ -534,7 +534,7 @@ class TestRenderContextToolPaths:
         df = spec.to_dockerfile()
 
         bootstrap_line = next(line for line in df.splitlines() if '"npm", "install", "-g"' in line)
-        assert bootstrap_line.startswith('RUN ["npm", "install", "-g"')
+        assert bootstrap_line.startswith('RUN ["npm", "install", "-g",')
         assert "--mount" not in bootstrap_line
         assert "target=/home/nobody/.npm" not in df
 

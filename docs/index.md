@@ -169,7 +169,10 @@ reuse the same configuration without rebuilding from scratch.
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
   `pnpm_setup()` installs the pnpm CLI alone, as root or as the active non-root
-  user, and every JS installer's `npm install -g` bootstrap
+  user, either pinned with `pnpm_version=` or derived in the build from the
+  `packageManager` field of a `package.json` the image carries
+  (`package_json=`), and its bootstrap always passes `--no-fund --no-audit`.
+  Every JS installer's `npm install -g` bootstrap
   (`npm_install()`, `pnpm_setup()`, `pnpm_install()`, `yarn_install()`) mounts
   `$HOME/.npm` as a cache whenever BuildKit can safely derive the active user's
   home and numeric ownership, so npm's `_cacache` stays out of the image layer.

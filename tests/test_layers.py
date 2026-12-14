@@ -1192,6 +1192,48 @@ class TestPnpmSetupLayer:
             "pnpm_version": "9.12.3",
         }
 
+    def test_derives_the_release_from_a_container_manifest(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_setup(
+            package_json="/app/package.json"
+        )
+
+        assert spec.layers == (PnpmSetup(package_json="/app/package.json"),)
+        assert _layer_payload(spec, "pnpm_setup") == {
+            "type": "pnpm_setup",
+            "package_json": "/app/package.json",
+        }
+
+    @pytest.mark.parametrize(
+        ("spelling", "expected"),
+        [
+            pytest.param("/app/package.json", "/app/package.json", id="absolute"),
+            pytest.param("//app/./package.json", "/app/package.json", id="normalized"),
+            pytest.param("package.json", "package.json", id="workdir-relative"),
+            pytest.param("./package.json", "package.json", id="dot-relative"),
+        ],
+    )
+    def test_normalizes_the_manifest_path_at_construction(
+        self, spelling: str, expected: str
+    ) -> None:
+        assert PnpmSetup(package_json=spelling).package_json == expected
+
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            pytest.param("/app/", id="trailing-slash"),
+            pytest.param("/app/.", id="trailing-dot-segment"),
+            pytest.param("../package.json", id="parent-escape"),
+            pytest.param(".", id="current-directory"),
+        ],
+    )
+    def test_rejects_a_manifest_path_that_names_no_file(self, spelling: str) -> None:
+        with pytest.raises(SpecValidationError, match="pnpm_setup package_json"):
+            PnpmSetup(package_json=spelling)
+
+    def test_rejects_combining_a_release_pin_with_a_manifest(self) -> None:
+        with pytest.raises(SpecValidationError, match="either pnpm_version or package_json"):
+            PnpmSetup("9.12.3", package_json="/app/package.json")
+
 
 class TestPnpmInstallLockfileLayer:
     def test_defaults_to_a_frozen_lockfile_without_extra_options(self) -> None:

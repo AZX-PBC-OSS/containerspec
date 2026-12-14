@@ -564,7 +564,7 @@ class TestPnpmSetupRendering:
         assert "# pnpm_setup()" in df
         assert (
             "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-            '["npm", "install", "-g", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]'
         ) in df
         assert "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH" in df
 
@@ -573,7 +573,7 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-            '["npm", "install", "-g", "pnpm@9.12.3"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]'
         ) in df
         assert '# pnpm_setup("9.12.3")' in df
 
@@ -582,7 +582,8 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/home/app/.npm,sharing=locked,uid=1000,gid=1001 "
-            '["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/home/app/.local", "pnpm"]'
         ) in df
         assert (
             "ENV PNPM_HOME=/home/app/.local/share/pnpm\n"
@@ -601,7 +602,8 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/srv/app/.npm,sharing=locked,uid=1000,gid=1000 "
-            '["npm", "install", "-g", "--prefix", "/srv/app/.local", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/srv/app/.local", "pnpm"]'
         ) in df
         assert "ENV PNPM_HOME=/srv/app/.local/share/pnpm" in df
         assert (
@@ -620,7 +622,8 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/var/lib/app/.npm,sharing=locked,uid=1000,gid=1000 "
-            '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/var/lib/app/.local", "pnpm"]'
         ) in df
         assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
 
@@ -636,7 +639,8 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/var/lib/app/.npm,sharing=locked,uid=1000,gid=1000 "
-            '["npm", "install", "-g", "--prefix", "/var/lib/app/.local", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/var/lib/app/.local", "pnpm"]'
         ) in df
         assert "ENV PNPM_HOME=/var/lib/app/.local/share/pnpm" in df
 
@@ -647,13 +651,13 @@ class TestPnpmSetupRendering:
         if buildkit:
             assert (
                 "RUN --mount=type=cache,target=/root/.npm,sharing=locked "
-                '["npm", "install", "-g", "pnpm"]'
+                '["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]'
             ) in df
         else:
             assert df == (
                 "FROM node:22-slim\n\n"
                 "# pnpm_setup()\n"
-                'RUN ["npm", "install", "-g", "pnpm"]\n'
+                'RUN ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]\n'
                 "ENV PNPM_HOME=/opt/pnpm\n"
                 "ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH\n"
             )
@@ -673,7 +677,10 @@ class TestPnpmSetupRendering:
     ) -> None:
         df = configure(self._spec()).pnpm_setup().to_dockerfile()
 
-        assert 'RUN ["npm", "install", "-g", "--prefix", "/home/nobody/.local", "pnpm"]' in df
+        assert (
+            'RUN ["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/home/nobody/.local", "pnpm"]'
+        ) in df
         assert "--mount" not in df
 
     def test_numeric_non_root_user_with_a_known_home_mounts_the_npm_cache(self) -> None:
@@ -681,7 +688,8 @@ class TestPnpmSetupRendering:
 
         assert (
             "RUN --mount=type=cache,target=/home/app/.npm,sharing=locked,uid=1000,gid=1000 "
-            '["npm", "install", "-g", "--prefix", "/home/app/.local", "pnpm"]'
+            '["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", '
+            '"/home/app/.local", "pnpm"]'
         ) in df
 
     def test_omits_the_npm_mount_when_env_home_expansion_is_unresolved(self) -> None:
@@ -689,7 +697,7 @@ class TestPnpmSetupRendering:
         # only the optional npm cache mount depends on the expanded ENV HOME.
         df = self._spec().env({"HOME": "$CUSTOM"}, expand=True).pnpm_setup().to_dockerfile()
 
-        assert 'RUN ["npm", "install", "-g", "pnpm"]' in df
+        assert 'RUN ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm"]' in df
         assert "--mount" not in df
 
     def test_an_active_shell_does_not_change_the_command(self) -> None:
@@ -700,7 +708,81 @@ class TestPnpmSetupRendering:
             .to_dockerfile()
         )
 
-        assert single_run(df) == ["npm", "install", "-g", "pnpm@9.12.3"]
+        assert single_run(df) == [
+            "npm",
+            "install",
+            "-g",
+            "--no-fund",
+            "--no-audit",
+            "pnpm@9.12.3",
+        ]
+
+    def test_derives_the_release_from_a_container_manifest_in_one_exec_form_run(self) -> None:
+        df = self._spec().pnpm_setup(package_json="/app/package.json").to_dockerfile()
+
+        assert '# pnpm_setup(package_json="/app/package.json")' in df
+        assert 'RUN --mount=type=cache,target=/root/.npm,sharing=locked ["node", "-e"' in df
+        args = single_run(df)
+        assert args[:2] == ["node", "-e"]
+        assert args[3:] == ["--", "/app/package.json"]
+        assert "--no-fund" in args[2]
+        assert "--no-audit" in args[2]
+        assert "ENV PNPM_HOME=/opt/pnpm\nENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH" in df
+
+    def test_non_root_manifest_derivation_installs_under_its_own_home(self) -> None:
+        df = (
+            self._spec()
+            .user(uid=1000, gid=1001, name="app")
+            .pnpm_setup(package_json="/app/package.json")
+            .to_dockerfile()
+        )
+
+        assert (
+            "RUN --mount=type=cache,target=/home/app/.npm,sharing=locked,uid=1000,gid=1001 " in df
+        )
+        bootstrap_line = next(line for line in df.splitlines() if '"node", "-e"' in line)
+        assert exec_run_argv(bootstrap_line)[3:] == [
+            "--",
+            "/app/package.json",
+            "/home/app/.local",
+        ]
+        assert "ENV PNPM_HOME=/home/app/.local/share/pnpm" in df
+        assert (
+            "ENV PATH=/home/app/.local/share/pnpm/bin:/home/app/.local/share/pnpm:"
+            "/home/app/.local/bin:$PATH"
+        ) in df
+
+    def test_the_manifest_path_renders_normalized(self) -> None:
+        normalized = self._spec().pnpm_setup(package_json="//app/./package.json").to_dockerfile()
+
+        assert (
+            normalized == self._spec().pnpm_setup(package_json="/app/package.json").to_dockerfile()
+        )
+        assert single_run(normalized)[3:] == ["--", "/app/package.json"]
+
+    def test_portable_manifest_derivation_omits_the_mount(self) -> None:
+        df = self._spec().pnpm_setup(package_json="/app/package.json").to_dockerfile(buildkit=False)
+
+        assert "--mount" not in df
+        assert single_run(df)[3:] == ["--", "/app/package.json"]
+
+    def test_the_manifest_comment_is_omitted_without_comments(self) -> None:
+        df = self._spec().pnpm_setup(package_json="/app/package.json").to_dockerfile(comments=False)
+
+        assert "# pnpm_setup" not in df
+        assert single_run(df)[3:] == ["--", "/app/package.json"]
+
+    def test_manifest_derivation_fails_closed_when_a_non_root_home_cannot_be_resolved(
+        self,
+    ) -> None:
+        spec = (
+            self._spec()
+            .user(uid=1000, gid=1000, name="app")
+            .env({"HOME": "$APP_HOME"}, expand=True)
+        )
+
+        with pytest.raises(SpecValidationError, match="variable expansion"):
+            spec.pnpm_setup(package_json="/app/package.json").to_dockerfile()
 
     @pytest.mark.parametrize(
         ("context", "match"),

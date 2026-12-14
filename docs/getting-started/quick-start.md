@@ -1305,7 +1305,7 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]
 # RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "yarn@1.22.22"]
 ```
 
@@ -1315,8 +1315,7 @@ rejected when the layer is constructed because they would float the build away
 from the pin. `yarn_version` must be an exact Yarn Classic `1.x` SemVer release
 because `yarn_install()` renders `yarn global add` (removed in Yarn 2+). The pin
 participates in `layer_payload()` and `content_hash()`, so a different pin
-rebuilds the layer, while omitting it keeps the existing unpinned Dockerfile and
-hash unchanged.
+rebuilds the layer, while omitting it selects the unpinned bootstrap.
 
 ## Lockfile-driven dependency layers
 
@@ -1461,13 +1460,50 @@ spec = (
 )
 
 print(spec.to_dockerfile())
-# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["npm", "install", "-g", "--no-fund", "--no-audit", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/opt/pnpm
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
+
+The bootstrap always passes `--no-fund --no-audit`, so the build log carries no
+funding or audit report and the install makes no audit request.
+
+When the project already declares its package manager, name the manifest
+instead of repeating the version. `pnpm_setup(package_json=...)` reads that file
+inside the image at build time, so the `packageManager` field stays the only
+pin:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .copy("package.json", "/app/package.json")
+    .pnpm_setup(package_json="/app/package.json")
+    .pnpm_install_lockfile(
+        prod=True, mounts=[BindMount("/app/pnpm-lock.yaml", source="pnpm-lock.yaml")]
+    )
+)
+# RUN --mount=type=cache,target=/root/.npm,sharing=locked ["node", "-e", "...", "--", "/app/package.json"]
+# ENV PNPM_HOME=/opt/pnpm
+# ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
+```
+
+That `RUN` is one shell-free `node -e` command, so an active `SHELL` cannot
+change it, and a relative `package_json` resolves against the image's active
+`WORKDIR` without reading the build host. The script strips an optional UTF-8
+BOM, then requires `packageManager` to be an exact `pnpm@<semver>` release and
+installs it with the same `--no-fund --no-audit` bootstrap, checking that the
+installed binary reports exactly that version. Corepack's integrity suffix is
+accepted as `pnpm@<semver>+sha256.<64 lowercase hex>` or
+`pnpm@<semver>+sha512.<128 lowercase hex>`; the suffix is syntax-checked and
+stripped, because npm resolves the release by version and enforces the
+packument's own SRI integrity. Anything else, including a range, a dist-tag,
+another package manager, a URL, arbitrary build metadata, or a malformed digest,
+fails the build with a message naming the manifest before npm runs.
+`package_json` and `pnpm_version` are mutually exclusive.
 
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
@@ -1532,7 +1568,7 @@ spec = (
         ],
     )
 )
-# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
+# RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]

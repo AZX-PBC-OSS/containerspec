@@ -858,6 +858,38 @@ line numbers. `ONBUILD` instructions are ignored by contract. A file larger
 than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
 also fail closed.
 
+Each key keeps the tag it was pinned for, so a digest is never applied to a
+different tag. That splits the two Dependabot shapes cleanly:
+
+- A minor-floating, digest-pinned tag such as `python:3.14-slim@sha256:...`
+  keeps its key when Dependabot refreshes the digest, so the loader output can
+  go straight to `resolved_digests=`. Prefer this shape when a base image's
+  patch level is not part of the specification.
+- An exact patch tag such as `python:3.14.2-slim@sha256:...` changes key when
+  Dependabot bumps it to `python:3.14.3-slim@sha256:...`. A spec still naming the
+  old patch tag then fails closed with the missing-reference error rather than
+  reusing an older digest, so select the refreshed key first:
+
+```python
+from containerspec import ImageSpec, load_dockerfile_pins, match_dockerfile_pin
+
+pins = load_dockerfile_pins("Dockerfile")
+base = match_dockerfile_pin(pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim")
+spec = ImageSpec.from_registry(base)
+print(spec.to_dockerfile(resolved_digests=pins))
+```
+
+`match_dockerfile_pin()` compares the whole tag against the pattern, compares
+the repository verbatim (a registry port stays part of the repository, not the
+tag), and skips digest, untagged, and empty-tag keys. It returns the unique
+matching key and fails with `SpecValidationError` naming every candidate when
+more than one tag matches. The optional `default` is validated up front even
+when a pin matches: it must name the same repository and a tag the pattern
+accepts, and it is returned only when no pinned tag matches. Because a returned
+`default` is not present in `pins`, passing that same `pins` mapping straight to
+`resolved_digests=` still fails closed with a missing-digest error until a fresh
+digest is resolved (for example via `spec.resolve_digests(...)`).
+
 When a BuildKit Dockerfile uses `add_python()` with the built-in `uv` pin,
 `DEFAULT_UV_PIN` exposes that release as a frozen `UvPin` (`version`,
 `image_digest`, `image_ref`, `pinned_image`, and `tarball_sha256`), so you can
@@ -978,16 +1010,18 @@ Key portable rendering and user-switching behaviors:
   `shell=None` preserves the existing shell and `system=True` only affects
   creation. Direct reuse emits `ENV HOME` for the account's effective home
   unless an `ENV HOME` is already active (even with `create_home=False`,
-  without creating that directory, while caches and `BuiltImage.hf_home` remain
-  disabled); with `switch=False` neither `USER`
+  without creating that directory, while home caches and `BuiltImage.hf_home`
+  remain disabled); with `switch=False` neither `USER`
   nor `ENV HOME` is emitted and the account is activated by numeric id. Custom
   options render an idempotent `/etc/passwd` check
   and follow the home through cache mounts, tool installers, and
   `switch_user()`. With `create_home=False`, creation still records `home` in
   `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry
-  untouched; render-time optional cache
+  untouched; render-time optional home cache
   mounts are omitted, `uv_pip_install()` and `uv_sync()` render `--no-cache`,
-  `pnpm_install_lockfile()` omits `--store-dir`,
+  `pnpm_install_lockfile()` omits its store cache mount and `--store-dir` unless
+  an explicit `store_dir=` is passed (which keeps the BuildKit cache mount
+  because the account's numeric identity is known),
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
   literal value, and the installers that render the home path (`add_python()`,
   `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
@@ -1407,15 +1441,52 @@ print(spec.to_dockerfile())
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
-#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store"]
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
 `CI=true` cannot silently force a frozen install. `--prod`, `--offline`, and
 `--ignore-scripts` are added when requested. The store is cache-mounted under
-the active user's home and named with `--store-dir`, because `PNPM_HOME=/opt/pnpm`
-would otherwise move the store out of the mount and into an image layer.
+the active user's home and named with `--store-dir` alongside
+`--config.enable-global-virtual-store=false`, because `PNPM_HOME=/opt/pnpm`
+would otherwise move the store out of the mount and into an image layer, and a
+workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11 would otherwise
+leave dangling `node_modules` symlinks into the unmounted cache.
+
+Pass `store_dir=` to share one store across layers, for example an install
+followed by a command layer naming the same `--store-dir`. The path is
+canonicalized, becomes both the cache mount target and the `--store-dir`
+argument, and needs no statically known home, so it also works after
+`create_home=False` or a numeric `switch_user("1000:1000")`:
+
+```python
+spec = (
+    ImageSpec.from_registry("node:22-slim", pin_digest=False)
+    .workdir("/app")
+    .run_commands("install -d -o 1000 -g 1000 /app")
+    .user(uid=1000, gid=1000, name="node", on_conflict="reuse")
+    .pnpm_setup(pnpm_version="9.12.3")
+    .copy(("package.json", "pnpm-lock.yaml"), "/app/")
+    .pnpm_install_lockfile(prod=True, store_dir="/pnpm/store")
+    .run_commands(
+        "pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store",
+        mounts=[CacheMount("/pnpm/store")],
+    )
+)
+# RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 \
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store", "--config.enable-global-virtual-store=false"]
+```
+
+With an explicit `store_dir`, `--store-dir` is passed even when no cache mount
+can be rendered (portable `buildkit=False`, or an unknown non-root user without
+a numeric uid), so the installed `node_modules/.modules.yaml` never disagrees
+with a later `pnpm --store-dir=...` layer; without a mount the store is written
+into the image layer at that path. A non-root install creates the
+store's parent directory only when that parent lies inside the active user's
+known home. It emits no parent preparation for a shared store outside the home,
+such as `/pnpm/store`; when no cache mount is rendered, the caller must prepare
+a writable store location first.
 
 Reuse the account an official Node image already ships with, and install pnpm
 as that user:
@@ -1441,7 +1512,7 @@ spec = (
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
 # RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
 # RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... \
-#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store"]
+#     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
 A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
@@ -1449,14 +1520,22 @@ A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
 and its `npm install -g` bootstrap mounts `{home}/.npm` so npm's `_cacache`
 stays out of the image layer. The `mkdir -p` guard creates the directory that
 holds the cache mount before it is mounted, because BuildKit would otherwise
-create that parent as root and leave it unwritable for the active user.
+create that parent as root and leave it unwritable for the active user. An
+account without a statically known home can still share a store by passing
+`store_dir="/pnpm/store"`, which keeps the BuildKit cache mount when BuildKit is
+enabled and the user's numeric identity is known, while keeping only
+`--store-dir` in portable mode or under an unknown named user (where the caller
+must prepare a writable store location first).
 
 ### Without a cache mount
 
 With `buildkit=False`, or with a non-root user whose home is not statically known
 (an unknown numeric user, or `create_home=False` without an opt-in), neither
 layer can derive a cache target: `uv_sync()` passes `--no-cache` and
-`pnpm_install_lockfile()` leaves pnpm's own store default in place.
+`pnpm_install_lockfile()` leaves pnpm's own store default in place unless an
+explicit `store_dir=` is passed. With BuildKit enabled, that keeps the cache
+mount when a numeric owner is known, even without a known home, and it always
+keeps the `--store-dir` argument.
 `uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
 mount even when BuildKit and a known home could provide one. Bind and secret
 mounts fail closed in portable mode, as they do for `run_commands()`. When

@@ -126,7 +126,11 @@ reuse the same configuration without rebuilding from scratch.
   `content_hash()`, and `tag()` already accept, with no registry I/O and no new
   dependency. The reader follows Docker's lexical rules, including parser
   directives, line continuations, and BuildKit heredocs, and fails closed on
-  conflicting pins. Current Dependabot updates `FROM` pins natively (with
+  conflicting pins. Keys are the exact image reference spelled before the `@`,
+  so a digest never moves onto another tag: a minor-floating digest-pinned tag
+  keeps its key when Dependabot refreshes the digest, and
+  `match_dockerfile_pin()` selects the refreshed key when a policy pins exact
+  patch tags. Current Dependabot updates `FROM` pins natively (with
   `COPY --from` tracked upstream and `RUN --mount` unsupported), so give a tool
   image a named stage when Dependabot should keep it fresh.
 - **BuildKit cache sharing with raw Buildx builds** — with `context_dir=` set,
@@ -150,7 +154,8 @@ reuse the same configuration without rebuilding from scratch.
   overrides cannot redirect it into an image layer); `uv_sync(no_cache=True)`
   opts out on a non-editable sync that installs a local project after its
   source changed, bypassing uv's persistent cache with `--no-cache` so a stale
-  cached wheel cannot be reused.
+  cached wheel cannot be reused, and `pnpm_install_lockfile(store_dir=...)`
+  names one store that later `pnpm --store-dir=...` layers share.
   They name their lockfile mode explicitly (including negative flags
   when editable), and accept the same typed `mounts=` as `run_commands()` so
   host lockfiles can be bind-mounted instead of copied into the image;
@@ -177,7 +182,9 @@ reuse the same configuration without rebuilding from scratch.
 - **Hardened non-root accounts** — `user(..., create_home=..., home=..., shell=...)`
   renders idempotent Shadow/BusyBox account creation for no-home service users
   and login shells such as `/usr/sbin/nologin`; `create_home=False` accounts omit
-  optional home cache mounts, and installers that render the home path fail fast.
+  optional home cache mounts (pass an explicit `store_dir=` to
+  `pnpm_install_lockfile()` to share a store anyway), and installers that render
+  the home path fail fast.
 - **Content-hash caching** — same spec, same hash, no rebuild for local targets.
   Daemon and file targets cache on the spec's content hash; registry pushes
   always export fresh. Hashes match across targets whenever

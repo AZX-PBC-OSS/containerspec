@@ -1201,6 +1201,7 @@ class TestPnpmInstallLockfileLayer:
         assert layer.prod is False
         assert layer.offline is False
         assert layer.ignore_scripts is False
+        assert layer.store_dir is None
         assert layer.mounts == ()
 
     def test_options_are_keyword_only(self) -> None:
@@ -1209,10 +1210,31 @@ class TestPnpmInstallLockfileLayer:
 
     def test_direct_construction_matches_the_fluent_method(self) -> None:
         spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
-            frozen_lockfile=False, prod=True
+            frozen_lockfile=False, prod=True, store_dir="/pnpm/store"
         )
 
-        assert spec.layers == (PnpmInstallLockfile(frozen_lockfile=False, prod=True),)
+        assert spec.layers == (
+            PnpmInstallLockfile(frozen_lockfile=False, prod=True, store_dir="/pnpm/store"),
+        )
+
+    def test_canonicalizes_a_store_dir_spelling(self) -> None:
+        layer = PnpmInstallLockfile(store_dir="//pnpm/./store/")
+
+        assert layer.store_dir == "/pnpm/store"
+
+    @pytest.mark.parametrize(
+        "store_dir",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("pnpm/store", id="relative"),
+            pytest.param("/", id="root"),
+            pytest.param("/pnpm/../store", id="parent-segment"),
+            pytest.param(42, id="not-a-string"),
+        ],
+    )
+    def test_rejects_an_invalid_store_dir(self, store_dir: object) -> None:
+        with pytest.raises(SpecValidationError, match="pnpm_install_lockfile store_dir"):
+            PnpmInstallLockfile(store_dir=store_dir)  # type: ignore[arg-type]  # runtime type boundary
 
     @pytest.mark.parametrize("field", ["frozen_lockfile", "prod", "offline", "ignore_scripts"])
     def test_rejects_a_non_bool_flag(self, field: str) -> None:
@@ -1253,6 +1275,16 @@ class TestPnpmInstallLockfileLayer:
         assert _layer_payload(spec, "pnpm_install_lockfile")["mounts"] == [
             {"type": "cache", "target": "/var/cache/build", "sharing": "locked"}
         ]
+
+    def test_payload_records_a_canonical_store_dir(self) -> None:
+        spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile(
+            store_dir="//pnpm/./store"
+        )
+
+        assert _layer_payload(spec, "pnpm_install_lockfile") == {
+            "type": "pnpm_install_lockfile",
+            "store_dir": "/pnpm/store",
+        }
 
 
 class TestLayerPayloadUnknown:

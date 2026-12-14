@@ -555,7 +555,8 @@ class TestBindMountStaging:
                 "--mount=type=cache,target=/app/.cache,sharing=locked "
                 f"--mount=type=bind,source={sources[1]},target=/app/package.json "
                 '["pnpm", "install", "--frozen-lockfile", "--store-dir", '
-                '"/root/.local/share/pnpm/store"]'
+                '"/root/.local/share/pnpm/store", '
+                '"--config.enable-global-virtual-store=false"]'
             ) in dockerfile
             assert (
                 "# pnpm_install_lockfile() mounts=["

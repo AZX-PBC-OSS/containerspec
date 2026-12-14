@@ -9,7 +9,9 @@ carry an external image reference (``FROM``, ``COPY --from=``, and
 ``RUN --mount=...,from=``) and skips everything else, including build content
 that only looks like an instruction: comments, continued lines, and BuildKit
 heredoc bodies. Keys keep the caller's spelling before the ``@`` because that is
-the spelling rendering looks up in ``resolved_digests``.
+the spelling rendering looks up in ``resolved_digests``. Calling
+:func:`match_dockerfile_pin` selects the key a repository and tag pattern name,
+which is what a policy pinning exact tags needs after a tag bump.
 """
 
 from __future__ import annotations
@@ -19,12 +21,17 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from containerspec.validation import SpecValidationError, validate_image_ref
+from containerspec.validation import (
+    SpecValidationError,
+    validate_image_ref,
+    validate_repo_name,
+    validate_tagged_image_ref,
+)
 
 _MAX_DOCKERFILE_BYTES: Final[int] = 16 * 1024 * 1024
 # Bound single tokens passed to shlex/CSV parsing so malformed inputs cannot
@@ -165,6 +172,185 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
     return parse_dockerfile_pins(contents.decode("utf-8-sig"))
 
 
+def match_dockerfile_pin(
+    pins: Mapping[str, str],
+    repository: str,
+    tag_pattern: str,
+    *,
+    default: str | None = None,
+) -> str:
+    """Select the pinned reference ``pins`` holds for a repository and tag pattern.
+
+    :func:`parse_dockerfile_pins` and :func:`load_dockerfile_pins` key every pin by
+    the image reference it was read from, including its tag when it has one,
+    because that exact spelling is what rendering looks up in
+    ``resolved_digests``. A digest is therefore never applied to a tag it was not
+    pinned for.
+
+    Dependabot keeps such a file fresh in one of two ways, and only one of them
+    changes the key:
+
+    * A minor-floating, digest-pinned tag (``python:3.14-slim@sha256:...``) keeps
+      the same key when the digest is refreshed, so the loader output can be
+      passed straight to ``resolved_digests=`` with no lookup. Prefer this shape
+      when the base image's patch level is not part of the specification.
+    * An exact patch tag (``python:3.14.2-slim@sha256:...`` bumped to
+      ``python:3.14.3-slim@sha256:...``) changes the key. A spec still naming the
+      previous patch tag then finds no digest and fails closed with the
+      missing-reference error instead of silently reusing an older manifest,
+      so select the refreshed key from ``pins`` with this helper before
+      constructing the spec.
+
+    Args:
+        pins: Mapping returned by a Dockerfile pin loader, image reference to
+            OCI digest. Its values are never read here; digest validation stays
+            with the renderer.
+        repository: Untagged repository to select, such as ``python`` or
+            ``ghcr.io/acme/tools``, including a registry host with a port such
+            as ``localhost:5000/team/app``. Compared verbatim, without registry
+            domain or ``:latest`` normalization.
+        tag_pattern: Regular expression matched against the whole tag with
+            :meth:`re.Pattern.fullmatch`, such as ``r"3\\.14\\.\\d+-slim"``.
+        default: Reference returned when no pin matches. It is validated
+            immediately, even when a pin does match, and must name the same
+            repository with a tag this pattern matches, so a typo cannot fall
+            through to a reference outside the intended policy.
+
+    Returns:
+        The matching pin key exactly as it appears in ``pins``, or ``default``
+        when nothing matches.
+
+    Raises:
+        TypeError: If ``pins`` is not a :class:`~collections.abc.Mapping` or
+            ``tag_pattern`` is not a :class:`str`.
+        SpecValidationError: If a pin key is not a :class:`str`, ``repository``
+            or ``default`` is not a valid reference, ``tag_pattern`` is empty
+            or not a valid regular expression, ``default`` names another
+            repository or a tag the pattern rejects, more than one pin matches,
+            or nothing matches and no ``default`` is given.
+
+    Example:
+        An exact patch-tag policy follows a Dependabot bump without moving a
+        digest onto another tag::
+
+            pins = load_dockerfile_pins("Dockerfile")
+            base = match_dockerfile_pin(
+                pins, "python", r"3\\.14\\.\\d+-slim", default="python:3.14.2-slim"
+            )
+            spec = ImageSpec.from_registry(base)
+            print(spec.to_dockerfile(resolved_digests=pins))
+    """
+    supplied_pins: object = pins
+    if not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]  # runtime type boundary
+        supplied_pins, Mapping
+    ):
+        raise TypeError(
+            "match_dockerfile_pin() expects pins as a mapping of image reference to digest, "
+            f"got {type(supplied_pins).__name__}"
+        )
+    references: list[str] = []
+    for key in supplied_pins:
+        if not isinstance(key, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # runtime type boundary
+            raise SpecValidationError(
+                f"pins keys must be str image references, got {type(key).__name__}: {key!r}"
+            )
+        references.append(key)
+
+    validated_repository = validate_repo_name(repository, field="repository")
+    pattern_text = _require_text(
+        tag_pattern, function="match_dockerfile_pin", expected="the tag pattern as str"
+    )
+    if not pattern_text:
+        raise SpecValidationError("tag_pattern must be a non-empty regular expression")
+    try:
+        pattern = re.compile(pattern_text)
+    except re.error as error:
+        raise SpecValidationError(
+            f"Invalid tag_pattern: {pattern_text!r} is not a regular expression: {error}"
+        ) from error
+    if default is not None:
+        _validate_pin_default(default, validated_repository, pattern, pattern_text)
+
+    matched: list[str] = []
+    observed_tags: list[str] = []
+    for reference in references:
+        tagged = _split_repository_and_tag(reference)
+        if tagged is None:
+            continue
+        reference_repository, reference_tag = tagged
+        if reference_repository != validated_repository:
+            continue
+        observed_tags.append(reference_tag)
+        if pattern.fullmatch(reference_tag) is not None:
+            matched.append(reference)
+
+    if len(matched) > 1:
+        raise SpecValidationError(
+            f"tag_pattern {pattern_text!r} matches more than one pinned reference for "
+            f"repository {validated_repository!r}: "
+            f"{', '.join(repr(reference) for reference in matched)}; "
+            "narrow the pattern to select one tag"
+        )
+    if matched:
+        return matched[0]
+    if default is not None:
+        return default
+    if observed_tags:
+        raise SpecValidationError(
+            f"No pinned reference for repository {validated_repository!r} matches "
+            f"tag_pattern {pattern_text!r}; observed tags: "
+            f"{', '.join(repr(tag) for tag in observed_tags)}"
+        )
+    raise SpecValidationError(
+        f"No pinned reference for repository {validated_repository!r} matches "
+        f"tag_pattern {pattern_text!r}; the pins hold no tagged reference for that "
+        "repository"
+    )
+
+
+def _split_repository_and_tag(reference: str) -> tuple[str, str] | None:
+    """Split a ``<repository>:<tag>`` reference at its tag separator, if it has one.
+
+    The separator is the last ``:``, and only when it follows the last ``/``, so
+    a registry port is never mistaken for a tag: ``localhost:5000/team/app:1``
+    splits into its repository and ``1``, while ``localhost:5000/team/app`` and
+    ``[::1]:5000/team/app`` have no tag at all. Digest references and references
+    whose trailing tag is empty are not tag-separated references either.
+    """
+    if "@" in reference:
+        return None
+    separator = reference.rfind(":")
+    if separator <= reference.rfind("/"):
+        return None
+    tag = reference[separator + 1 :]
+    if not tag:
+        return None
+    return reference[:separator], tag
+
+
+def _validate_pin_default(
+    default: object,
+    repository: str,
+    pattern: re.Pattern[str],
+    tag_pattern: str,
+) -> None:
+    """Validate a ``match_dockerfile_pin()`` fallback against the selection policy."""
+    validated = validate_tagged_image_ref(default, field="default")
+    # A validated tag cannot contain ``/``, so the last ``:`` is the tag separator
+    # even when the repository carries a registry port.
+    default_repository, _, default_tag = validated.rpartition(":")
+    if default_repository != repository:
+        raise SpecValidationError(
+            f"Invalid default: {validated!r} names repository {default_repository!r}, "
+            f"not {repository!r}"
+        )
+    if pattern.fullmatch(default_tag) is None:
+        raise SpecValidationError(
+            f"Invalid default: tag {default_tag!r} of {validated!r} does not match "
+            f"tag_pattern {tag_pattern!r}"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _Pin:
     """One accepted digest pin, with the line it was first seen on."""
@@ -193,10 +379,10 @@ class _Heredoc:
 def _require_text(value: object, *, function: str, expected: str) -> str:
     """Reject a wrong runtime type at a public entry point with a clear TypeError.
 
-    Both functions annotate text arguments, but untyped callers pass bytes,
-    integers, or ``None``; failing here beats an ``AttributeError`` from inside
-    the lexer. It also rejects the bytes paths ``os.fspath`` accepts, because a
-    bytes path cannot name a Dockerfile this function can read.
+    Public entry points annotate text arguments, but untyped callers pass bytes,
+    integers, or ``None``; failing here beats an ``AttributeError`` from deeper
+    parsing or matching. It also rejects the bytes paths ``os.fspath`` accepts,
+    because a bytes path cannot name a Dockerfile this function can read.
     """
     if not isinstance(value, str):
         raise TypeError(f"{function}() expects {expected}, got {type(value).__name__}")

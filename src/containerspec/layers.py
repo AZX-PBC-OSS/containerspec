@@ -937,12 +937,29 @@ class PnpmInstallLockfile(Layer):
 
     With BuildKit and a statically known home directory, the layer mounts
     ``$HOME/.local/share/pnpm/store`` as a cache and names it with an explicit
-    ``--store-dir``: a preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would
-    otherwise move the store back into an image layer. Without a usable cache
-    mount (portable rendering, an unknown non-root user, or ``create_home=False``
-    without a home) pnpm keeps its own default store location. A caller
-    ``CacheMount`` on that same directory replaces the derived mount, so its
-    ``id``, ``sharing``, and ownership win without a duplicate target.
+    ``--store-dir`` alongside ``--config.enable-global-virtual-store=false``: a
+    preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root) would otherwise move the
+    store back into an image layer, and a workspace
+    ``enableGlobalVirtualStore: true`` setting on pnpm >= 11 would otherwise
+    leave ``node_modules`` symlinks pointing into the unmounted cache mount.
+    Without a usable cache mount (portable rendering, an unknown non-root user,
+    or ``create_home=False`` without a home) pnpm keeps its own default store
+    location. A caller ``CacheMount`` on that same directory replaces the
+    derived mount, so its ``id``, ``sharing``, and ownership win without a
+    duplicate target.
+
+    ``store_dir`` names the store explicitly instead of deriving it from the
+    active user's home. It becomes both the cache mount target and the
+    ``--store-dir`` argument, so a later
+    ``run_commands("pnpm --store-dir=...", mounts=[CacheMount(...)])`` layer
+    shares one store without ``ERR_PNPM_UNEXPECTED_STORE``. The cache mount is
+    still rendered when the home is unknown but the user's numeric identity is
+    known (``create_home=False``, numeric ``switch_user("1000:1000")``), an
+    unknown-uid non-root user keeps only the argument, and the argument is
+    always passed so the store stays in sync with
+    ``node_modules/.modules.yaml``. Whenever the store is mounted,
+    ``--config.enable-global-virtual-store=false`` is passed too. A caller
+    ``CacheMount`` on the same target replaces the derived mount.
 
     Args:
         frozen_lockfile: Install the lockfile exactly as written
@@ -953,15 +970,20 @@ class PnpmInstallLockfile(Layer):
         offline: Install only from the store and the local cache (``--offline``).
         ignore_scripts: Do not run package lifecycle scripts
             (``--ignore-scripts``).
+        store_dir: Absolute container path for the pnpm store, such as
+            ``"/pnpm/store"``. ``None`` keeps the home-derived store. The path
+            is canonicalized, and a non-root install creates its parent
+            directory only when the parent lies inside the active user's home.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
             sources are hashed when attached and staged into the build context
             by :meth:`ImageSpec.build`.
 
     Raises:
-        SpecValidationError: If a flag is not a bool or a mount field is invalid.
-            Portable (``buildkit=False``) rendering also raises for a bind or
-            secret mount because it cannot express one.
+        SpecValidationError: If a flag is not a bool, ``store_dir`` is not an
+            absolute path below ``/`` without ``..`` segments, or a mount field
+            is invalid. Portable (``buildkit=False``) rendering also raises for
+            a bind or secret mount because it cannot express one.
         TypeError: If ``mounts`` is not a tuple, or a mount is not one of the
             supported mount types.
     """
@@ -971,6 +993,7 @@ class PnpmInstallLockfile(Layer):
     prod: bool = False
     offline: bool = False
     ignore_scripts: bool = False
+    store_dir: str | None = None
     mounts: tuple[RunMount, ...] = ()
 
     def __post_init__(self) -> None:
@@ -978,6 +1001,12 @@ class PnpmInstallLockfile(Layer):
         validate_bool(self.prod, field="pnpm_install_lockfile prod")
         validate_bool(self.offline, field="pnpm_install_lockfile offline")
         validate_bool(self.ignore_scripts, field="pnpm_install_lockfile ignore_scripts")
+        if self.store_dir is not None:
+            object.__setattr__(
+                self,
+                "store_dir",
+                validate_mount_target(self.store_dir, field="pnpm_install_lockfile store_dir"),
+            )
         _validate_run_mounts(self.mounts, field="pnpm_install_lockfile mounts")
 
 
@@ -1829,6 +1858,8 @@ def _layer_base_payload(
                 lockfile_payload["offline"] = True
             if layer.ignore_scripts:
                 lockfile_payload["ignore_scripts"] = True
+            if layer.store_dir is not None:
+                lockfile_payload["store_dir"] = layer.store_dir
             return lockfile_payload
         case Workdir():
             return {"type": "workdir", "path": layer.path}

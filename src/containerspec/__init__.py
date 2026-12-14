@@ -14,7 +14,11 @@ For custom tooling, use ``run_commands()`` directly.
 
 from __future__ import annotations
 
-from containerspec._dockerfile_pins import load_dockerfile_pins, parse_dockerfile_pins
+from containerspec._dockerfile_pins import (
+    load_dockerfile_pins,
+    match_dockerfile_pin,
+    parse_dockerfile_pins,
+)
 from containerspec._staging import load_dockerignore
 from containerspec._uv_pins import DEFAULT_UV_PIN, UvPin
 from containerspec.backends import (
@@ -160,6 +164,7 @@ __all__ = [
     "ZypperInstall",
     "load_dockerfile_pins",
     "load_dockerignore",
+    "match_dockerfile_pin",
     "parse_dockerfile_pins",
 ]
 

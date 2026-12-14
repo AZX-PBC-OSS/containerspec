@@ -2093,6 +2093,27 @@ class TestDockerfileSpecGlobalArgs:
         ]
         assert handle_prelude == df.to_dockerfile().split("FROM", 1)[0]
 
+    def test_a_bind_only_stage_handle_keeps_its_comment_and_the_complete_prelude(self) -> None:
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, comment="Tooling assets.")
+            .global_arg("TOOL_VERSION", "1.2.3")
+            .with_stage("tools")
+        )
+        consumer = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands("tool --version", mounts=[BindMount("/tools", from_stage=tools)])
+            .with_stage("consumer")
+        )
+        df = DockerfileSpec.from_stages(consumer, global_args=[Arg("LEAD", "l")])
+
+        rendered = df.stage("tools").spec.to_dockerfile(comments=False)
+
+        assert [line for line in rendered.splitlines() if line.startswith("ARG ")] == [
+            "ARG LEAD=l",
+            "ARG TOOL_VERSION=1.2.3",
+        ]
+        assert "# Tooling assets.\nFROM alpine:3.20\n" in rendered
+
     def test_a_sibling_targets_declaration_reaches_every_handle(self) -> None:
         base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
         api = ImageSpec.from_stage(base).run_commands("echo api").with_stage("api")

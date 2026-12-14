@@ -302,6 +302,67 @@ lookup, or staging, because they cannot invalidate a single stage's cache; use
 keyword-only arguments, and ContainerSpec omits them at their defaults so
 existing implementations keep working unchanged on default builds.
 
+## System updates and targeted cache busting
+
+`apt_update()`, `dnf_update()`, `pacman_update()`, and `zypper_update()` run one
+atomic update layer, and a security rebuild usually needs only that layer
+regenerated. All four accept two keyword-only options for exactly that:
+
+```python
+from containerspec import ImageSpec
+
+spec = (
+    ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+    .copy("requirements.txt", "/app/")
+    .arg("SECURITY_UPDATE", "2026-12-01")
+    .apt_update(cache_bust_arg="SECURITY_UPDATE")
+    .entrypoint([])
+)
+
+# Only the apt update re-runs for a new token: the COPY above keeps its cache,
+# and the update RUN makes the ARG dependency explicit inside its /bin/sh -c argv.
+assert "${SECURITY_UPDATE}" in spec.to_dockerfile()
+```
+
+- **`cache_bust_arg`** names an `ARG` declared with `.arg()` in the same stage as
+  the update. Docker and BuildKit include active in-stage `ARG` values in
+  subsequent `RUN` cache keys, and the leading `: "${NAME}"` no-op makes that
+  dependency explicit in the rendered `RUN` (and satisfies unused-`ARG` linters).
+  Because active in-stage `ARG` values also reach later `RUN` steps in the
+  stage, a new token rebuilds those `RUN` steps as well, while a `COPY` rendered
+  between the declaration and the update keeps its cache. Declaring
+  `.arg("SECURITY_UPDATE")` directly above the update therefore confines a new
+  token to that layer and leaves everything before it in this stage cached.
+  Parent stages follow the same rule if they also declare the same `ARG`. The
+  no-op command runs under an explicit `/bin/sh -c` exec form, so an earlier
+  `shell()` cannot break or hijack it. Buildah and classic Docker
+  (`buildkit=False`) reset `ARG` scope at `FROM`, so a stage building `FROM`
+  another stage redeclares `.arg("SECURITY_UPDATE")`; a missing declaration, one
+  declared only in the parent stage, or an active `ENV` of the same name emitted
+  before the update (from `.env()` or another layer such as `uv_pip_install()`
+  or `add_python()`) all raise `SpecValidationError` from the update method
+  itself. Offline validation cannot inspect an external base image's
+  `Config.Env`, so choose a dedicated token name not set by the base image (a
+  base-image `ENV` of the same name shadows the `ARG` and can leave the update
+  cached).
+- **`no_cache=True`** runs the update as a self-cleaning layer with no BuildKit
+  cache mounts and without the prelude that disables the base image's own
+  cleanup (apt's `docker-clean` hook, pacman's cleanup hook, zypper's repository
+  `keeppackages` setting, dnf's `keepcache`). Use it when the image must keep the
+  base image's packaging policy:
+
+```python
+spec = ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False).apt_update(no_cache=True)
+```
+
+`no_cache` applies only to the layer that sets it. It cannot restore a file an
+earlier layer already removed, so an earlier mounted apt update in the same
+image has already deleted `docker-clean`, and an external base image's own
+package-manager config files cannot be inspected from the spec. Both options
+stay out of the rendered comment and the content hash at their defaults, so
+existing specs keep their tags and build caches. Neither is
+`build(no_cache=True)`, which bypasses the build cache for the whole build.
+
 ## BuildKit mounts: cache, secret, and bind
 
 `run_commands()` takes typed mounts for tooling ContainerSpec has no helper for.
@@ -1083,7 +1144,7 @@ Key portable rendering and user-switching behaviors:
   followed by cache or tool installers need a known home: an explicit `home=`
   or a preceding `.user(create_home=True)`.
 - **`user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False, on_conflict="error")`**
-  creates the account and sets `USER uid:gid`. Pass `create_home=False` for
+  creates the account and sets the numeric `USER uid:gid`. Pass `create_home=False` for
   accounts that must not own a home directory, an absolute `home=` for a service
   directory such as `/var/lib/app`, and an absolute `shell=` such as
   `/usr/sbin/nologin`. Pass `system=True` to create a system account
@@ -1137,7 +1198,14 @@ Key portable rendering and user-switching behaviors:
   for ownership resolution, cache mounts, and `BuiltImage.uid` /
   `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()`
   fails eagerly with an error naming `switch=False`; an earlier active user
-  remains valid for ownership resolution.
+  remains valid for ownership resolution. Pass `switch="name"` to emit
+  `USER <name>` instead of the numeric `USER uid:gid` default (`switch="numeric"`
+  is an explicit alias for the default, with identical output and content hash);
+  mount ownership, home resolution, `BuiltImage.uid`, and `BuiltImage.hf_home`
+  stay numeric, and the name is restored after `.chown()` root sandwiches in the
+  current stage and across `from_stage()` stages. Kubernetes cannot resolve a
+  named `USER` before startup, so pair `runAsNonRoot: true` with an explicit
+  numeric `runAsUser` (and `runAsGroup`).
 - **`chown(path, *, uid=None, gid=None)`** takes ownership recursively, defaulting
   to the active user from the nearest preceding `.user()` or `.switch_user()` —
   including one inherited from a parent stage — and wraps the `RUN` in a

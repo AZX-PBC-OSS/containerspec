@@ -2540,6 +2540,20 @@ class TestBuildMetadataEnrichment:
             assert result.uid == expected_uid
             assert result.hf_home == expected_hf_home
 
+    @pytest.mark.asyncio
+    async def test_named_user_switch_keeps_numeric_built_metadata(self) -> None:
+        spec = (
+            ImageSpec.from_registry("python:3.12", pin_digest=False)
+            .user(uid=1000, gid=1001, name="app", switch="name")
+            .chown("/data")
+        )
+
+        result = await spec.build("warden/test", client=FakeDockerClient(), backend=FakeBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.uid == 1000
+        assert result.hf_home == "/home/app/.cache/huggingface"
+
     @pytest.mark.parametrize("cache_hit", [True, False], ids=["cache-hit", "fresh-build"])
     @pytest.mark.asyncio
     async def test_local_daemon_digest_survives_enrichment(self, cache_hit: bool) -> None:

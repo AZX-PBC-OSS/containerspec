@@ -794,8 +794,13 @@ def exec_run_argv(line: str) -> list[str]:
     return cast(list[str], json.loads(line[line.index("[") :]))
 
 
-def single_run(dockerfile: str) -> list[str]:
-    """Return the argv of a Dockerfile's only ``RUN`` instruction."""
+def single_run_line(dockerfile: str) -> str:
+    """Return a Dockerfile's only ``RUN`` instruction line."""
     run_lines = [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
     assert len(run_lines) == 1, f"expected exactly one RUN, got {run_lines}"
-    return exec_run_argv(run_lines[0])
+    return run_lines[0]
+
+
+def single_run(dockerfile: str) -> list[str]:
+    """Return the argv of a Dockerfile's only ``RUN`` instruction."""
+    return exec_run_argv(single_run_line(dockerfile))

@@ -26,7 +26,7 @@ from containerspec import (
     load_dockerfile_pins,
 )
 from containerspec._graph import selectable_stages
-from containerspec.layers import RunCommands
+from containerspec.layers import RunCommands, SystemUpdate
 from tests.conftest import FakeBackend, FakeDockerClient, _sha256_digest
 
 
@@ -1081,6 +1081,63 @@ class TestStageInheritedShell:
         df = child.to_dockerfile(buildkit=False)
 
         assert '# run_script()\nRUN ["/bin/bash", "-ec", "echo $0\\n"]' in df
+
+
+class TestStageArgScope:
+    """Cache-bust ARGs are redeclared after ``FROM``; ENV remains inherited."""
+
+    @staticmethod
+    def _parent(arg_name: str) -> StageSpec:
+        return (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .arg(arg_name)
+            .with_stage("parent")
+        )
+
+    def test_a_parent_stage_arg_is_rejected_and_the_error_says_where_to_redeclare(
+        self,
+    ) -> None:
+        child = ImageSpec.from_stage(self._parent("SECURITY_UPDATE"))
+
+        with pytest.raises(
+            SpecValidationError, match=r"declared with .arg\(\) only in a parent"
+        ) as excinfo:
+            child.apt_update(cache_bust_arg="SECURITY_UPDATE")
+        assert "redeclare .arg('SECURITY_UPDATE') in this stage" in str(excinfo.value)
+        assert "reset ARG scope at FROM" in str(excinfo.value)
+
+    def test_redeclaring_the_arg_in_the_child_stage_renders_the_value(self) -> None:
+        child = (
+            ImageSpec.from_stage(self._parent("SECURITY_UPDATE"))
+            .arg("SECURITY_UPDATE")
+            .apt_update(cache_bust_arg="SECURITY_UPDATE")
+        )
+
+        parent_body, child_body = child.to_dockerfile().split("FROM parent\n", 1)
+
+        assert "ARG SECURITY_UPDATE" in parent_body
+        assert "ARG SECURITY_UPDATE" in child_body
+        assert r": \"${SECURITY_UPDATE}\" && " in child_body
+
+    def test_an_inherited_env_still_shadows_a_child_arg(self) -> None:
+        parent = (
+            ImageSpec.from_registry("debian:bookworm-slim", pin_digest=False)
+            .env({"SECURITY_UPDATE": "daily"})
+            .with_stage("parent")
+        )
+        child = ImageSpec.from_stage(parent).arg("SECURITY_UPDATE")
+
+        with pytest.raises(SpecValidationError, match="shadowed by an active ENV"):
+            child.apt_update(cache_bust_arg="SECURITY_UPDATE")
+
+    def test_a_directly_constructed_layer_gets_the_same_parent_stage_error(self) -> None:
+        child = replace(
+            ImageSpec.from_stage(self._parent("SECURITY_UPDATE")),
+            layers=(SystemUpdate(manager="apt", cache_bust_arg="SECURITY_UPDATE"),),
+        )
+
+        with pytest.raises(SpecValidationError, match="only in a parent"):
+            child.to_dockerfile()
 
 
 class TestRegistryPushStageTargeting:

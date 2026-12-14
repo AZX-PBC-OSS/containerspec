@@ -35,6 +35,7 @@ from containerspec import (
     Shell,
     Stopsignal,
     SwitchUser,
+    SystemUpdate,
     User,
     UvPipInstall,
     Volume,
@@ -199,6 +200,30 @@ class TestImageSpecFluentApi:
         layer = spec.layers[0]
         assert isinstance(layer, User)
         assert layer.switch is False
+
+    def test_user_name_switch_flag(self) -> None:
+        spec = ImageSpec.from_registry("base").user(uid=1000, gid=1000, name="app", switch="name")
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.switch == "name"
+        assert layer.user_directive == "app"
+
+    def test_user_numeric_switch_flag_canonicalizes_to_the_default(self) -> None:
+        spec = ImageSpec.from_registry("base").user(
+            uid=1000, gid=1000, name="app", switch="numeric"
+        )
+        layer = spec.layers[0]
+        assert isinstance(layer, User)
+        assert layer.switch is True
+        assert layer.user_directive == "1000:1000"
+
+    def test_user_name_switch_rejects_ambiguous_combinations_eagerly(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(ValueError, match="all digits"):
+            base.user(uid=1000, gid=1000, name="1000", switch="name")
+        with pytest.raises(ValueError, match='on_conflict="reuse"'):
+            base.user(uid=1000, gid=1000, name="app", switch="name", on_conflict="reuse")
 
     def test_user_system_flag(self) -> None:
         spec = ImageSpec.from_registry("base").user(uid=999, gid=999, name="app", system=True)
@@ -1162,6 +1187,63 @@ class TestFluentEagerValidation:
                 base.run_commands("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
             else:
                 base.run_script("echo hi", mounts=mounts)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_cache_options_are_keyword_only(self, manager: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(TypeError):
+            getattr(base, f"{manager}_update")(True)  # type: ignore[misc]  # keyword-only contract
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_cache_bust_rejects_an_arg_missing_from_the_current_stage(
+        self, manager: str
+    ) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+
+        with pytest.raises(ValueError, match="cache_bust_arg 'SECURITY_UPDATE' is not declared"):
+            getattr(base, f"{manager}_update")(cache_bust_arg="SECURITY_UPDATE")
+        assert base.layers == ()
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_rejects_a_cache_bust_arg_shadowed_by_env(self, manager: str) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False).arg("SECURITY_UPDATE")
+
+        with pytest.raises(
+            ValueError, match="cache_bust_arg 'SECURITY_UPDATE' is shadowed by an active ENV"
+        ):
+            getattr(base.env({"SECURITY_UPDATE": "daily"}), f"{manager}_update")(
+                cache_bust_arg="SECURITY_UPDATE"
+            )
+
+    @pytest.mark.parametrize("manager", ["apt", "dnf", "pacman", "zypper"])
+    def test_update_forwards_cache_options_to_its_layer(self, manager: str) -> None:
+        spec = getattr(
+            ImageSpec.from_registry("base", pin_digest=False).arg("SECURITY_UPDATE"),
+            f"{manager}_update",
+        )(no_cache=True, cache_bust_arg="SECURITY_UPDATE")
+
+        layer = spec.layers[-1]
+        assert isinstance(layer, SystemUpdate)
+        assert (layer.manager, layer.no_cache, layer.cache_bust_arg) == (
+            manager,
+            True,
+            "SECURITY_UPDATE",
+        )
+
+    @pytest.mark.parametrize("no_cache", [1, "yes"], ids=repr)
+    def test_update_rejects_a_non_bool_no_cache(self, no_cache: object) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="system_update no_cache must be a bool"):
+            base.apt_update(no_cache=no_cache)  # type: ignore[arg-type]  # runtime type boundary
+        assert base.layers == ()
+
+    def test_update_rejects_an_invalid_cache_bust_arg_name(self) -> None:
+        base = ImageSpec.from_registry("base", pin_digest=False)
+        with pytest.raises(ValueError, match="system_update cache_bust_arg"):
+            base.apt_update(cache_bust_arg="SECURITY-UPDATE")
         assert base.layers == ()
 
     def test_volume_rejects_a_non_str_path_before_sorting(self) -> None:

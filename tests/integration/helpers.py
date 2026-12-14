@@ -331,6 +331,8 @@ def _buildx_build_rendered_dockerfile(
     target: str | None = None,
     cache_from: Path | None = None,
     cache_to: Path | None = None,
+    build_args: Mapping[str, str] | None = None,
+    progress: str | None = None,
     timeout: int = 300,
 ) -> subprocess.CompletedProcess[bytes]:
     """Build a rendered Dockerfile against ``context`` with the real BuildKit CLI.
@@ -338,7 +340,9 @@ def _buildx_build_rendered_dockerfile(
     ``target`` selects one stage of a multi-target file, so each sibling target
     is built from the same Dockerfile the way a team ships it. ``cache_from`` and
     ``cache_to`` export or import a Buildx ``type=local`` cache directory, which
-    is how a build shares layers with another isolated builder.
+    is how a build shares layers with another isolated builder. ``build_args``
+    forwards ``--build-arg`` values and ``progress`` selects the Buildx progress
+    mode, whose plain text output names each step's cache outcome.
     """
     cmd = ["docker", "buildx", "build"]
     selected_builder = builder or os.environ.get("BUILDX_BUILDER")
@@ -347,10 +351,14 @@ def _buildx_build_rendered_dockerfile(
     cmd.extend(["--load", "--tag", tag])
     if target is not None:
         cmd.extend(["--target", target])
+    if progress is not None:
+        cmd.extend(["--progress", progress])
     if cache_from is not None:
         cmd.extend(["--cache-from", f"type=local,src={cache_from}"])
     if cache_to is not None:
         cmd.extend(["--cache-to", f"type=local,dest={cache_to},mode=max"])
+    for name, value in (build_args or {}).items():
+        cmd.extend(["--build-arg", f"{name}={value}"])
     cmd.extend(["--file", str(dockerfile), str(context)])
     return subprocess.run(  # noqa: S603  # fixed argv list, never a shell string
         cmd, capture_output=True, timeout=timeout, check=False

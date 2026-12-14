@@ -562,6 +562,10 @@ def _empty_reuse_aliases() -> dict[str, tuple[int, int]]:
     return {}
 
 
+def _empty_str_set() -> set[str]:
+    return set()
+
+
 @dataclass
 class RenderContext:
     """Tracks accumulated Dockerfile state from preceding layers."""
@@ -590,6 +594,16 @@ class RenderContext:
     # the uid/gid may carry a different name, so these are only used to fail
     # ``switch_user()`` fast with the unambiguous numeric spelling.
     reuse_aliases: dict[str, tuple[int, int]] = field(default_factory=_empty_reuse_aliases)
+    # ``ARG`` names declared in the current stage, and those only declared by an
+    # ancestor stage. Buildah and classic Docker reset ``ARG`` scope at ``FROM``,
+    # so the two sets are kept apart to explain a missing declaration precisely.
+    stage_args: set[str] = field(default_factory=_empty_str_set)
+    inherited_args: set[str] = field(default_factory=_empty_str_set)
+    # Every ``ENV`` variable name in scope (from explicit ``Env`` layers and
+    # from layers that emit ``ENV`` directives), whatever its value or
+    # ``expand`` flag: an ``ENV`` shadows an ``ARG`` of the same name in every
+    # later ``RUN``.
+    env_names: set[str] = field(default_factory=_empty_str_set)
 
     @property
     def _safe_env_home(self) -> str | None:
@@ -796,7 +810,11 @@ class RenderContext:
         if self.switched_user is not None:
             return self.switched_user
         if self.current_user is not None:
-            return f"{self.current_user.uid}:{self.current_user.gid}"
+            directive = self.current_user.user_directive
+            # ``update()`` only promotes a switching account, so a deferred account
+            # never reaches here; root is what such a layer leaves active anyway.
+            if directive is not None:
+                return directive
         return "root"
 
     def cargo_registry(self) -> str:
@@ -890,6 +908,7 @@ class RenderContext:
                 if _reuse_emits_env_home(layer, self):
                     self.env_home_set = True
                     self.env_home = layer.effective_home
+                    self.env_names.add("HOME")
             else:
                 identity = _KnownUser(
                     uid=layer.uid,
@@ -902,16 +921,19 @@ class RenderContext:
                 # with switch=False the previously active user stays active.
                 self.known_users[layer.name] = identity
                 self.known_uids[layer.uid] = identity
-            if layer.switch:
+            if layer.user_directive is not None:
                 self.current_user = layer
                 self.switched_user = None
                 self.switched_home = None
                 self.has_selected_user = True
         elif isinstance(layer, Env):
+            self.env_names.update(layer.vars)
             if "HOME" in layer.vars:
                 raw_home = layer.vars["HOME"]
                 self.env_home_set = True
                 self.env_home = None if (layer.expand and "$" in raw_home) else raw_home
+        elif isinstance(layer, Arg):
+            self.stage_args.add(layer.name)
         elif isinstance(layer, SwitchUser):
             self._reject_reuse_aliases(layer.user)
             self.has_selected_user = True
@@ -930,6 +952,23 @@ class RenderContext:
             self.shell = layer.commands
         elif isinstance(layer, RustInstall):
             self.cargo_home = "/opt/cargo" if self.is_root else f"{self.home}/.cargo"
+            self.env_names.update(("CARGO_HOME", "RUSTUP_HOME", "PATH"))
+        elif isinstance(layer, AddPython):
+            self.env_names.update(("UV_PYTHON_INSTALL_DIR", "PATH", "VIRTUAL_ENV"))
+        elif isinstance(layer, UvPipInstall):
+            self.env_names.add("UV_LINK_MODE")
+        elif isinstance(layer, NvmInstall):
+            self.env_names.add("NVM_DIR")
+            if not self.is_root:
+                self.env_names.add("PATH")
+        elif isinstance(layer, PnpmInstall | PnpmSetup):
+            self.env_names.update(("PNPM_HOME", "PATH"))
+        elif isinstance(layer, BrewInstall):
+            self.env_names.add("PATH")
+        elif isinstance(layer, UvxInstall):
+            self.env_names.update(("UV_TOOL_DIR", "UV_TOOL_BIN_DIR"))
+            if not self.is_root:
+                self.env_names.add("PATH")
         elif isinstance(layer, SystemUpdate):
             self.inferred_distro = _PACKAGE_MANAGER_RENDERS[layer.manager].distro
         elif isinstance(layer, AptInstall | DnfInstall | PacmanInstall | ZypperInstall):
@@ -955,6 +994,11 @@ def build_render_context(
     parent = spec.parent_stage()
     if parent is not None:
         ctx = build_render_context(parent.spec, up_to=None, buildkit=buildkit)
+        # For cross-builder parity, ARG scope resets at FROM: what the parent
+        # declared is visible here only as inherited, even though BuildKit can
+        # inherit it and the parent's own RUN steps saw it directly.
+        ctx.inherited_args.update(ctx.stage_args)
+        ctx.stage_args.clear()
     else:
         ctx = RenderContext(buildkit=buildkit)
 
@@ -1332,19 +1376,42 @@ def _render_package_manager(
     ctx: RenderContext,
     *,
     packages: tuple[str, ...] | None,
+    no_cache: bool,
+    cache_bust_arg: str | None,
 ) -> list[str]:
-    """Render an install (with ``packages``) or a system update (``None``) as one atomic ``RUN``."""
+    """Render an install (with ``packages``) or a system update (``None``) as one atomic ``RUN``.
+
+    ``no_cache`` and ``cache_bust_arg`` are system-update options: the install
+    caller passes ``False`` and ``None`` because installs do not expose these
+    update-only controls.
+    """
     render = _PACKAGE_MANAGER_RENDERS[manager]
     if packages is None:
-        comment = f'# system_update("{manager}")'
+        comment = f'# system_update("{manager}"'
+        if no_cache:
+            comment += ", no_cache=True"
+        if cache_bust_arg is not None:
+            comment += f", cache_bust_arg={json.dumps(cache_bust_arg)}"
+        comment += ")"
     else:
         pkgs_repr = ", ".join(f'"{package}"' for package in packages)
         comment = f"# {manager}_install({pkgs_repr})"
-    mounts = [_cache_mount(target, ctx, root_only=True) for target in render.cache_mounts]
+    mounts = (
+        []
+        if no_cache
+        else [_cache_mount(target, ctx, root_only=True) for target in render.cache_mounts]
+    )
     # Every native-manager cache is a root-only system path, so the mounts are
-    # either all active (BuildKit) or all omitted (portable rendering).
+    # either all active (BuildKit) or all omitted (portable rendering, no_cache).
     cache_mounted = bool(mounts) and all(mounts)
     commands: list[str] = []
+    if cache_bust_arg is not None:
+        # Docker and BuildKit already include active in-stage ARG values in
+        # subsequent RUN cache keys; this leading no-op makes that cache-bust
+        # dependency explicit in the rendered RUN and avoids unused-ARG linter
+        # warnings. The explicit ``/bin/sh -c`` exec form below keeps it
+        # insulated from a custom SHELL.
+        commands.append(f': "${{{cache_bust_arg}}}"')
     if cache_mounted and render.prelude:
         commands.append(render.prelude)
     command = render.update if packages is None else render.install
@@ -1363,11 +1430,56 @@ def _render_package_manager(
 def _render_native_install(
     layer: AptInstall | DnfInstall | PacmanInstall | ZypperInstall, ctx: RenderContext
 ) -> list[str]:
-    return _render_package_manager(_native_install_manager(layer), ctx, packages=layer.packages)
+    return _render_package_manager(
+        _native_install_manager(layer),
+        ctx,
+        packages=layer.packages,
+        no_cache=False,
+        cache_bust_arg=None,
+    )
+
+
+def resolve_system_update_cache_bust_arg(layer: SystemUpdate, ctx: RenderContext) -> str | None:
+    """Return the cache-bust ``ARG`` name once it is usable in the current ``RUN``.
+
+    Shared by the eager :meth:`ImageSpec.apt_update` family and render-time
+    ``SystemUpdate`` rendering, so a layer built directly obeys the same rules as
+    one built through the fluent API. Returns ``None`` when no ARG was requested.
+    """
+    name = layer.cache_bust_arg
+    if name is None:
+        return None
+    if name not in ctx.stage_args:
+        if name in ctx.inherited_args:
+            raise SpecValidationError(
+                f"system_update cache_bust_arg {name!r} is declared with .arg() only in a "
+                "parent stage. Buildah and classic Docker (buildkit=False) reset ARG scope "
+                f"at FROM, so redeclare .arg({name!r}) in this stage before "
+                f"{layer.manager}_update()."
+            )
+        raise SpecValidationError(
+            f"system_update cache_bust_arg {name!r} is not declared in the current stage. "
+            f"Declare .arg({name!r}) before {layer.manager}_update()."
+        )
+    if name in ctx.env_names:
+        raise SpecValidationError(
+            f"system_update cache_bust_arg {name!r} is shadowed by an active ENV of the same "
+            "name: ENV overrides ARG inside RUN regardless of declaration order or expand, so "
+            "the build ARG would never reach the update. Rename the ENV variable or the "
+            "cache-bust ARG."
+        )
+    return name
 
 
 def _render_system_update(layer: SystemUpdate, ctx: RenderContext) -> list[str]:
-    return _render_package_manager(layer.manager, ctx, packages=None)
+    cache_bust_arg = resolve_system_update_cache_bust_arg(layer, ctx)
+    return _render_package_manager(
+        layer.manager,
+        ctx,
+        packages=None,
+        no_cache=layer.no_cache,
+        cache_bust_arg=cache_bust_arg,
+    )
 
 
 def _render_apk_install(layer: ApkInstall, ctx: RenderContext) -> list[str]:
@@ -2000,8 +2112,10 @@ def _user_comment(layer: User) -> str:
         comment += f", home={json.dumps(layer.home)}"
     if layer.shell is not None:
         comment += f", shell={json.dumps(layer.shell)}"
-    if not layer.switch:
+    if layer.switch is False:
         comment += ", switch=False"
+    elif layer.switch == "name":
+        comment += ', switch="name"'
     if layer.system:
         comment += ", system=True"
     if layer.on_conflict != "error":
@@ -2011,7 +2125,7 @@ def _user_comment(layer: User) -> str:
 
 def _reuse_emits_env_home(layer: User, ctx: RenderContext) -> bool:
     """A direct reuse emits ``ENV HOME`` only when no ``ENV HOME`` is active."""
-    return layer.on_conflict == "reuse" and layer.switch and not ctx.env_home_set
+    return layer.on_conflict == "reuse" and layer.switch is not False and not ctx.env_home_set
 
 
 def _render_user(layer: User, ctx: RenderContext) -> list[str]:
@@ -2073,8 +2187,8 @@ def _render_legacy_user(
             shell_arg=shell_arg,
         )
     lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
-    if layer.switch:
-        lines.append(f"USER {uid}:{gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
     return lines
 
 
@@ -2125,8 +2239,8 @@ def _render_system_user(
     else:
         user_cmd = f"if ! {user_exists}; then {create_cmd}; fi"
     lines = [_user_comment(layer), _posix_run(f"{group_cmd} && {user_cmd}", ctx)]
-    if layer.switch:
-        lines.append(f"USER {uid}:{gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
     return lines
 
 
@@ -2146,8 +2260,8 @@ def _render_reuse_user(
         system=layer.system,
     )
     lines = [_user_comment(layer), _posix_run(setup, ctx)]
-    if layer.switch:
-        lines.append(f"USER {layer.uid}:{layer.gid}")
+    if (directive := layer.user_directive) is not None:
+        lines.append(f"USER {directive}")
         if _reuse_emits_env_home(layer, ctx):
             home = format_directive_value(layer.effective_home, expand=False)
             lines.append(f"ENV HOME={home}")

@@ -246,9 +246,28 @@ class SystemUpdate(Layer):
     A typed layer rather than raw ``run_commands`` so rendering owns the
     per-manager update command and cache mounts, and ``RenderContext`` can infer
     the base image's distro family from the manager.
+
+    ``no_cache=True`` drops the BuildKit cache mounts and the cache-enabling
+    preludes, so the update runs as a self-cleaning unmounted layer that keeps
+    the base image's own cache-cleanup hooks. This is not retroactive when an
+    earlier layer already removed a hook, and offline rendering cannot inspect an
+    external base image's package-manager configuration.
+    ``cache_bust_arg`` names an ``ARG`` already declared in the current stage:
+    Docker and BuildKit include active in-stage ``ARG`` values in subsequent
+    ``RUN`` cache keys, and the rendered ``RUN`` leads with a ``: "${NAME}"``
+    no-op to make that dependency explicit. A new builder value re-runs the
+    update (and subsequent ``RUN`` steps in the stage) while every layer
+    rendered before the declaration stays cached, so declare the ``ARG``
+    directly above the update. Active ``ENV`` variables from explicit ``.env()``
+    layers or earlier renderers are rejected because ``ENV`` shadows ``ARG``
+    inside ``RUN``; offline rendering cannot inspect an external base image's
+    ``Config.Env``, so choose a dedicated token name not set by the base image.
     """
 
     manager: PackageManager
+    _: KW_ONLY
+    no_cache: bool = False
+    cache_bust_arg: str | None = None
 
     def __post_init__(self) -> None:
         if self.manager not in PACKAGE_MANAGERS:
@@ -256,6 +275,9 @@ class SystemUpdate(Layer):
             raise SpecValidationError(
                 f"system_update manager must be one of {valid} — got {self.manager!r}"
             )
+        validate_bool(self.no_cache, field="system_update no_cache")
+        if self.cache_bust_arg is not None:
+            validate_env_key(self.cache_bust_arg, field="system_update cache_bust_arg")
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1065,11 @@ class Chown(Layer):
 type UserConflictPolicy = Literal["error", "reuse"]
 _USER_CONFLICT_POLICIES: Final[tuple[str, ...]] = get_args(UserConflictPolicy.__value__)
 
+# How ``.user()`` spells the emitted ``USER`` directive: the numeric ``uid:gid``
+# by default, an explicit ``"numeric"`` spelling of that default, or the named
+# account with ``"name"``.
+type UserSwitch = bool | Literal["numeric", "name"]
+
 
 @dataclass(frozen=True)
 class User(Layer):
@@ -1058,6 +1085,12 @@ class User(Layer):
     the caller's numeric ids used verbatim. ``on_conflict="reuse"`` accepts a
     uid/gid the base image already occupies and reuses that account instead of
     failing closed.
+
+    ``switch`` selects the ``USER`` spelling: ``True`` (and the canonical
+    ``"numeric"`` alias) emits ``USER <uid>:<gid>``, ``"name"`` emits
+    ``USER <name>``, and ``False`` emits no directive. The numeric uid and gid
+    still drive mount ownership, home resolution, and ``BuiltImage`` metadata in
+    every mode.
     """
 
     uid: int
@@ -1067,7 +1100,7 @@ class User(Layer):
     create_home: bool = True
     home: str | None = None
     shell: str | None = None
-    switch: bool = True
+    switch: UserSwitch = True
     _: KW_ONLY
     system: bool = False
     on_conflict: UserConflictPolicy = "error"
@@ -1078,13 +1111,43 @@ class User(Layer):
         validate_name(self.name, field="user name")
         validate_bool(self.alpine, field="user alpine")
         validate_bool(self.create_home, field="user create_home")
-        validate_bool(self.switch, field="user switch")
+        # ``"numeric"`` is an alias for the default; canonicalizing it here means
+        # equality, comments, rendering, and content hashes cannot tell the two
+        # apart. Matching ``bool()`` first keeps integers such as ``1`` from being
+        # accepted through ``1 == True``, and the default arm is the runtime type
+        # boundary for values the annotation does not cover.
+        match self.switch:
+            case bool():
+                pass
+            case "numeric":
+                object.__setattr__(self, "switch", True)
+            case "name":
+                pass
+            case _:
+                raise SpecValidationError(
+                    "user switch must be a bool, 'numeric', or 'name', got "
+                    f"{type(self.switch).__name__}: {self.switch!r}"
+                )
         validate_bool(self.system, field="user system")
         if self.on_conflict not in _USER_CONFLICT_POLICIES:
             valid = ", ".join(repr(policy) for policy in _USER_CONFLICT_POLICIES)
             raise SpecValidationError(
                 f"user on_conflict must be one of {valid} — got {self.on_conflict!r}"
             )
+        if self.switch == "name":
+            if self.on_conflict == "reuse":
+                raise SpecValidationError(
+                    'user(..., switch="name") cannot be combined with on_conflict="reuse": '
+                    "the reused account may carry a different name, so USER would not match "
+                    'it. Create the account with switch="name", or activate the reused '
+                    'account by numeric id with .switch_user("uid:gid").'
+                )
+            if self.name.isdigit():
+                raise SpecValidationError(
+                    f"user name {self.name!r} is all digits, which Docker parses as a uid in a "
+                    'USER directive rather than a username. Pass switch="numeric" (or the '
+                    "default True) to emit USER uid:gid, or choose a name that is not all digits."
+                )
         if self.home is not None:
             validate_abs_fs_path(self.home, field="user home")
             if self.create_home and posixpath.normpath(self.home).lstrip("/") == "":
@@ -1099,6 +1162,19 @@ class User(Layer):
     def effective_home(self) -> str:
         """The home used for account creation and direct-reuse ``ENV HOME``."""
         return self.home if self.home is not None else f"/home/{self.name}"
+
+    @property
+    def user_directive(self) -> str | None:
+        """The argument after ``USER`` for this account, or ``None`` when deferred.
+
+        Single source of truth for the three user renderers and for restoring the
+        active user after a ``.chown()`` root sandwich (including across stages).
+        """
+        if self.switch is False:
+            return None
+        if self.switch == "name":
+            return self.name
+        return f"{self.uid}:{self.gid}"
 
 
 @dataclass(frozen=True)
@@ -1825,7 +1901,16 @@ def _layer_base_payload(
         case ZypperInstall():
             return {"type": "zypper_install", "packages": list(layer.packages)}
         case SystemUpdate():
-            return {"type": "system_update", "manager": layer.manager}
+            system_update_payload: dict[str, Any] = {
+                "type": "system_update",
+                "manager": layer.manager,
+            }
+            # Omit defaults so every pre-existing spec keeps its canonical hash.
+            if layer.no_cache:
+                system_update_payload["no_cache"] = True
+            if layer.cache_bust_arg is not None:
+                system_update_payload["cache_bust_arg"] = layer.cache_bust_arg
+            return system_update_payload
         case AurInstall():
             return {"type": "aur_install", "packages": list(layer.packages)}
         case UvPipInstall():
@@ -1931,8 +2016,10 @@ def _layer_base_payload(
                 user_payload["home"] = layer.home
             if layer.shell is not None:
                 user_payload["shell"] = layer.shell
-            if not layer.switch:
-                user_payload["switch"] = False
+            # ``switch="numeric"`` canonicalizes to ``True`` at construction, so
+            # only a deferred or named switch is a non-default payload value.
+            if layer.switch is not True:
+                user_payload["switch"] = layer.switch
             if layer.system:
                 user_payload["system"] = True
             if layer.on_conflict != "error":

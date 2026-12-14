@@ -2349,9 +2349,11 @@ rather than running directly without recreating the build context.
 > and sensitive `--cache-from`/`--cache-to`/`--output`/`--provenance`/`--sbom`
 > option values. Build stderr and `BuildError` diagnostics scrub `build_args`
 > values (including `--build-arg KEY=VALUE`, `KEY=VALUE`, `ARG KEY=VALUE`, and
-> JSON forms), sensitive `DockerTarget.labels` and `RegistryTarget.labels`, the
-> `extra_tags` references both targets publish, and
-> credential-shaped Buildx CSV values;
+> JSON forms), sensitive `DockerTarget.labels` and `RegistryTarget.labels`,
+> credential-shaped Buildx CSV values, and `extra_tags` references whose tag
+> spells a value the build already treats as sensitive from another channel
+> (`ENV`, `ARG`, `build_args`, or a sensitive label), including inside the
+> multi-name `name=` field of the Buildx `--output` record;
 > bare `ENV`/`ARG` values echoed outside directive lines are scrubbed when the
 > variable name contains, ASCII case-insensitively, one of `secret`, `token`,
 > `key`, `pass`, `pwd`, `cred`, `auth`, `private`, `cert`, `dsn`, or `cookie`
@@ -2363,6 +2365,11 @@ rather than running directly without recreating the build context.
 > (excluding `org.opencontainers.image.authors`) are redacted, so standard OCI
 > metadata such as version tags, 40-character git SHAs, repository URLs, and
 > author strings stay intact in build logs.
+>
+> An `extra_tags` alias the build has no other reason to treat as sensitive stays
+> readable in `containerspec.build.pushed`, `containerspec.build.complete`, and
+> Buildx argv, because the published tags are the audit trail of which references
+> a push updated. `extra_tags` is not a secret channel.
 
 `BuildError` is also raised by backends for unsupported output types (e.g.
 `BuildahBackend` with `output_type="docker"`, or `DockerBackend` with a

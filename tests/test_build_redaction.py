@@ -1028,13 +1028,46 @@ class TestBuildSecretRedaction:
         cmd = exc_info.value.cmd
         assert cmd is not None
         output = cmd[cmd.index("--output") + 1]
-        # The multi-name record keeps its whole-field CSV quoting and drops the
-        # sensitive alias while retaining the references around it.
+        # The alias is a known secret through the spec's ENV, so the multi-name
+        # record keeps its whole-field CSV quoting and masks it while retaining
+        # the references around it.
         assert output == (
             'type=image,"name=registry.example.com/app:v1,registry.example.com/app:<redacted>,'
             'registry.example.com/app:latest",push=true'
         )
         assert_no_secret_in_logs(caplog, (alias_secret,))
+
+    @pytest.mark.asyncio
+    async def test_registry_extra_tags_that_are_not_known_secrets_stay_readable(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+        target = RegistryTarget(
+            "registry.example.com/app", tag="v1", extra_tags=("release-candidate", "latest")
+        )
+        proc_fail = make_proc(returncode=1, stderr=b"push failed\n")
+        expected_output = (
+            'type=image,"name=registry.example.com/app:v1,'
+            'registry.example.com/app:release-candidate,registry.example.com/app:latest",push=true'
+        )
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(target, backend=BuildKitBackend())
+
+        cmd = exc_info.value.cmd
+        assert cmd is not None
+        # Published aliases are the audit trail of which references a push
+        # updated, so only values the build already treats as sensitive are
+        # masked; a tag it has no other reason to mask stays readable.
+        assert expected_output in cmd
+        (failure,) = log_records(caplog, "containerspec.build.failed")
+        logged_cmd = getattr(failure, "cmd", None)
+        assert logged_cmd is not None
+        assert expected_output in logged_cmd
 
     @pytest.mark.asyncio
     async def test_sensitive_registry_extra_tags_are_redacted_from_pushed_and_complete_events(

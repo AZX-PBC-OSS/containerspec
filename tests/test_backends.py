@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import os
 import re
@@ -80,6 +81,30 @@ def rootless_buildah() -> Iterator[None]:
         BuildahBackend, "requires_unshare", new_callable=PropertyMock, return_value=True
     ):
         yield
+
+
+class TestBuildBackendContract:
+    @pytest.mark.parametrize(
+        ("backend_type", "expected_tail"),
+        [
+            pytest.param(BuildBackend, ("metadata_file", "extra_tags"), id="protocol"),
+            pytest.param(BuildKitBackend, ("metadata_file", "extra_tags"), id="buildkit"),
+            pytest.param(BuildahBackend, ("metadata_file", "extra_tags"), id="buildah"),
+            pytest.param(DockerBackend, ("metadata_file", "extra_tags", "client"), id="docker"),
+        ],
+    )
+    def test_extra_tags_keyword_only_position_and_default(
+        self,
+        backend_type: type[BuildBackend],
+        expected_tail: tuple[str, ...],
+    ) -> None:
+        parameters = inspect.signature(backend_type.solve_and_export).parameters
+        extra_tags = parameters["extra_tags"]
+
+        assert tuple(parameters)[-len(expected_tail) :] == expected_tail
+        assert extra_tags.kind is inspect.Parameter.KEYWORD_ONLY
+        assert extra_tags.default == ()
+        assert get_type_hints(backend_type.solve_and_export)["extra_tags"] == Sequence[str]
 
 
 class TestFakeBackend:
@@ -1006,7 +1031,7 @@ class TestBuildKitImageExport:
                 output_path=None,
                 labels={},
                 pull=False,
-                extra_tags=extra_tags,  # type: ignore[arg-type]
+                extra_tags=extra_tags,  # type: ignore[arg-type]  # runtime type boundary
             )
 
         write_temp.assert_not_called()
@@ -1039,7 +1064,7 @@ class TestBuildKitImageExport:
                 output_path=None,
                 labels={},
                 pull=False,
-                extra_tags=extra_tags,  # type: ignore[arg-type]
+                extra_tags=extra_tags,  # type: ignore[arg-type]  # runtime type boundary
             )
 
         write_temp.assert_not_called()

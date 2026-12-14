@@ -1104,7 +1104,7 @@ async def execute_build(
     before staging. The single-manifest rule (``oci_mediatypes=False`` requires
     disabled attestations) is checked in the same pre-staging window. Effective
     ``extra_tags`` are forwarded to the backend export as full references, so
-    one push publishes every tag, and reported on
+    one push publishes every tag. The tags are reported on
     ``containerspec.build.pushed`` and ``containerspec.build.complete`` without
     ever needing a Docker client. A ``DockerTarget`` build also resolves its tag
     through ``resolve_tag()``; an
@@ -1116,8 +1116,8 @@ async def execute_build(
     ``extra_tags`` applies them to the image a cache hit returns, on a worker
     thread leasing the client, before the hit is reported; a tagging failure is a
     build failure. ``containerspec.build.cache_hit`` and
-    ``containerspec.build.complete`` carry the redacted extra aliases only when
-    the target declares effective ones.
+    ``containerspec.build.complete`` carry the extra aliases through output
+    redaction only when the target declares effective ones.
 
     Blocking Docker client, digest lookup, cache check, and build-context
     staging operations are offloaded to leased worker threads so concurrent

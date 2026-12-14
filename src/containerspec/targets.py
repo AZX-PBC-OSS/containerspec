@@ -700,10 +700,12 @@ def _filter_effective_extra_tags(
 
 
 def extra_tag_log_fields(extra_tags: Sequence[str], *, repository: str) -> dict[str, Any]:
-    """Return the redacted full references for a target's effective extra tags.
+    """Return the full references for a target's effective extra tags, redacted as text.
 
     Empty when nothing applies, so callers spread the result into a log record
-    without emitting an empty ``extra_tags`` field.
+    without emitting an empty ``extra_tags`` field. Values are substituted only
+    when the build already treats them as sensitive, so the references stay
+    readable as the audit trail of which tags a push published.
     """
     if not extra_tags:
         return {}

@@ -2572,9 +2572,10 @@ class ImageSpec:
         and ``extra_tags`` never enters ``content_hash()``, ``spec_hash``, or the
         resolved tag. Buildx publishes the names one after another when the
         build finalizes, so a failed or cancelled push can leave a subset of the
-        tags updated and ContainerSpec performs no rollback. The redacted extra
+        tags updated and ContainerSpec performs no rollback. The extra
         references appear on ``containerspec.build.pushed`` and
-        ``containerspec.build.complete``.
+        ``containerspec.build.complete``, each masked where the tag spells a
+        value the build already treats as sensitive.
 
         A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is
         explicit and ``{name}:sha-{hash[:16]}`` otherwise. An explicit tag is a

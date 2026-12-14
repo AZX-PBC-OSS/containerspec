@@ -100,8 +100,11 @@ daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see
 
 `RegistryTarget` returns a `PushedImage` with the full pushed reference `tag`,
 the manifest or image-index `digest` read and validated from an isolated Buildx
-`--metadata-file`, a pullable `digest_ref` (`{name}@{digest}`), and the
-16-character `spec_hash` the image was built from. The built-in backends push
+`--metadata-file`, the manifest `media_type` the builder reported (or `None`
+when it reported none), a pullable `digest_ref` (`{name}@{digest}`), and the
+16-character `spec_hash` the image was built from. A present but malformed
+descriptor or media type fails the build instead of being treated as `None`.
+The built-in backends push
 only through `BuildKitBackend`; `auto_detect_backend()` raises an actionable
 `BuildError` rather than falling back to Buildah or the classic Docker builder,
 and a push is never served from ContainerSpec's local cache. `RegistryTarget`
@@ -109,7 +112,10 @@ does not open a Docker client (`needs_client=False`), so `pin_digest=True`
 degrades to the tag string unless `resolved_digests=` or `client=` is supplied.
 Omit `tag=` to push as `sha-{hash[:16]}`; `oci_mediatypes=False` forces a single
 Docker v2 manifest and therefore requires
-`BuildKitBackend(provenance=False, sbom=False)`, while enabling `provenance` or
+`BuildKitBackend(provenance=False, sbom=False)`, and a push that reports an
+image index or Docker manifest list anyway (for example from a build that sets
+`BUILDKIT_MULTI_PLATFORM`) fails with `BuildError` after the registry has
+already received it, while enabling `provenance` or
 `sbom` (`True` or an attribute string) is supported only for `RegistryTarget`
 and `OciTarget` (rejected on `DockerTarget` and `FirecrackerRootfsTarget`) and
 bypasses local target caching without changing `content_hash()` or `tag()`

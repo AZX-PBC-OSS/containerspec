@@ -308,7 +308,7 @@ Passing a bare string is a shortcut for `DockerTarget(name=...)`.
 | Target | Constructor | Result type | Fields |
 |--------|-------------|-------------|--------|
 | `DockerTarget` | `DockerTarget(name, labels=None, *, tag=None, extra_tags=(), attach_spec_label=True)` (or `build("name")`) | `BuiltImage` | `tag`, `digest`, `hf_home`, `uid`, `cached` |
-| `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True)` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached` |
+| `RegistryTarget` | `RegistryTarget(name, tag=None, oci_mediatypes=None, labels=None, attach_spec_label=True)` | `PushedImage` | `tag`, `digest`, `digest_ref`, `spec_hash`, `hf_home`, `uid`, `cached`, `media_type` |
 | `FirecrackerRootfsTarget` | `FirecrackerRootfsTarget(path, size_mb=1024, converter="mke2fs", converter_image="oci2rootfs:latest")` | `FirecrackerRootfs` | `path`, `hash`, `size_mb`, `cached` |
 | `OciTarget` | `OciTarget(path)` | `OciArtifact` | `path`, `hash`, `cached` |
 
@@ -378,17 +378,22 @@ not support `output_type="docker"`.
 for the push, and `digest_ref` pins that digest as `{name}@{digest}` for
 reproducible deploys; `spec_hash` is the 16-character content hash the image was
 built from (the same value `content_hash()[:16]` returns for the same inputs).
-`hf_home` and `uid` follow the same enrichment and `None` semantics as
-`BuiltImage`. A `RegistryTarget` push is never served from ContainerSpec's local
-target cache, so those results always report `cached=False`.
+`media_type` is the manifest media type the builder reported for the push, or
+`None` when it reported none (older Buildx releases and custom backends may omit
+`containerimage.descriptor`), so a caller can tell a single image manifest from
+an image index without querying the registry. A present but malformed descriptor
+or media type fails the build instead of being treated as `None`. `hf_home` and
+`uid` follow the same enrichment and `None` semantics as `BuiltImage`. A `RegistryTarget` push is
+never served from ContainerSpec's local target cache, so those results always
+report `cached=False`.
 
 ## Push to a registry
 
 `RegistryTarget` pushes the built image straight to an OCI registry instead of
-loading it into the local Docker daemon. The digest is read back from an
-isolated, bounded Buildx `--metadata-file` that is removed on success, error,
-and cancellation, so callers get a verified, immutable reference rather than a
-tag they would have to resolve themselves:
+loading it into the local Docker daemon. The digest and manifest media type are
+read back from an isolated, bounded Buildx `--metadata-file` that is removed on
+success, error, and cancellation, so callers get a verified, immutable reference
+rather than a tag they would have to resolve themselves:
 
 ```python
 import asyncio
@@ -411,6 +416,7 @@ pushed = asyncio.run(
 print(pushed.tag)  # registry.example.com/team/app:1.4.0
 print(pushed.digest)  # sha256:...
 print(pushed.digest_ref)  # registry.example.com/team/app@sha256:...
+print(pushed.media_type)  # application/vnd.docker.distribution.manifest.v2+json
 ```
 
 - **Backend**: through the built-in backends, a registry push runs only on
@@ -425,7 +431,11 @@ print(pushed.digest_ref)  # registry.example.com/team/app@sha256:...
   forces OCI media types, and `False` forces a single Docker v2 manifest. A
   single manifest cannot carry attestations, so `oci_mediatypes=False` requires
   `BuildKitBackend(provenance=False, sbom=False)` and fails with
-  `SpecValidationError` otherwise.
+  `SpecValidationError` otherwise. Because a push cannot be undone, the result
+  is also checked after the push: when the builder reports an image index or
+  Docker manifest list media type, `oci_mediatypes=False` fails with
+  `BuildError` naming that media type and warning that the image may already be
+  in the registry as an index.
 - **Attestations**: `BuildKitBackend(provenance=..., sbom=...)` controls the
   Buildx attestation flags. Enabling `provenance` or `sbom` (`True` or an
   attribute string) is supported only for `RegistryTarget` and `OciTarget`

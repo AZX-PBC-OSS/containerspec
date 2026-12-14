@@ -35,6 +35,7 @@ from containerspec.validation import (
     validate_no_cache_filter,
     validate_npm_version,
     validate_oci_digest,
+    validate_oci_media_type,
     validate_octal_mode,
     validate_package,
     validate_parents_copy_src,
@@ -161,6 +162,65 @@ def test_registered_digest_error_names_algorithm_and_length(
 def test_oci_digest_error_names_the_field() -> None:
     with pytest.raises(ValueError, match="resolved digest for 'base'"):
         validate_oci_digest("sha256:no", field="resolved digest for 'base'")
+
+
+_VALID_MEDIA_TYPES = [
+    pytest.param("application/vnd.oci.image.manifest.v1+json", id="oci-image-manifest"),
+    pytest.param("application/vnd.oci.image.index.v1+json", id="oci-image-index"),
+    pytest.param(
+        "application/vnd.docker.distribution.manifest.list.v2+json", id="docker-manifest-list"
+    ),
+    pytest.param("text/plain", id="plain"),
+    pytest.param("a/b", id="single-character-sides"),
+    pytest.param("Application/VND.OCI.Image.Index.V1+JSON", id="preserved-casing"),
+    pytest.param("vendor!name#with$restricted^chars/a.b+c-d_e", id="restricted-characters"),
+    pytest.param(f"{'a' * 127}/{'b' * 127}", id="longest-allowed-sides"),
+]
+
+_INVALID_MEDIA_TYPES = [
+    pytest.param(None, "must be a str", id="none"),
+    pytest.param(123, "must be a str", id="int"),
+    pytest.param(b"text/plain", "must be a str", id="bytes"),
+    pytest.param("", "Invalid", id="empty"),
+    pytest.param("   ", "Invalid", id="whitespace"),
+    pytest.param("text", "Invalid", id="missing-separator"),
+    pytest.param("/plain", "Invalid", id="missing-type"),
+    pytest.param("text/", "Invalid", id="missing-subtype"),
+    pytest.param("text/plain/extra", "Invalid", id="extra-separator"),
+    pytest.param("text/plain; charset=utf-8", "Invalid", id="mime-parameters"),
+    pytest.param("text /plain", "Invalid", id="space-in-type"),
+    pytest.param("text/pla in", "Invalid", id="space-in-subtype"),
+    pytest.param("text/plain\n", "Invalid", id="trailing-newline"),
+    pytest.param("text/plain\x00", "Invalid", id="nul-character"),
+    pytest.param("téxt/plain", "Invalid", id="non-ascii-type"),
+    pytest.param("text/pläin", "Invalid", id="non-ascii-subtype"),
+    pytest.param(f"{'a' * 128}/plain", "Invalid", id="type-too-long"),
+    pytest.param(f"text/{'b' * 128}", "Invalid", id="subtype-too-long"),
+    pytest.param("text/plain(comment)", "Invalid", id="comment-syntax"),
+]
+
+
+@pytest.mark.parametrize("media_type", _VALID_MEDIA_TYPES)
+def test_accepts_a_valid_media_type_verbatim(media_type: str) -> None:
+    assert validate_oci_media_type(media_type) == media_type
+
+
+@pytest.mark.parametrize(("media_type", "match"), _INVALID_MEDIA_TYPES)
+def test_rejects_an_invalid_media_type(media_type: Any, match: str) -> None:
+    with pytest.raises(SpecValidationError, match=match):
+        validate_oci_media_type(media_type)
+
+
+def test_media_type_error_never_echoes_the_value() -> None:
+    secret = "registry-token-0123456789/plain; charset=utf-8"
+
+    with pytest.raises(SpecValidationError) as exc_info:
+        validate_oci_media_type(secret, field="containerimage.descriptor.mediaType")
+
+    message = str(exc_info.value)
+    assert "containerimage.descriptor.mediaType" in message
+    assert secret not in message
+    assert "registry-token" not in message
 
 
 @pytest.mark.parametrize("ref", _VALID_IMAGE_REFS)

@@ -565,11 +565,13 @@ _REGISTRY_PORT = 5000
 _REGISTRY_NETWORK_ALIAS = "registry"
 _REGISTRY_READY_TIMEOUT_SECONDS = 60
 _DOCKER_V2_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
+_DOCKER_MANIFEST_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 _OCI_IMAGE_INDEX = "application/vnd.oci.image.index.v1+json"
 _MANIFEST_ACCEPT = (
     _OCI_IMAGE_INDEX,
     "application/vnd.oci.image.manifest.v1+json",
     _DOCKER_V2_MANIFEST,
+    _DOCKER_MANIFEST_LIST,
 )
 
 

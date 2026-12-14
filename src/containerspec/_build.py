@@ -1617,5 +1617,7 @@ async def execute_build(
         }
         if isinstance(result, PushedImage):
             complete_extra["digest_ref"] = redact_text(result.digest_ref)
+            if result.media_type is not None:
+                complete_extra["media_type"] = redact_text(result.media_type)
         logger.info("containerspec.build.complete", extra=complete_extra)
         return result

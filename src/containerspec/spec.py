@@ -2553,11 +2553,16 @@ class ImageSpec:
 
         A ``RegistryTarget`` pushes one image to an OCI registry instead of
         loading it locally and returns a ``PushedImage`` whose ``digest`` was
-        verified from the builder's metadata file. Stage-aware enrichment applies
-        to it exactly as for ``BuiltImage``. A built-in backend that cannot push
+        verified from the builder's metadata file and whose ``media_type``
+        reports the manifest media type the builder published (``None`` when it
+        reported none). A present but malformed descriptor or media type fails
+        the build instead of being treated as ``None``. Stage-aware enrichment
+        applies to it exactly as for ``BuiltImage``. A built-in backend that cannot push
         (``BuildahBackend`` or ``DockerBackend``) and an
         ``oci_mediatypes=False`` single-manifest request without disabled
-        attestations fail closed before staging.
+        attestations fail closed before staging, and an
+        ``oci_mediatypes=False`` push that reports an image index or Docker
+        manifest list fails closed after the push.
 
         A ``DockerTarget`` tags the local image ``{name}:{tag}`` when ``tag`` is
         explicit and ``{name}:sha-{hash[:16]}`` otherwise. An explicit tag is a

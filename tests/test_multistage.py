@@ -1677,8 +1677,9 @@ class TestDockerfileSpec:
                 resolved_digests={"alpine:3.20": _sha256_digest("ab")}
             )
 
+    @pytest.mark.parametrize("strict", [False, True])
     async def test_a_pinned_dockerfile_round_trips_through_load_dockerfile_pins(
-        self, tmp_path: Path
+        self, tmp_path: Path, strict: bool
     ) -> None:
         _, _, api, worker = _shared_target_graph()
         df = DockerfileSpec.from_stages(api, worker)
@@ -1686,7 +1687,7 @@ class TestDockerfileSpec:
         dockerfile = tmp_path / "Dockerfile"
         dockerfile.write_text(df.to_dockerfile(resolved_digests=pins), encoding="utf-8")
 
-        loaded = load_dockerfile_pins(dockerfile)
+        loaded = load_dockerfile_pins(dockerfile, strict=strict)
 
         assert loaded == pins
         assert df.stage("api").spec.content_hash(resolved_digests=loaded) == api.spec.content_hash(

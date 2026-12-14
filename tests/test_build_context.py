@@ -2132,16 +2132,21 @@ class TestStagedContextIgnore:
         (vendor / "lib.py").write_text("x = 1\n")
         os.chmod(vendor, 0o555)  # noqa: S103  # test fixture for read-only directory
 
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
-            str(src), "/app", ignore=["/*", "!/vendor"]
-        )
-        ctx, df = spec._prepare_build_context()
         try:
-            staged_root = Path(ctx) / _copy_targets(df)["/app"]
-            assert (staged_root / "vendor" / "lib.py").read_text() == "x = 1\n"
-            assert stat.S_IMODE((staged_root / "vendor").stat().st_mode) == 0o555
+            spec = ImageSpec.from_registry("python:3.12", pin_digest=False).copy(
+                str(src), "/app", ignore=["/*", "!/vendor"]
+            )
+            ctx, df = spec._prepare_build_context()
+            try:
+                staged_root = Path(ctx) / _copy_targets(df)["/app"]
+                assert (staged_root / "vendor" / "lib.py").read_text() == "x = 1\n"
+                assert stat.S_IMODE((staged_root / "vendor").stat().st_mode) == 0o555
+            finally:
+                remove_tree(ctx)
         finally:
-            remove_tree(ctx)
+            # The source tree is the pytest temporary directory, so a read-only
+            # vendor directory there blocks the run's own temporary cleanup.
+            vendor.chmod(0o755)
 
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
     def test_special_file_in_directory_is_rejected_with_explicit_hash(self, tmp_path: Path) -> None:

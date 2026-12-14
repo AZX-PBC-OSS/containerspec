@@ -2307,6 +2307,43 @@ FROM python:3.12-slim@sha256:...
 COPY --from=tools /bin/tool /usr/local/bin/tool
 ```
 
+#### Verifying pin completeness
+
+Reading pins skips whatever the file does not pin. A CI or release gate that
+requires every external image to be digest-pinned can pass `strict=True` to
+either loader and fail closed instead:
+
+```python
+from containerspec import SpecValidationError, load_dockerfile_pins
+
+try:
+    pins = load_dockerfile_pins("Dockerfile", strict=True)
+except SpecValidationError as error:
+    raise SystemExit(f"incomplete image pins: {error}") from error
+```
+
+`strict=True` requires a digest on every `FROM` image, `COPY --from=` source,
+and `RUN --mount=type=bind|cache,from=` source, and exempts `scratch` and
+stages defined strictly earlier in the file: by name, case-insensitively, or on
+`COPY --from` and `RUN --mount` by an ASCII stage index below the number of
+stages already defined. An empty or omitted mount `from=` needs no image pin,
+and neither do non-source mount types such as `secret`, `ssh`, and `tmpfs`.
+`FROM` takes no numeric exemption because it names the image a stage is built
+from. Self-references, forward references, and out-of-range indices fail with
+the line that named them, as does reusing an
+image pinned earlier in the file without its digest, which reports both the
+earlier line and its digest. Conflicting repeated `RUN --mount` `from=` values
+fail closed unless every non-empty value is provably an earlier stage or
+`scratch`. The default `strict=False` reads exactly the pins it read before.
+
+Three reference sites are decided by whoever runs the build rather than by the
+file, so they stay outside what the loader can prove: a named build context
+passed to `docker buildx build --build-context`, a reference interpolated from
+an `$ARG` or environment variable, and an `ONBUILD` instruction. A
+named-context or variable reference fails closed like any other unpinned
+reference; `ONBUILD` stays ignored, because `docker build` only evaluates it in
+the downstream image.
+
 ## Error handling and debugging
 
 Invalid caller input — spec, layer, mount, target, option, stage-graph, digest, ignore, and path

@@ -12,6 +12,11 @@ heredoc bodies. Keys keep the caller's spelling before the ``@`` because that is
 the spelling rendering looks up in ``resolved_digests``. Calling
 :func:`match_dockerfile_pin` selects the key a repository and tag pattern name,
 which is what a policy pinning exact tags needs after a tag bump.
+
+Both loaders read pins by default and, with ``strict=True``, additionally
+verify that every one of those three sites is pinned or provably local, so a
+release pipeline can fail closed on an unpinned image instead of silently
+skipping it.
 """
 
 from __future__ import annotations
@@ -22,14 +27,16 @@ import os
 import re
 import shlex
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
 from containerspec.validation import (
     SpecValidationError,
+    validate_bool,
     validate_image_ref,
     validate_repo_name,
+    validate_stage_name,
     validate_tagged_image_ref,
 )
 
@@ -64,8 +71,13 @@ _MOUNT_TYPES_WITH_SOURCE: Final[frozenset[str]] = frozenset({"bind", "cache"})
 # ``$(...)`` command substitution (which sits inside a word).
 _SHELL_OPERATORS: Final[frozenset[str]] = frozenset({";", "&", "|", "(", ")", "<", ">"})
 
+# A stage referred to by position in ``COPY --from=`` and ``RUN --mount`` uses
+# ASCII digits only; ``str.isdigit`` would also accept non-ASCII digits, which
+# Docker never reads as a stage index.
+_STAGE_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]+", re.ASCII)
 
-def parse_dockerfile_pins(text: str) -> dict[str, str]:
+
+def parse_dockerfile_pins(text: str, *, strict: bool = False) -> dict[str, str]:
     """Extract the digest pins from Dockerfile text into a ``resolved_digests`` mapping.
 
     Reads ``@<digest>`` pins from ``FROM``, ``COPY --from=<image>``, and
@@ -92,20 +104,41 @@ def parse_dockerfile_pins(text: str) -> dict[str, str]:
     image a named stage (``FROM tool:1.2@sha256:... AS tool``) and copy from the
     stage rather than mounting the image directly.
 
+    The three reference sites above are the ones a Dockerfile alone determines.
+    A named build context supplied with ``--build-context``, a reference built
+    from an ``$ARG`` or environment variable, and an ``ONBUILD`` instruction are
+    decided by the caller of the build, not by the file, so ``strict=True``
+    fails closed on a named-context or variable reference instead of guessing a
+    digest, and keeps ignoring ``ONBUILD``.
+
     Args:
         text: Dockerfile contents.
+        strict: Verify that every external image reference is digest-pinned
+            instead of skipping the ones that are not. ``False`` (the default)
+            reads whatever pins the file holds. ``True`` requires a digest on
+            every ``FROM`` image, ``COPY --from=`` source, and
+            ``RUN --mount=type=bind|cache`` source, and exempts only ``scratch``
+            and stages defined strictly earlier in the file: by name,
+            case-insensitively, or on ``COPY``/``RUN --mount`` by an ASCII stage
+            index below the number of earlier stages. ``FROM`` takes no numeric
+            exemption, since it names the image a stage is built from.
 
     Returns:
         Image reference to OCI digest, in the order the pins first appear.
 
     Raises:
         TypeError: If ``text`` is not a :class:`str`.
-        SpecValidationError: If the text pins one image to two different
-            digests, names a malformed or nameless pinned reference, repeats or
-            leaves a ``COPY --from`` value empty, leaves a ``RUN --mount``
-            specification empty or malformed, repeats ``RUN --mount`` ``from=``
-            with conflicting values involving a pinned reference, or opens a
-            heredoc it never closes.
+        SpecValidationError: If ``strict`` is not a :class:`bool`, the text pins
+            one image to two different digests, names a malformed or nameless
+            pinned reference, repeats or leaves a ``COPY --from`` value empty,
+            leaves a ``RUN --mount`` specification empty or malformed, repeats
+            ``RUN --mount`` ``from=`` with conflicting values involving a pinned
+            reference, or opens a heredoc it never closes. With
+            ``strict=True``, also when an external image reference is unpinned
+            or variable-interpolated, a ``COPY --from`` or ``RUN --mount``
+            source is not provably an earlier stage or ``scratch``, a ``FROM``
+            tail is malformed or names an invalid stage alias, or an image
+            pinned earlier in the file is used again without its digest.
 
     Example:
         Pins read from a committed, Dependabot-maintained Dockerfile hash the
@@ -120,13 +153,15 @@ def parse_dockerfile_pins(text: str) -> dict[str, str]:
         function="parse_dockerfile_pins",
         expected="the Dockerfile contents as str",
     )
+    strict = validate_bool(strict, field="strict")
     pins: dict[str, _Pin] = {}
+    stages = _StageState() if strict else None
     for instruction in _iter_instructions(_physical_lines(text)):
-        _collect_pins(instruction, pins)
+        _collect_pins(instruction, pins, stages)
     return {reference: pin.digest for reference, pin in pins.items()}
 
 
-def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
+def load_dockerfile_pins(path: str | os.PathLike[str], *, strict: bool = False) -> dict[str, str]:
     """Read a Dockerfile file and return its digest pins as ``resolved_digests``.
 
     Parses exactly like :func:`parse_dockerfile_pins`, with the file handling a
@@ -136,6 +171,9 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
 
     Args:
         path: Path to the Dockerfile.
+        strict: Verify pin completeness across ``FROM``, ``COPY --from=``, and
+            ``RUN --mount=type=bind|cache,from=`` as described in
+            :func:`parse_dockerfile_pins`.
 
     Returns:
         Image reference to OCI digest, in the order the pins first appear.
@@ -143,8 +181,9 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
     Raises:
         TypeError: If ``path`` is neither a :class:`str` nor an
             :class:`os.PathLike` producing a text path.
-        SpecValidationError: If the file exceeds 16 MiB or violates the parsing
-            contract of :func:`parse_dockerfile_pins`.
+        SpecValidationError: If ``strict`` is not a :class:`bool` (rejected
+            before the file is opened), the file exceeds 16 MiB, or it violates
+            the parsing contract of :func:`parse_dockerfile_pins`.
         UnicodeDecodeError: If the file is not valid UTF-8.
         OSError: ``FileNotFoundError``, ``IsADirectoryError``, and
             ``PermissionError`` from opening or reading the file propagate
@@ -156,6 +195,7 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
             pins = load_dockerfile_pins("Dockerfile")
             await spec.build("app", resolved_digests=pins)
     """
+    strict = validate_bool(strict, field="strict")
     try:
         resolved = os.fspath(path)
     except TypeError as error:
@@ -169,7 +209,7 @@ def load_dockerfile_pins(path: str | os.PathLike[str]) -> dict[str, str]:
         raise SpecValidationError(
             f"Dockerfile {file_path} is larger than the {_MAX_DOCKERFILE_BYTES} byte limit"
         )
-    return parse_dockerfile_pins(contents.decode("utf-8-sig"))
+    return parse_dockerfile_pins(contents.decode("utf-8-sig"), strict=strict)
 
 
 def match_dockerfile_pin(
@@ -357,6 +397,36 @@ class _Pin:
 
     digest: str
     line: int
+
+
+@dataclass(slots=True)
+class _StageState:
+    """The build stages a strict parse can prove exist before the current line.
+
+    Only a stage closed by a later ``FROM`` counts as earlier, so a reference to
+    the stage the instruction belongs to, or to a stage further down the file,
+    is never exempt from needing a digest.
+    """
+
+    prior_names: set[str] = field(default_factory=set[str])
+    prior_count: int = 0
+    has_current: bool = False
+    current_name: str | None = None
+
+    def finalize_current(self) -> None:
+        """Move the stage the previous ``FROM`` opened into the earlier stages."""
+        if not self.has_current:
+            return
+        self.prior_count += 1
+        if self.current_name is not None:
+            self.prior_names.add(self.current_name.lower())
+        self.has_current = False
+        self.current_name = None
+
+    def begin_current(self, alias: str | None) -> None:
+        """Record the stage a validated ``FROM`` opens."""
+        self.has_current = True
+        self.current_name = alias
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,26 +672,51 @@ def _skip_heredoc_bodies(
     return index
 
 
-def _collect_pins(instruction: _Instruction, pins: dict[str, _Pin]) -> None:
-    """Record every pinned image reference the instruction names."""
-    references: tuple[str, ...]
+def _collect_pins(
+    instruction: _Instruction, pins: dict[str, _Pin], stages: _StageState | None
+) -> None:
+    """Record every pinned image reference the instruction names.
+
+    A ``stages`` tracker (strict mode) validates each reference before its pin is
+    recorded and is advanced by ``FROM``, which is what makes an earlier stage
+    exempt from needing a digest.
+    """
     match instruction.keyword:
         case "FROM":
-            reference = _from_reference(instruction)
-            references = () if reference is None else (reference,)
+            _collect_from(instruction, pins, stages)
         case "COPY":
-            reference = _copy_from_reference(instruction)
-            references = () if reference is None else (reference,)
+            source = _copy_source(instruction)
+            if source is not None:
+                _record_reference(source, instruction.line, pins, stages, allow_stage_index=True)
         case "RUN":
-            references = tuple(_run_mount_references(instruction))
+            _collect_mount_sources(instruction, pins, stages)
         case _:
-            references = ()
-    for reference in references:
-        _record_pin(pins, reference, instruction.line)
+            pass
 
 
-def _from_reference(instruction: _Instruction) -> str | None:
-    """Return the pinned image a ``FROM`` line selects, if it selects one.
+def _collect_from(
+    instruction: _Instruction, pins: dict[str, _Pin], stages: _StageState | None
+) -> None:
+    """Record the ``FROM`` image pin and, in strict mode, track the stage it opens."""
+    words = _from_words(instruction)
+    if stages is None:
+        if words:
+            reference = _unquote_shell_word(words[0], instruction.line, "the FROM image")
+            _record_reference(reference, instruction.line, pins, None, allow_stage_index=False)
+        return
+    stages.finalize_current()
+    if not words:
+        raise _line_error(instruction.line, "FROM is missing its image reference")
+    alias = _from_alias(words, instruction.line)
+    reference = _unquote_shell_word(words[0], instruction.line, "the FROM image")
+    _record_reference(reference, instruction.line, pins, stages, allow_stage_index=False)
+    # A stage only becomes exempt once its own FROM has validated, so a
+    # self-reference is reported instead of being accepted.
+    stages.begin_current(alias)
+
+
+def _from_words(instruction: _Instruction) -> list[str]:
+    """Return the words after a ``FROM`` line's leading flags.
 
     Flags precede the image, and ``--platform`` may carry its value as a separate
     word, so a value-less flag skips that word too.
@@ -633,48 +728,173 @@ def _from_reference(instruction: _Instruction) -> str | None:
             index += 1
             break
         index += 1 if "=" in words[index] else 2
-    if index >= len(words):
+    return words[index:]
+
+
+def _from_alias(words: Sequence[str], line: int) -> str | None:
+    """Validate the strict ``FROM`` tail in ``words`` and return its stage alias."""
+    if len(words) == 1:
         return None
-    reference = _unquote_shell_word(words[index], instruction.line, "the FROM image")
-    return _pinned_reference(reference)
+    if len(words) != 3 or words[1].upper() != "AS":
+        raise _line_error(line, "FROM must be either '<image>' or '<image> AS <stage name>'")
+    alias = _unquote_shell_word(words[2], line, "the FROM stage name")
+    try:
+        return validate_stage_name(alias, field="FROM stage name")
+    except SpecValidationError as error:
+        raise _line_error(line, str(error)) from error
 
 
-def _copy_from_reference(instruction: _Instruction) -> str | None:
-    """Return the pinned image a ``COPY --from=`` selects, if it selects one.
+def _record_reference(
+    reference: str,
+    line: int,
+    pins: dict[str, _Pin],
+    stages: _StageState | None,
+    *,
+    allow_stage_index: bool,
+) -> None:
+    """Enforce the mode's rules for one external image reference and record its pin."""
+    if stages is None:
+        pinned = _pinned_reference(reference)
+    else:
+        pinned = _validate_strict_reference(
+            reference, line, stages, pins, allow_stage_index=allow_stage_index
+        )
+    if pinned is not None:
+        _record_pin(pins, pinned, line)
+
+
+def _validate_strict_reference(
+    reference: str,
+    line: int,
+    stages: _StageState,
+    pins: Mapping[str, _Pin],
+    *,
+    allow_stage_index: bool,
+) -> str | None:
+    """Return the digest-pinned reference to record, or ``None`` when it is exempt.
+
+    ``scratch`` and a stage defined strictly earlier are the only exemptions.
+    Everything else must carry an ``@<digest>`` pin: a ``$`` variable cannot be
+    verified statically, a numeric index only names a stage the build already
+    produced, and a name pinned earlier without its digest here would let an
+    unpinned image in.
+    """
+    if "$" in reference:
+        raise _line_error(
+            line, f"{reference!r} contains a variable, so its digest cannot be verified"
+        )
+    if "@" in reference:
+        return reference
+    if _is_prior_stage(reference, stages, allow_stage_index=allow_stage_index):
+        return None
+    index = _stage_index(reference) if allow_stage_index else None
+    if index is not None:
+        raise _line_error(
+            line,
+            f"stage index {reference} does not name a stage defined before this line "
+            f"({stages.prior_count} defined so far)",
+        )
+    if stages.current_name is not None and reference.lower() == stages.current_name.lower():
+        raise _line_error(line, f"{reference!r} refers to the stage the instruction belongs to")
+    earlier = pins.get(reference)
+    if earlier is not None:
+        raise _line_error(
+            line,
+            f"{reference!r} has no digest here but was pinned as {earlier.digest} "
+            f"on line {earlier.line}",
+        )
+    raise _line_error(
+        line,
+        f"{reference!r} is an unpinned external image; add an @<digest> pin, or name "
+        "an earlier stage or 'scratch'",
+    )
+
+
+def _stage_index(reference: str) -> str | None:
+    """Return the canonical decimal stage index, or ``None`` for another reference."""
+    if _STAGE_INDEX_RE.fullmatch(reference) is None:
+        return None
+    return reference.lstrip("0") or "0"
+
+
+def _is_prior_stage(reference: str, stages: _StageState, *, allow_stage_index: bool = True) -> bool:
+    """Whether ``reference`` provably names ``scratch`` or an earlier stage."""
+    folded = reference.lower()
+    if folded == "scratch" or folded in stages.prior_names:
+        return True
+    index = _stage_index(reference) if allow_stage_index else None
+    if index is None:
+        return False
+    # Lexical comparison avoids Python's integer-string conversion limit on invalid input.
+    prior_count = str(stages.prior_count)
+    return len(index) < len(prior_count) or (len(index) == len(prior_count) and index < prior_count)
+
+
+def _copy_source(instruction: _Instruction) -> str | None:
+    """Return the source a ``COPY --from=`` selects, or ``None`` without the flag.
 
     Docker's other ``COPY`` flags (``--chown``, ``--chmod``, ``--link``, and so
     on) are skipped. A repeated or empty ``--from`` fails closed: silently using
     either value could pin the wrong image in the produced mapping.
     """
     words = _shell_words(instruction.args)
-    reference: str | None = None
+    source: str | None = None
     index = 0
     while index < len(words) and words[index].startswith("--"):
         word = words[index]
         if word == "--":
             break
         if word == "--from" or word.startswith("--from="):
-            if reference is not None:
+            if source is not None:
                 raise _line_error(instruction.line, "COPY has more than one --from flag")
             if word == "--from":
                 index += 1
                 if index >= len(words) or words[index].startswith("--"):
-                    reference = ""
+                    source = ""
                 else:
-                    reference = words[index]
+                    source = words[index]
             else:
-                reference = word[len("--from=") :]
-            reference = _unquote_shell_word(reference, instruction.line, "the COPY --from value")
-            if not reference:
+                source = word[len("--from=") :]
+            source = _unquote_shell_word(source, instruction.line, "the COPY --from value")
+            if not source:
                 raise _line_error(instruction.line, "COPY --from is missing its source reference")
         index += 1
-    if reference is None:
-        return None
-    return _pinned_reference(reference)
+    return source
 
 
-def _run_mount_references(instruction: _Instruction) -> Iterator[str]:
-    """Yield the pinned images the ``RUN`` instruction mounts from.
+def _collect_mount_sources(
+    instruction: _Instruction, pins: dict[str, _Pin], stages: _StageState | None
+) -> None:
+    """Resolve the source of every leading ``RUN --mount`` that copies from an image."""
+    for values in _run_mount_sources(instruction):
+        if _has_conflicting_sources(values, stages):
+            raise _line_error(
+                instruction.line, "RUN --mount repeats 'from' with conflicting values"
+            )
+        source = values[-1]
+        if source:
+            _record_reference(source, instruction.line, pins, stages, allow_stage_index=True)
+
+
+def _has_conflicting_sources(values: Sequence[str], stages: _StageState | None) -> bool:
+    """Whether one mount's repeated ``from=`` names two different sources.
+
+    BuildKit applies last-wins semantics to a repeated ``from``, so a repeat is
+    harmless only when every value names the same source or one the build can
+    already produce. Default mode rejects a repeat involving a pinned image,
+    since that is the only value it records; strict mode rejects any repeat it
+    cannot prove local to the file.
+    """
+    distinct = tuple(dict.fromkeys(values))
+    if len(distinct) < 2:
+        return False
+    if stages is None:
+        return any(_pinned_reference(value) is not None for value in distinct)
+    return any(value and not _is_prior_stage(value, stages) for value in distinct)
+
+
+def _run_mount_sources(instruction: _Instruction) -> Iterator[tuple[str, ...]]:
+    """Yield the ``from=`` values of each leading ``RUN --mount`` with a source.
 
     Only leading ``--mount`` flags are read, so a command that merely mentions a
     mount later (``RUN echo --mount=...``) can never be misread as a directive.
@@ -693,9 +913,9 @@ def _run_mount_references(instruction: _Instruction) -> Iterator[str]:
                 )
             else:
                 specification = word[len("--mount=") :]
-            reference = _mount_reference(specification, instruction.line)
-            if reference is not None:
-                yield reference
+            values = _mount_source_values(specification, instruction.line)
+            if values is not None:
+                yield values
         index += 1
 
 
@@ -732,8 +952,8 @@ def _strip_single_shell_quotes(specification: str, line: int) -> str:
     return "".join(unquoted)
 
 
-def _mount_reference(specification: str, line: int) -> str | None:
-    """Return the pinned image one mount specification copies from, if any."""
+def _mount_source_values(specification: str, line: int) -> tuple[str, ...] | None:
+    """Return every ``from=`` value one mount specification names, if it has a source."""
     if len(specification) > _MAX_SHELL_WORD_CHARS:
         raise _line_error(
             line,
@@ -752,18 +972,7 @@ def _mount_reference(specification: str, line: int) -> str | None:
         return None
     if not from_values:
         return None
-    unquoted_froms = [
-        _unquote_shell_word(raw, line, "the mount 'from' value") for raw in from_values
-    ]
-    distinct_froms = dict.fromkeys(unquoted_froms)
-    if len(distinct_froms) > 1 and any(
-        _pinned_reference(value) is not None for value in distinct_froms
-    ):
-        raise _line_error(line, "RUN --mount repeats 'from' with conflicting values")
-    source = unquoted_froms[-1]
-    if not source:
-        return None
-    return _pinned_reference(source)
+    return tuple(_unquote_shell_word(raw, line, "the mount 'from' value") for raw in from_values)
 
 
 def _mount_options(specification: str, line: int) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -785,8 +994,8 @@ def _mount_options(specification: str, line: int) -> tuple[dict[str, str], tuple
         raise _line_error(line, "RUN --mount is missing its mount options")
     options: dict[str, str] = {}
     from_values: list[str] = []
-    for field in records[0]:
-        key, separator, value = field.partition("=")
+    for option in records[0]:
+        key, separator, value = option.partition("=")
         name = key.lower()
         if not name:
             raise _line_error(line, "RUN --mount has an option with an empty name")

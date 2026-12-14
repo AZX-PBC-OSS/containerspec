@@ -77,7 +77,9 @@ print(pushed.tag, pushed.digest, pushed.digest_ref, pushed.spec_hash)
 
 `DockerTarget` returns a `BuiltImage` with `tag`, `digest` (the built image's ID
 in the local Docker daemon, `sha256:...`, or `None` when the daemon did not
-report one), `hf_home` (`str | None`, resolved from a statically known `HF_HOME`
+report one, including a build that opened no docker-py client and therefore
+never asked for the ID through docker-py), `hf_home` (`str | None`, resolved
+from a statically known `HF_HOME`
 else `{home}/.cache/huggingface` for the active user; `None` when the winning
 `HF_HOME` uses variable expansion or a non-root user's home directory is not
 statically known, including accounts created with `create_home=False`), and `uid`
@@ -93,6 +95,16 @@ aliases such as `latest` beside the primary tag, and
 `attach_spec_label=False` omits the canonical `containerspec.image_spec` label
 on export without stripping labels inherited from a parent image. See
 [Caching](#caching) for the full cache behaviour.
+
+`DockerTarget.needs_client` stays `True`, but `build()` opens the docker-py
+client only for a daemon operation it actually performs: resolving tag-only
+image references, a local cache lookup, or applying `extra_tags`. A build that
+needs no digest resolution (all references are pinned or supplied through
+`resolved_digests=`, or `pin_digest=False`), has a bypassed local cache (an
+explicit `tag`, `no_cache=True`, or `no_cache_filter=...`), and has no effective
+`extra_tags` never imports `docker` and returns
+`BuiltImage(tag=..., digest=None)`; the installed `containerspec` package plus
+the buildx CLI is enough for it.
 
 `FirecrackerRootfsTarget` also supports `converter="oci2rootfs"` (needs a Docker
 daemon + an `oci2rootfs` container image, no host `e2fsprogs`) — see

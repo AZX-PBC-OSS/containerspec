@@ -2033,16 +2033,16 @@ class TestCacheFilterBackendSupport:
             await spec.build("warden/test", backend=backend_type(), no_cache_filter=("builder",))
 
     @pytest.mark.asyncio
-    async def test_auto_detected_docker_backend_rejects_the_filter_and_closes_its_client(
+    async def test_auto_detected_docker_backend_rejects_the_filter_before_opening_a_client(
         self,
     ) -> None:
         spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=True, stage_name="runtime")
-        client = FakeDockerClient(
-            registry_error=AssertionError("digest resolution must not run"),
-        )
 
         with (
-            patch("containerspec._build.open_docker_client", return_value=client),
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("a Docker client must not be opened"),
+            ),
             patch(
                 "containerspec._build.auto_detect_backend", return_value=DockerBackend()
             ) as detect,
@@ -2056,9 +2056,6 @@ class TestCacheFilterBackendSupport:
             await spec.build("warden/test", no_cache_filter=("runtime",))
 
         assert detect.call_count == 1
-        assert client.images.registry_calls == []
-        assert client.images.get_calls == []
-        assert client.closed is True
 
     @pytest.mark.asyncio
     async def test_auto_detected_buildah_backend_rejects_the_filter_before_staging(

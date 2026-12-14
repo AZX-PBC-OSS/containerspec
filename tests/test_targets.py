@@ -1251,6 +1251,12 @@ class TestDockerTarget:
     async def test_export_without_a_docker_client_reports_no_digest(self) -> None:
         with (
             patch(
+                # No client and no aliases: the export must not schedule a lookup
+                # that could only return ``None``.
+                "containerspec.targets._resolve_local_image_digest",
+                side_effect=AssertionError("a local digest lookup needs a client"),
+            ),
+            patch(
                 "containerspec.backends.asyncio.create_subprocess_exec",
                 side_effect=lambda *_args, **_kwargs: make_proc(),
             ),

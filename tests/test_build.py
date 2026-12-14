@@ -40,6 +40,7 @@ from containerspec import (
     SecretMount,
     SpecValidationError,
 )
+from containerspec._graph import hash_canonical_json
 from tests.conftest import (
     EXT4_IMAGE_BYTES,
     OCI_ARCHIVE_BYTES,
@@ -47,6 +48,7 @@ from tests.conftest import (
     FakeClock,
     FakeDockerClient,
     FakeDockerImage,
+    FakeRegistryData,
     _sha256_digest,
     cleanup_build_context,
     docker_cache_hit_client,
@@ -1375,29 +1377,55 @@ class TestResolvedDigestsDockerfile:
 
 class TestBuildClientAndBackendResolution:
     @pytest.mark.asyncio
-    async def test_created_client_is_handed_to_backend_detection(self) -> None:
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
-        fake_client = FakeDockerClient()
+    async def test_backend_detection_runs_before_the_internal_client_is_opened(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+        base_digest = _sha256_digest("a1")
+        fake_client = FakeDockerClient(registry_digests={"python:3.12": base_digest})
         fake_docker = MagicMock()
         fake_docker.from_env.return_value = fake_client
         backend = FakeBackend()
+        clients_open_during_detection: list[int] = []
+
+        def detect(*, target: Any = None, client: Any = None) -> Any:
+            clients_open_during_detection.append(fake_docker.from_env.call_count)
+            return backend
+
         with (
             patch.dict(sys.modules, {"docker": fake_docker}),
             patch(
                 "containerspec._build.auto_detect_backend",
                 autospec=True,
-                return_value=backend,
-            ) as detect,
+                side_effect=detect,
+            ) as detect_mock,
         ):
             result = await spec.build("warden/test", client=None, backend=None)
 
-        fake_docker.from_env.assert_called_once()
         assert isinstance(result, BuiltImage)
         assert len(backend.calls) == 1
-        # Detection must reuse the client build() just created instead of
-        # negotiating a second daemon connection.
-        assert detect.call_args.kwargs["client"] is fake_client
-        assert isinstance(detect.call_args.kwargs["target"], DockerTarget)
+        # Detecting the backend is CLI-only work, so it happens before any daemon
+        # connection exists; the conservative path opens one only afterwards.
+        assert clients_open_during_detection == [0]
+        assert detect_mock.call_args.kwargs["client"] is None
+        assert isinstance(detect_mock.call_args.kwargs["target"], DockerTarget)
+        fake_docker.from_env.assert_called_once_with()
+        assert fake_client.images.registry_calls == ["python:3.12"]
+        assert fake_client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_backend_detection_receives_the_callers_client(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = FakeDockerClient()
+        backend = FakeBackend()
+
+        with patch(
+            "containerspec._build.auto_detect_backend",
+            autospec=True,
+            return_value=backend,
+        ) as detect:
+            await spec.build("warden/test", client=client, backend=None)
+
+        assert detect.call_args.kwargs["client"] is client
+        assert client.closed is False
 
     @pytest.mark.asyncio
     async def test_backend_detection_failure_after_cancellation_is_logged(
@@ -1458,6 +1486,367 @@ class TestBuildClientAndBackendResolution:
         (failure,) = log_records(caplog, "containerspec.build.abandoned_worker_failed")
         assert getattr(failure, "operation", None) == "detect_backend"
         assert "docker buildx version probe timed out" in getattr(failure, "error", "")
+
+
+class TestBuildDeferredDockerClient:
+    """A built-in Docker target opens a daemon connection only for a daemon operation."""
+
+    name = "warden/test"
+
+    @staticmethod
+    def _spec(
+        digest_kind: str, *, multi_stage: bool = False
+    ) -> tuple[ImageSpec, dict[str, str] | None]:
+        """Return a spec whose digests are already pinned, supplied, or simply not pinned."""
+        base_digest = _sha256_digest("a1")
+        spec = ImageSpec.from_registry(
+            f"python:3.12@{base_digest}" if digest_kind == "pinned-base" else "python:3.12",
+            pin_digest=digest_kind != "unpinned",
+        )
+        if multi_stage:
+            builder = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("builder")
+            spec = spec.copy_from_stage(builder, "/app", "/app")
+        resolved_digests = (
+            {"python:3.12": base_digest} if digest_kind == "resolved-digests" else None
+        )
+        return spec, resolved_digests
+
+    @staticmethod
+    def _run_buildx_fake() -> Any:
+        return patch(
+            "containerspec.backends.asyncio.create_subprocess_exec",
+            side_effect=lambda *_args, **_kwargs: make_proc(),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("digest_kind", ["pinned-base", "resolved-digests", "unpinned"])
+    @pytest.mark.parametrize(
+        "bypass_kind", ["explicit-tag", "overlapping-alias", "no-cache", "no-cache-filter"]
+    )
+    async def test_client_free_builds_succeed_without_importing_docker(
+        self, digest_kind: str, bypass_kind: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No digest resolution, a bypassed cache, and no effective aliases need no ``docker``."""
+        multi_stage = bypass_kind == "no-cache-filter"
+        spec, resolved_digests = self._spec(digest_kind, multi_stage=multi_stage)
+        if bypass_kind == "explicit-tag":
+            target = DockerTarget(self.name, tag="dev")
+            build_kwargs: dict[str, Any] = {}
+            expected_tag = f"{self.name}:dev"
+        elif bypass_kind == "overlapping-alias":
+            # An extra tag that spells the primary tag is not an effective alias.
+            target = DockerTarget(self.name, tag="dev", extra_tags=("dev",))
+            build_kwargs = {}
+            expected_tag = f"{self.name}:dev"
+        elif bypass_kind == "no-cache":
+            target = DockerTarget(self.name)
+            build_kwargs = {"no_cache": True}
+            expected_tag = spec.tag(self.name, resolved_digests=resolved_digests)
+        else:
+            target = DockerTarget(self.name)
+            build_kwargs = {"no_cache_filter": ("builder",)}
+            expected_tag = spec.tag(self.name, resolved_digests=resolved_digests)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="containerspec"),
+            patch.dict(sys.modules, {"docker": None}),
+            self._run_buildx_fake() as execute,
+        ):
+            result = await spec.build(
+                target,
+                backend=BuildKitBackend(),
+                resolved_digests=resolved_digests,
+                **build_kwargs,
+            )
+
+        assert isinstance(result, BuiltImage)
+        assert result.tag == expected_tag
+        assert result.digest is None
+        assert result.cached is False
+        # Pinning is disabled, already pinned, or completely supplied, so no warning is due.
+        assert log_records(caplog, "containerspec.hash.pin_digest_skipped") == []
+        # The exported image identity and ``--pull`` policy are the same ones a
+        # client-backed build produces for these inputs.
+        command = list(execute.call_args.args)
+        expected_hash = spec.content_hash(resolved_digests=resolved_digests)[:16]
+        labels = [
+            command[index + 1] for index, argument in enumerate(command) if argument == "--label"
+        ]
+        (spec_label,) = [label for label in labels if label.startswith(f"{SPEC_LABEL}=")]
+        assert hash_canonical_json(spec_label.split("=", 1)[1])[:16] == expected_hash
+        # ``--pull`` follows the tag-only references the build still carries: an
+        # unpinned base, or the tag-only builder stage of the multi-stage spec.
+        assert ("--pull" in command) is (digest_kind == "unpinned" or multi_stage)
+
+    @pytest.mark.asyncio
+    async def test_auto_detected_buildkit_supports_a_client_free_build(self) -> None:
+        spec, _ = self._spec("pinned-base")
+
+        with (
+            patch.dict(sys.modules, {"docker": None}),
+            patch(
+                "containerspec._build.auto_detect_backend",
+                autospec=True,
+                return_value=BuildKitBackend(),
+            ) as detect,
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ) as open_client,
+            self._run_buildx_fake(),
+        ):
+            result = await spec.build(DockerTarget(self.name, tag="dev"), backend=None)
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest is None
+        assert detect.call_args.kwargs["client"] is None
+        open_client.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_incomplete_supplied_digests_fail_without_opening_a_client(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+
+        with (
+            patch(
+                "containerspec._build.open_docker_client",
+                side_effect=AssertionError("open_docker_client must not run"),
+            ) as open_client,
+            self._run_buildx_fake(),
+            pytest.raises(SpecValidationError, match="missing digest"),
+        ):
+            await spec.build(
+                DockerTarget(self.name, tag="dev"),
+                backend=BuildKitBackend(),
+                resolved_digests={},
+            )
+
+        open_client.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unpinned_base_acquires_one_client_for_digest_resolution(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12")
+        base_digest = _sha256_digest("a1")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(
+            registry_digests={"python:3.12": base_digest},
+            local_images={tag: "sha256:exported"},
+        )
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            result = await spec.build(DockerTarget(self.name, tag="dev"), backend=BuildKitBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest == "sha256:exported"
+        open_client.assert_awaited_once_with()
+        assert client.images.registry_calls == ["python:3.12"]
+        assert client.images.get_calls == [tag]
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_content_hashed_build_acquires_one_client_for_the_cache_lookup(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        client = docker_cache_hit_client(spec, name=self.name, image_id="sha256:cached")
+
+        with patch("containerspec._build.open_docker_client", return_value=client) as open_client:
+            result = await spec.build(DockerTarget(self.name), backend=BuildKitBackend())
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert result.digest == "sha256:cached"
+        open_client.assert_awaited_once_with()
+        assert client.images.get_calls == [spec.tag(self.name)]
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_explicit_tag_with_extra_aliases_acquires_one_client(self) -> None:
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(local_images={tag: "sha256:exported"})
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            result = await spec.build(
+                DockerTarget(self.name, tag="dev", extra_tags=("latest",)),
+                backend=BuildKitBackend(),
+            )
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest == "sha256:exported"
+        open_client.assert_awaited_once_with()
+        # The alias is the only daemon operation, so nothing resolves digests first.
+        assert client.images.registry_calls == []
+        assert client.images.tag_calls == [(self.name, "latest")]
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_docker_target_subclass_keeps_the_conservative_client(self) -> None:
+        class CustomDockerTarget(DockerTarget):
+            pass
+
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(local_images={tag: "sha256:exported"})
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            await spec.build(CustomDockerTarget(self.name, tag="dev"), backend=BuildKitBackend())
+
+        open_client.assert_awaited_once_with()
+        assert client.images.get_calls == [tag]
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_custom_backend_keeps_the_conservative_client(self) -> None:
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(local_images={tag: "sha256:exported"})
+
+        with patch("containerspec._build.open_docker_client", return_value=client) as open_client:
+            await spec.build(DockerTarget(self.name, tag="dev"), backend=FakeBackend())
+
+        open_client.assert_awaited_once_with()
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_buildkit_backend_subclass_keeps_the_conservative_client(self) -> None:
+        class CustomBuildKitBackend(BuildKitBackend):
+            pass
+
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(local_images={tag: "sha256:exported"})
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            result = await spec.build(
+                DockerTarget(self.name, tag="dev"), backend=CustomBuildKitBackend()
+            )
+
+        assert isinstance(result, BuiltImage)
+        assert result.digest == "sha256:exported"
+        open_client.assert_awaited_once_with()
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_client_acquired_for_extra_aliases_closes_after_a_tag_failure(self) -> None:
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(
+            local_images={tag: "sha256:exported"},
+            tag_error=RuntimeError("daemon refused"),
+        )
+
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+            pytest.raises(BuildError, match="Could not tag"),
+        ):
+            await spec.build(
+                DockerTarget(self.name, tag="dev", extra_tags=("latest",)),
+                backend=BuildKitBackend(),
+            )
+
+        open_client.assert_awaited_once_with()
+        assert client.closed is True
+
+    @pytest.mark.asyncio
+    async def test_client_acquired_for_digests_waits_for_a_cancelled_lookup_worker(self) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=True)
+        client = FakeDockerClient()
+        client_closed = _observe_client_close(client)
+        lookup_started = threading.Event()
+        release_lookup = threading.Event()
+        lookup_finished = threading.Event()
+        client_state_during_lookup: list[bool] = []
+
+        def get_registry_data(ref: str) -> FakeRegistryData:
+            lookup_started.set()
+            try:
+                assert release_lookup.wait(timeout=5)
+                client_state_during_lookup.append(client.closed)
+                return FakeRegistryData(id=_sha256_digest("a1"))
+            finally:
+                lookup_finished.set()
+
+        client.images.get_registry_data = get_registry_data  # type: ignore[method-assign]  # observable blocking lookup
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            task = asyncio.create_task(
+                spec.build(DockerTarget(self.name, tag="dev"), backend=BuildKitBackend())
+            )
+            assert await asyncio.to_thread(lookup_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert client.closed is False
+            release_lookup.set()
+            assert await asyncio.to_thread(lookup_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        open_client.assert_awaited_once_with()
+        assert client_state_during_lookup == [False]
+
+    @pytest.mark.asyncio
+    async def test_client_acquired_after_the_hash_waits_for_a_cancelled_alias_worker(
+        self,
+    ) -> None:
+        spec, _ = self._spec("pinned-base")
+        tag = f"{self.name}:dev"
+        client = FakeDockerClient(local_images={tag: "sha256:exported"})
+        client_closed = _observe_client_close(client)
+        tag_started = threading.Event()
+        release_tag = threading.Event()
+        tag_finished = threading.Event()
+        real_get = client.images.get
+
+        def get(lookup_tag: str) -> FakeDockerImage:
+            image = real_get(lookup_tag)
+            real_tag = image.tag
+
+            def blocking_tag(repository: str, tag: str) -> bool:
+                tag_started.set()
+                try:
+                    assert release_tag.wait(timeout=5)
+                    return real_tag(repository, tag)
+                finally:
+                    tag_finished.set()
+
+            image.tag = blocking_tag  # type: ignore[method-assign]  # observable blocking tag RPC
+            return image
+
+        client.images.get = get  # type: ignore[method-assign]  # instrument image from lookup
+        with (
+            patch("containerspec._build.open_docker_client", return_value=client) as open_client,
+            self._run_buildx_fake(),
+        ):
+            task = asyncio.create_task(
+                spec.build(
+                    DockerTarget(self.name, tag="dev", extra_tags=("latest",)),
+                    backend=BuildKitBackend(),
+                )
+            )
+            assert await asyncio.to_thread(tag_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert client.closed is False
+            release_tag.set()
+            assert await asyncio.to_thread(tag_finished.wait, 5)
+            assert await asyncio.to_thread(client_closed.wait, 5)
+
+        open_client.assert_awaited_once_with()
+        assert client.images.tag_calls == [(self.name, "latest")]
 
 
 class TestBuildClientLifetime:

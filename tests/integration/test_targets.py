@@ -323,6 +323,42 @@ class TestDockerTargets:
     """Docker target references, mutable explicit tags, and extra tag aliases."""
 
     @pytest.mark.asyncio
+    async def test_explicit_tag_with_supplied_pins_opens_no_docker_client(
+        self, docker_tag_factory: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit tag with complete supplied pins exports without a docker-py client."""
+        from containerspec import DockerTarget, ImageSpec
+
+        pinned_base = _pin_e2e_image("alpine:3.20")
+        base, _, base_digest = pinned_base.partition("@")
+        name = docker_tag_factory("containerspec-test-client-free")
+        target = DockerTarget(name=name, tag="client-free", labels={"com.example.env": "dev"})
+        spec = (
+            ImageSpec.from_registry(base)
+            .run_commands("echo client-free > /etc/marker")
+            .entrypoint([])
+        )
+
+        def refuse_client() -> None:
+            raise AssertionError("open_docker_client must not be reached")
+
+        monkeypatch.setattr("containerspec._build.open_docker_client", refuse_client)
+
+        built = await spec.build(
+            target,
+            backend=_default_buildkit_backend(),
+            syntax=_pin_e2e_syntax(),
+            resolved_digests={base: base_digest},
+        )
+
+        assert built.tag == f"{name}:client-free"
+        assert built.digest is None
+        assert built.cached is False
+        # The export really reached the daemon, so the missing client was not a no-op.
+        assert _local_image_labels(built.tag)["com.example.env"] == "dev"
+        assert _local_image_id(built.tag)
+
+    @pytest.mark.asyncio
     async def test_expose_and_cmd(self, docker_tag_factory: Callable[[str], str]) -> None:
         from containerspec import ImageSpec
 

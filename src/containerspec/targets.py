@@ -81,7 +81,9 @@ class BuiltImage:
     """Result of building a Docker target.
 
     ``digest`` is the built image's ID in the local Docker daemon (``sha256:...``),
-    not a registry digest; it is ``None`` when the daemon did not report one.
+    not a registry digest; it is ``None`` when the daemon did not report one,
+    including a build that opened no docker-py client and therefore never asked
+    for the ID through docker-py.
 
     ``hf_home`` and ``uid`` are resolved from the spec when the image is built
     through ``ImageSpec.build()``; both are ``None`` when not enriched. ``hf_home``
@@ -856,6 +858,17 @@ class DockerTarget:
 
     A Docker image export needs ``BuildKitBackend`` or ``DockerBackend``;
     ``BuildahBackend`` does not support ``output_type="docker"``.
+
+    ``needs_client`` stays ``True`` for every Docker target, because a daemon
+    connection is what its cache and alias operations need and subclasses may
+    depend on it. ``ImageSpec.build()`` still defers that acquisition for the
+    exact built-in ``DockerTarget`` + ``BuildKitBackend`` pair, opening a client
+    only for a daemon operation the build performs: resolving tag-only registry
+    references, a local cache lookup, or applying ``extra_tags``. A build with no
+    digest resolution to perform (all references pinned or supplied, or
+    ``pin_digest=False``), that bypasses the local cache, and that has no
+    effective aliases returns ``BuiltImage(tag=..., digest=None)`` without
+    importing ``docker``.
     """
 
     name: str
@@ -889,6 +902,13 @@ class DockerTarget:
 
     @property
     def needs_client(self) -> bool:
+        """Whether a build may need a Docker daemon connection.
+
+        Kept conservative at ``True`` so subclasses and custom backends never run
+        without the client they may rely on; ``ImageSpec.build()`` defers the
+        actual acquisition of a daemon connection for the exact built-in
+        ``DockerTarget`` + ``BuildKitBackend`` pair.
+        """
         return True
 
     def _effective_extra_tags(self, primary_tag: str) -> tuple[str, ...]:
@@ -950,9 +970,11 @@ class DockerTarget:
         leased daemon lookup, so backends stay unaware of them. When ``client``
         is ``None`` and ``backend`` is a ``DockerBackend``, ``export()`` uses
         ``backend.client`` for alias tagging and advisory local-digest lookup.
-        Without effective extras that lookup stays advisory: a daemon that cannot
-        report the image ID yields ``digest=None`` instead of failing a completed
-        build. With extras it is part of the export contract and fails closed.
+        Without a client there is nothing to look the image up with, so the
+        result reports ``digest=None`` without a worker hop. Without effective
+        extras that lookup stays advisory: a daemon that cannot report the image
+        ID yields ``digest=None`` instead of failing a completed build. With
+        extras it is part of the export contract and fails closed.
         """
         from containerspec.backends import DockerBackend, docker_client_lease
 
@@ -1003,12 +1025,16 @@ class DockerTarget:
                 ),
                 abandoned_extra={"operation": "apply_extra_tags"},
             )
-        else:
+        elif effective_client is not None:
             digest = await run_with_lease(
                 docker_client_lease(effective_client),
                 functools.partial(_resolve_local_image_digest, effective_client, tag),
                 abandoned_extra={"operation": "resolve_local_digest"},
             )
+        else:
+            # No client and no aliases: the local image ID is unknowable, so a
+            # worker hop could only return ``None``.
+            digest = None
         return BuiltImage(tag=tag, digest=digest)
 
     def result_from_cache(self, *, hash: str, client: Any | None) -> BuiltImage:

@@ -753,7 +753,6 @@ class TestStrictPinCompleteness:
             "COPY --from=1 /c /d\n"
             f"RUN --mount=type=cache,target=/root/.cache,from=ghcr.io/acme/cache:1@{_CACHE} true\n"
             "RUN --mount=type=bind,from=base,target=/src true\n"
-            "RUN --mount=type=bind,from=0,target=/out true\n"
             "RUN --mount=type=bind,source=.,target=/src true\n"
             "RUN --mount=type=secret,id=token,from=whatever true\n"
             "FROM scratch\n"
@@ -782,8 +781,9 @@ class TestStrictPinCompleteness:
     def test_accepts_a_repeated_mount_source_when_every_value_is_local(self) -> None:
         text = (
             f"FROM python:3.12-slim@{_BASE} AS base\n"
-            f"FROM alpine:3.20@{_TOOL} AS final\n"
-            "RUN --mount=type=bind,from=base,from=0,target=/src true\n"
+            f"FROM alpine:3.20@{_TOOL} AS deps\n"
+            "FROM scratch AS final\n"
+            "RUN --mount=type=bind,from=base,from=deps,target=/src true\n"
         )
 
         assert parse_dockerfile_pins(text, strict=True) == {
@@ -815,12 +815,7 @@ class TestStrictPinCompleteness:
             parse_dockerfile_pins(text, strict=True)
 
     def test_accepts_an_earlier_stage_index_with_leading_zeroes(self) -> None:
-        text = (
-            f"FROM python:3.12-slim@{_BASE} AS base\n"
-            "FROM scratch\n"
-            "COPY --from=000 /a /b\n"
-            "RUN --mount=type=bind,from=000,target=/src true\n"
-        )
+        text = f"FROM python:3.12-slim@{_BASE} AS base\nFROM scratch\nCOPY --from=000 /a /b\n"
 
         assert parse_dockerfile_pins(text, strict=True) == {"python:3.12-slim": _BASE}
 
@@ -847,13 +842,47 @@ class TestStrictPinCompleteness:
 
         assert "line 1" in str(excinfo.value)
 
-    def test_does_not_apply_the_numeric_stage_exemption_to_from(self) -> None:
-        text = f"FROM python@{_BASE} AS base\nFROM 0\n"
-
+    @pytest.mark.parametrize(
+        ("text", "expected_line"),
+        [
+            pytest.param(f"FROM python@{_BASE} AS base\nFROM 0\n", "line 2", id="from-index"),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=0,target=/out true\n",
+                "line 3",
+                id="run-mount-bind-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=00,target=/out true\n",
+                "line 3",
+                id="run-mount-leading-zero-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=cache,from=0,target=/cache true\n",
+                "line 3",
+                id="run-mount-cache-index",
+            ),
+            pytest.param(
+                f"FROM python@{_BASE} AS base\n"
+                "FROM scratch\n"
+                "RUN --mount=type=bind,from=7,target=/out true\n",
+                "line 3",
+                id="run-mount-out-of-range-digits",
+            ),
+        ],
+    )
+    def test_does_not_apply_the_numeric_stage_exemption_to_from_or_run_mount(
+        self, text: str, expected_line: str
+    ) -> None:
         with pytest.raises(SpecValidationError, match="unpinned external image") as excinfo:
             parse_dockerfile_pins(text, strict=True)
 
-        assert "line 2" in str(excinfo.value)
+        assert expected_line in str(excinfo.value)
 
     @pytest.mark.parametrize(
         "instruction",
@@ -991,6 +1020,7 @@ class TestStrictPinCompleteness:
                 f"type=bind,from=base,from=ghcr.io/acme/tools:1@{_TOOL},target=/x",
                 id="stage-and-pinned-image",
             ),
+            pytest.param("type=bind,from=base,from=0,target=/x", id="stage-and-numeric-mount"),
             pytest.param("type=bind,from=base,from=later,target=/x", id="stage-and-forward-name"),
             pytest.param(
                 f"type=bind,from=tool:1@{_TOOL},from=other:1@{_CACHE},target=/x",
@@ -1001,7 +1031,7 @@ class TestStrictPinCompleteness:
     def test_rejects_conflicting_mount_sources_that_are_not_provably_local(
         self, options: str
     ) -> None:
-        text = f"FROM python@{_BASE} AS base\nRUN --mount={options} true\n"
+        text = f"FROM python@{_BASE} AS base\nFROM scratch\nRUN --mount={options} true\n"
 
         with pytest.raises(SpecValidationError, match="repeats 'from' with conflicting values"):
             parse_dockerfile_pins(text, strict=True)
@@ -1136,6 +1166,12 @@ class TestLoadDockerfilePins:
         )
 
         assert load_dockerfile_pins(path, strict=True) == {"python:3.12-slim": _BASE}
+
+    def test_defaults_to_non_strict_mode_for_unpinned_files(self, tmp_path: Path) -> None:
+        path = tmp_path / "Dockerfile"
+        path.write_text("COPY --from=tool:1 /a /b\n", encoding="utf-8")
+
+        assert load_dockerfile_pins(path) == {}
 
     def test_rejects_an_unpinned_file_in_strict_mode(self, tmp_path: Path) -> None:
         path = tmp_path / "Dockerfile"

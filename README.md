@@ -186,7 +186,7 @@ For a project that already pins its dependencies in `pyproject.toml` and
 |--------|---------|-------|
 | `nvm_install(version)` | `ImageSpec` | Installs Node.js via nvm using the version-tagged upstream `nvm` install script (not SHA-256 pinned; unlike `add_python()`, upstream script bytes are fetched floating at build time). Symlinks node/npm/npx to `/usr/local/bin` (or `{home}/.local/bin` when non-root). |
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
-| `pnpm_setup(pnpm_version=None, *, package_json=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and both `/opt/pnpm/bin` and `/opt/pnpm` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix` and puts `{home}/.local/share/pnpm/bin`, `{home}/.local/share/pnpm`, and `{home}/.local/bin` on `PATH`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. `package_json` names a `package.json` already in the image whose `packageManager` field declares that release, so the pin lives in one place: a relative path resolves against the active `WORKDIR`, the host is never read, and the two arguments are mutually exclusive. The bootstrap always passes `--no-fund --no-audit`. A non-root account whose home cannot be resolved fails closed at render time. With BuildKit and a statically known home and owner, the `npm install -g` bootstrap mounts `$HOME/.npm` as a cache, so npm's `_cacache` stays out of the image layer. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `pnpm_setup(pnpm_version=None, *, package_json=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and both `/opt/pnpm/bin` and `/opt/pnpm` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix` and puts `{home}/.local/share/pnpm/bin`, `{home}/.local/share/pnpm`, and `{home}/.local/bin` on `PATH`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. `package_json` names a `package.json` already in the image whose `packageManager` field declares that release, so the pin lives in one place: a relative path resolves against the active `WORKDIR`, the host is never read, and the two arguments are mutually exclusive. A subsequent `pnpm_install()` runs its own pnpm bootstrap, so pass `pnpm_version=` to `pnpm_install()` or use `pnpm_install_lockfile()` to avoid replacing a manifest-derived release. The bootstrap always passes `--no-fund --no-audit`. A non-root account whose home cannot be resolved fails closed at render time. With BuildKit and a statically known home and owner, the `npm install -g` bootstrap mounts `$HOME/.npm` as a cache, so npm's `_cacache` stays out of the image layer. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted with an explicit `--store-dir` in BuildKit mode, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache too. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
 | `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, store_dir=None, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; an explicit `store_dir=` names the store directly (independent of home discovery), and a caller `CacheMount` on that same directory replaces the derived mount. Whenever the store is mounted, `--config.enable-global-virtual-store=false` is passed too so a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11 cannot symlink `node_modules` into the unmounted cache mount. pnpm's own store default applies whenever no store mount or `store_dir=` is given. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache in BuildKit mode. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
@@ -1878,7 +1878,10 @@ stripped, because npm resolves the release by version and enforces the
 packument's own SRI integrity. Anything else, including a range, a dist-tag,
 another package manager, a URL, arbitrary build metadata, or a malformed digest,
 fails the build with a message naming the manifest before npm runs.
-`package_json` and `pnpm_version` are mutually exclusive.
+`package_json` and `pnpm_version` are mutually exclusive. Note that a
+subsequent `pnpm_install()` runs its own pnpm bootstrap, so pass `pnpm_version=`
+to `pnpm_install()` or use `pnpm_install_lockfile()` instead of relying on an
+earlier `pnpm_setup(package_json=...)` to keep `pnpm_install()` pinned.
 
 `pnpm_install_lockfile()` always names the lockfile mode: `--frozen-lockfile`,
 or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image
@@ -2325,24 +2328,23 @@ except SpecValidationError as error:
 `strict=True` requires a digest on every `FROM` image, `COPY --from=` source,
 and `RUN --mount=type=bind|cache,from=` source, and exempts `scratch` and
 stages defined strictly earlier in the file: by name, case-insensitively, or on
-`COPY --from` and `RUN --mount` by an ASCII stage index below the number of
-stages already defined. An empty or omitted mount `from=` needs no image pin,
-and neither do non-source mount types such as `secret`, `ssh`, and `tmpfs`.
-`FROM` takes no numeric exemption because it names the image a stage is built
-from. Self-references, forward references, and out-of-range indices fail with
-the line that named them, as does reusing an
-image pinned earlier in the file without its digest, which reports both the
-earlier line and its digest. Conflicting repeated `RUN --mount` `from=` values
-fail closed unless every non-empty value is provably an earlier stage or
+`COPY --from` only by an ASCII stage index below the number of stages already
+defined. An empty or omitted mount `from=` needs no image pin, and neither do
+non-source mount types such as `secret`, `ssh`, and `tmpfs`. `FROM` and
+`RUN --mount` take no numeric exemption because BuildKit resolves digits there
+as external images rather than stage indices. Self-references, forward
+references, and out-of-range indices fail with the line that named them, as does
+reusing an image pinned earlier in the file without its digest, which reports
+both the earlier line and its digest. Conflicting repeated `RUN --mount` `from=`
+values fail closed unless every non-empty value is provably an earlier stage or
 `scratch`. The default `strict=False` reads exactly the pins it read before.
 
-Three reference sites are decided by whoever runs the build rather than by the
-file, so they stay outside what the loader can prove: a named build context
-passed to `docker buildx build --build-context`, a reference interpolated from
-an `$ARG` or environment variable, and an `ONBUILD` instruction. A
-named-context or variable reference fails closed like any other unpinned
-reference; `ONBUILD` stays ignored, because `docker build` only evaluates it in
-the downstream image.
+A named build context passed to `docker buildx build --build-context` and a
+reference interpolated from an `$ARG` or environment variable depend on
+build-time caller inputs that the file alone cannot resolve, so `strict=True`
+fails closed on them like any other unpinned reference. `ONBUILD` instructions
+are ignored by contract, so `strict=True` does not validate image references
+nested inside `ONBUILD` triggers deferred to child builds.
 
 ## Error handling and debugging
 

@@ -141,11 +141,14 @@ reuse the same configuration without rebuilding from scratch.
   `match_dockerfile_pin()` selects the refreshed key when a policy pins exact
   patch tags. Pass `strict=True` to either loader to fail closed on any
   unpinned `FROM`, `COPY --from=`, or `RUN --mount=type=bind|cache,from=`
-  reference instead of skipping it; `scratch` and stages defined earlier in the
-  file stay exempt. Empty mount sources and non-source mount types need no image
-  pin. Named `--build-context` and `$ARG` references fail closed because the file
-  cannot resolve them, while `ONBUILD` stays ignored because only a downstream
-  build evaluates it. Current Dependabot updates `FROM` pins natively (with
+  reference instead of skipping it; `scratch` and stages defined strictly
+  earlier in the file stay exempt (by name, or by numeric index on
+  `COPY --from` only). Empty mount sources and non-source mount types need no
+  image pin. Named `--build-context` and `$ARG` references fail closed because
+  they depend on build-time caller inputs the file alone cannot resolve;
+  `ONBUILD` instructions are ignored by contract, so `strict=True` does not
+  validate references nested inside `ONBUILD` triggers deferred to child
+  builds. Current Dependabot updates `FROM` pins natively (with
   `COPY --from` tracked upstream and `RUN --mount` unsupported), so give a tool
   image a named stage when Dependabot should keep it fresh.
 - **BuildKit cache sharing with raw Buildx builds** — with `context_dir=` set,

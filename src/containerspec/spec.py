@@ -1777,7 +1777,11 @@ class ImageSpec:
         Use this when a later layer needs ``pnpm`` itself, for example
         :meth:`pnpm_install_lockfile`, on an image that already provides Node and
         npm. Calling :meth:`pnpm_install` instead requires at least one package
-        and installs it too.
+        and installs it too. A subsequent :meth:`pnpm_install` runs its own pnpm
+        bootstrap, which replaces an earlier manifest-derived release unless
+        ``pnpm_version=`` is passed to it; prefer :meth:`pnpm_install_lockfile`
+        for project dependencies or pass ``pnpm_version=`` to
+        :meth:`pnpm_install`.
 
         The rendered install follows the active user. As root, pnpm lands in the
         image's npm global prefix with ``PNPM_HOME=/opt/pnpm`` and both

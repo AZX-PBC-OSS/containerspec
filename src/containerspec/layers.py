@@ -1368,7 +1368,11 @@ class PnpmSetup(Layer):
     layer only needs ``pnpm`` itself, for example
     :class:`PnpmInstallLockfile`. Unlike :class:`PnpmInstall`, it does not
     require at least one package, so bootstrapping stays separate from
-    installing tools.
+    installing tools. A subsequent :class:`PnpmInstall` runs its own
+    ``npm install -g`` pnpm bootstrap, which replaces an earlier
+    manifest-derived release unless ``pnpm_version=`` is passed to it; prefer
+    :class:`PnpmInstallLockfile` for project dependencies or pass
+    ``pnpm_version=`` to :class:`PnpmInstall`.
 
     The rendered install depends on the active user. As root, pnpm lands in the
     image's npm global prefix and ``PNPM_HOME`` points at ``/opt/pnpm``, which a

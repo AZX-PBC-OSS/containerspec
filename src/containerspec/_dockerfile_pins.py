@@ -71,9 +71,10 @@ _MOUNT_TYPES_WITH_SOURCE: Final[frozenset[str]] = frozenset({"bind", "cache"})
 # ``$(...)`` command substitution (which sits inside a word).
 _SHELL_OPERATORS: Final[frozenset[str]] = frozenset({";", "&", "|", "(", ")", "<", ">"})
 
-# A stage referred to by position in ``COPY --from=`` and ``RUN --mount`` uses
-# ASCII digits only; ``str.isdigit`` would also accept non-ASCII digits, which
-# Docker never reads as a stage index.
+# A stage referred to by position in ``COPY --from=`` uses ASCII digits only;
+# ``str.isdigit`` would also accept non-ASCII digits, which Docker never reads
+# as a stage index. ``RUN --mount ...,from=`` does not accept numeric stage
+# indices (BuildKit resolves them as external images).
 _STAGE_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]+", re.ASCII)
 
 
@@ -104,12 +105,12 @@ def parse_dockerfile_pins(text: str, *, strict: bool = False) -> dict[str, str]:
     image a named stage (``FROM tool:1.2@sha256:... AS tool``) and copy from the
     stage rather than mounting the image directly.
 
-    The three reference sites above are the ones a Dockerfile alone determines.
-    A named build context supplied with ``--build-context``, a reference built
-    from an ``$ARG`` or environment variable, and an ``ONBUILD`` instruction are
-    decided by the caller of the build, not by the file, so ``strict=True``
-    fails closed on a named-context or variable reference instead of guessing a
-    digest, and keeps ignoring ``ONBUILD``.
+    Named build contexts supplied with ``--build-context`` and references built
+    from an ``$ARG`` or environment variable depend on build-time caller inputs
+    that the file alone cannot resolve, so ``strict=True`` fails closed on them
+    instead of guessing a digest. ``ONBUILD`` instructions are ignored by
+    contract, so ``strict=True`` does not validate image references nested
+    inside ``ONBUILD`` triggers deferred to child builds.
 
     Args:
         text: Dockerfile contents.
@@ -119,9 +120,10 @@ def parse_dockerfile_pins(text: str, *, strict: bool = False) -> dict[str, str]:
             every ``FROM`` image, ``COPY --from=`` source, and
             ``RUN --mount=type=bind|cache`` source, and exempts only ``scratch``
             and stages defined strictly earlier in the file: by name,
-            case-insensitively, or on ``COPY``/``RUN --mount`` by an ASCII stage
-            index below the number of earlier stages. ``FROM`` takes no numeric
-            exemption, since it names the image a stage is built from.
+            case-insensitively, or on ``COPY --from`` only by an ASCII stage
+            index below the number of earlier stages. ``FROM`` and
+            ``RUN --mount`` take no numeric exemption because BuildKit resolves
+            digits there as external images rather than stage indices.
 
     Returns:
         Image reference to OCI digest, in the order the pins first appear.
@@ -817,7 +819,7 @@ def _stage_index(reference: str) -> str | None:
     return reference.lstrip("0") or "0"
 
 
-def _is_prior_stage(reference: str, stages: _StageState, *, allow_stage_index: bool = True) -> bool:
+def _is_prior_stage(reference: str, stages: _StageState, *, allow_stage_index: bool) -> bool:
     """Whether ``reference`` provably names ``scratch`` or an earlier stage."""
     folded = reference.lower()
     if folded == "scratch" or folded in stages.prior_names:
@@ -873,7 +875,7 @@ def _collect_mount_sources(
             )
         source = values[-1]
         if source:
-            _record_reference(source, instruction.line, pins, stages, allow_stage_index=True)
+            _record_reference(source, instruction.line, pins, stages, allow_stage_index=False)
 
 
 def _has_conflicting_sources(values: Sequence[str], stages: _StageState | None) -> bool:
@@ -890,7 +892,9 @@ def _has_conflicting_sources(values: Sequence[str], stages: _StageState | None) 
         return False
     if stages is None:
         return any(_pinned_reference(value) is not None for value in distinct)
-    return any(value and not _is_prior_stage(value, stages) for value in distinct)
+    return any(
+        value and not _is_prior_stage(value, stages, allow_stage_index=False) for value in distinct
+    )
 
 
 def _run_mount_sources(instruction: _Instruction) -> Iterator[tuple[str, ...]]:

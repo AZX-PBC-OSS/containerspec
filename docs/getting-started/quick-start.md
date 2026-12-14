@@ -953,24 +953,23 @@ except SpecValidationError as error:
 `strict=True` requires a digest on every `FROM` image, `COPY --from=` source,
 and `RUN --mount=type=bind|cache,from=` source, and exempts `scratch` and
 stages defined strictly earlier in the file: by name, case-insensitively, or on
-`COPY --from` and `RUN --mount` by an ASCII stage index below the number of
-stages already defined. An empty or omitted mount `from=` needs no image pin,
-and neither do non-source mount types such as `secret`, `ssh`, and `tmpfs`.
-`FROM` takes no numeric exemption because it names the image a stage is built
-from. Self-references, forward references, and out-of-range indices fail with
-the line that named them, as does reusing an
-image pinned earlier in the file without its digest, which reports both the
-earlier line and its digest. Conflicting repeated `RUN --mount` `from=` values
-fail closed unless every non-empty value is provably an earlier stage or
+`COPY --from` only by an ASCII stage index below the number of stages already
+defined. An empty or omitted mount `from=` needs no image pin, and neither do
+non-source mount types such as `secret`, `ssh`, and `tmpfs`. `FROM` and
+`RUN --mount` take no numeric exemption because BuildKit resolves digits there
+as external images rather than stage indices. Self-references, forward
+references, and out-of-range indices fail with the line that named them, as does
+reusing an image pinned earlier in the file without its digest, which reports
+both the earlier line and its digest. Conflicting repeated `RUN --mount` `from=`
+values fail closed unless every non-empty value is provably an earlier stage or
 `scratch`. The default `strict=False` reads exactly the pins it read before.
 
-Three reference sites are decided by whoever runs the build rather than by the
-file, so they stay outside what the loader can prove: a named build context
-passed to `docker buildx build --build-context`, a reference interpolated from
-an `$ARG` or environment variable, and an `ONBUILD` instruction. A
-named-context or variable reference fails closed like any other unpinned
-reference; `ONBUILD` stays ignored, because `docker build` only evaluates it in
-the downstream image.
+A named build context passed to `docker buildx build --build-context` and a
+reference interpolated from an `$ARG` or environment variable depend on
+build-time caller inputs that the file alone cannot resolve, so `strict=True`
+fails closed on them like any other unpinned reference. `ONBUILD` instructions
+are ignored by contract, so `strict=True` does not validate image references
+nested inside `ONBUILD` triggers deferred to child builds.
 
 ### Non-BuildKit Dockerfiles
 
@@ -1540,7 +1539,10 @@ stripped, because npm resolves the release by version and enforces the
 packument's own SRI integrity. Anything else, including a range, a dist-tag,
 another package manager, a URL, arbitrary build metadata, or a malformed digest,
 fails the build with a message naming the manifest before npm runs.
-`package_json` and `pnpm_version` are mutually exclusive.
+`package_json` and `pnpm_version` are mutually exclusive. Note that a
+subsequent `pnpm_install()` runs its own pnpm bootstrap, so pass `pnpm_version=`
+to `pnpm_install()` or use `pnpm_install_lockfile()` instead of relying on an
+earlier `pnpm_setup(package_json=...)` to keep `pnpm_install()` pinned.
 
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets

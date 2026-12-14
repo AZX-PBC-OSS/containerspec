@@ -258,9 +258,11 @@ _UV_CACHE_REL_PATH = ".cache/uv"
 _NPM_CACHE_REL_PATH = ".npm"
 _PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
 
-# The npm bootstrap installs a package manager globally. Suppressing the funding
-# and audit reports keeps the build log readable and avoids the audit request,
-# which needs registry metadata the bootstrap does not otherwise fetch.
+# The npm bootstrap installs pnpm globally for pnpm_setup and pnpm_install.
+# Suppressing the funding and audit reports keeps the build log readable and
+# avoids the audit request, which needs registry metadata the bootstrap does
+# not otherwise fetch. npm_install and yarn_install intentionally keep their
+# own argv and content hashes.
 _NPM_GLOBAL_INSTALL_ARGS: Final[tuple[str, ...]] = (
     "npm",
     "install",
@@ -2447,9 +2449,9 @@ def _render_pnpm_install(layer: PnpmInstall, ctx: RenderContext) -> list[str]:
 # prefix reach the script as literal argv entries. The script reads the manifest
 # the image carries, rejects anything but an exact ``pnpm@<semver>`` release
 # before touching npm, then installs that release and checks the binary reports
-# the same version. The install repeats the quiet ``--no-fund --no-audit`` flags
-# the pinned bootstrap passes, so both release sources render an equally quiet
-# build. Corepack's ``+sha256``/``+sha512`` integrity suffix is
+# the same version. The install derives its npm command and flags directly from
+# ``_NPM_GLOBAL_INSTALL_ARGS``, so both release sources render the same quiet
+# bootstrap. Corepack's ``+sha256``/``+sha512`` integrity suffix is
 # syntax-checked and stripped: npm resolves by version and enforces the
 # packument integrity itself. The two environment overrides stop npm's package
 # manager version management and pnpm's own mismatch check from rejecting the
@@ -2482,7 +2484,8 @@ _PNPM_PACKAGE_JSON_SCRIPT: Final[str] = " ".join(
         "if (!match || match[0] !== packageManager)"
         " { fail('unsupported packageManager; expected an exact pnpm@<semver> release'); }",
         "const version = match[1];",
-        "execFileSync('npm', ['install', '-g', '--no-fund', '--no-audit',"
+        f"execFileSync({json.dumps(_NPM_GLOBAL_INSTALL_ARGS[0])},"
+        f" [...{json.dumps(list(_NPM_GLOBAL_INSTALL_ARGS[1:]))},"
         " ...(prefix ? ['--prefix', prefix] : []), 'pnpm@' + version], { stdio: 'inherit' });",
         "const launcher = prefix ? path.join(prefix, 'bin', 'pnpm') : 'pnpm';",
         "const installed = execFileSync(launcher, ['--version'], { encoding: 'utf8',"

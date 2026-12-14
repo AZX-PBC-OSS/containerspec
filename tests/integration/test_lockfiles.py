@@ -227,7 +227,7 @@ if [ -n "$prefix" ]; then
 else
   launcher=/tmp/manifest-bin/pnpm
 fi
-printf '#!/bin/sh\\nif [ "$npm_config_manage_package_manager_versions" != "false" ] || [ "$pnpm_config_pm_on_fail" != "ignore" ]; then\\n  echo "missing version-check overrides" >&2\\n  exit 96\\nfi\\necho 0.0.0\\n' > "$launcher"
+printf '#!/bin/sh\\necho 0.0.0\\n' > "$launcher"
 chmod +x "$launcher"
 """
 
@@ -1025,21 +1025,28 @@ class TestPnpmManifestBootstrap:
     ) -> None:
         from containerspec import ImageSpec
 
+        # Put a different pnpm release in WORKDIR's package.json while deriving
+        # from /srv/package.json so the bootstrap probe genuinely depends on
+        # suppressing image-level packageManager enforcement.
         project = _write_project_files(
             tmp_path / "project",
-            {"package.json": _pnpm_manifest(f"pnpm@9.12.3+sha256.{_PNPM_SHA256}")},
+            {
+                "workdir-package.json": _pnpm_manifest("pnpm@10.0.0"),
+                "service-package.json": _pnpm_manifest(f"pnpm@9.12.3+sha256.{_PNPM_SHA256}"),
+            },
         )
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("node:26-slim"))
             .workdir("/app")
-            .copy("package.json", "/app/package.json", context_dir=str(project))
+            .copy("workdir-package.json", "/app/package.json", context_dir=str(project))
+            .copy("service-package.json", "/srv/package.json", context_dir=str(project))
             .env(
                 {
                     "npm_config_manage_package_manager_versions": "true",
                     "pnpm_config_pm_on_fail": "error",
                 }
             )
-            .pnpm_setup(package_json="/app/package.json")
+            .pnpm_setup(package_json="/srv/package.json")
             .entrypoint([])
         )
         built = await spec.build(
@@ -1048,7 +1055,7 @@ class TestPnpmManifestBootstrap:
             syntax=_pin_e2e_syntax(),
         )
 
-        version = _docker_run(built.tag, "pnpm", "--version", timeout=60)
+        version = _docker_run(built.tag, "sh", "-c", "cd /srv && pnpm --version", timeout=60)
         assert version.returncode == 0, version.stderr.decode(errors="replace")
         assert version.stdout.decode().strip() == "9.12.3"
 

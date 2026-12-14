@@ -126,7 +126,11 @@ reuse the same configuration without rebuilding from scratch.
   `content_hash()`, and `tag()` already accept, with no registry I/O and no new
   dependency. The reader follows Docker's lexical rules, including parser
   directives, line continuations, and BuildKit heredocs, and fails closed on
-  conflicting pins. Current Dependabot updates `FROM` pins natively (with
+  conflicting pins. Keys are the exact image reference spelled before the `@`,
+  so a digest never moves onto another tag: a minor-floating digest-pinned tag
+  keeps its key when Dependabot refreshes the digest, and
+  `match_dockerfile_pin()` selects the refreshed key when a policy pins exact
+  patch tags. Current Dependabot updates `FROM` pins natively (with
   `COPY --from` tracked upstream and `RUN --mount` unsupported), so give a tool
   image a named stage when Dependabot should keep it fresh.
 - **BuildKit cache sharing with raw Buildx builds** — with `context_dir=` set,

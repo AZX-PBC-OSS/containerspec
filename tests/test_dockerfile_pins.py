@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
-from containerspec import SpecValidationError, load_dockerfile_pins, parse_dockerfile_pins
+from containerspec import (
+    SpecValidationError,
+    load_dockerfile_pins,
+    match_dockerfile_pin,
+    parse_dockerfile_pins,
+)
 from containerspec._dockerfile_pins import _MAX_DOCKERFILE_BYTES, _MAX_SHELL_WORD_CHARS
 from tests.conftest import _sha256_digest
 
@@ -827,3 +835,213 @@ class TestLoadDockerfilePins:
     def test_rejects_non_path_arguments(self, value: object) -> None:
         with pytest.raises(TypeError, match=r"os\.PathLike path|text path"):
             load_dockerfile_pins(value)  # type: ignore[arg-type]  # runtime type boundary
+
+
+class TestMatchDockerfilePin:
+    """Selecting the pinned key an exact-tag policy needs after a tag bump."""
+
+    def test_selects_the_refreshed_patch_tag_after_a_dependabot_bump(self) -> None:
+        pins = {
+            "python:3.14.2-slim": _BASE,
+            "ghcr.io/acme/tools:3.14.3-slim": _TOOL,
+            "python:3.14.3-slim": _CACHE,
+        }
+
+        assert match_dockerfile_pin(pins, "python", r"3\.14\.3-slim") == "python:3.14.3-slim"
+
+    def test_returns_the_matching_key_verbatim(self) -> None:
+        pins = {"docker.io/library/python:3.14.3-slim": _BASE}
+
+        assert (
+            match_dockerfile_pin(pins, "docker.io/library/python", r"3\.14\.\d+-slim")
+            == "docker.io/library/python:3.14.3-slim"
+        )
+
+    def test_compares_the_repository_without_normalizing_it(self) -> None:
+        pins = {"docker.io/library/python:3.14.3-slim": _BASE}
+
+        with pytest.raises(SpecValidationError, match="python"):
+            match_dockerfile_pin(pins, "python", r"3\.14\.\d+-slim")
+
+    @pytest.mark.parametrize(
+        ("reference", "repository"),
+        [
+            pytest.param(
+                "localhost:5000/team/app:3.14.3-slim", "localhost:5000/team/app", id="registry-port"
+            ),
+            pytest.param(
+                "[::1]:5000/team/app:3.14.3-slim",
+                "[::1]:5000/team/app",
+                id="bracketed-ipv6-registry",
+            ),
+        ],
+    )
+    def test_splits_a_registry_host_from_the_tag(self, reference: str, repository: str) -> None:
+        assert match_dockerfile_pin({reference: _BASE}, repository, r"3\.14\.3-slim") == reference
+
+    @pytest.mark.parametrize(
+        ("reference", "repository"),
+        [
+            pytest.param(f"python:3.14.3-slim@{_BASE}", "python", id="digest-reference"),
+            pytest.param("python", "python", id="untagged"),
+            pytest.param("python:", "python", id="empty-tag"),
+            pytest.param("localhost:5000/team/app", "localhost", id="untagged-port"),
+            pytest.param("[::1]:5000/team/app", "[::1]:5000/team/app", id="untagged-ipv6-port"),
+        ],
+    )
+    def test_ignores_keys_that_name_no_tag(self, reference: str, repository: str) -> None:
+        default = f"{repository}:fallback"
+
+        assert (
+            match_dockerfile_pin({reference: _BASE}, repository, r".*", default=default) == default
+        )
+
+    def test_matches_the_whole_tag_rather_than_a_prefix(self) -> None:
+        pins = {"python:3.14.20-slim": _BASE}
+
+        with pytest.raises(SpecValidationError, match=r"3\.14\.20-slim"):
+            match_dockerfile_pin(pins, "python", r"3\.14\.2")
+
+    def test_rejects_ambiguous_matches_in_first_seen_order_even_with_a_default(self) -> None:
+        pins = {
+            "python:3.14.4-slim": _BASE,
+            "python:3.14.3-slim": _TOOL,
+            "python:3.14.2-slim": _CACHE,
+        }
+
+        pattern = r"3\.14\.\d+-slim"
+        with pytest.raises(SpecValidationError) as excinfo:
+            match_dockerfile_pin(pins, "python", pattern, default="python:3.14.2-slim")
+
+        message = str(excinfo.value)
+        assert "'python'" in message
+        assert repr(pattern) in message
+        assert message.index("'python:3.14.4-slim'") < message.index("'python:3.14.3-slim'")
+        assert message.index("'python:3.14.3-slim'") < message.index("'python:3.14.2-slim'")
+
+    def test_returns_the_default_when_no_pin_matches(self) -> None:
+        pins = {"ghcr.io/acme/tools:1.2": _TOOL}
+
+        assert (
+            match_dockerfile_pin(pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim")
+            == "python:3.14.2-slim"
+        )
+
+    def test_accepts_a_default_on_a_registry_with_a_port(self) -> None:
+        pins = {"localhost:5000/team/app:9.9.9-slim": _BASE}
+
+        assert (
+            match_dockerfile_pin(
+                pins,
+                "localhost:5000/team/app",
+                r"3\.14\.\d+-slim",
+                default="localhost:5000/team/app:3.14.3-slim",
+            )
+            == "localhost:5000/team/app:3.14.3-slim"
+        )
+
+    def test_names_the_repository_pattern_and_observed_tags_when_nothing_matches(self) -> None:
+        pins = {
+            "python:3.12-slim": _BASE,
+            "python:3.14.3-slim": _TOOL,
+            "ghcr.io/acme/tools:1.2": _CACHE,
+        }
+
+        with pytest.raises(SpecValidationError) as excinfo:
+            match_dockerfile_pin(pins, "python", r"3\.14\.\d+-alpine")
+
+        message = str(excinfo.value)
+        assert "'python'" in message
+        assert repr(r"3\.14\.\d+-alpine") in message
+        assert "'3.12-slim'" in message
+        assert "'3.14.3-slim'" in message
+        assert "ghcr.io/acme/tools" not in message
+
+    def test_reports_a_repository_with_no_tagged_pin_at_all(self) -> None:
+        with pytest.raises(SpecValidationError, match="no tagged reference"):
+            match_dockerfile_pin({"ghcr.io/acme/tools:1.2": _TOOL}, "python", r"3\.14\.\d+-slim")
+
+    @pytest.mark.parametrize(
+        ("default", "problem"),
+        [
+            pytest.param("ghcr.io/acme/tools:1.2", "names repository", id="other-repository"),
+            pytest.param("python:3.12-slim", "does not match tag_pattern", id="tag-outside-policy"),
+            pytest.param(f"python:3.14.3-slim@{_BASE}", "digest", id="digest-reference"),
+            pytest.param("localhost:5000/team/app", "Invalid default tag", id="port-without-tag"),
+            pytest.param(123, "must be a str", id="non-string"),
+        ],
+    )
+    def test_rejects_a_default_outside_the_selection_policy_even_when_a_pin_matches(
+        self, default: object, problem: str
+    ) -> None:
+        pins = {"python:3.14.3-slim": _BASE}
+
+        with pytest.raises(SpecValidationError, match=problem):
+            match_dockerfile_pin(
+                pins,
+                "python",
+                r"3\.14\.\d+-slim",
+                default=default,  # type: ignore[arg-type]  # runtime type boundary
+            )
+
+    def test_does_not_mutate_the_pin_mapping_or_validate_its_values(self) -> None:
+        pins = MappingProxyType({"python:3.14.3-slim": "not-a-digest"})
+
+        assert match_dockerfile_pin(pins, "python", r"3\.14\.3-slim") == "python:3.14.3-slim"
+
+    def test_does_not_read_pin_values(self) -> None:
+        class ValueOpaquePins(Mapping[str, str]):
+            def __getitem__(self, key: str) -> str:
+                raise AssertionError(f"pin value was read for {key!r}")
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(("python:3.14.3-slim",))
+
+            def __len__(self) -> int:
+                return 1
+
+        pins = ValueOpaquePins()
+
+        assert match_dockerfile_pin(pins, "python", r"3\.14\.3-slim") == "python:3.14.3-slim"
+
+    @pytest.mark.parametrize(
+        "pins",
+        [
+            pytest.param(["python:3.14.3-slim"], id="list"),
+            pytest.param("python:3.14.3-slim", id="str"),
+            pytest.param(None, id="none"),
+        ],
+    )
+    def test_rejects_non_mapping_pins(self, pins: object) -> None:
+        with pytest.raises(TypeError, match="mapping of image reference"):
+            match_dockerfile_pin(pins, "python", r".*")  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_non_string_pin_keys(self) -> None:
+        with pytest.raises(SpecValidationError, match="pins keys must be str"):
+            match_dockerfile_pin({1: _BASE}, "python", r".*")  # type: ignore[dict-item]  # runtime type boundary
+
+    @pytest.mark.parametrize(
+        "repository",
+        [
+            pytest.param("python:3.14-slim", id="tagged"),
+            pytest.param("", id="empty"),
+            pytest.param("ghcr.io/Acme/tools", id="uppercase-path"),
+        ],
+    )
+    def test_rejects_an_invalid_repository(self, repository: str) -> None:
+        with pytest.raises(SpecValidationError, match="repository"):
+            match_dockerfile_pin({}, repository, r".*")
+
+    def test_rejects_a_non_string_tag_pattern(self) -> None:
+        with pytest.raises(TypeError, match="tag pattern as str"):
+            match_dockerfile_pin({}, "python", 3.14)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_rejects_an_empty_tag_pattern(self) -> None:
+        with pytest.raises(SpecValidationError, match="non-empty"):
+            match_dockerfile_pin({}, "python", "")
+
+    def test_rejects_an_invalid_tag_pattern_and_keeps_the_cause(self) -> None:
+        with pytest.raises(SpecValidationError, match="not a regular expression") as excinfo:
+            match_dockerfile_pin({"python:3.14.3-slim": _BASE}, "python", "3.14.(")
+
+        assert isinstance(excinfo.value.__cause__, re.error)

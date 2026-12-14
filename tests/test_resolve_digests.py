@@ -22,6 +22,7 @@ from containerspec import (
     SecretMount,
     SpecValidationError,
     load_dockerfile_pins,
+    match_dockerfile_pin,
     parse_dockerfile_pins,
 )
 from tests.conftest import (
@@ -1016,6 +1017,11 @@ _PINNED_DOCKERFILE_DIGESTS = {
     "ghcr.io/acme/assets:3": _sha256_digest("c3"),
 }
 
+_PATCH_BUMPED_DOCKERFILE = (
+    f"FROM python:3.14.3-slim@{_sha256_digest('d4')}\n"
+    f"COPY --from=ghcr.io/acme/tools:1.2@{_sha256_digest('c2')} /bin/tool /usr/local/bin/tool\n"
+)
+
 
 def _dockerfile_pin_consumer() -> ImageSpec:
     """Build the spec whose rendered references the pinned Dockerfile names."""
@@ -1062,3 +1068,36 @@ class TestDockerfilePinsFeedResolvedDigests:
         assert backend.calls[0]["dockerfile"] == dockerfile_text
         assert built.tag == spec.tag("app", resolved_digests=pins)
         assert client.images.registry_calls == []
+
+    @pytest.mark.parametrize("source", ["text", "file"])
+    def test_exact_patch_tag_follows_the_refreshed_dockerfile_key(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        if source == "text":
+            pins = parse_dockerfile_pins(_PATCH_BUMPED_DOCKERFILE)
+        else:
+            dockerfile = tmp_path / "Dockerfile"
+            dockerfile.write_text(_PATCH_BUMPED_DOCKERFILE, encoding="utf-8")
+            pins = load_dockerfile_pins(dockerfile)
+
+        base = match_dockerfile_pin(
+            pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim"
+        )
+        spec = ImageSpec.from_registry(base, pin_digest=True).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool"
+        )
+
+        dockerfile_text = spec.to_dockerfile(resolved_digests=pins)
+
+        assert base == "python:3.14.3-slim"
+        assert f"FROM python:3.14.3-slim@{_sha256_digest('d4')}\n" in dockerfile_text
+        assert len(spec.content_hash(resolved_digests=pins)) == 64
+
+    def test_a_spec_that_keeps_the_previous_patch_tag_fails_closed(self) -> None:
+        pins = parse_dockerfile_pins(_PATCH_BUMPED_DOCKERFILE)
+        stale = ImageSpec.from_registry("python:3.14.2-slim", pin_digest=True).copy_from_image(
+            "ghcr.io/acme/tools:1.2", "/bin/tool", "/usr/local/bin/tool"
+        )
+
+        with pytest.raises(SpecValidationError, match=r"python:3\.14\.2-slim"):
+            stale.to_dockerfile(resolved_digests=pins)

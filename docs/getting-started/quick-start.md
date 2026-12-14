@@ -858,6 +858,37 @@ line numbers. `ONBUILD` instructions are ignored by contract. A file larger
 than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
 also fail closed.
 
+Each key keeps the tag it was pinned for, so a digest is never applied to a
+different tag. That splits the two Dependabot shapes cleanly:
+
+- A minor-floating, digest-pinned tag such as `python:3.14-slim@sha256:...`
+  keeps its key when Dependabot refreshes the digest, so the loader output can
+  go straight to `resolved_digests=`. Prefer this shape when a base image's
+  patch level is not part of the specification.
+- An exact patch tag such as `python:3.14.2-slim@sha256:...` changes key when
+  Dependabot bumps it to `python:3.14.3-slim@sha256:...`. A spec still naming the
+  old patch tag then fails closed with the missing-reference error rather than
+  reusing an older digest, so select the refreshed key first:
+
+```python
+from containerspec import ImageSpec, load_dockerfile_pins, match_dockerfile_pin
+
+pins = load_dockerfile_pins("Dockerfile")
+base = match_dockerfile_pin(
+    pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim"
+)
+spec = ImageSpec.from_registry(base)
+print(spec.to_dockerfile(resolved_digests=pins))
+```
+
+`match_dockerfile_pin()` compares the whole tag against the pattern, compares
+the repository verbatim (a registry port stays part of the repository, not the
+tag), and skips digest, untagged, and empty-tag keys. It returns the unique
+matching key and fails with `SpecValidationError` naming every candidate when
+more than one tag matches. The optional `default` is validated up front even
+when a pin matches: it must name the same repository and a tag the pattern
+accepts, and it is returned only when no pinned tag matches.
+
 When a BuildKit Dockerfile uses `add_python()` with the built-in `uv` pin,
 `DEFAULT_UV_PIN` exposes that release as a frozen `UvPin` (`version`,
 `image_digest`, `image_ref`, `pinned_image`, and `tarball_sha256`), so you can

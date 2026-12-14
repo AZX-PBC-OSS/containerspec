@@ -2131,6 +2131,42 @@ line numbers. `ONBUILD` instructions are ignored by contract. A file larger
 than 16 MiB, an invalid pinned reference, or malformed `RUN --mount` options
 also fail closed.
 
+Each key keeps the tag it was pinned for, so a digest is never applied to a
+different tag: rendering looks the exact `<repository>:<tag>` spelling up in the
+mapping and fails closed when it is absent instead of reusing a digest from a
+neighbouring tag. That makes the two Dependabot shapes behave differently:
+
+- A **minor-floating, digest-pinned tag** such as `python:3.14-slim@sha256:...`
+  keeps the same key when Dependabot refreshes the digest. Passing the loader
+  output straight to `resolved_digests=` is enough, so prefer this shape when a
+  base image's patch level is not part of the specification.
+- An **exact patch tag** such as `python:3.14.2-slim@sha256:...` changes key when
+  Dependabot bumps it to `python:3.14.3-slim@sha256:...`. A spec that still names
+  the old patch tag then has no digest and fails closed with the missing
+  reference, so select the refreshed key with `match_dockerfile_pin()` before
+  constructing the spec:
+
+```python
+from containerspec import ImageSpec, load_dockerfile_pins, match_dockerfile_pin
+
+pins = load_dockerfile_pins("Dockerfile")
+base = match_dockerfile_pin(
+    pins, "python", r"3\.14\.\d+-slim", default="python:3.14.2-slim"
+)
+spec = ImageSpec.from_registry(base)
+print(spec.to_dockerfile(resolved_digests=pins))
+```
+
+`match_dockerfile_pin()` matches each tag against the whole pattern
+(`fullmatch`), compares the repository verbatim so a registry port stays part of
+the repository rather than the tag, and skips digest, untagged, and empty-tag
+keys. It returns the unique matching key, fails with `SpecValidationError`
+naming every candidate when more than one tag matches, and returns `default`
+only when no pinned tag matches. The optional `default` is validated up front
+even when a pin does match: it must name the same repository and a tag the
+pattern accepts, so a typo cannot fall through to a reference outside the
+policy.
+
 For a BuildKit Dockerfile rendered from a spec using `add_python()` with the
 built-in uv pin, `DEFAULT_UV_PIN` exposes that release as a frozen `UvPin`, so
 the same metadata can be read without importing internals. `image_ref` matches

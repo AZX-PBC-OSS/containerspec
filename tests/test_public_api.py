@@ -69,6 +69,7 @@ _PUBLIC_EXPORTS = frozenset(
         "MissingToolError",
         "load_dockerignore",
         "load_dockerfile_pins",
+        "match_dockerfile_pin",
         "parse_dockerfile_pins",
         "AurInstall",
         "BrewInstall",
@@ -158,6 +159,10 @@ class TestPublicApi:
             pytest.param(lambda: containerspec.CacheMount("/"), id="mount"),
             pytest.param(
                 lambda: ImageSpec.from_registry("base", context_dir=" "), id="context-dir"
+            ),
+            pytest.param(
+                lambda: containerspec.match_dockerfile_pin({}, "python", r"3\.14\.\d+-slim"),
+                id="dockerfile-pin-match",
             ),
             pytest.param(
                 lambda: containerspec.load_dockerignore("unused", subdir=".."),

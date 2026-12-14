@@ -1372,3 +1372,109 @@ class TestBuildSecretRedaction:
 
         assert redacted == "--cache-from <redacted>"
         assert "unclosed-secret" not in redacted
+
+    def test_collect_output_redactions_masks_global_arg_defaults_without_a_fake_comment(
+        self,
+    ) -> None:
+        from containerspec import _build
+        from containerspec._process import bind_output_redaction, redact_text
+
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("GLOBAL_TOKEN", "global-secret-value")
+            .arg("STAGE_TOKEN", "stage-secret-value")
+        )
+        rendered = spec.to_dockerfile()
+        rules = _build.collect_output_redactions(spec)
+
+        assert '# arg("GLOBAL_TOKEN", ' not in rendered
+        assert '# arg("GLOBAL_TOKEN", "global-secret-value")' not in rules
+        with bind_output_redaction(rules):
+            redacted = redact_text(rendered)
+
+        assert "ARG GLOBAL_TOKEN=<redacted>" in redacted
+        assert '# arg("STAGE_TOKEN", "<redacted>")' in redacted
+        assert "global-secret-value" not in redacted
+        assert "stage-secret-value" not in redacted
+
+    def test_collect_output_redactions_covers_a_global_arg_declared_on_a_stage(self) -> None:
+        from containerspec import _build
+        from containerspec._process import bind_output_redaction, redact_text
+
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("TOOL_TOKEN", "stage-global-secret")
+            .with_stage("tools")
+        )
+        spec = ImageSpec.from_registry("alpine:3.20", pin_digest=False).copy_from_stage(
+            tools, "/bin/tool", "/usr/local/bin/tool"
+        )
+
+        rules = _build.collect_output_redactions(spec)
+        with bind_output_redaction(rules):
+            redacted = redact_text("ARG TOOL_TOKEN=stage-global-secret\n")
+
+        assert redacted == "ARG TOOL_TOKEN=<redacted>\n"
+
+    @pytest.mark.asyncio
+    async def test_buildkit_redacts_a_global_arg_default_from_failure_output(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "global-build-arg-secret"
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("REGISTRY_TOKEN", secret)
+            .run_commands("echo hi")
+        )
+        proc_fail = make_proc(returncode=1, stderr=f"ARG REGISTRY_TOKEN={secret}\n".encode())
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build("myapp", client=FakeDockerClient(), backend=BuildKitBackend())
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert "ARG REGISTRY_TOKEN=<redacted>" in err.stderr
+        for text in (err.stderr, str(err)):
+            assert secret not in text
+        assert_no_secret_in_logs(caplog, (secret,))
+
+    @pytest.mark.asyncio
+    async def test_targeted_build_redacts_a_global_default_from_an_unselected_stage(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "unselected-global-secret"
+        sibling = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("SIBLING_TOKEN", secret)
+            .with_stage("sibling")
+        )
+        builder = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("builder")
+        spec = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .copy_from_stage(sibling, "/sibling", "/sibling")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+        proc_fail = make_proc(returncode=1, stderr=f"ARG SIBLING_TOKEN={secret}\n".encode())
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="containerspec"),
+            patch("asyncio.create_subprocess_exec", return_value=proc_fail),
+            pytest.raises(BuildError) as exc_info,
+        ):
+            await spec.build(
+                "myapp",
+                client=FakeDockerClient(),
+                backend=BuildKitBackend(),
+                target_stage="builder",
+            )
+
+        err = exc_info.value
+        assert err.stderr is not None
+        assert "ARG SIBLING_TOKEN=<redacted>" in err.stderr
+        for text in (err.stderr, str(err), " ".join(err.cmd or [])):
+            assert secret not in text
+        assert_no_secret_in_logs(caplog, (secret,))

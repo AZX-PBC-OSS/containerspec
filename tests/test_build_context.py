@@ -27,6 +27,7 @@ from containerspec import (
     BuildKitBackend,
     CacheMount,
     Copy,
+    DockerfileSpec,
     ImageSpec,
     MissingToolError,
     SpecValidationError,
@@ -4464,3 +4465,77 @@ class TestCopyParentsGlobMatchSet:
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
+
+
+class TestGlobalArgBuildContext:
+    """The rendered build Dockerfile carries the file-global ``ARG`` prelude."""
+
+    def test_the_build_context_dockerfile_matches_the_public_render(self) -> None:
+        base = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("APP", "app1")
+            .with_stage("base")
+        )
+        builder = (
+            ImageSpec.from_stage(base).arg("APP").run_commands("echo $APP").with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("TIER", "web")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context()
+        try:
+            assert dockerfile == spec.to_dockerfile()
+            assert dockerfile.startswith(
+                "# syntax=docker/dockerfile:1.7\n"
+                "ARG APP=app1\n"
+                "ARG TIER=web\n"
+                "\n"
+                "FROM alpine:3.20 AS base\n"
+            )
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_targeted_build_context_carries_the_complete_file_prelude(self) -> None:
+        sibling = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("SIBLING", "s")
+            .with_stage("sibling")
+        )
+        builder = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("BASE_ONLY", "b")
+            .with_stage("builder")
+        )
+        spec = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("APP", "a")
+            .copy_from_stage(sibling, "/sibling", "/sibling")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+
+        context_dir, dockerfile = spec._prepare_build_context(target_stage="builder")
+        try:
+            prelude = [line for line in dockerfile.splitlines() if line.startswith("ARG ")]
+            assert prelude == ["ARG SIBLING=s", "ARG BASE_ONLY=b", "ARG APP=a"]
+            assert "FROM alpine:3.20 AS builder\n" in dockerfile
+            assert "AS sibling" not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)
+
+    def test_a_composed_target_build_context_matches_its_public_render(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
+        api = ImageSpec.from_stage(base).global_arg("APP", "api").with_stage("api")
+        worker = ImageSpec.from_stage(base).global_arg("JOB", "migrate").with_stage("worker")
+        df = DockerfileSpec.from_stages(api, worker)
+        handle = df.stage("api").spec
+
+        context_dir, dockerfile = handle._prepare_build_context()
+        try:
+            assert dockerfile == handle.to_dockerfile()
+            assert dockerfile.split("FROM", 1)[0] == df.to_dockerfile().split("FROM", 1)[0]
+            assert "AS worker" not in dockerfile
+        finally:
+            cleanup_build_context(context_dir)

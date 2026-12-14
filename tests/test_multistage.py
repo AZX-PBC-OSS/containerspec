@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from containerspec import (
+    Arg,
     BindMount,
     Copy,
     CopyFromStage,
@@ -25,7 +26,7 @@ from containerspec import (
     StageSpec,
     load_dockerfile_pins,
 )
-from containerspec._graph import selectable_stages
+from containerspec._graph import render_dockerfile, selectable_stages
 from containerspec.layers import RunCommands, SystemUpdate
 from tests.conftest import FakeBackend, FakeDockerClient, _sha256_digest
 
@@ -1753,3 +1754,287 @@ class TestDockerfileSpec:
         assert df.stage("worker").spec.tag(
             "acme/worker", resolved_digests=loaded
         ) == worker.spec.tag("acme/worker", resolved_digests=pins)
+
+
+class TestImageSpecGlobalArgs:
+    """File-global ``ARG`` declarations on ``ImageSpec`` and its projections."""
+
+    def test_declarations_keep_first_seen_order_and_collapse_exact_duplicates(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("APP", "app1")
+            .global_arg("TIER", "web")
+            .global_arg("APP", "app1")
+        )
+
+        assert spec.global_args == (Arg("APP", "app1"), Arg("TIER", "web"))
+
+    def test_global_args_must_be_a_tuple_of_arg(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        with pytest.raises(TypeError, match="global_args must be a tuple of Arg"):
+            replace(base, global_args=[Arg("APP", "app1")])  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(TypeError, match="global_args must contain Arg entries"):
+            replace(base, global_args=("APP",))  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_a_conflicting_declaration_fails_eagerly_without_echoing_defaults(self) -> None:
+        stage = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("TOKEN", "first-secret")
+            .with_stage("base")
+        )
+        child = ImageSpec.from_stage(stage)
+
+        with pytest.raises(SpecValidationError, match="Conflicting global ARG 'TOKEN'") as exc:
+            child.global_arg("TOKEN", "second-secret")
+
+        assert "first-secret" not in str(exc.value)
+        assert "second-secret" not in str(exc.value)
+
+    def test_a_conflicting_direct_field_fails_at_construction(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        with pytest.raises(SpecValidationError, match="Conflicting global ARG 'APP'"):
+            replace(base, global_args=(Arg("APP", "one"), Arg("APP", "two")))
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            pytest.param(Arg("TOKEN"), Arg("TOKEN", "now-set"), id="default-presence"),
+            pytest.param(
+                Arg("TOKEN", "secret-value"),
+                Arg("TOKEN", "secret-value", expand=True),
+                id="expansion",
+            ),
+        ],
+    )
+    def test_a_conflict_covers_default_presence_and_expansion_without_leaking_values(
+        self, first: Arg, second: Arg
+    ) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+        with pytest.raises(SpecValidationError, match="Conflicting global ARG 'TOKEN'") as exc:
+            replace(base, global_args=(first, second))
+
+        assert "now-set" not in str(exc.value)
+        assert "secret-value" not in str(exc.value)
+
+    def test_global_arg_names_are_case_sensitive(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("APP", "upper")
+            .global_arg("app", "lower")
+        )
+
+        assert spec.global_args == (Arg("APP", "upper"), Arg("app", "lower"))
+        prelude = [line for line in spec.to_dockerfile().splitlines() if line.startswith("ARG ")]
+        assert prelude == ["ARG APP=upper", "ARG app=lower"]
+
+    def test_the_same_name_may_also_appear_as_an_in_stage_arg_with_a_different_default(
+        self,
+    ) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("APP", "global")
+            .arg("APP", "stage")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert df.count("ARG APP=global") == 1
+        assert df.count("ARG APP=stage") == 1
+
+    def test_targeted_projection_keeps_the_complete_file_prelude_in_declaration_order(
+        self,
+    ) -> None:
+        sibling = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("SIBLING", "s")
+            .with_stage("sibling")
+        )
+        upstream = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("BASE_ONLY", "b")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("APP", "a")
+            .copy_from_stage(sibling, "/sibling", "/sibling")
+            .copy_from_stage(upstream, "/app", "/app")
+        )
+
+        targeted = render_dockerfile(runtime, target_stage="builder")
+        prelude = [line for line in targeted.splitlines() if line.startswith("ARG ")]
+
+        assert prelude == ["ARG SIBLING=s", "ARG BASE_ONLY=b", "ARG APP=a"]
+        assert "FROM alpine:3.20 AS builder\n" in targeted
+        assert "AS sibling" not in targeted
+
+    def test_a_stage_referenced_only_by_a_bind_mount_contributes_its_declaration(self) -> None:
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("TOOL_VERSION", "1.2.3")
+            .with_stage("tools")
+        )
+        consumer = ImageSpec.from_registry("alpine:3.20", pin_digest=False).run_commands(
+            "tool --version", mounts=[BindMount("/tools", from_stage=tools)]
+        )
+
+        df = consumer.to_dockerfile()
+
+        assert df.count("ARG TOOL_VERSION=1.2.3") == 1
+        assert df.index("ARG TOOL_VERSION=1.2.3") < df.index("FROM alpine:3.20 AS tools")
+
+    def test_a_targeted_projection_keeps_the_complete_file_order_across_nested_stages(
+        self,
+    ) -> None:
+        sibling = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("SIBLING", "s")
+            .with_stage("sibling")
+        )
+        upstream = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("UPSTREAM", "u")
+            .with_stage("upstream")
+        )
+        builder = (
+            ImageSpec.from_stage(upstream)
+            .global_arg("BUILDER", "b")
+            .run_commands("echo build")
+            .with_stage("builder")
+        )
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("ROOT", "r")
+            .copy_from_stage(sibling, "/sibling", "/sibling")
+            .copy_from_stage(builder, "/out", "/out")
+        )
+
+        targeted = render_dockerfile(runtime, target_stage="builder")
+        prelude = [line for line in targeted.splitlines() if line.startswith("ARG ")]
+
+        assert prelude == [
+            "ARG SIBLING=s",
+            "ARG UPSTREAM=u",
+            "ARG BUILDER=b",
+            "ARG ROOT=r",
+        ]
+        assert "AS sibling" not in targeted
+
+
+class TestDockerfileSpecGlobalArgs:
+    """A composed Dockerfile shares one merged ``ARG`` prelude across its handles."""
+
+    @staticmethod
+    def _targets() -> tuple[StageSpec, StageSpec]:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
+        api = (
+            ImageSpec.from_stage(base)
+            .global_arg("APP", "api")
+            .run_commands("echo api")
+            .with_stage("api")
+        )
+        worker = (
+            ImageSpec.from_stage(base)
+            .global_arg("JOB", "default")
+            .run_commands("echo worker")
+            .with_stage("worker")
+        )
+        return api, worker
+
+    def test_leading_and_stage_declarations_merge_into_one_prelude(self) -> None:
+        api, worker = self._targets()
+
+        df = DockerfileSpec.from_stages(api, worker, global_args=[Arg("LEAD", "l")])
+
+        assert df.global_args == (Arg("LEAD", "l"), Arg("APP", "api"), Arg("JOB", "default"))
+        prelude = [line for line in df.to_dockerfile().splitlines() if line.startswith("ARG ")]
+        assert prelude == ["ARG LEAD=l", "ARG APP=api", "ARG JOB=default"]
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_every_target_handle_renders_the_same_prelude(self, buildkit: bool) -> None:
+        api, worker = self._targets()
+        df = DockerfileSpec.from_stages(api, worker)
+
+        file_prelude = df.to_dockerfile(buildkit=buildkit).split("FROM", 1)[0]
+        api_prelude = df.stage("api").spec.to_dockerfile(buildkit=buildkit).split("FROM", 1)[0]
+        worker_prelude = (
+            df.stage("worker").spec.to_dockerfile(buildkit=buildkit).split("FROM", 1)[0]
+        )
+
+        assert api_prelude == file_prelude
+        assert worker_prelude == file_prelude
+
+    def test_a_nested_stage_declaration_does_not_displace_a_leading_declaration(self) -> None:
+        tools = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("TOOL_VERSION", "1.2.3")
+            .with_stage("tools")
+        )
+        consumer = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .run_commands("tool --version", mounts=[BindMount("/tools", from_stage=tools)])
+            .with_stage("consumer")
+        )
+        df = DockerfileSpec.from_stages(consumer, global_args=[Arg("LEAD", "l")])
+
+        handle = df.stage("consumer").spec
+        handle_prelude = handle.to_dockerfile().split("FROM", 1)[0]
+
+        assert [line for line in handle_prelude.splitlines() if line.startswith("ARG ")] == [
+            "ARG LEAD=l",
+            "ARG TOOL_VERSION=1.2.3",
+        ]
+        assert handle_prelude == df.to_dockerfile().split("FROM", 1)[0]
+
+    def test_a_sibling_targets_declaration_reaches_every_handle(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("base")
+        api = ImageSpec.from_stage(base).run_commands("echo api").with_stage("api")
+        worker = (
+            ImageSpec.from_stage(base)
+            .global_arg("JOB", "migrate")
+            .run_commands("echo worker")
+            .with_stage("worker")
+        )
+        df = DockerfileSpec.from_stages(api, worker)
+
+        api_handle = df.stage("api").spec
+
+        assert api_handle.global_args == (Arg("JOB", "migrate"),)
+        assert "ARG JOB=migrate" in api_handle.to_dockerfile().split("FROM", 1)[0]
+        assert api_handle.content_hash(client=None) != api.spec.content_hash(client=None)
+
+    def test_the_fluent_declaration_returns_a_new_dockerfile(self) -> None:
+        api, _ = self._targets()
+        df = DockerfileSpec.from_stages(api)
+
+        extended = df.global_arg("LEAD", "l")
+
+        assert df.global_args == (Arg("APP", "api"),)
+        assert extended.global_args == (Arg("APP", "api"), Arg("LEAD", "l"))
+        assert extended.to_dockerfile().count("ARG LEAD=l") == 1
+
+    def test_a_conflicting_fluent_declaration_fails_without_echoing_defaults(self) -> None:
+        api, _ = self._targets()
+        df = DockerfileSpec.from_stages(api)
+
+        with pytest.raises(SpecValidationError, match="Conflicting global ARG 'APP'") as exc:
+            df.global_arg("APP", "other-secret")
+
+        assert "other-secret" not in str(exc.value)
+
+    def test_a_leading_declaration_conflicting_with_a_stage_fails_at_construction(self) -> None:
+        api, _ = self._targets()
+
+        with pytest.raises(SpecValidationError, match="Conflicting global ARG 'APP'"):
+            DockerfileSpec.from_stages(api, global_args=[Arg("APP", "other")])
+
+    def test_from_stages_rejects_a_non_sequence_and_non_arg_entries(self) -> None:
+        api, _ = self._targets()
+
+        with pytest.raises(TypeError, match="must be a sequence of Arg"):
+            DockerfileSpec.from_stages(api, global_args=Arg("LEAD", "l"))  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(TypeError, match="must contain Arg entries"):
+            DockerfileSpec.from_stages(api, global_args=["LEAD"])  # type: ignore[list-item]  # runtime type boundary

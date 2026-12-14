@@ -1737,12 +1737,25 @@ def _render_env(layer: Env) -> list[str]:
     return lines
 
 
+def render_global_arg(arg: Arg) -> str:
+    """Render one file-global ``ARG`` prelude line, without a generated annotation.
+
+    The prelude is a declaration shared by the whole Dockerfile rather than a
+    layer in a stage, so it never carries the ``# arg(...)`` annotation the
+    in-stage layer emits. ``$`` escaping and quoting match an in-stage ``ARG``
+    with the same ``default`` and ``expand``.
+    """
+    if arg.default is None:
+        return f"ARG {arg.name}"
+    formatted = format_directive_value(arg.default, expand=arg.expand, quote_empty=True)
+    return f"ARG {arg.name}={formatted}"
+
+
 def _render_arg(layer: Arg) -> list[str]:
     if layer.default is None:
-        return [f'# arg("{layer.name}")', f"ARG {layer.name}"]
+        return [f'# arg("{layer.name}")', render_global_arg(layer)]
     comment = f'# arg("{layer.name}", {json.dumps(layer.default)})'
-    formatted = format_directive_value(layer.default, expand=layer.expand, quote_empty=True)
-    return [comment, f"ARG {layer.name}={formatted}"]
+    return [comment, render_global_arg(layer)]
 
 
 def _render_label(layer: Label) -> list[str]:

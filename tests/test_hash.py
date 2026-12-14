@@ -14,6 +14,7 @@ import pytest
 from containerspec import (
     BindMount,
     CacheMount,
+    DockerfileSpec,
     ImageSpec,
     SecretMount,
     SpecValidationError,
@@ -2327,3 +2328,94 @@ class TestGoldenHash:
             "Pinned multi-stage hash drift. "
             f"Expected: {self._MULTISTAGE_PINNED_GOLDEN_HASH}, Actual: {actual}"
         )
+
+
+class TestGlobalArgHash:
+    """A file-global ``ARG`` prelude is root-only identity."""
+
+    @staticmethod
+    def _base() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+
+    def test_an_empty_prelude_adds_no_canonical_key(self) -> None:
+        spec = self._base().run_commands("echo hi")
+
+        payload = spec._canonical_payload(client=None)
+
+        assert "global_args" not in payload
+        assert '"global_args"' not in spec._canonical_json(client=None)
+
+    def test_a_global_default_joins_the_root_payload_and_hash(self) -> None:
+        plain = self._base()
+        spec = plain.global_arg("APP", "app1")
+
+        payload = spec._canonical_payload(client=None)
+
+        assert payload["global_args"] == [{"type": "arg", "name": "APP", "default": "app1"}]
+        assert payload["render_sha256"] != plain._canonical_payload(client=None)["render_sha256"]
+        assert spec.content_hash(client=None) != plain.content_hash(client=None)
+        assert spec.tag("app", client=None) != plain.tag("app", client=None)
+
+    def test_expand_participates_in_the_global_identity(self) -> None:
+        literal = self._base().global_arg("SUB", "$BASE/app")
+        expanded = self._base().global_arg("SUB", "$BASE/app", expand=True)
+
+        literal_entry = literal._canonical_payload(client=None)["global_args"][0]
+        expanded_entry = expanded._canonical_payload(client=None)["global_args"][0]
+
+        assert literal_entry["expand"] is False
+        assert expanded_entry["expand"] is True
+        assert literal.content_hash(client=None) != expanded.content_hash(client=None)
+
+    def test_exact_duplicate_declarations_share_one_identity(self) -> None:
+        single = self._base().global_arg("APP", "app1")
+        duplicated = self._base().global_arg("APP", "app1").global_arg("APP", "app1")
+
+        assert single.content_hash(client=None) == duplicated.content_hash(client=None)
+
+    def test_nested_stage_hashes_stay_global_free_while_the_root_tracks_the_prelude(
+        self,
+    ) -> None:
+        first = self._base().global_arg("VERSION", "1")
+        second = self._base().global_arg("VERSION", "2")
+        first_runtime = ImageSpec.from_stage(first.with_stage("builder"))
+        second_runtime = ImageSpec.from_stage(second.with_stage("builder"))
+
+        first_payload = first_runtime._canonical_payload(client=None)
+        second_payload = second_runtime._canonical_payload(client=None)
+
+        assert first_payload["stages"] == second_payload["stages"]
+        assert first_payload["global_args"] == [{"type": "arg", "name": "VERSION", "default": "1"}]
+        assert first_runtime.content_hash(client=None) != second_runtime.content_hash(client=None)
+
+    def test_a_targeted_identity_tracks_the_complete_file_prelude(self) -> None:
+        def runtime(sibling_default: str) -> ImageSpec:
+            sibling = self._base().global_arg("SIBLING", sibling_default).with_stage("sibling")
+            builder = self._base().global_arg("BASE_ONLY", "b").with_stage("builder")
+            return (
+                ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+                .copy_from_stage(sibling, "/sibling", "/sibling")
+                .copy_from_stage(builder, "/app", "/app")
+            )
+
+        first = runtime("one")
+        second = runtime("two")
+
+        assert "global_args" in first._canonical_payload(client=None, target_stage="builder")
+        assert first.content_hash(client=None, target_stage="builder") != second.content_hash(
+            client=None, target_stage="builder"
+        )
+
+    def test_every_composed_target_handle_tracks_a_leading_declaration(self) -> None:
+        base = self._base().with_stage("base")
+        api = ImageSpec.from_stage(base).run_commands("echo api").with_stage("api")
+        worker = ImageSpec.from_stage(base).run_commands("echo worker").with_stage("worker")
+        plain = DockerfileSpec.from_stages(api, worker)
+        extended = plain.global_arg("LEAD", "l")
+
+        assert extended.stage("api").spec.content_hash(client=None) != plain.stage(
+            "api"
+        ).spec.content_hash(client=None)
+        assert extended.stage("worker").spec.content_hash(client=None) != plain.stage(
+            "worker"
+        ).spec.content_hash(client=None)

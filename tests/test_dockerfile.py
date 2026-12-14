@@ -4357,6 +4357,117 @@ class TestDockerfileHeaderPresentation:
         assert spec.to_dockerfile(comments=True) == spec.to_dockerfile()
 
 
+class TestGlobalArgPrelude:
+    """File-global ``ARG`` declarations render once before the first ``FROM``."""
+
+    @staticmethod
+    def _spec() -> ImageSpec:
+        return ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+
+    def test_prelude_follows_the_syntax_directive_and_precedes_the_stage(self) -> None:
+        assert (
+            self._spec()
+            .to_dockerfile()
+            .startswith("# syntax=docker/dockerfile:1.7\nARG APP=app1\n\nFROM alpine:3.20\n")
+        )
+
+    @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "portable"])
+    def test_prelude_renders_in_both_rendering_modes(self, buildkit: bool) -> None:
+        df = self._spec().run_commands("echo hi").to_dockerfile(buildkit=buildkit)
+
+        assert df.count("ARG APP=app1") == 1
+        assert df.index("ARG APP=app1") < df.index("FROM alpine:3.20")
+        if not buildkit:
+            assert df.startswith("ARG APP=app1\n\nFROM alpine:3.20\n")
+
+    def test_header_precedes_the_prelude_with_one_blank_line_each(self) -> None:
+        df = self._spec().to_dockerfile(header=["Owner: platform"])
+
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\n"
+            "# Owner: platform\n"
+            "\n"
+            "ARG APP=app1\n"
+            "\n"
+            "FROM alpine:3.20\n"
+        )
+
+    def test_prelude_keeps_declaration_order_and_collapses_exact_duplicates(self) -> None:
+        spec = (
+            self._spec()
+            .global_arg("TIER", "web")
+            .global_arg("APP", "app1")
+            .global_arg("REGION", "eu")
+        )
+
+        lines = spec.to_dockerfile().splitlines()
+        prelude = [line for line in lines if line.startswith("ARG ")]
+
+        assert prelude == ["ARG APP=app1", "ARG TIER=web", "ARG REGION=eu"]
+
+    def test_prelude_has_no_generated_annotation_and_survives_comment_suppression(self) -> None:
+        df = self._spec().global_arg("NO_DEFAULT").to_dockerfile(comments=False)
+
+        assert "ARG APP=app1" in df
+        assert "ARG NO_DEFAULT\n" in df
+        assert "# arg(" not in df
+
+    def test_prelude_values_use_the_in_stage_arg_quoting_and_expansion_rules(self) -> None:
+        spec = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .global_arg("LITERAL", "abc$def")
+            .global_arg("SUB", "$BASE/app", expand=True)
+            .global_arg("WITH_SPACES", "hello world")
+        )
+
+        df = spec.to_dockerfile()
+
+        assert 'ARG LITERAL="abc\\$def"\n' in df
+        assert "ARG SUB=$BASE/app\n" in df
+        assert 'ARG WITH_SPACES="hello world"\n' in df
+
+    def test_multistage_prelude_is_emitted_once_before_the_first_stage(self) -> None:
+        base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .global_arg("TIER", "web")
+            .copy_from_stage(base.with_stage("base"), "/app", "/app")
+        )
+
+        df = runtime.to_dockerfile()
+
+        assert df.count("ARG APP=app1") == 1
+        assert df.count("ARG TIER=web") == 1
+        assert df.startswith(
+            "# syntax=docker/dockerfile:1.7\nARG APP=app1\nARG TIER=web\n\nFROM alpine:3.20 AS base\n"
+        )
+
+    def test_global_arg_is_not_injected_into_a_stage_scope(self) -> None:
+        stage = self._spec().with_stage("base")
+        runtime = ImageSpec.from_stage(stage).run_commands('echo "$APP"')
+
+        runtime_body = runtime.to_dockerfile().split("FROM base\n", 1)[1]
+
+        assert "ARG APP" not in runtime_body
+
+        explicit = runtime.arg("APP").to_dockerfile().split("FROM base\n", 1)[1]
+        assert "ARG APP\n" in explicit
+
+    def test_expandable_copy_redeclares_the_global_arg_in_the_consuming_stage(self) -> None:
+        builder = self._spec().arg("APP").with_stage("builder")
+        runtime = (
+            ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+            .arg("APP")
+            .copy_from_stage(builder, "/out/$APP", "/srv/", expand=True)
+        )
+
+        dockerfile = runtime.to_dockerfile(comments=False)
+        runtime_body = dockerfile.split("FROM nginx:alpine\n", 1)[1]
+
+        assert dockerfile.count("ARG APP=app1") == 1
+        assert "ARG APP\n\nCOPY --from=builder /out/$APP /srv/" in runtime_body
+
+
 class TestLayerCommentSuppression:
     """``comments=False`` drops only generated annotations, never directives or bodies."""
 

@@ -24,16 +24,23 @@ reuse the same configuration without rebuilding from scratch.
   stay literal. BuildKit expands an unset variable to an empty string rather
   than failing the build. `build(..., target_stage=...)` builds a single named stage
   instead (matched case-insensitively; its tag hashes the selected stage and its
-  transitive upstream stages with any suppressed inner `stage_name` removed,
-  matching a standalone build for the standard `stage_name=None`
-  `.with_stage(...)` idiom, `BuiltImage.uid`/`hf_home` come from that stage, and
+  transitive upstream stages with any suppressed inner `stage_name` removed plus
+  the file-global `ARG` prelude, matching a standalone build for the standard
+  `stage_name=None` `.with_stage(...)` idiom when the file declares no global
+  `ARG`, `BuiltImage.uid`/`hf_home` come from that stage, and
   only that stage's reachable subgraph is staged and rendered).
+  `global_arg()` declares a file-global `ARG` prelude rendered once before the
+  first `FROM` and shared by every stage; an explicit in-stage `.arg("NAME")`
+  remains the declaration that brings the value into a stage's scope.
 - **Multi-target Dockerfiles** via `DockerfileSpec.from_stages(api, worker)`,
   which composes sibling targets that share upstream stages into one
   deterministic, digest-pinned Dockerfile, with eager union-graph validation and
-  one `resolve_digests()` pass over the whole file. Builds stay on `ImageSpec`,
-  so each target keeps its stage's cache identity and the committed Dockerfile
-  can be refreshed by Dependabot.
+  one `resolve_digests()` pass over the whole file. `global_args=` adds
+  file-global `ARG` defaults, and construction binds the merged prelude to every
+  target handle so `df.stage("api").spec.build()` renders the same prelude. Builds
+  stay on `ImageSpec`, so each target keeps its emitted stage's cache identity
+  plus the shared `ARG` prelude, and the committed Dockerfile can be refreshed
+  by Dependabot.
 - **Portable Dockerfile rendering** — `to_dockerfile()` emits BuildKit syntax,
   cache mounts, and bind mount flags by default; pass `buildkit=False` to omit
   `# syntax=docker/dockerfile:1.7` and `--mount=type=cache` flags and switch
@@ -225,11 +232,13 @@ reuse the same configuration without rebuilding from scratch.
   digests via the Docker client unlike daemonless file targets or a bare
   `spec.tag()` without `client`, and `build()` derives `buildkit` from the
   selected backend whereas `tag()`/`content_hash()` default to `buildkit=True`.
-  A selected `target_stage` hashes just that stage and its transitive upstream
-  stages with any suppressed inner `stage_name` removed, so its tag matches a
-  standalone build of the stage for the standard `stage_name=None`
-  `.with_stage(...)` idiom (while differing if a nested spec carries its own
-  `stage_name`) and ignores downstream or sibling edits; a targeted build stages
+  A selected `target_stage` hashes that stage and its transitive upstream
+  stages with any suppressed inner `stage_name` removed plus the file-global
+  `ARG` prelude, so its tag matches a standalone build of the stage for the
+  standard `stage_name=None` `.with_stage(...)` idiom when the file declares no
+  global `ARG` (while differing if a nested spec carries its own `stage_name`)
+  and ignores downstream or sibling layer edits, while a global `ARG` change on
+  any stage changes every target's tag; a targeted build stages
   and renders only that reachable subgraph, so unreachable sources and
   references are never read.
   Pass the same `client` (or `resolved_digests`),

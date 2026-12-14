@@ -208,6 +208,66 @@ Because `expand=True` is part of the layer's identity, it changes
 `content_hash()` and appears as `, expand=True` in the generated comment, while
 the default `expand=False` keeps existing specs byte-identical.
 
+### File-global build arguments
+
+`global_arg()` declares an `ARG` once for the whole Dockerfile. It renders
+before the first `FROM`, after `# syntax=` and any `header`, and is shared by
+every stage the file emits:
+
+```python
+from containerspec import Arg, DockerfileSpec, ImageSpec
+
+base = ImageSpec.from_registry("alpine:3.20", pin_digest=False).global_arg("APP", "app1")
+builder = (
+    ImageSpec.from_stage(base.with_stage("base"))
+    .arg("APP")
+    .run_commands("mkdir -p /out/$APP")
+    .with_stage("builder")
+)
+runtime = (
+    ImageSpec.from_registry("nginx:alpine", pin_digest=False)
+    .arg("APP")
+    .copy_from_stage(builder, "/out/$APP", "/usr/share/nginx/html", expand=True)
+)
+
+df = DockerfileSpec.from_stages(
+    runtime.with_stage("runtime"), global_args=[Arg("REGION", "eu-west-1")]
+)
+print(df.to_dockerfile())
+```
+
+The merged prelude renders in declaration order, with `from_stages(global_args=)`
+first and then declarations on emitted stages:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+ARG REGION=eu-west-1
+ARG APP=app1
+
+FROM alpine:3.20 AS base
+...
+```
+
+Scope follows Docker's own rule: a global declaration is **not** injected into
+any stage, because `ARG` scope resets at every `FROM`. A stage that reads the
+value still declares it with `.arg("APP")`; that bare in-stage declaration is
+the explicit hand-off from the file-global default to the stage. Redeclaring
+the same name inside a stage with a different default is allowed because the two
+live in different scopes.
+
+A name may appear only once in the prelude. Exact duplicates collapse in
+first-seen order; a repeated name with a different default or `expand` raises
+`ValueError` naming the argument but never echoing either value. The prelude is
+root identity, so changing a global `ARG` changes `content_hash()` and `tag()`
+for every target that renders the file, including a targeted build of an
+unrelated stage. Nested stage hashes stay prelude-free, and omitting global
+`ARG`s keeps rendering and hashing byte-identical to previous releases.
+
+`ARG` is not a secret channel: Docker records build-argument values in image
+history and provenance. Keep credentials out of global defaults and
+`build_args=`, and use a `SecretMount` with an external `--secret` instead.
+Sensitive global defaults are still redacted from build diagnostics.
+
 ### Multi-target Dockerfiles
 
 Sibling images that share upstream stages (an `api` and a `worker` built from
@@ -256,9 +316,11 @@ only one target and its upstream stages.
 
 `DockerfileSpec` renders and pins the file only, and strips any suppressed inner
 `stage_name` recursively across `targets`, `stages`, `stage(name)`, and nested
-stages so every handle shares one emitted identity. `build()`, `content_hash()`,
-and `tag()` stay on `ImageSpec`, so a target is built and tagged through its
-stage and shares that emitted stage's cache identity.
+stages so every handle shares one emitted identity. It also merges and binds the
+file-global `ARG` prelude across those handles, so `df.stage("api").spec`
+renders and hashes exactly the prelude `df.to_dockerfile()` emits. `build()`,
+`content_hash()`, and `tag()` stay on `ImageSpec`, so a target is built and
+tagged through its stage and shares that emitted stage's cache identity.
 
 ## Stage targeting and cache bypass
 
@@ -298,7 +360,11 @@ assert rebuilt.cached is False
   `tag(..., target_stage=...)` given the same client/digest and rendering inputs
   and matches a standalone build of the stage for the standard `stage_name=None`
   `.with_stage(...)` idiom (while differing if a nested spec carries its own
-  `stage_name`); the returned
+  `stage_name`). The file-global `ARG` prelude is the one shared exception: it
+  belongs to the whole file, so changing a global `ARG` on any stage invalidates
+  every target's identity. The targeted build still renders that same prelude,
+  so its Dockerfile and hash stay consistent with the committed whole file; the
+  returned
   `BuiltImage.uid`/`hf_home` come from the selected stage rather than the final
   runtime stage. The build also stages and renders only that reachable subgraph,
   whose final stage is `FROM ... AS <selected stage>`, so a downstream or
@@ -1250,11 +1316,14 @@ Key portable rendering and user-switching behaviors:
   produces a distinct content hash and tag matching `DockerBackend`
   (`supports_buildkit=False`). `build_args`, `platform`, and `syntax` shape the
   root identity exactly as `build()` forwards them, while `target_stage` hashes
-  just the selected stage and its transitive upstream stages with any suppressed
-  inner `stage_name` removed, matching direct standalone hashing for the
-  standard `stage_name=None` `.with_stage(...)` idiom (while differing if a
-  nested spec carries its own `stage_name`; nested stage hashes stay
-  invocation-independent). `build()` automatically passes the backend's
+  the selected stage and its transitive upstream stages with any suppressed
+  inner `stage_name` removed plus the file-global `ARG` prelude, matching direct
+  standalone hashing for the standard `stage_name=None` `.with_stage(...)` idiom
+  when the file declares no global `ARG` (while differing if a nested spec
+  carries its own `stage_name`; nested stage hashes stay
+  invocation-independent). Because the prelude belongs to the whole file, a
+  global `ARG` change on any stage changes every target's hash and tag.
+  `build()` automatically passes the backend's
   `supports_buildkit` setting (`True` by default for third-party `BuildBackend`
   implementations; `False` for `DockerBackend`). Callers needing an exact tag
   match should pass the same invocation inputs as `build()`, or read

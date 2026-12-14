@@ -667,11 +667,11 @@ def collect_output_redactions(
 
     Covers ``ENV``, ``ARG``, and sensitive ``LABEL`` directives in the spec and
     its transitive stages (a targeted build passes the selected stage's spec, so
-    only stages it can render contribute), every ``build_args`` value, sensitive
-    runtime target ``labels`` (``DockerTarget`` and ``RegistryTarget``), and
-    credential-shaped values in the Buildx CSV values this build passes: external
-    cache specifications and string ``provenance`` / ``sbom`` attestation
-    attributes.
+    only stages it can render contribute), the merged file-global ``ARG``
+    prelude, every ``build_args`` value, sensitive runtime target ``labels``
+    (``DockerTarget`` and ``RegistryTarget``), and credential-shaped values in
+    the Buildx CSV values this build passes: external cache specifications and
+    string ``provenance`` / ``sbom`` attestation attributes.
 
     Diagnostics are redacted through both recognized directive/flag forms and
     the bare value where the key is credential-shaped or the value is long
@@ -790,7 +790,31 @@ def collect_output_redactions(
             # non-sensitive fields can contain a secret from another source.
             whole_csv_values.append(entry)
 
-    for candidate in _graph.collected_specs(spec):
+    def _add_arg_redaction(arg: Arg, *, include_comment: bool) -> None:
+        """Mask one ``ARG`` default in the directive and its diagnostic forms.
+
+        ``include_comment`` is false for a file-global ``ARG``, which has no
+        generated ``# arg(...)`` annotation, so no replacement is fabricated for
+        a line the renderer never emits.
+        """
+        if not arg.default:
+            return
+        formatted = format_directive_value(arg.default, expand=arg.expand, quote_empty=True)
+        _add_value("ARG", arg.name, arg.default, formatted=formatted)
+        if SENSITIVE_KEY_MATCHER.is_sensitive(arg.name) or _should_redact_bare(
+            arg.name, arg.default
+        ):
+            if include_comment:
+                replacements[f'# arg("{arg.name}", {json.dumps(arg.default)})'] = (
+                    f'# arg("{arg.name}", "<redacted>")'
+                )
+            _add_json_pair("default", arg.default)
+
+    candidates = _graph.collected_specs(spec)
+    for arg in _graph.collect_global_args(candidates):
+        _add_arg_redaction(arg, include_comment=False)
+
+    for candidate in candidates:
         for layer in candidate.layers:
             if isinstance(layer, Env):
                 for k, v in layer.vars.items():
@@ -799,18 +823,8 @@ def collect_output_redactions(
                         _add_value("ENV", k, v, formatted=formatted)
                         if SENSITIVE_KEY_MATCHER.is_sensitive(k) or _should_redact_bare(k, v):
                             _add_json_pair(k, v)
-            elif isinstance(layer, Arg) and layer.default:
-                formatted = format_directive_value(
-                    layer.default, expand=layer.expand, quote_empty=True
-                )
-                _add_value("ARG", layer.name, layer.default, formatted=formatted)
-                if SENSITIVE_KEY_MATCHER.is_sensitive(layer.name) or _should_redact_bare(
-                    layer.name, layer.default
-                ):
-                    replacements[f'# arg("{layer.name}", {json.dumps(layer.default)})'] = (
-                        f'# arg("{layer.name}", "<redacted>")'
-                    )
-                    _add_json_pair("default", layer.default)
+            elif isinstance(layer, Arg):
+                _add_arg_redaction(layer, include_comment=True)
             elif isinstance(layer, Label):
                 for k, v in layer.labels.items():
                     if (

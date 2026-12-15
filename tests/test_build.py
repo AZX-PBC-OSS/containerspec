@@ -570,6 +570,59 @@ class TestBuildStagedContextHandoff:
         assert backend.calls == []
 
     @pytest.mark.asyncio
+    async def test_a_disk_free_spec_stages_local_sources_without_a_drift_check(
+        self, tmp_path: Path
+    ) -> None:
+        """The policy skips construction-time hashing, never build-time staging."""
+        source = tmp_path / "app.py"
+        source.write_text("print('v1')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, hash_copies=False).copy(
+            str(source), "/app/app.py"
+        )
+        client = FakeDockerClient()
+        backend = FakeBackend()
+        source.write_text("print('v2')\n")
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert result.tag == spec.tag("warden/test", client=client)
+        assert "COPY ctx_" in backend.calls[0]["dockerfile"]
+
+    @pytest.mark.asyncio
+    async def test_a_disk_free_spec_still_fails_when_a_local_source_is_missing(
+        self, tmp_path: Path
+    ) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, hash_copies=False).copy(
+            str(tmp_path / "artifact.tar"), "/app/artifact.tar"
+        )
+        backend = FakeBackend()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            await spec.build("warden/test", client=FakeDockerClient(), backend=backend)
+
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_disk_free_warm_cache_hit_does_not_read_the_source(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('v1')\n")
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, hash_copies=False).copy(
+            str(source), "/app/app.py"
+        )
+        client = docker_cache_hit_client(spec, image_id="sha256:cached")
+        backend = FakeBackend()
+        source.unlink()
+
+        result = await spec.build("warden/test", client=client, backend=backend)
+
+        assert isinstance(result, BuiltImage)
+        assert result.cached is True
+        assert result.digest == "sha256:cached"
+        assert backend.calls == []
+
+    @pytest.mark.asyncio
     async def test_buildkit_build_stages_a_bind_source_and_renders_it(self, tmp_path: Path) -> None:
         lock = tmp_path / "uv.lock"
         lock.write_text("lock = 1\n")

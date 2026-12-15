@@ -2191,6 +2191,86 @@ class TestEnvHomeRenderContext:
         assert spec._resolve_hf_home() == expected_hf_home
 
 
+class TestEnvXdgCacheHomeRenderContext:
+    """``ENV XDG_CACHE_HOME`` selects pnpm's metadata cache across layers and stages."""
+
+    @staticmethod
+    def _base() -> ImageSpec:
+        return ImageSpec.from_registry("node:22-slim", pin_digest=False)
+
+    def test_literal_value_survives_user_changes_and_reaches_the_install(self) -> None:
+        df = (
+            self._base()
+            .env({"XDG_CACHE_HOME": "/cache/xdg"})
+            .user(uid=1000, gid=1000, name="app")
+            .switch_user("1000:1000")
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "target=/cache/xdg/pnpm,sharing=locked,uid=1000,gid=1000" in df
+        assert "/home/app/.cache/pnpm" not in df
+
+    def test_later_literal_value_replaces_an_earlier_one(self) -> None:
+        df = (
+            self._base()
+            .env({"XDG_CACHE_HOME": "/cache/old"})
+            .env({"XDG_CACHE_HOME": "/cache/new"})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "target=/cache/new/pnpm,sharing=locked" in df
+        assert "target=/cache/old/pnpm" not in df
+
+    def test_empty_value_resets_to_the_home_cache(self) -> None:
+        df = (
+            self._base()
+            .user(uid=1000, gid=1000, name="app")
+            .env({"XDG_CACHE_HOME": "/cache/xdg"})
+            .env({"XDG_CACHE_HOME": ""})
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert "target=/home/app/.cache/pnpm,sharing=locked,uid=1000,gid=1000" in df
+        assert "/cache/xdg/pnpm" not in df
+
+    @pytest.mark.parametrize(
+        ("value", "expand"),
+        [
+            pytest.param("$CACHE_VAR", True, id="expanded-variable"),
+            pytest.param("relative/cache", False, id="relative"),
+            pytest.param("/cache/../other", False, id="parent-segment"),
+        ],
+    )
+    def test_unusable_value_fails_closed_without_a_home_fallback(
+        self, value: str, expand: bool
+    ) -> None:
+        df = (
+            self._base()
+            .user(uid=1000, gid=1000, name="app")
+            .env({"XDG_CACHE_HOME": value}, expand=expand)
+            .pnpm_install_lockfile()
+            .to_dockerfile()
+        )
+
+        assert ".cache/pnpm" not in df
+        assert "target=/home/app/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000" in df
+
+    def test_value_inherits_from_a_parent_stage(self) -> None:
+        parent = self._base().env({"XDG_CACHE_HOME": "/cache/xdg"}).with_stage("deps")
+        df = (
+            ImageSpec.from_stage(parent, pin_digest=False)
+            .pnpm_install_lockfile(store_dir="/pnpm/store")
+            .to_dockerfile()
+        )
+        child = df.split("FROM deps\n", 1)[1]
+
+        assert "target=/cache/xdg/pnpm,sharing=locked" in child
+        assert "/root/.cache/pnpm" not in child
+
+
 class TestCustomShellTracking:
     def test_context_has_no_shell_by_default(self) -> None:
         assert RenderContext().shell is None

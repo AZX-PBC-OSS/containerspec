@@ -85,6 +85,7 @@ from containerspec.validation import (
     validate_abs_fs_path,
     validate_image_ref,
     validate_int,
+    validate_mount_target,
 )
 
 if TYPE_CHECKING:
@@ -257,6 +258,30 @@ def _cache_mount(
 _UV_CACHE_REL_PATH = ".cache/uv"
 _NPM_CACHE_REL_PATH = ".npm"
 _PNPM_STORE_REL_PATH = ".local/share/pnpm/store"
+# pnpm's registry metadata cache: ``$XDG_CACHE_HOME/pnpm`` when XDG_CACHE_HOME
+# is set and non-empty, otherwise ``$HOME/.cache/pnpm``.
+_PNPM_CACHE_REL_PATH = ".cache/pnpm"
+
+
+def _safe_literal_abs_path(value: str | None, *, field: str) -> str | None:
+    """Return ``value`` when it is a literal absolute path safe for rendering."""
+    if value is None:
+        return None
+    try:
+        return validate_abs_fs_path(value, field=field)
+    except ValueError:
+        return None
+
+
+def _validated_mount_target(candidate: str | None) -> str | None:
+    """Return ``candidate`` normalized as a BuildKit mount target, or ``None`` if unsafe."""
+    if candidate is None:
+        return None
+    try:
+        return validate_mount_target(candidate, field="cache mount target")
+    except ValueError:
+        return None
+
 
 # The npm bootstrap installs pnpm globally for pnpm_setup and pnpm_install.
 # Suppressing the funding and audit reports keeps the build log readable and
@@ -387,6 +412,81 @@ def _resolve_home_cache_mount(
     # The raw home spelling stays the derived target so a legacy unnormalized
     # ``ENV HOME`` keeps rendering the mount it always has.
     derived_target = _home_cache_target(rel_path, ctx) if derive else None
+    return _resolve_cache_mount(
+        effective_target, ctx, resolved_mounts, derived_target=derived_target
+    )
+
+
+def _pnpm_metadata_cache_target(ctx: RenderContext, *, effective: bool) -> str | None:
+    """Return pnpm's normalized metadata cache target, or ``None`` if statically unknown.
+
+    An active ``ENV XDG_CACHE_HOME`` wins over the home directory, matching both
+    the XDG Base Directory Specification and pnpm's own truthy check. An unsafe
+    or expanded value fails closed instead of falling back to the home path or
+    to an earlier ``XDG_CACHE_HOME``, because the real cache may live outside
+    the image and a wrong mount would hide that. ``effective`` selects the
+    effective home (a mount the layer derives) or the known home (a path a
+    caller named), matching how the store mount is resolved.
+    """
+    if ctx.env_xdg_cache_home_set:
+        xdg = _safe_literal_abs_path(ctx.env_xdg_cache_home, field="ENV XDG_CACHE_HOME")
+        if xdg is None:
+            return None
+        return _validated_mount_target(f"{xdg.rstrip('/')}/pnpm")
+    home = ctx.effective_home if effective else ctx.known_home
+    if home is None:
+        return None
+    return _validated_mount_target(f"{home.rstrip('/')}/{_PNPM_CACHE_REL_PATH}")
+
+
+def _has_non_cache_mount_on(resolved_mounts: Sequence[tuple[RunMount, str]], target: str) -> bool:
+    """Whether a caller bind or secret mount already occupies ``target``.
+
+    BuildKit rejects two ``--mount`` flags that resolve to one target, so a
+    caller mount on pnpm's store or metadata cache directory has to suppress the
+    derived cache mount even though it is not itself a cache. A bind target may be
+    relative to ``WORKDIR``, which is not statically known here, so only an
+    absolute target can match.
+    """
+    for mount, _ in resolved_mounts:
+        match mount:
+            case CacheMount():
+                continue
+            case BindMount():
+                if not mount.target.startswith("/"):
+                    continue
+                mount_target = mount.target
+            case SecretMount():
+                mount_target = mount.target or f"/run/secrets/{mount.id}"
+        if normalize_abs_path(mount_target) == target:
+            return True
+    return False
+
+
+def _resolve_pnpm_metadata_cache_mount(
+    ctx: RenderContext,
+    resolved_mounts: Sequence[tuple[RunMount, str]],
+    *,
+    covered_target: str | None = None,
+) -> _ResolvedCacheMount:
+    """Resolve pnpm's metadata cache mount from ``XDG_CACHE_HOME``, home, and caller mounts.
+
+    ``covered_target`` is the covered store mount target. When the metadata
+    target is that same directory, the store already covers it, so the metadata
+    resolver emits no flag and owns no parent preparation. That keeps
+    ``create_home=False`` with ``store_dir=<home>/.cache/pnpm`` from emitting a
+    ``mkdir -p`` the non-root user cannot perform.
+    """
+    effective_target = _pnpm_metadata_cache_target(ctx, effective=True)
+    if effective_target is None:
+        return _ResolvedCacheMount(None, "", False)
+    if covered_target is not None and effective_target == covered_target:
+        return _ResolvedCacheMount(effective_target, "", False)
+    derived_target = (
+        None
+        if _has_non_cache_mount_on(resolved_mounts, effective_target)
+        else _pnpm_metadata_cache_target(ctx, effective=False)
+    )
     return _resolve_cache_mount(
         effective_target, ctx, resolved_mounts, derived_target=derived_target
     )
@@ -585,6 +685,12 @@ class RenderContext:
     # known, or None when expand=True and the value references a variable ($).
     env_home_set: bool = False
     env_home: str | None = None
+    # Runtime ENV XDG_CACHE_HOME=...: env_xdg_cache_home_set tracks whether a
+    # non-empty directive is active; env_xdg_cache_home is the literal value when
+    # statically known, or None when expand=True and it references a variable ($).
+    # An empty value resets the pair so pnpm falls back to $HOME/.cache.
+    env_xdg_cache_home_set: bool = False
+    env_xdg_cache_home: str | None = None
     # Active SHELL layer argv. Built-in POSIX layers switch to an explicit
     # ``/bin/sh -c`` when set; ``None`` keeps their legacy shell-form output.
     shell: tuple[str, ...] | None = None
@@ -608,12 +714,9 @@ class RenderContext:
     @property
     def _safe_env_home(self) -> str | None:
         """Return ``env_home`` when it is a literal absolute path safe for rendering."""
-        if not self.env_home_set or self.env_home is None:
+        if not self.env_home_set:
             return None
-        try:
-            return validate_abs_fs_path(self.env_home, field="ENV HOME")
-        except ValueError:
-            return None
+        return _safe_literal_abs_path(self.env_home, field="ENV HOME")
 
     @property
     def _has_disabled_home(self) -> bool:
@@ -932,6 +1035,17 @@ class RenderContext:
                 raw_home = layer.vars["HOME"]
                 self.env_home_set = True
                 self.env_home = None if (layer.expand and "$" in raw_home) else raw_home
+            if "XDG_CACHE_HOME" in layer.vars:
+                raw_xdg = layer.vars["XDG_CACHE_HOME"]
+                if raw_xdg == "":
+                    # An empty XDG_CACHE_HOME is unset for both the XDG spec and
+                    # pnpm's truthy check, so the cache falls back to $HOME/.cache.
+                    # Whitespace-only values stay truthy and fail closed below.
+                    self.env_xdg_cache_home_set = False
+                    self.env_xdg_cache_home = None
+                else:
+                    self.env_xdg_cache_home_set = True
+                    self.env_xdg_cache_home = None if (layer.expand and "$" in raw_xdg) else raw_xdg
         elif isinstance(layer, Arg):
             self.stage_args.add(layer.name)
         elif isinstance(layer, SwitchUser):
@@ -2718,13 +2832,14 @@ def _render_pnpm_install_lockfile(
     canonical_source: bool = False,
     staged_bind_sources: Mapping[int, str] | None = None,
 ) -> list[str]:
-    """Render ``pnpm install`` as one exec-form RUN with its store cache mount.
+    """Render ``pnpm install`` as one exec-form RUN with its store cache mounts.
 
     Without ``store_dir`` the store directory is derived from the active user's
-    known home. A caller ``CacheMount`` on the same directory replaces the
-    derived mount so an explicit id, sharing mode, or ownership wins without a
-    duplicate target, and the command names the store with ``--store-dir`` only
-    when it is mounted: a preceding ``ENV PNPM_HOME`` (``/opt/pnpm`` as root)
+    known home. A caller mount on the same directory replaces the derived
+    mount without a duplicate target; a caller ``CacheMount`` keeps its explicit
+    id, sharing mode, and ownership. The command names the store with
+    ``--store-dir`` whenever a mount covers it: a preceding ``ENV PNPM_HOME``
+    (``/opt/pnpm`` as root)
     would otherwise move the store back into the image layer.
 
     An explicit ``store_dir`` is mounted and named regardless of home discovery,
@@ -2732,10 +2847,17 @@ def _render_pnpm_install_lockfile(
     ``node_modules/.modules.yaml`` agree even in portable mode or under an
     unknown user, where only the argument remains.
 
+    pnpm's registry metadata cache (``$XDG_CACHE_HOME/pnpm`` when a preceding
+    ``ENV XDG_CACHE_HOME`` is declared in the spec or an ancestor stage,
+    otherwise ``$HOME/.cache/pnpm``) is mounted beside the store so metadata
+    lookups do not leak into the image layer. A caller mount already occupying
+    that target, or a store mounted on it, suppresses the derived metadata mount
+    so no target renders twice.
+
     Whenever the store is mounted, ``--config.enable-global-virtual-store=false``
     follows ``--store-dir`` so a workspace ``enableGlobalVirtualStore: true``
     setting on pnpm >= 11 cannot leave ``node_modules`` symlinks pointing into a
-    BuildKit cache mount that disappears after ``RUN``.
+    BuildKit mount that disappears after ``RUN``.
     """
     resolved_mounts = _resolved_run_mounts(
         layer.mounts,
@@ -2759,37 +2881,61 @@ def _render_pnpm_install_lockfile(
 
     if layer.store_dir is None:
         store = _resolve_home_cache_mount(_PNPM_STORE_REL_PATH, ctx, resolved_mounts)
-        mounted_store_dir = store.mounted_target
-        if mounted_store_dir is not None:
-            args.extend(("--store-dir", mounted_store_dir))
-        # BuildKit creates missing parent directories of a cache mount as root,
-        # so a non-root home-mounted store needs its parent before the RUN.
-        prepare_dirs = (
-            [_exec_run([], ["mkdir", "-p", posixpath.dirname(mounted_store_dir)])]
-            if mounted_store_dir is not None and not ctx.is_root
-            else []
-        )
     else:
         store = _resolve_cache_mount(
             layer.store_dir, ctx, resolved_mounts, derived_target=layer.store_dir
         )
-        args.extend(("--store-dir", layer.store_dir))
-        prepare_dirs = _store_parent_preparation(store.mounted_target, ctx)
 
-    if store.mounted:
+    # A caller bind or secret on the store target owns that mount just as it does
+    # on the metadata target. It still covers pnpm's store for argument purposes,
+    # but it is not a cache mount and must not trigger cache-parent preparation.
+    store_occupied = store.target is not None and _has_non_cache_mount_on(
+        resolved_mounts, store.target
+    )
+    if store_occupied:
+        store = store._replace(flag="", mounted=False)
+    covered_store_target = store.target if store.mounted or store_occupied else None
+
+    if layer.store_dir is None:
+        if covered_store_target is not None:
+            args.extend(("--store-dir", covered_store_target))
+    else:
+        args.extend(("--store-dir", layer.store_dir))
+
+    metadata = _resolve_pnpm_metadata_cache_mount(
+        ctx, resolved_mounts, covered_target=covered_store_target
+    )
+
+    if covered_store_target is not None:
         # Disable pnpm's global virtual store while the store lives in a
-        # BuildKit cache mount, so pnpm >= 11 keeps package files inside
+        # BuildKit mount, so pnpm >= 11 keeps package files inside
         # node_modules instead of symlinking into a mount that unmounts after RUN.
         args.append("--config.enable-global-virtual-store=false")
+
+    # BuildKit creates missing parent directories of a cache mount as root, so a
+    # non-root install needs each mounted cache's parent before the RUN. Both
+    # mounts share one deduplicated guard, in store-then-metadata order, bounded
+    # to the active user's known home so create_home=False never asks the user to
+    # create an absent home.
+    parent_dirs = list(
+        dict.fromkeys(
+            parent
+            for parent in (
+                _cache_parent_dir(store.mounted_target, ctx),
+                _cache_parent_dir(metadata.mounted_target, ctx),
+            )
+            if parent is not None
+        )
+    )
+    prepare_dirs = [_exec_run([], ["mkdir", "-p", *parent_dirs])] if parent_dirs else []
 
     mounts_comment = _run_mounts_comment(
         layer.mounts,
         canonical_source=canonical_source,
         staged_bind_sources=staged_bind_sources,
     )
-    flags = [flag for _, flag in resolved_mounts if flag]
-    if store.flag:
-        flags.insert(0, store.flag)
+    derived_flags = [flag for flag in (store.flag, metadata.flag) if flag]
+    flags = [*derived_flags, *(flag for _, flag in resolved_mounts if flag)]
     return [
         f"{_pnpm_install_lockfile_comment(layer)}{mounts_comment}",
         *prepare_dirs,
@@ -2797,24 +2943,30 @@ def _render_pnpm_install_lockfile(
     ]
 
 
-def _store_parent_preparation(mounted_store_dir: str | None, ctx: RenderContext) -> list[str]:
-    """Prepare the parent of a non-root explicit store mount inside the user's home.
+def _cache_parent_dir(
+    mounted_target: str | None,
+    ctx: RenderContext,
+) -> str | None:
+    """Return ``mounted_target``'s parent when a non-root user should ``mkdir -p`` it.
 
     BuildKit creates a cache mount's missing parent directories as root, so a
     non-root install writing under its own home hits EACCES on the root-owned
     parent. Only a parent strictly inside the active user's known home gets the
-    ``mkdir``. A store outside it relies on the mount's ownership, or on the
+    ``mkdir``. A path outside it relies on the mount's ownership, or on the
     caller preparing it when no mount is rendered; an unknown or ``/``-rooted
     home gives no safe parent to create, and a sibling such as
     ``/home/app-other`` must not match ``/home/app``.
     """
-    if mounted_store_dir is None or ctx.is_root or ctx.known_home is None:
-        return []
-    known_home = normalize_abs_path(ctx.known_home)
-    parent = posixpath.dirname(mounted_store_dir)
-    if known_home == "/" or not parent.startswith(f"{known_home}/"):
-        return []
-    return [_exec_run([], ["mkdir", "-p", parent])]
+    if mounted_target is None or ctx.is_root:
+        return None
+    raw_home = ctx.known_home
+    if raw_home is None:
+        return None
+    home = normalize_abs_path(raw_home)
+    parent = posixpath.dirname(mounted_target)
+    if home == "/" or not parent.startswith(f"{home}/"):
+        return None
+    return parent
 
 
 def _pnpm_install_lockfile_comment(layer: PnpmInstallLockfile) -> str:

@@ -137,7 +137,14 @@ reuse the same configuration without rebuilding from scratch.
   the classic Docker builder.
 - **Content-hashed `copy()`** — local files are hashed automatically; CI
   pipelines can pass pre-computed `content_hash=` values to skip construction-time
-  hashing. Builds still require local sources. Ordered `.dockerignore` rules with
+  hashing, or set `hash_copies=False` on `ImageSpec(...)`,
+  `from_registry(...)`, or `from_stage(...)` to skip it for every auto-hashed
+  `copy()` and host `BindMount(source=...)` at once. Disk-free construction never
+  reads the host filesystem while constructing, rendering, hashing, or tagging,
+  and a disk-free spec is byte-identical to spelling `content_hash=""` on every
+  layer. Source edits do not change that identity, so a warm cache hit can return
+  the earlier artifact; cache-miss builds still require local sources.
+  Ordered `.dockerignore` rules with
   `!` re-inclusion are supported through `load_dockerignore()`, which also rebases
   a repository-root file onto a subdirectory copy with `subdir=`; hashing and
   build-context staging select exactly the same entries.
@@ -147,7 +154,8 @@ reuse the same configuration without rebuilding from scratch.
   staged names, and Dockerfiles stay independent of where the checkout lives.
   `copy(parents=True)` renders BuildKit's `COPY --parents` so same-named files
   under different workspace directories keep their relative paths instead of
-  colliding, expands a glob source such as `packages/*/pyproject.toml` into the
+  colliding, and, with hashing enabled, expands a glob source such as
+  `packages/*/pyproject.toml` into the
   deterministic sorted list of files it matches at construction time (literal
   names stay literal; cache-miss builds revalidate the match set before staging
   and fail closed when it changes after construction, while warm cache hits
@@ -196,7 +204,13 @@ reuse the same configuration without rebuilding from scratch.
   `pnpm_install_lockfile()` from `package.json` + `pnpm-lock.yaml`. The two
   install layers keep the package-manager cache in a BuildKit cache mount by
   default (naming `--cache-dir` / `--store-dir` explicitly so environment
-  overrides cannot redirect it into an image layer); `uv_sync(no_cache=True)`
+  overrides cannot redirect it into an image layer), and
+  `pnpm_install_lockfile()` mounts pnpm's registry metadata cache beside the
+  store (`$XDG_CACHE_HOME/pnpm` from an active literal `ENV XDG_CACHE_HOME`
+  declared in the spec or an ancestor stage, else `$HOME/.cache/pnpm`;
+  base-image environment variables and runtime pnpm config stay outside static
+  scope) so cold metadata lookups stay out of the image layer too;
+  `uv_sync(no_cache=True)`
   opts out on a non-editable sync that installs a local project after its
   source changed, bypassing uv's persistent cache with `--no-cache` so a stale
   cached wheel cannot be reused, and `pnpm_install_lockfile(store_dir=...)`
@@ -221,7 +235,8 @@ reuse the same configuration without rebuilding from scratch.
   BuildKit `CacheMount`/`SecretMount` flags that inherit the active user's
   ownership plus `BindMount` flags that expose host build-context files, an
   earlier stage, or an external image to one `RUN` without copying them into the
-  image. Host binds are hashed, staged, and read-only unless `rw=True`; a raw
+  image. Host binds are hashed unless the spec sets `hash_copies=False`,
+  staged, and read-only unless `rw=True`; a raw
   `--mount=...` flag in the leading `RUN` option region is rejected so those
   checks cannot be skipped, and a mounted layer names its mounts in the
   generated layer comment so a rendered Dockerfile stays auditable.

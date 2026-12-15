@@ -440,7 +440,9 @@ class TestBindMountStaging:
         lock.unlink()
         before = _leaked_context_dirs()
 
-        with pytest.raises(FileNotFoundError, match=r"BindMount source .* content_hash="):
+        with pytest.raises(
+            FileNotFoundError, match=r"BindMount source .* content_hash=.*hash_copies=False"
+        ):
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
@@ -553,6 +555,7 @@ class TestBindMountStaging:
             ]
             assert (
                 "--mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked "
+                "--mount=type=cache,target=/root/.cache/pnpm,sharing=locked "
                 f"--mount=type=bind,source={sources[0]},target=/app/pnpm-lock.yaml "
                 "--mount=type=cache,target=/app/.cache,sharing=locked "
                 f"--mount=type=bind,source={sources[1]},target=/app/package.json "
@@ -2701,6 +2704,69 @@ class TestZeroCopyContext:
             cleanup_build_context(context_dir)
 
 
+class TestDiskFreeBuildContext:
+    """A ``hash_copies=False`` spec stages exactly what an explicit empty hash does."""
+
+    def test_staging_matches_the_manual_empty_hash(self, tmp_path: Path) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n")
+        base = ImageSpec.from_registry("python:3.12", pin_digest=False)
+        disk_free = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, hash_copies=False
+        ).copy(str(source), "/app/app.py")
+        manual = base.copy(str(source), "/app/app.py", content_hash="")
+
+        prepared: list[str] = []
+        try:
+            ctx_disk_free, df_disk_free = disk_free._prepare_build_context()
+            prepared.append(ctx_disk_free)
+            ctx_manual, df_manual = manual._prepare_build_context()
+            prepared.append(ctx_manual)
+
+            assert df_disk_free == df_manual
+            assert _staged_entries(ctx_disk_free) == _staged_entries(ctx_manual)
+        finally:
+            for context_dir in prepared:
+                cleanup_build_context(context_dir)
+
+    def test_a_missing_literal_source_still_fails_at_staging(self, tmp_path: Path) -> None:
+        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, hash_copies=False).copy(
+            str(tmp_path / "artifact.tar"), "/app/artifact.tar"
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError, match="does not exist at build time"):
+            spec._prepare_build_context()
+
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize(
+        ("hash_copies", "content_hash"),
+        [(False, None), (True, "")],
+        ids=["hash-copies-false", "explicit-content-hash"],
+    )
+    def test_missing_bind_source_omits_disk_free_hint_when_not_auto_hashed(
+        self, tmp_path: Path, hash_copies: bool, content_hash: str | None
+    ) -> None:
+        missing = tmp_path / "uv.lock"
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, hash_copies=hash_copies
+        ).run_commands(
+            "cat /app/uv.lock",
+            mounts=[BindMount("/app/uv.lock", source=str(missing), content_hash=content_hash)],
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError) as exc_info:
+            spec._prepare_build_context()
+
+        message = str(exc_info.value)
+        assert message.endswith("must exist locally.")
+        assert "content_hash=" not in message
+        assert "hash_copies=False" not in message
+        assert _leaked_context_dirs() == before
+
+
 class TestStagedContextWithExplicitRoot:
     """Staging resolves ``copy()`` sources against ``context_dir`` roots."""
 
@@ -4359,14 +4425,21 @@ class TestCopyParentsGlobMatchSet:
         self._assert_match_set_drift(spec, "expected 2 matched path(s), got 3")
 
     @pytest.mark.parametrize("parents", [False, True], ids=["without-parents", "with-parents"])
-    def test_an_explicit_hash_glob_advises_the_expanding_spelling(
-        self, tmp_path: Path, parents: bool
+    @pytest.mark.parametrize(
+        ("hash_copies", "copy_kwargs"),
+        [
+            pytest.param(True, {"content_hash": "sha256:abc"}, id="explicit-hash"),
+            pytest.param(False, {}, id="hash-copies-off"),
+        ],
+    )
+    def test_an_unhashed_glob_advises_the_expanding_spelling(
+        self, tmp_path: Path, parents: bool, hash_copies: bool, copy_kwargs: dict[str, str]
     ) -> None:
-        """``content_hash=`` keeps a glob raw, so staging names the way to expand it."""
+        """An unhashed glob stays raw, so staging names the way to expand it."""
         root = self._repo(tmp_path)
-        spec = ImageSpec.from_registry("python:3.12", pin_digest=False, context_dir=root).copy(
-            "packages/*/pyproject.toml", "/app/", content_hash="sha256:abc", parents=parents
-        )
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, context_dir=root, hash_copies=hash_copies
+        ).copy("packages/*/pyproject.toml", "/app/", parents=parents, **copy_kwargs)
         before = _leaked_context_dirs()
 
         with pytest.raises(FileNotFoundError, match="does not exist at build time") as exc_info:
@@ -4376,6 +4449,7 @@ class TestCopyParentsGlobMatchSet:
         message = str(exc_info.value)
         assert "list the literal paths it should match" in message
         assert "drop content_hash= and pass parents=True" in message
+        assert "hash_copies=True" in message
 
     def test_mixed_literal_and_glob_sources_keep_literal_first_revalidation(
         self, tmp_path: Path

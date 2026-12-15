@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from containerspec._staging import hash_staged_copy_sources
-from containerspec.layers import Copy
+from containerspec.layers import BindMount, Copy, layer_mounts
 from tests.conftest import staged_relative_files
 
 if TYPE_CHECKING:
@@ -962,8 +962,12 @@ class TestCopyParentsGlobExpansion:
         """``parents=False`` never expands, and says so instead of reporting a missing file."""
         repo = self._repo(tmp_path)
 
-        with pytest.raises(FileNotFoundError, match="only expanded for auto-hashed"):
+        with pytest.raises(FileNotFoundError, match="only expanded for auto-hashed") as exc_info:
             self._base(repo).copy("packages/*/pyproject.toml", "/app/")
+
+        message = str(exc_info.value)
+        assert "content_hash=" in message
+        assert "hash_copies=False" in message
 
     def test_explicit_hash_globs_stay_raw(self, tmp_path: Path) -> None:
         repo = self._repo(tmp_path)
@@ -1123,12 +1127,16 @@ class TestCopyUserHash:
 
 
 class TestValidationErrors:
-    def test_copy_missing_file_no_hash_raises(self) -> None:
-        """copy() with missing file and no content_hash raises FileNotFoundError."""
+    def test_copy_missing_file_names_both_disk_free_escape_hatches(self) -> None:
+        """copy() with a missing file and no content_hash points at both opt-outs."""
         from containerspec import ImageSpec
 
-        with pytest.raises(FileNotFoundError, match="does not exist"):
+        with pytest.raises(FileNotFoundError, match="does not exist") as exc_info:
             ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app")
+
+        message = str(exc_info.value)
+        assert "content_hash=" in message
+        assert "hash_copies=False" in message
 
     def test_copy_missing_parent_preserving_source_raises_file_not_found(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2859,3 +2867,267 @@ class TestCopyContextDir:
         spec = self._spec(root, ignore=["*.tmp"])
 
         assert staged_relative_files(spec) == {"index.html", "assets/logo.txt"}
+
+
+_HOST_BIND_METHODS = ("run_commands", "run_script", "uv_sync", "pnpm_install_lockfile")
+
+
+def _attach_host_bind(method: str, spec: ImageSpec, mount: BindMount) -> ImageSpec:
+    """Attach one host bind through the fluent method that owns the mount slot."""
+    if method == "run_commands":
+        return spec.run_commands("true", mounts=[mount])
+    if method == "run_script":
+        return spec.run_script("true", mounts=[mount])
+    if method == "uv_sync":
+        return spec.uv_sync(mounts=[mount])
+    if method == "pnpm_install_lockfile":
+        return spec.pnpm_install_lockfile(mounts=[mount])
+    raise AssertionError(f"unknown mount method {method!r}")
+
+
+def _only_copy(spec: ImageSpec) -> Copy:
+    """Return the single copy layer a one-copy spec carries."""
+    layer = spec.layers[0]
+    assert isinstance(layer, Copy)
+    return layer
+
+
+def _disk_free_spec(**kwargs: Any) -> ImageSpec:
+    """Build a disk-free spec on a minimal base, with no registry lookup needed."""
+    from containerspec import ImageSpec
+
+    return ImageSpec.from_registry("base", pin_digest=False, hash_copies=False, **kwargs)
+
+
+def _record_stat_calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record every ``os.stat``/``os.lstat`` path requested during the test body."""
+    calls: list[object] = []
+    real_stat = os.stat
+    real_lstat = os.lstat
+
+    def recording(original: Any) -> Any:
+        def recorded(path: object, *args: object, **kwargs: object) -> object:
+            calls.append(path)
+            return original(path, *args, **kwargs)
+
+        return recorded
+
+    monkeypatch.setattr(os, "stat", recording(real_stat))
+    monkeypatch.setattr(os, "lstat", recording(real_lstat))
+    return calls
+
+
+class TestHashCopiesConstructionPolicy:
+    """``hash_copies=False`` skips construction-time host hashing at the spec boundary."""
+
+    def test_no_host_filesystem_access_across_construction_render_hash_and_tag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = _record_stat_calls(monkeypatch)
+
+        spec = (
+            _disk_free_spec(context_dir="/not-checked-out")
+            .copy("packages/*/pyproject.toml", "/app/", parents=True)
+            .copy("web", "/app/web", ignore=("*.pyc", "node_modules/"))
+            .copy("./artifact.tar", "/app/artifact.tar")
+        )
+        dockerfile = spec.to_dockerfile()
+        content_hash = spec.content_hash(client=None)
+        tag = spec.tag("app", client=None)
+
+        assert calls == []
+        assert "COPY --parents packages/*/pyproject.toml /app/" in dockerfile
+        assert "COPY web /app/web" in dockerfile
+        assert len(content_hash) == 64
+        assert tag.startswith("app:sha-")
+
+    def test_disk_free_copy_still_validates_the_layer_before_returning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from containerspec import SpecValidationError
+
+        calls = _record_stat_calls(monkeypatch)
+
+        with pytest.raises(SpecValidationError, match="requires a directory destination"):
+            _disk_free_spec().copy(("first.py", "second.py"), "/app/not-a-directory")
+
+        assert calls == []
+
+    @pytest.mark.parametrize("method", _HOST_BIND_METHODS)
+    def test_a_host_bind_records_an_empty_hash_without_reading_the_source(
+        self, method: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = _record_stat_calls(monkeypatch)
+
+        prepared = _attach_host_bind(
+            method, _disk_free_spec(), BindMount("/app/data", source="not-checked-out/data")
+        )
+        recorded = layer_mounts(prepared.layers[-1])[0]
+        dockerfile = prepared.to_dockerfile()
+        content_hash = prepared.content_hash(client=None)
+        tag = prepared.tag("app", client=None)
+
+        assert calls == []
+        assert isinstance(recorded, BindMount)
+        assert recorded.content_hash == ""
+        assert recorded.auto_hashed is False
+        assert "--mount=type=bind" in dockerfile
+        assert len(content_hash) == 64
+        assert tag.startswith("app:sha-")
+
+    @pytest.mark.parametrize("method", _HOST_BIND_METHODS)
+    def test_a_host_bind_still_names_both_escape_hatches_without_the_policy(
+        self, method: str
+    ) -> None:
+        from containerspec import ImageSpec
+
+        with pytest.raises(FileNotFoundError, match="hash_copies=False") as exc_info:
+            _attach_host_bind(
+                method,
+                ImageSpec.from_registry("base", pin_digest=False),
+                BindMount("/app/data", source="missing-host-data"),
+            )
+
+        assert "content_hash=" in str(exc_info.value)
+
+    def test_stage_and_image_binds_gain_no_host_hash_under_either_policy(self) -> None:
+        from containerspec import ImageSpec
+
+        stage = ImageSpec.from_registry("alpine:3.20", pin_digest=False).with_stage("assets")
+        mounts = (
+            BindMount("/srv", from_stage=stage),
+            BindMount("/tools", from_image="acme/tools:1"),
+        )
+
+        for spec in (_disk_free_spec(), ImageSpec.from_registry("base", pin_digest=False)):
+            prepared = spec.run_commands("true", mounts=mounts)
+
+            assert layer_mounts(prepared.layers[-1]) == mounts
+
+    def test_a_directly_constructed_unhashed_host_bind_still_fails_closed(self) -> None:
+        from containerspec import ImageSpec, SpecValidationError
+        from containerspec.layers import RunCommands
+
+        spec = ImageSpec(
+            base="base",
+            layers=(
+                RunCommands(commands=("true",), mounts=(BindMount("/app/data", source="data"),)),
+            ),
+            hash_copies=False,
+        )
+
+        for call in (
+            spec.to_dockerfile,
+            lambda: spec.content_hash(client=None),
+            spec._prepare_build_context,
+        ):
+            with pytest.raises(SpecValidationError, match="no recorded content hash"):
+                call()
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(0, id="zero"),
+            pytest.param(1, id="one"),
+            pytest.param("false", id="string"),
+            pytest.param(None, id="none"),
+        ],
+    )
+    def test_hash_copies_must_be_a_bool_at_every_entry_point(self, value: object) -> None:
+        from containerspec import ImageSpec, SpecValidationError
+
+        stage = ImageSpec.from_registry("base", pin_digest=False).with_stage("builder")
+
+        with pytest.raises(SpecValidationError, match="hash_copies must be a bool"):
+            ImageSpec.from_registry("base", pin_digest=False, hash_copies=value)  # type: ignore[arg-type]  # runtime type boundary
+        with pytest.raises(SpecValidationError, match="hash_copies must be a bool"):
+            ImageSpec(base="base", hash_copies=value)  # type: ignore[arg-type]  # runtime type boundary
+        if value is not None:
+            with pytest.raises(SpecValidationError, match="hash_copies must be a bool"):
+                ImageSpec.from_stage(stage, hash_copies=value)  # type: ignore[arg-type]  # runtime type boundary
+
+    def test_an_explicit_content_hash_wins_over_the_policy(self, tmp_path: Path) -> None:
+        source = tmp_path / "artifact.tar"
+        source.write_bytes(b"artifact")
+        spec = _disk_free_spec().copy(str(source), "/app/artifact.tar", content_hash="sha256:abc")
+
+        layer = _only_copy(spec)
+        assert layer.content_hash == "sha256:abc"
+        assert layer.auto_hashed is False
+
+    @pytest.mark.parametrize("method", _HOST_BIND_METHODS)
+    def test_an_explicit_host_bind_hash_wins_over_the_policy(self, method: str) -> None:
+        mount = BindMount("/app/data", source="not-checked-out/data", content_hash="sha256:abc")
+
+        prepared = _attach_host_bind(method, _disk_free_spec(), mount)
+
+        assert layer_mounts(prepared.layers[-1])[0] == mount
+
+    @pytest.mark.parametrize("method", _HOST_BIND_METHODS)
+    def test_a_disk_free_host_bind_matches_the_manual_empty_hash(self, method: str) -> None:
+        from containerspec import ImageSpec
+
+        source = "not-checked-out/data"
+        disk_free = _attach_host_bind(
+            method,
+            _disk_free_spec(),
+            BindMount("/app/data", source=source, ignore=("*.pyc",)),
+        )
+        manual = _attach_host_bind(
+            method,
+            ImageSpec.from_registry("base", pin_digest=False),
+            BindMount("/app/data", source=source, content_hash="", ignore=("*.pyc",)),
+        )
+
+        assert disk_free == manual
+        assert disk_free.layers == manual.layers
+        assert disk_free._canonical_payload(client=None) == manual._canonical_payload(client=None)
+        assert disk_free._canonical_json(client=None) == manual._canonical_json(client=None)
+        assert disk_free.to_dockerfile() == manual.to_dockerfile()
+        assert disk_free.content_hash(client=None) == manual.content_hash(client=None)
+        assert disk_free.tag("app", client=None) == manual.tag("app", client=None)
+
+    def test_an_existing_local_copy_is_not_hashed_while_the_default_policy_still_hashes(
+        self, tmp_path: Path
+    ) -> None:
+        from containerspec import ImageSpec
+
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n")
+
+        disk_free = _disk_free_spec().copy(str(source), "/app/app.py")
+        hashed = ImageSpec.from_registry("base", pin_digest=False).copy(str(source), "/app/app.py")
+
+        assert _only_copy(disk_free).content_hash == ""
+        assert _only_copy(disk_free).auto_hashed is False
+        assert len(_only_copy(hashed).content_hash) == 64
+        assert _only_copy(hashed).auto_hashed is True
+
+    def test_the_policy_is_canonically_invisible(self) -> None:
+        from containerspec import ImageSpec
+
+        disk_free = _disk_free_spec().copy("./app", "/app")
+        manual = ImageSpec.from_registry("base", pin_digest=False).copy(
+            "./app", "/app", content_hash=""
+        )
+
+        assert disk_free == manual
+        assert disk_free.layers == manual.layers
+        assert disk_free._canonical_payload(client=None) == manual._canonical_payload(client=None)
+        assert disk_free._canonical_json(client=None) == manual._canonical_json(client=None)
+        assert disk_free.to_dockerfile() == manual.to_dockerfile()
+        assert disk_free.content_hash(client=None) == manual.content_hash(client=None)
+        assert disk_free.tag("app", client=None) == manual.tag("app", client=None)
+        assert "hash_copies" not in disk_free._canonical_payload(client=None)
+
+    def test_the_default_policy_changes_identity_of_the_same_copy(self, tmp_path: Path) -> None:
+        from containerspec import ImageSpec
+
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n")
+
+        disk_free = _disk_free_spec().copy(str(source), "/app/app.py")
+        hashed = ImageSpec.from_registry("base", pin_digest=False).copy(str(source), "/app/app.py")
+
+        assert disk_free != hashed
+        assert disk_free.content_hash(client=None) != hashed.content_hash(client=None)

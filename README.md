@@ -118,8 +118,8 @@ package operands are never echoed in the error message.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
-| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None, comment=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string when no client or `resolved_digests` is provided). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources and host `BindMount` sources resolve against, so a monorepo service directory can be used without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call or bind mount (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference (including a malformed `@<digest>` payload) or if `distro` is not a known family. `comment` attaches presentation-only rationale lines rendered directly above this stage's `FROM`; see [Stage and instruction comments](#stage-and-instruction-comments). |
-| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None, comment=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / `BindMount(from_image=...)` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. `comment` attaches this stage's own rationale above its `FROM` and never inherits the parent stage's comment, so one comment never labels two `FROM` lines. Raises `TypeError` if `stage` is not a `StageSpec`. |
+| `from_registry(base, *, pin_digest=True, distro=None, stage_name=None, context_dir=None, hash_copies=True, comment=None)` | `ImageSpec` | Classmethod. Start of a registry-backed chain. `pin_digest=True` pins `FROM` to the registry digest when a Docker client is available (degrades to the tag string when no client or `resolved_digests` is provided). `distro` declares the base distro family (`"debian"`, `"alpine"`, `"rhel"`, `"fedora"`, `"arch"`, `"opensuse"`, `"busybox"`) when `.user()` precedes package installs. `stage_name` optionally names the stage (`FROM <base> AS <stage_name>`). `context_dir` sets the default host root that later `copy()` sources and host `BindMount` sources resolve against, so a monorepo service directory can be used without changing the process working directory; it is inherited by `from_stage()` and overridable per `copy()` call or bind mount (see [Copying a subdirectory](#copying-a-subdirectory-with-an-explicit-context-root)). `hash_copies=False` skips construction-time host hashing for every auto-hashed `copy()` and host `BindMount(source=...)`, so a spec can be constructed and rendered without the local files (see [copy() with content hashing](#copy-with-content-hashing)); it is inherited by `from_stage()` and overridable there. Raises `ValueError` if `base` is not a `str`, is empty/whitespace, or is not a valid image reference (including a malformed `@<digest>` payload) or if `distro` is not a known family. `comment` attaches presentation-only rationale lines rendered directly above this stage's `FROM`; see [Stage and instruction comments](#stage-and-instruction-comments). |
+| `from_stage(stage, *, stage_name=None, distro=None, pin_digest=None, context_dir=None, hash_copies=None, comment=None)` | `ImageSpec` | Classmethod. Start a stage inheriting `FROM <stage.name>` from an existing `StageSpec` (automatically registers the parent stage; the parent `FROM` is never treated as a registry image). `pin_digest` inherits `stage.spec.pin_digest` when omitted, so a child of a pinned stage pins its own `copy_from_image()` / `BindMount(from_image=...)` / custom-`uv` refs without forcing `--pull`, while a child of an unpinned stage still pulls; pass an explicit boolean to override. `stage_name` names the final stage and `distro` overrides the parent's distro. `context_dir` likewise inherits `stage.spec.context_dir` when omitted. `hash_copies` likewise inherits `stage.spec.hash_copies`, and an explicit boolean overrides it in either direction without rewriting the parent stage's layers. `comment` attaches this stage's own rationale above its `FROM` and never inherits the parent stage's comment, so one comment never labels two `FROM` lines. Raises `TypeError` if `stage` is not a `StageSpec`. |
 | `with_stage(name, *, comment=None)` | `StageSpec` | Create a named build stage (`StageSpec`) from this spec for use in multi-stage builds. `comment` attaches presentation-only rationale above the stage's `FROM`, replacing any stage comment the spec already carries; `None` keeps it. See [Multi-stage builds](#multi-stage-builds) and [Stage and instruction comments](#stage-and-instruction-comments). |
 
 #### Package managers / system installs
@@ -244,7 +244,7 @@ hashes and build caches.
 | `npm_install(*packages)` | `ImageSpec` | `npm install -g`. Packages sorted. Requires node on PATH (e.g. after `nvm_install`). |
 | `pnpm_setup(pnpm_version=None, *, package_json=None)` | `ImageSpec` | Installs the pnpm CLI on its own, without installing a global package, for images that already provide Node and npm. As root it installs into the image's npm global prefix with `PNPM_HOME=/opt/pnpm` and both `/opt/pnpm/bin` and `/opt/pnpm` on `PATH`; as a non-root user it installs under `{home}/.local` with an explicit `--prefix` and puts `{home}/.local/share/pnpm/bin`, `{home}/.local/share/pnpm`, and `{home}/.local/bin` on `PATH`, so it works on `node:*-slim` after `user()` without `nvm_install()`. `pnpm_version` pins the bootstrap to an exact SemVer 2.0.0 release. `package_json` names a `package.json` already in the image whose `packageManager` field declares that release, so the pin lives in one place: a relative path resolves against the active `WORKDIR`, the host is never read, and the two arguments are mutually exclusive. A subsequent `pnpm_install()` runs its own pnpm bootstrap, so pass `pnpm_version=` to `pnpm_install()` or use `pnpm_install_lockfile()` to avoid replacing a manifest-derived release. The bootstrap always passes `--no-fund --no-audit`. A non-root account whose home cannot be resolved fails closed at render time. With BuildKit and a statically known home and owner, the `npm install -g` bootstrap mounts `$HOME/.npm` as a cache, so npm's `_cacache` stays out of the image layer. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `pnpm_install(*packages, pnpm_version=None)` | `ImageSpec` | Installs pnpm globally, then `pnpm add -g`. Packages sorted. pnpm store is cache-mounted with an explicit `--store-dir` in BuildKit mode, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache too. `pnpm_version` pins the bootstrapped pnpm release to an exact SemVer 2.0.0 version such as `"9.12.0"`; without it, the latest release is installed. |
-| `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, store_dir=None, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer; an explicit `store_dir=` names the store directly (independent of home discovery), and a caller `CacheMount` on that same directory replaces the derived mount. Whenever the store is mounted, `--config.enable-global-virtual-store=false` is passed too so a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11 cannot symlink `node_modules` into the unmounted cache mount. pnpm's own store default applies whenever no store mount or `store_dir=` is given. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
+| `pnpm_install_lockfile(*, frozen_lockfile=True, prod=False, offline=False, ignore_scripts=False, store_dir=None, mounts=())` | `ImageSpec` | Installs a project's locked dependencies with `pnpm install`, run from the `WORKDIR` that holds `package.json` and `pnpm-lock.yaml`. Renders one exec-form `RUN ["pnpm", "install", ...]`, so an active `SHELL` cannot change it. Always names the lockfile mode: `--frozen-lockfile`, or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False` so an image with `CI=true` cannot force a frozen install. Uses a pnpm store cache mount and an explicit `--store-dir` when BuildKit is enabled and the active home is known, so a preceding `PNPM_HOME=/opt/pnpm` cannot move the store into the image layer, and mounts pnpm's registry metadata cache beside it (`$XDG_CACHE_HOME/pnpm` from an active literal `ENV XDG_CACHE_HOME` declared in the spec or an ancestor stage, else `$HOME/.cache/pnpm`) so cold metadata lookups stay out of the image layer; `PNPM_HOME` never moves that cache, an expanded or unsafe `XDG_CACHE_HOME` omits the metadata mount rather than guessing, base-image `ENV XDG_CACHE_HOME` and runtime `.npmrc` `cacheDir` / `PNPM_CONFIG_CACHE_DIR` stay outside static scope (pass `mounts=[CacheMount(...)]` or declare `.env({"XDG_CACHE_HOME": ...})`), and an explicit `store_dir=` names the store directly (independent of home discovery), while a caller mount on either directory replaces the derived mount. Whenever the store is mounted, `--config.enable-global-virtual-store=false` is passed too so a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11 cannot symlink `node_modules` into the unmounted cache mount. pnpm's own store default applies whenever no store mount or `store_dir=` is given. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract and `build()` secret rejection as `run_commands()`. See [Lockfile-driven dependency layers](#lockfile-driven-dependency-layers). |
 | `yarn_install(*packages, yarn_version=None)` | `ImageSpec` | Installs yarn globally via `npm`, then `yarn global add`. Packages sorted. Requires node/npm on PATH. Yarn cache is cache-mounted, and its `npm install -g` bootstrap mounts `$HOME/.npm` as a cache in BuildKit mode. `yarn_version` pins the bootstrapped yarn release to an exact Yarn Classic `1.x` SemVer 2.0.0 release such as `"1.22.22"` (Yarn 2+ removed `yarn global`); without it, the latest release is installed. |
 | `rust_install()` | `ImageSpec` | Installs Rust via upstream `https://sh.rustup.rs` (unpinned floating installer script). Sets `PATH` for `cargo`/`rustc`. |
 | `cargo_install(*packages)` | `ImageSpec` | `cargo install`. Packages sorted. Requires rust on PATH (e.g. after `rust_install`). Cargo registry + git are cache-mounted. |
@@ -292,7 +292,7 @@ CLI on its own and `pnpm_install_lockfile()` installs the lockfile (see
 | `run_script(script, *, shell=None, mounts=())` | `ImageSpec` | One multiline `RUN` executed as a single program. BuildKit renders a quoted heredoc (`RUN <<'EOF' ... EOF`) whose delimiter is chosen so no script line can close it early; `buildkit=False` passes the script (or the heredoc expression naming an explicit interpreter) to the active shell as one argument. The body is verbatim content (indentation, blank lines, comments, and a leading `#!` are preserved), with only a missing trailing newline normalized so equal scripts hash equally; multi-line scripts follow ordinary shell exit-status rules (add `set -eu` for fail-fast), and non-string `script` raises `ValueError` (`SpecValidationError`). `shell=` names the stdin-reading interpreter argv (for example `"python3"` or `["/bin/bash", "-euo", "pipefail"]`); with `shell=None` the active `SHELL` applies (`/bin/sh -c` by default). A leading `#!` body requires BuildKit unless an explicit `shell=` is given, because the classic builder would treat it as a comment. `mounts` follows the same `CacheMount`/`SecretMount`/`BindMount` contract, validation, and `build()` secret rejection as `run_commands()`; the raw `--mount` guard applies to commands only, never to script bodies. |
 | `workdir(path)` | `ImageSpec` | `WORKDIR`. |
 | `chown(path, *, uid=None, gid=None)` | `ImageSpec` | `chown -R`. Both uid/gid must be set, or both omitted; numeric values must not exceed `2_147_483_647`. If omitted, resolved from the active user established by the nearest preceding `.user()` or `.switch_user()` layer, including a selection inherited from a parent stage. Raises `ValueError` when `.chown()` is called if no user has been selected — naming `switch=False` when an earlier `.user(..., switch=False)` created an account without activating it — or if the active user's numeric uid/gid is not statically known. Renders a `USER root` sandwich when a non-root user is active. |
-| `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False, on_conflict="error")` | `ImageSpec` | Creates group + user and sets the numeric `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Pass `system=True` to create a system account (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on BusyBox); `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile without the pure creation templates fails closed with a `SpecValidationError` naming the missing fields. Pass `on_conflict="reuse"` when the base image already occupies `uid`/`gid` (for example `ubuntu:24.04` and `node:22-slim` both ship `1000:1000`): a pure-POSIX preflight scans `/etc/group` and `/etc/passwd` completely before creating anything, reuses the group and account that already own `gid`/`uid` (which may carry different names), and creates only what is missing; a same-named group/user with different ids or an explicit mismatched `shell=` fails closed before any mutation. Direct reuse emits `ENV HOME` for the account's effective home unless one is already active (even with `create_home=False`, without creating that directory, while home caches and `BuiltImage.hf_home` stay disabled), while `switch=False` emits neither `USER` nor `ENV HOME` and requires the numeric spelling (`.switch_user("uid:gid")`) to activate. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, creation still records `home` in `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry untouched; render-time optional home cache mounts are omitted (pass an explicit `store_dir=` to `pnpm_install_lockfile()` to keep a BuildKit store cache mount and `--store-dir`), `BuiltImage.hf_home` is `None`, and installers that render the home path raise `ValueError` until the directory is provisioned and opted into via `switch_user(..., home=...)` with matching `home` or explicit `ENV HOME`. Pass `switch="name"` to emit `USER <name>` instead of the numeric `USER uid:gid` default (`switch="numeric"` is an explicit alias for the default, with the same Dockerfile and content hash); numeric mount ownership, home resolution, `BuiltImage.uid`, and `BuiltImage.hf_home` are unchanged, and the name is restored after every `.chown()` root sandwich, including across `from_stage()` stages. Kubernetes cannot resolve a named `USER` before startup, so pair `runAsNonRoot: true` with an explicit numeric `runAsUser` (and `runAsGroup`). Pass `switch=False` to create and register the account without leaving the active user (root stays active, so root-privileged install steps continue): the `RUN` line emits account creation only, and a later `.switch_user(name)` (or numeric `"uid:gid"`, which is required for `on_conflict="reuse"`) activates it for ownership resolution, cache mounts, and `BuiltImage.uid` / `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()` fails eagerly and names `switch=False`; an earlier active user remains valid for ownership resolution. |
+| `user(*, uid, gid, name, alpine=False, create_home=True, home=None, shell=None, switch=True, system=False, on_conflict="error")` | `ImageSpec` | Creates group + user and sets the numeric `USER uid:gid`. Pass `alpine=True` for Alpine/BusyBox images (`addgroup`/`adduser -D` instead of `groupadd`/`useradd`) when `.user()` precedes package installs and `distro` was not set on `from_registry()`. Pass `system=True` to create a system account (`groupadd -r`/`useradd -r`, or `addgroup -S`/`adduser -S` on BusyBox); `uid`/`gid` are used verbatim rather than clamped, and a custom distro profile without the pure creation templates fails closed with a `SpecValidationError` naming the missing fields. Pass `on_conflict="reuse"` when the base image already occupies `uid`/`gid` (for example `ubuntu:24.04` and `node:22-slim` both ship `1000:1000`): a pure-POSIX preflight scans `/etc/group` and `/etc/passwd` completely before creating anything, reuses the group and account that already own `gid`/`uid` (which may carry different names), and creates only what is missing; a same-named group/user with different ids or an explicit mismatched `shell=` fails closed before any mutation. Direct reuse emits `ENV HOME` for the account's effective home unless one is already active (even with `create_home=False`, without creating that directory, while home caches and `BuiltImage.hf_home` stay disabled), while `switch=False` emits neither `USER` nor `ENV HOME` and requires the numeric spelling (`.switch_user("uid:gid")`) to activate. Hardened accounts can pass `create_home=False`, an absolute `home=` such as `/var/lib/app`, and an absolute `shell=` such as `/usr/sbin/nologin`; custom options render an idempotent `/etc/passwd` check and require a distro profile that defines them (all built-ins do). With `create_home=False`, creation still records `home` in `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry untouched; render-time optional home cache mounts are omitted (pass an explicit `store_dir=` to `pnpm_install_lockfile()` to keep a BuildKit store cache mount and `--store-dir`, and an active literal `ENV XDG_CACHE_HOME` still mounts the metadata cache), `BuiltImage.hf_home` is `None`, and installers that render the home path raise `ValueError` until the directory is provisioned and opted into via `switch_user(..., home=...)` with matching `home` or explicit `ENV HOME`. Pass `switch="name"` to emit `USER <name>` instead of the numeric `USER uid:gid` default (`switch="numeric"` is an explicit alias for the default, with the same Dockerfile and content hash); numeric mount ownership, home resolution, `BuiltImage.uid`, and `BuiltImage.hf_home` are unchanged, and the name is restored after every `.chown()` root sandwich, including across `from_stage()` stages. Kubernetes cannot resolve a named `USER` before startup, so pair `runAsNonRoot: true` with an explicit numeric `runAsUser` (and `runAsGroup`). Pass `switch=False` to create and register the account without leaving the active user (root stays active, so root-privileged install steps continue): the `RUN` line emits account creation only, and a later `.switch_user(name)` (or numeric `"uid:gid"`, which is required for `on_conflict="reuse"`) activates it for ownership resolution, cache mounts, and `BuiltImage.uid` / `BuiltImage.hf_home`. After initial root with no user selected, bare `.chown()` fails eagerly and names `switch=False`; an earlier active user remains valid for ownership resolution. |
 | `switch_user(user, *, home=None)` | `ImageSpec` | Bare `USER <user>` switch without creating an account; `home` must be an absolute path and must agree with any active `ENV HOME` or earlier `.user()` `/etc/passwd` home (mismatches raise `ValueError` at render time because bare `USER` does not change runtime `$HOME`). Passing `home=` for `root` or any zero uid spelling (`root`, `0`, `00`, `root:1000`, `0:1000`) raises `ValueError` at construction. Named users without a known numeric uid omit BuildKit cache mounts (preventing root-owned `EACCES` errors). Numeric switches such as `switch_user("1000:1000")` followed by cache/tool installers need a known home: an explicit `home=` or a preceding `.user(create_home=True)`. A deferred `on_conflict="reuse"` account must be activated by numeric `uid:gid`; because its existing `/etc/passwd` home is unknown, passing `home=` also requires a matching active `ENV HOME`. |
 | `entrypoint(commands)` | `ImageSpec` | `ENTRYPOINT`. `None` omits it; `[]` renders `ENTRYPOINT []`. |
 | `expose(*ports)` | `ImageSpec` | `EXPOSE`. Ports sorted. |
@@ -301,7 +301,7 @@ CLI on its own and `pnpm_install_lockfile()` installs the lockfile (see
 | `healthcheck(cmd, *, interval=None, timeout=None, start_period=None, start_interval=None, retries=None)` | `ImageSpec` | `HEALTHCHECK`. `cmd` may be an exec-form sequence, a shell string, or `None` for `HEALTHCHECK NONE`. |
 | `stopsignal(signal)` | `ImageSpec` | `STOPSIGNAL`. Accepts a Linux signal name (`"SIGTERM"`, `"term"`, optional single `SIG` prefix, case-insensitive) or an integer `1..64`; names and numbers are never cross-mapped (use the spelling the runtime expects). Rejects `bool`, `0`, `"09"`, `"SIGSIGTERM"`, `RTMIN+16`, Unicode digits, and control characters at construction. |
 | `shell(commands)` | `ImageSpec` | `SHELL` as an exec-form JSON argv, applied to later shell-form `RUN` steps; its final argument must consume the command string (such as `"-c"` or `"/C"`). Built-in POSIX layers (`add_python()`, `chown()`, `user()`) are insulated from `Shell` layers declared in the spec or an ancestor stage: once one is active they render as an explicit `["/bin/sh", "-c", ...]` exec form, so a non-POSIX shell never breaks account creation or ownership fixes (base-image `Config.Shell` is not inspected). |
-| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called — before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally at build time. Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file — `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); an auto-hashed `parents=True` source may also be a glob (`*`, `?`, `[abc]`/`[a-z]`, a whole-segment `**`, and a trailing `/` matching directories only) that expands at construction time into the sorted, deduplicated literal paths it matches, so `copy("packages/*/pyproject.toml", "/app/", parents=True)` caches the matched manifests, a spelling that exists on disk stays literal, a glob that matches nothing raises `FileNotFoundError`, and cache-miss builds revalidate the match set before staging while warm cache hits return the cached artifact for the construction-time hash without disk I/O; sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
+| `copy(src, dest, *, content_hash=None, chown=None, chmod=None, parents=False, ignore=None, context_dir=None)` | `ImageSpec` | `COPY` with content hashing. Supports a single path or sequence of paths (`COPY s1 s2 ... dest`); a sequence of two or more sources requires a directory destination ending in `/` (`docker build` rejects `COPY a b .`), while single-source destinations need not end in `/`. Optional `--chown=`, `chmod=` (three or four octal digits such as `"755"`/`"0755"`, canonicalized to four digits so both spellings render and hash alike; requires BuildKit, so `buildkit=False` rendering raises `ValueError`), `ignore` (glob exclusion patterns excluded from both content hashing and build-context staging: slash-free patterns like `"__pycache__"` or `"*.pyc"` match entry basenames at any depth; patterns with a leading `/` or `./` such as `"/dist"` or `"./out.txt"` or an internal `/` such as `"sub/*.py"` or `"sub/**/*.py"` are root-anchored and match relative POSIX paths with segment-aware `*` and recursive `**`; patterns ending in `/` like `"build/"` or `"/dist/"` exclude directories only, leaving same-named regular files intact; a leading `!` negates a pattern and rules apply in order with the last match winning, so `("*", "!app/")` keeps only the `app` tree; malformed or empty patterns like `"/"` or `"!"` raise `ValueError`), and `context_dir` (host root that resolves every source, defaulting to the spec's `from_registry()`/`from_stage()` root; absolute sources and `..` segments are rejected, symlinked sources and escaping symlinked directories fail closed, and the root never reaches the Dockerfile, staged names, or `content_hash()`). Invalid `src`, `dest`, `chown`, `chmod`, `ignore`, `context_dir`, or a non-`str` `content_hash` raise `ValueError` (a wrong container shape raises `TypeError`) when `copy()` is called, before any disk access; `content_hash` stays opaque and is never parsed as an OCI digest. Auto-hashed sources include file mode bits and empty dirs; a flat directory copy ignores its own root mode, while `parents=True` includes it, along with the mode of every directory preserved above the source, because BuildKit places them all in the image. `build()` re-verifies their staged bytes. Symlinks inside a copied directory must be relative and stay inside it; absolute targets, escaping targets, targets whose resolved intermediate prefixes leave the copied directory even if the final target re-enters it (such as `a -> .` with `link -> a/../<copied dir name>/file.txt`), and symlinked copy sources raise `ValueError`. Every source must exist locally for a cache-miss build. A spec constructed with `hash_copies=False` records an empty content hash for each auto-hashed source instead of reading it, so construction, rendering, hashing, and tagging never touch the disk (see [copy() with content hashing](#copy-with-content-hashing)). Pass `ignore=load_dockerignore(path)` to reuse a Docker-style `.dockerignore` file; `load_dockerignore(path, subdir=...)` rebases a repository-root file onto a subdirectory (see [Loading .dockerignore rules](#loading-dockerignore-rules)). `parents=True` renders `COPY --parents` so each source keeps its relative parent directories under a destination that must end in `/` (even for one source); an auto-hashed `parents=True` source may also be a glob (`*`, `?`, `[abc]`/`[a-z]`, a whole-segment `**`, and a trailing `/` matching directories only) that expands at construction time into the sorted, deduplicated literal paths it matches, so `copy("packages/*/pyproject.toml", "/app/", parents=True)` caches the matched manifests, a spelling that exists on disk stays literal, a glob that matches nothing raises `FileNotFoundError`, and cache-miss builds revalidate the match set before staging while warm cache hits return the cached artifact for the construction-time hash without disk I/O; sources must be relative paths below the context root without `..`, an absolute prefix, or an internal/trailing `.` segment, and an omitted `syntax=` promotes the directive to `docker/dockerfile:1.20`. Requires BuildKit: `buildkit=False` and `BuildahBackend` reject it, while `build()` stages fallback sources as `ctx_<sha256>/./<relative path>` so the synthetic prefix never reaches the image. See [copy() with content hashing](#copy-with-content-hashing) and [Preserving parent directories](#preserving-parent-directories-with-copyparentstrue). |
 | `copy_from_stage(stage, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<stage>`. Supports single or multi-source paths and optional `--chown=` and `chmod=`; a multi-source destination must end in `/`, and `chmod=` requires BuildKit. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and the stage name stay literal). Raises `TypeError` if `stage` is not a `StageSpec`; a `ValueError` if a duplicate stage name has a conflicting spec. See [Multi-stage builds](#multi-stage-builds). |
 | `copy_from_image(image, src, dest, *, chown=None, chmod=None, expand=False)` | `ImageSpec` | `COPY --from=<image>` from an external registry image without registering a build stage. Supports single or multi-source paths and optional `--chown=` and `chmod=`, which requires BuildKit; a multi-source destination must end in `/`. `expand=True` opts `src` into strict `$NAME` / `${NAME}` build-time variable expansion (`dest` and `image` stay literal). Rejects an `image` that matches a defined stage name (including a case variant or the final stage name) to prevent stage/registry ambiguity; use `copy_from_stage()` instead. Emits `COPY --from=<image>` in both `buildkit=True` and `buildkit=False` modes (or `COPY --from=<image>@sha256:...` when `pin_digest=True` and digests are supplied via `to_dockerfile(resolved_digests=...)` or resolved by a Docker client at build time). Supported by BuildKit and classic Docker / `DockerBackend`, but rejected by remote builders that disallow external-image `COPY --from`. |
 
@@ -1147,11 +1147,11 @@ Dependabot coverage.
 
 ## copy() with content hashing
 
-`copy()` hashes local sources at spec construction time and includes the hash in
-the canonical payload, so changing a copied file busts the cache automatically.
+By default, `copy()` hashes local sources at spec construction time and includes
+the hash in the canonical payload, so changing a copied file busts the cache automatically.
 For auto-hashed sources, `build()` re-verifies staged sources against that
 recorded hash and fails loudly if files mutated after spec construction so stale
-tags are never built with different bytes. Two modes:
+tags are never built with different bytes. Three modes:
 
 **1. Local file exists** — `copy()` hashes the file (or directory, recursively)
 for you:
@@ -1183,7 +1183,7 @@ files or directories from both content hashing and build-context staging:
   `scripts/build`) and symlinks intact.
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
-  `content_hash=` skips hashing).
+  `content_hash=` or `hash_copies=False` skips hashing).
 - A leading `!` negates a pattern and rules apply in the order given with the
   last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
   excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
@@ -1219,13 +1219,13 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 
 `content_hash=` skips the construction-time hash, and the supplied value is
 trusted rather than recomputed at build time. `to_dockerfile()`,
-`content_hash()`, and `tag()` stay pure in-memory operations. `build()` still
-stages local sources into the build context, so every `copy()` source must exist
-on disk at build time.
+`content_hash()`, and `tag()` stay pure in-memory operations. On a cache-miss
+build, `build()` still stages local sources into the build context, so every
+`copy()` source must exist on disk for that export.
 
-If the source path does not exist **and** no `content_hash` is provided,
-`copy()` raises `FileNotFoundError` with a message pointing at the
-`content_hash=` escape hatch:
+With hashing enabled, if the source path does not exist **and** no `content_hash`
+is provided, `copy()` raises `FileNotFoundError` with a message pointing at both escape
+hatches:
 
 ```python
 from containerspec import ImageSpec
@@ -1234,10 +1234,43 @@ try:
     ImageSpec.from_registry("base", pin_digest=False).copy("/nonexistent", "/app/x")
 except FileNotFoundError as e:
     print(e)
-    # copy() source '/nonexistent' does not exist. Either provide a local path
-    # that exists, or pass content_hash= explicitly: copy('/nonexistent',
-    # '/app/x', content_hash='sha256:...')
+    # copy() source '/nonexistent' does not exist. The file must exist at spec
+    # construction time for content hashing. Provide a local path that exists,
+    # pass content_hash= explicitly: copy('/nonexistent', '/app/x',
+    # content_hash='sha256:...'), or construct the spec with hash_copies=False
+    # to skip host hashing.
 ```
+
+**3. Disk-free spec.** `hash_copies=False` applies the same escape hatch to
+every copy and host bind at once. It is the switch for specs generated for a
+remote CI builder, a dry-run render, or a build context that is not checked out
+locally:
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, hash_copies=False)
+    .copy("./app", "/app")
+    .copy("dist/app.whl", "/wheels/")
+    .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="./uv.lock")])
+)
+
+print(spec.to_dockerfile())  # never reads the local filesystem
+```
+
+Each auto-hashed `copy()` and host `BindMount(source=...)` records an empty
+content hash, so the spec is byte-identical to spelling `content_hash=""` on
+every one of them: the same layers, Dockerfile, canonical payload,
+`content_hash()`, and `tag()`. Argument validation still runs eagerly, an
+explicit `content_hash=` still wins. On a cache-miss local build, `build()` still
+stages sources, so literal paths must exist and raw globs must be replaced with
+the literal paths they should match. Source edits do not change this spec's
+identity, and a warm ContainerSpec cache hit returns the earlier artifact without
+staging them. Pass `no_cache=True` to force a fresh export of changed bytes, or
+leave hashing enabled when edits should bust the cache automatically.
+`from_stage()` inherits the policy, and either direction can override it without
+rewriting the parent stage's layers.
 
 ### Host-path-independent source identity
 
@@ -1329,8 +1362,8 @@ spec = (
 )
 ```
 
-A glob source expands at construction time against the copy context root, so the
-rendered instruction is `COPY --parents packages/a/pyproject.toml
+With hashing enabled, a glob source expands at construction time against the copy
+context root, so the rendered instruction is `COPY --parents packages/a/pyproject.toml
 packages/b/pyproject.toml ./` and both manifests keep their workspace paths.
 Expansion is deterministic: sources keep the caller's order, each glob's matches
 sort by relative path, and a path matched by two sources is copied once, so
@@ -1587,10 +1620,11 @@ With `create_home=False`, creation still records `home` in `/etc/passwd`
 (driving runtime `$HOME`), whereas reuse leaves an existing entry untouched;
 render-time consumers treat the account as having no
 statically known home: optional home cache mounts are omitted, `uv_pip_install()`
-and `uv_sync()` render `--no-cache`, `pnpm_install_lockfile()` omits its store
-cache mount and `--store-dir` unless an explicit `store_dir=` is passed (which
-keeps the BuildKit cache mount because the account's numeric identity is known),
-`BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
+and `uv_sync()` render `--no-cache`, `pnpm_install_lockfile()` omits its
+home-derived store cache mount and `--store-dir` unless an explicit `store_dir=`
+is passed (which keeps the BuildKit cache mount because the account's numeric
+identity is known, and an active literal `ENV XDG_CACHE_HOME` still mounts the
+metadata cache), `BuiltImage.hf_home` stays `None` unless `ENV HF_HOME=...`
 has a statically known literal value, and the installers that render the home path into the Dockerfile —
 `add_python()`, `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
 `rust_install()`, `brew_install()` — raise `ValueError` rather than falling back
@@ -1828,8 +1862,8 @@ source=None, from_stage=None, from_image=None, rw=False, content_hash=None,
 ignore=(), context_dir=None)` attaches `--mount=type=bind`, so one `RUN` can
 read files that never become image layers. A host bind names a host file or
 directory; `run_commands()`, `run_script()`, `uv_sync()`, and
-`pnpm_install_lockfile()` hash it at construction time and `build()` stages it
-into the isolated build context:
+`pnpm_install_lockfile()` hash it at construction time unless the spec sets
+`hash_copies=False`, and `build()` stages it into the isolated build context:
 
 ```python
 from containerspec import BindMount, ImageSpec
@@ -1847,10 +1881,10 @@ print(spec.to_dockerfile())
 ```
 
 A host `source` may be a file or directory and resolves against `context_dir=`
-or the process working directory. Editing it changes the image hash; pass
-`content_hash=` to skip construction-time hashing when the bytes are only
-available later, though `build()` still needs those bytes locally to stage
-them. `ignore=` filters entries inside a directory source with the same glob
+or the process working directory. With hashing enabled, editing it changes the
+image hash; pass `content_hash=` to skip construction-time hashing when the bytes
+are only available later, though a cache-miss `build()` still needs those bytes
+locally to stage them. `ignore=` filters entries inside a directory source with the same glob
 rules as `copy()`. Host binds are read-only unless `rw=True`; writes are then
 allowed during the `RUN` but never reach the final image or the original host
 source.
@@ -1927,7 +1961,9 @@ dependencies from the lockfile that already pins them instead of repeating
 package lists in code. Every layer renders exec-form `RUN` instructions, so an
 active `SHELL` cannot change how their argv is interpreted. With BuildKit and a
 statically known home, the two install layers mount the package manager's cache
-under that home, so the cache never enters an image layer; `pnpm_setup()`
+under that home, so the cache never enters an image layer;
+`pnpm_install_lockfile()` also mounts pnpm's registry metadata cache beside the
+store; `pnpm_setup()`
 installs the pnpm CLI alone, and the `npm install -g` bootstrap keeps npm's
 `_cacache` in the same `$HOME/.npm` cache mount.
 
@@ -1976,8 +2012,10 @@ constructed. `no_dev`, `no_install_project`, `no_install_workspace`,
 `no_editable`, and `compile_bytecode` map to the matching `uv sync` flags.
 
 The bind mounts above keep the manifests out of the final image while
-`uv sync` still reads them. Host bind sources are hashed into the spec, so
-editing either file rebuilds the layer.
+`uv sync` still reads them. Host bind sources are hashed into the spec unless
+the spec sets `hash_copies=False`. With hashing enabled, editing either file
+rebuilds the layer; with hashing disabled, those edits do not independently bust
+identity.
 
 A two-stage non-editable install caches the third-party dependencies, then
 installs the local project after its source is copied in. Pass `no_cache=True`
@@ -2083,7 +2121,7 @@ print(spec.to_dockerfile())
 # ENV PNPM_HOME=/opt/pnpm
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
-# RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
+# RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked --mount=type=cache,target=/root/.cache/pnpm,sharing=locked ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
 The bootstrap always passes `--no-fund --no-audit`, so the build log carries no
@@ -2131,13 +2169,37 @@ or an explicit `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image
 that sets `CI=true` cannot silently turn the install back into a frozen one. It
 adds `--prod`, `--offline`, and `--ignore-scripts` when requested.
 
-The cache mount targets the pnpm store and the command names the same path with
-`--store-dir` alongside `--config.enable-global-virtual-store=false`. Both
-matter: `PNPM_HOME` above points at `/opt/pnpm`, so without the explicit store
-directory pnpm would write its store into the image layer instead of the mount,
-and without disabling the global virtual store a workspace
-`enableGlobalVirtualStore: true` setting on pnpm >= 11 would symlink
-`node_modules` into the cache mount that unmounts after `RUN`.
+The cache mounts target the pnpm store and pnpm's registry metadata cache, and
+the command names the store path with `--store-dir` alongside
+`--config.enable-global-virtual-store=false`. All three matter: `PNPM_HOME`
+above points at `/opt/pnpm`, so without the explicit store directory pnpm would
+write its store into the image layer instead of the mount; a fetched registry
+response would otherwise land under `$HOME/.cache/pnpm` in a layer; and without
+disabling the global virtual store a workspace `enableGlobalVirtualStore: true`
+setting on pnpm >= 11 would symlink `node_modules` into the cache mount that
+unmounts after `RUN`.
+
+The metadata cache follows pnpm's own precedence within static scope: an active
+literal `ENV XDG_CACHE_HOME=/some/cache` declared in the spec or an ancestor
+stage mounts `/some/cache/pnpm`, and without one the mount is
+`$HOME/.cache/pnpm`. `PNPM_HOME` never moves it, because it only affects the
+store and global package directories. An empty `ENV XDG_CACHE_HOME` falls back
+to the home cache, exactly as pnpm does, while an expanded value such as
+`$CACHE_DIR` or one that is not a plain absolute path (relative, containing
+`..`, whitespace, or a comma) omits the metadata mount instead of guessing: the
+real cache may live somewhere this static render cannot see, and a wrong mount
+would silently move it back into the image layer. A base-image
+`ENV XDG_CACHE_HOME`, as well as a custom `cacheDir` from `.npmrc` or
+`PNPM_CONFIG_CACHE_DIR` resolved by pnpm at runtime, stays outside this static
+scope, so pass `mounts=[CacheMount(...)]` or declare
+`.env({"XDG_CACHE_HOME": ...})` in the spec when your build uses one. Sharing a
+BuildKit cache with concurrent untrusted jobs is not a trust boundary: the cache
+volume is reused across builds, so do not let untrusted projects write to a
+cache you trust.
+
+A caller `CacheMount`, absolute `BindMount`, or `SecretMount` already occupying
+one of those directories replaces the derived mount, so no target is rendered
+twice.
 
 Pass `store_dir=` when several layers must share one store, for example an
 install followed by a command layer that names the same `--store-dir`. The path
@@ -2159,18 +2221,22 @@ spec = (
         mounts=[CacheMount("/pnpm/store")],
     )
 )
-# RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store", "--config.enable-global-virtual-store=false"]
+# RUN ["mkdir", "-p", "/home/node/.cache"]
+# RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 --mount=type=cache,target=/home/node/.cache/pnpm,sharing=locked,uid=1000,gid=1000 ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
 With an explicit `store_dir`, `--store-dir` is passed even when no cache mount
 can be rendered (portable `buildkit=False`, or an unknown non-root user without
 a numeric uid), so the installed `node_modules/.modules.yaml` never disagrees
 with a later `pnpm --store-dir=...` layer; without a mount the store is written
-into the image layer at that path. A non-root install creates the
-store's parent directory only when that parent lies inside the active user's
-known home. It emits no parent preparation for a shared store outside the home,
-such as `/pnpm/store`; when no cache mount is rendered, the caller must prepare
-a writable store location first.
+into the image layer at that path. A non-root install prepares the parent
+directories of the cache mounts it renders, in one deduplicated `mkdir -p`, only
+when those parents lie inside the active user's known home. It emits no parent
+preparation for a shared store outside the home, such as `/pnpm/store`; when no
+cache mount is rendered, the caller must prepare a writable store location
+first. When `store_dir` names the metadata cache directory itself, the store
+mount already covers that target, so only one mount is rendered and only the
+store prepares its parent.
 
 ### Non-root pnpm installs
 
@@ -2197,13 +2263,15 @@ spec = (
 # RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
-# RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
-# RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
+# RUN ["mkdir", "-p", "/home/node/.local/share/pnpm", "/home/node/.cache"]
+# RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 --mount=type=cache,target=/home/node/.cache/pnpm,sharing=locked,uid=1000,gid=1000 ... ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
-The `mkdir -p` guard creates the directory that holds the cache mount before it
-is mounted, because BuildKit would otherwise create that parent as root and
-leave it unwritable for the active user. An account without a statically known
+The `mkdir -p` guard creates the directories that hold the cache mounts before
+they are mounted, because BuildKit would otherwise create those parents as root
+and leave them unwritable for the active user. Both parents share one
+`mkdir -p`, in store-then-metadata order, and a parent is only created when it
+lies strictly inside the active user's home. An account without a statically known
 home can still share a store by passing `store_dir="/pnpm/store"`, which keeps
 the BuildKit cache mount when BuildKit is enabled and the user's numeric
 identity is known, while keeping only `--store-dir` in portable mode or under an
@@ -2217,17 +2285,18 @@ mounts `{home}/.npm` so npm's `_cacache` stays out of the image layer.
 
 With `buildkit=False`, or with a non-root user whose home is not statically
 known (an unknown numeric user, or `create_home=False` without an opt-in),
-there is no cache mount to point at: `uv_sync()` passes `--no-cache` and
-`pnpm_install_lockfile()` leaves pnpm's own store default in place unless an
-explicit `store_dir=` is passed. With BuildKit enabled, that keeps the cache
-mount when a numeric owner is known, even without a known home, and it always
-keeps the `--store-dir` argument.
-`uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
-mount even when BuildKit and a known home could provide one. Bind and secret
-mounts fail closed in portable mode, as they do for `run_commands()`. When
-caching is enabled, a caller `CacheMount` on the same directory replaces the
-derived mount, so its `id`, `sharing`, and ownership win without a duplicated
-target.
+there is no home-derived cache mount to point at: `uv_sync()` passes
+`--no-cache` and `pnpm_install_lockfile()` leaves pnpm's own store default in
+place unless an explicit `store_dir=` is passed. With BuildKit enabled, that
+keeps the cache mount when a numeric owner is known, even without a known home,
+and it always keeps the `--store-dir` argument. A literal `ENV XDG_CACHE_HOME`
+names pnpm's metadata cache independently of the home, so that mount is still
+rendered when the owner is known. `uv_sync(no_cache=True)` passes the same
+`--no-cache` and omits the derived mount even when BuildKit and a known home
+could provide one. Bind and secret mounts fail closed in portable mode, as they
+do for `run_commands()`. When caching is enabled, a caller `CacheMount` on
+either derived directory replaces that mount, so its `id`, `sharing`, and
+ownership win without a duplicated target.
 
 ## STOPSIGNAL, SHELL, and multiline scripts
 
@@ -2783,9 +2852,27 @@ has exited and no build or abandoned worker is running.
 
 ## Upgrading from 0.8.x to 0.9.0
 
-`0.9.0` disables pnpm's global virtual store whenever `pnpm_install_lockfile()`
-runs with a mounted store cache:
+`0.9.0` changes how `pnpm_install_lockfile()` mounts pnpm's caches:
 
+- **pnpm metadata cache mount and hash recalculation:** when BuildKit can
+  reserve a cache mount for pnpm's registry metadata cache, the layer now mounts
+  `$XDG_CACHE_HOME/pnpm` (from an active literal `ENV XDG_CACHE_HOME` declared
+  in the spec or an ancestor stage) or `$HOME/.cache/pnpm` beside the store.
+  Registry metadata fetched during the install then stays out of the image layer
+  and is reused across builds. A
+  non-root install also merges the store and metadata parent directories into
+  one deduplicated `mkdir -p`, in store-then-metadata order. Because
+  `render_sha256` hashes the canonical rendered output, specs with a mounted
+  `pnpm_install_lockfile()` layer recalculate their `:sha-...` image tags and
+  rebuild once. `buildkit=False` output and hashes, as well as cases that still
+  render no pnpm cache mount (an unknown non-root user whose mounts cannot be
+  owned, or a `create_home=False` account without `store_dir=` or
+  `XDG_CACHE_HOME`), are unchanged. An empty `ENV XDG_CACHE_HOME` falls back to
+  the home cache as pnpm does, and an expanded or otherwise unsafe value omits
+  the metadata mount rather than guessing. A caller bind or secret mount on the
+  store target now suppresses the derived store cache while keeping
+  `--store-dir` and the global-virtual-store safeguard, avoiding a duplicate
+  mount target.
 - **Mounted `pnpm_install_lockfile()` hash and tag recalculation:** when a
   BuildKit cache mount is rendered for the pnpm store (either the default
   home-derived store or an explicit `store_dir=`), `pnpm_install_lockfile()` now
@@ -2803,8 +2890,7 @@ runs with a mounted store cache:
   `--no-fund --no-audit`, so the build log carries no funding or audit report
   and the install makes no audit request. Because `render_sha256` hashes the
   canonical rendered output, specs with either layer recalculate their
-  `:sha-...` image tags and rebuild once. `npm_install()`, `yarn_install()`, and
-  `pnpm_install_lockfile()` output and hashes are unchanged.
+  `:sha-...` image tags and rebuild once. `npm_install()` and `yarn_install()` output and hashes are unchanged.
 - **`pnpm_setup(package_json=...)` derives the release in the build:** the new
   keyword-only argument reads the `packageManager` field of a `package.json` the
   image already carries instead of repeating the version in the spec, and it is

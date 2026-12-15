@@ -753,6 +753,51 @@ class TestStageProvenanceAndDigests:
         assert ImageSpec.from_stage(pinned, pin_digest=False).pin_digest is False
         assert ImageSpec.from_stage(unpinned, pin_digest=True).pin_digest is True
 
+    @pytest.mark.parametrize(
+        ("parent_hash_copies", "child_hash_copies", "expected"),
+        [
+            pytest.param(False, None, False, id="inherits-disabled"),
+            pytest.param(True, None, True, id="inherits-enabled"),
+            pytest.param(False, True, True, id="re-enables-hashing"),
+            pytest.param(True, False, False, id="disables-hashing"),
+        ],
+    )
+    def test_from_stage_inherits_and_overrides_the_hash_copies_policy(
+        self, parent_hash_copies: bool, child_hash_copies: bool | None, expected: bool
+    ) -> None:
+        stage = ImageSpec.from_registry(
+            "debian:bookworm-slim", pin_digest=False, hash_copies=parent_hash_copies
+        ).with_stage("builder")
+
+        child = ImageSpec.from_stage(stage, hash_copies=child_hash_copies)
+
+        assert child.hash_copies is expected
+        assert stage.spec.hash_copies is parent_hash_copies
+
+    def test_a_hash_copies_override_never_rewrites_parent_layers(self, tmp_path: Path) -> None:
+        """Parent layers are built history: a child's policy only governs its own additions."""
+        parent_source = tmp_path / "parent.py"
+        parent_source.write_text("print('parent')\n")
+        child_source = tmp_path / "child.py"
+        child_source.write_text("print('child')\n")
+        parent = ImageSpec.from_registry(
+            "debian:bookworm-slim", pin_digest=False, hash_copies=False
+        ).copy(str(parent_source), "/app/parent.py")
+        stage = parent.with_stage("builder")
+
+        child = ImageSpec.from_stage(stage, hash_copies=True).copy(
+            str(child_source), "/app/child.py"
+        )
+
+        assert child.stages == (stage,)
+        assert stage.spec.layers == parent.layers
+        parent_copy = parent.layers[0]
+        child_copy = child.layers[0]
+        assert isinstance(parent_copy, Copy)
+        assert isinstance(child_copy, Copy)
+        assert parent_copy.content_hash == ""
+        assert len(child_copy.content_hash) == 64
+
     def test_from_stage_rejects_non_stage_specs_and_non_bool_overrides(self) -> None:
         stage = ImageSpec.from_registry("base", pin_digest=False).with_stage("builder")
 
@@ -1533,6 +1578,59 @@ class TestDockerfileSpec:
 
         with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
             DockerfileSpec.from_stages(first, second)
+
+    def test_a_shared_stage_differing_only_in_hash_copies_deduplicates(self) -> None:
+        """Construction policy is not image identity, so the shared stage emits once."""
+        disk_free = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False, hash_copies=False)
+            .copy("./app", "/app")
+            .with_stage("base")
+        )
+        manual = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy("./app", "/app", content_hash="")
+            .with_stage("base")
+        )
+        first = ImageSpec.from_stage(disk_free).with_stage("first")
+        second = ImageSpec.from_stage(manual).with_stage("second")
+
+        df = DockerfileSpec.from_stages(first, second)
+
+        assert [stage.name for stage in df.stages] == ["base", "first", "second"]
+        assert df.to_dockerfile().count("AS base") == 1
+
+    def test_a_shared_stage_with_a_differing_copy_hash_still_conflicts(self) -> None:
+        first_base = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy("./app", "/app", content_hash="")
+            .with_stage("base")
+        )
+        second_base = (
+            ImageSpec.from_registry("alpine:3.20", pin_digest=False)
+            .copy("./app", "/app", content_hash="sha256:abc")
+            .with_stage("base")
+        )
+        first = ImageSpec.from_stage(first_base).with_stage("first")
+        second = ImageSpec.from_stage(second_base).with_stage("second")
+
+        with pytest.raises(SpecValidationError, match="Conflicting duplicate stage name"):
+            DockerfileSpec.from_stages(first, second)
+
+    def test_a_normalized_emitted_stage_keeps_the_disk_free_policy(self, tmp_path: Path) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('hi')\n")
+        spec = ImageSpec.from_registry(
+            "alpine:3.20", pin_digest=False, hash_copies=False, stage_name="base"
+        ).copy(str(source), "/app/app.py")
+
+        normalized = DockerfileSpec.from_stages(spec.with_stage("base")).stages[0].spec
+
+        assert normalized is not spec
+        assert normalized.stage_name is None
+        assert normalized.hash_copies is False
+        copied = normalized.copy(str(source), "/app/other.py").layers[-1]
+        assert isinstance(copied, Copy)
+        assert copied.content_hash == ""
 
     def test_case_only_names_in_the_shared_upstream_graph_are_rejected(self) -> None:
         shared = ImageSpec.from_registry("alpine:3.20")

@@ -562,7 +562,8 @@ only, never to script bodies.
 
 `BindMount` exposes build inputs to one `RUN` without copying them into the
 image. A host bind names a host file or directory, is hashed at construction
-time, and is staged into the isolated build context by `build()`:
+time unless the spec sets `hash_copies=False`, and is staged into the isolated
+build context by `build()`:
 
 ```python
 from containerspec import BindMount, ImageSpec
@@ -578,9 +579,9 @@ print(spec.to_dockerfile())
 `source=` accepts a file or directory relative to `context_dir=` or the process
 working directory. `ignore=` filters entries inside a directory source with the
 same glob rules as `copy()`, and `content_hash=` skips construction-time
-hashing when the bytes are only available later (a build still needs those
-bytes locally to stage them). Host binds are read-only unless `rw=True`; writes
-are then allowed during the `RUN` but never reach the final image or the
+hashing when the bytes are only available later (a cache-miss build still needs
+those bytes locally to stage them). Host binds are read-only unless `rw=True`;
+writes are then allowed during the `RUN` but never reach the final image or the
 original host source.
 
 `from_stage=` mounts a path from an earlier stage, `from_image=` mounts a
@@ -626,9 +627,9 @@ Dockerfile can be audited without the spec:
 
 ## copy() with content hashing
 
-`copy()` hashes local sources at spec construction time and includes the hash
-in the canonical payload, so editing a copied file and rebuilding produces a new
-hash (no stale cache). For auto-hashed sources, `build()` re-verifies staged
+By default, `copy()` hashes local sources at spec construction time and includes
+the hash in the canonical payload, so editing a copied file and rebuilding produces
+a new hash (no stale cache). For auto-hashed sources, `build()` re-verifies staged
 sources against that recorded hash and fails loudly if files mutated after spec
 construction so stale tags are never built with different bytes:
 
@@ -653,7 +654,7 @@ build artifacts or caches from both content hashing and build-context staging:
   `scripts/build`) and symlinks intact.
 - `ignore=` applies only to directory sources, so passing it when no source is
   a directory raises `ValueError` (at construction time, or at build time when
-  `content_hash=` skips hashing).
+  `content_hash=` or `hash_copies=False` skips hashing).
 - A leading `!` negates a pattern and rules apply in the order given with the
   last match winning, so `("*", "!app/", "**/*.png", "!web/public/brand/*.png")`
   excludes everything except non-PNG files under `app/` and brand PNGs. An ignore list
@@ -687,10 +688,39 @@ spec = ImageSpec.from_registry("python:3.12-slim", pin_digest=False).copy(
 
 `to_dockerfile()`, `content_hash()`, and `tag()` remain pure in-memory
 operations with `content_hash=`. The supplied hash is trusted rather than
-recomputed at build time, but `build()` still stages every source into the build
-context, so each path must exist on disk at build time. If a source path
-does not exist and no `content_hash` is provided, `copy()` raises
-`FileNotFoundError` pointing at the `content_hash=` escape hatch.
+recomputed at build time, but a cache-miss `build()` still stages every source
+into the build context, so each path must exist on disk for that export. With
+hashing enabled, if a source path does not exist and no `content_hash` is
+provided, `copy()` raises
+`FileNotFoundError` pointing at both the `content_hash=` and `hash_copies=False`
+escape hatches.
+
+When no copy source or host bind is available locally at all, set
+`hash_copies=False` once on the spec instead of spelling `content_hash=` on every
+call:
+
+```python
+from containerspec import BindMount, ImageSpec
+
+spec = (
+    ImageSpec.from_registry("python:3.12-slim", pin_digest=False, hash_copies=False)
+    .copy("./app", "/app")
+    .run_commands("cat /app/uv.lock", mounts=[BindMount("/app/uv.lock", source="./uv.lock")])
+)
+```
+
+Construction, `to_dockerfile()`, `content_hash()`, and `tag()` then never read
+the host filesystem. Each layer records an empty content hash, so the spec is
+byte-identical to passing `content_hash=""` to every `copy()` and `BindMount`:
+same Dockerfile, canonical payload, content hash, and tag. Argument validation
+stays eager and an explicit `content_hash=` still wins. On a cache-miss local
+build, `build()` still stages sources, so literal paths must exist and raw globs
+must be replaced with the literal paths they should match. Source edits do not
+change this spec's identity, and a warm ContainerSpec cache hit returns the
+earlier artifact without staging them. Pass `no_cache=True` to force a fresh
+export of changed bytes, or leave hashing enabled when edits should bust the
+cache automatically. `from_stage()` inherits the policy, and an explicit
+`hash_copies=` overrides it in either direction.
 
 Symlinks inside a copied directory are staged verbatim and must use a relative
 target that stays inside the copied tree (`link -> target.txt`). Absolute
@@ -766,8 +796,8 @@ spec = (
 )
 ```
 
-A glob source expands at construction time against the copy context root, so the
-rendered instruction is `COPY --parents packages/a/pyproject.toml
+With hashing enabled, a glob source expands at construction time against the copy
+context root, so the rendered instruction is `COPY --parents packages/a/pyproject.toml
 packages/b/pyproject.toml ./` and both manifests keep their workspace paths.
 Sources keep the caller's order, each glob's matches sort by relative path, and
 a path matched by two sources is copied once, so the hash, tag, and Dockerfile
@@ -1268,9 +1298,10 @@ Key portable rendering and user-switching behaviors:
   `/etc/passwd` (driving runtime `$HOME`), while reuse leaves an existing entry
   untouched; render-time optional home cache
   mounts are omitted, `uv_pip_install()` and `uv_sync()` render `--no-cache`,
-  `pnpm_install_lockfile()` omits its store cache mount and `--store-dir` unless
-  an explicit `store_dir=` is passed (which keeps the BuildKit cache mount
-  because the account's numeric identity is known),
+  `pnpm_install_lockfile()` omits its home-derived store cache mount and
+  `--store-dir` unless an explicit `store_dir=` is passed (which keeps the
+  BuildKit cache mount because the account's numeric identity is known, and an
+  active literal `ENV XDG_CACHE_HOME` still mounts the metadata cache),
   `BuiltImage.hf_home` is `None` unless `ENV HF_HOME` has a statically known
   literal value, and the installers that render the home path (`add_python()`,
   `nvm_install()`, `pnpm_install()`, `pnpm_setup()`, `uvx_install()`,
@@ -1604,9 +1635,10 @@ rebuilds the layer, while omitting it selects the unpinned bootstrap.
 dependencies a project has already pinned in its lockfile. Every layer renders
 exec-form `RUN` instructions, so an active `SHELL` cannot change the command.
 The two install layers also keep the package manager's cache in a BuildKit cache
-mount instead of an image layer; `pnpm_setup()` only installs the pnpm CLI, and
-the `npm install -g` bootstrap it renders keeps npm's `_cacache` in the same
-`$HOME/.npm` cache mount.
+mount instead of an image layer, and `pnpm_install_lockfile()` mounts pnpm's
+registry metadata cache beside the store; `pnpm_setup()` only installs the pnpm
+CLI, and the `npm install -g` bootstrap it renders keeps npm's `_cacache` in the
+same `$HOME/.npm` cache mount.
 
 ### Python: `uv_sync()`
 
@@ -1657,8 +1689,9 @@ with `only_group`, `extra` with `all_extras`, `package` with `all_packages`) are
 rejected when the layer is built.
 
 The bind mounts keep both manifests out of the final image while `uv sync` still
-reads them, and their host bytes are hashed into the spec, so editing either
-file rebuilds the layer.
+reads them, and their host bytes are hashed into the spec unless the spec sets
+`hash_copies=False`. With hashing enabled, editing either file rebuilds the
+layer; with hashing disabled, those edits do not independently bust identity.
 
 A two-stage non-editable install caches the third-party dependencies and then
 installs the local project once its source is copied in. Pass `no_cache=True` on
@@ -1746,6 +1779,7 @@ print(spec.to_dockerfile())
 # ENV PATH=/opt/pnpm/bin:/opt/pnpm:$PATH
 # COPY package.json pnpm-lock.yaml /app/
 # RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+#     --mount=type=cache,target=/root/.cache/pnpm,sharing=locked \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/root/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
@@ -1792,12 +1826,29 @@ earlier `pnpm_setup(package_json=...)` to keep `pnpm_install()` pinned.
 The install always names its lockfile mode: `--frozen-lockfile`, or an explicit
 `--no-frozen-lockfile` when `frozen_lockfile=False`, so an image that sets
 `CI=true` cannot silently force a frozen install. `--prod`, `--offline`, and
-`--ignore-scripts` are added when requested. The store is cache-mounted under
-the active user's home and named with `--store-dir` alongside
-`--config.enable-global-virtual-store=false`, because `PNPM_HOME=/opt/pnpm`
-would otherwise move the store out of the mount and into an image layer, and a
-workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11 would otherwise
-leave dangling `node_modules` symlinks into the unmounted cache.
+`--ignore-scripts` are added when requested. By default, the pnpm store and
+pnpm's registry metadata cache are mounted under the active user's home. The
+store is named with `--store-dir` alongside `--config.enable-global-virtual-store=false`,
+because `PNPM_HOME=/opt/pnpm` would otherwise move the store out of the mount
+and into an image layer, fetched registry responses would otherwise land in a
+layer, and a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11
+would otherwise leave dangling `node_modules` symlinks into the unmounted cache.
+
+The metadata cache follows pnpm's own precedence within static scope: an active
+literal `ENV XDG_CACHE_HOME=/some/cache` declared in the spec or an ancestor
+stage mounts `/some/cache/pnpm`, and without one the mount is
+`$HOME/.cache/pnpm`. `PNPM_HOME` never moves it, because it only affects the
+store and global package directories. An empty `ENV XDG_CACHE_HOME` falls back
+to the home cache as pnpm does, while an expanded value such as `$CACHE_DIR` or
+one that is not a plain absolute path (relative, containing `..`, whitespace, or
+a comma) omits the metadata mount instead of guessing: the real cache may live
+somewhere this static render cannot see, and a wrong mount would silently move
+it back into the image layer. A base-image `ENV XDG_CACHE_HOME`, as well as a
+pnpm `cacheDir` set in `.npmrc` or `PNPM_CONFIG_CACHE_DIR` resolved at runtime,
+stays outside this static scope, so pass `mounts=[CacheMount(...)]` or declare
+`.env({"XDG_CACHE_HOME": ...})` in the spec when your build uses one. A caller
+`CacheMount`, absolute `BindMount`, or `SecretMount` already occupying either
+directory replaces the derived mount, so no target is rendered twice.
 
 Pass `store_dir=` to share one store across layers, for example an install
 followed by a command layer naming the same `--store-dir`. The path is
@@ -1819,7 +1870,9 @@ spec = (
         mounts=[CacheMount("/pnpm/store")],
     )
 )
+# RUN ["mkdir", "-p", "/home/node/.cache"]
 # RUN --mount=type=cache,target=/pnpm/store,sharing=locked,uid=1000,gid=1000 \
+#     --mount=type=cache,target=/home/node/.cache/pnpm,sharing=locked,uid=1000,gid=1000 \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
@@ -1827,11 +1880,14 @@ With an explicit `store_dir`, `--store-dir` is passed even when no cache mount
 can be rendered (portable `buildkit=False`, or an unknown non-root user without
 a numeric uid), so the installed `node_modules/.modules.yaml` never disagrees
 with a later `pnpm --store-dir=...` layer; without a mount the store is written
-into the image layer at that path. A non-root install creates the
-store's parent directory only when that parent lies inside the active user's
-known home. It emits no parent preparation for a shared store outside the home,
-such as `/pnpm/store`; when no cache mount is rendered, the caller must prepare
-a writable store location first.
+into the image layer at that path. A non-root install prepares the parent
+directories of the cache mounts it renders, in one deduplicated `mkdir -p`, only
+when those parents lie inside the active user's known home. It emits no parent
+preparation for a shared store outside the home, such as `/pnpm/store`; when no
+cache mount is rendered, the caller must prepare a writable store location
+first. When `store_dir` names the metadata cache directory itself, the store
+mount already covers that target, so only one mount is rendered and only the
+store prepares its parent.
 
 Reuse the account an official Node image already ships with, and install pnpm
 as that user:
@@ -1855,17 +1911,19 @@ spec = (
 # RUN --mount=type=cache,target=/home/node/.npm,sharing=locked,uid=1000,gid=1000 ["npm", "install", "-g", "--no-fund", "--no-audit", "--prefix", "/home/node/.local", "pnpm@9.12.3"]
 # ENV PNPM_HOME=/home/node/.local/share/pnpm
 # ENV PATH=/home/node/.local/share/pnpm/bin:/home/node/.local/share/pnpm:/home/node/.local/bin:$PATH
-# RUN ["mkdir", "-p", "/home/node/.local/share/pnpm"]
-# RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 ... \
+# RUN ["mkdir", "-p", "/home/node/.local/share/pnpm", "/home/node/.cache"]
+# RUN --mount=type=cache,target=/home/node/.local/share/pnpm/store,sharing=locked,uid=1000,gid=1000 --mount=type=cache,target=/home/node/.cache/pnpm,sharing=locked,uid=1000,gid=1000 ... \
 #     ["pnpm", "install", "--frozen-lockfile", "--prod", "--store-dir", "/home/node/.local/share/pnpm/store", "--config.enable-global-virtual-store=false"]
 ```
 
 A non-root `pnpm_setup()` installs under `{home}/.local` with an explicit
 `--prefix`, so it works on `node:*-slim` after `user()` without `nvm_install()`,
 and its `npm install -g` bootstrap mounts `{home}/.npm` so npm's `_cacache`
-stays out of the image layer. The `mkdir -p` guard creates the directory that
-holds the cache mount before it is mounted, because BuildKit would otherwise
-create that parent as root and leave it unwritable for the active user. An
+stays out of the image layer. The `mkdir -p` guard creates the directories that
+hold the cache mounts before they are mounted, because BuildKit would otherwise
+create those parents as root and leave them unwritable for the active user. Both
+parents share one `mkdir -p`, in store-then-metadata order, and a parent is only
+created when it lies strictly inside the active user's home. An
 account without a statically known home can still share a store by passing
 `store_dir="/pnpm/store"`, which keeps the BuildKit cache mount when BuildKit is
 enabled and the user's numeric identity is known, while keeping only
@@ -1876,17 +1934,18 @@ must prepare a writable store location first).
 
 With `buildkit=False`, or with a non-root user whose home is not statically known
 (an unknown numeric user, or `create_home=False` without an opt-in), neither
-layer can derive a cache target: `uv_sync()` passes `--no-cache` and
+layer can derive a home cache target: `uv_sync()` passes `--no-cache` and
 `pnpm_install_lockfile()` leaves pnpm's own store default in place unless an
 explicit `store_dir=` is passed. With BuildKit enabled, that keeps the cache
 mount when a numeric owner is known, even without a known home, and it always
-keeps the `--store-dir` argument.
-`uv_sync(no_cache=True)` passes the same `--no-cache` and omits the derived
-mount even when BuildKit and a known home could provide one. Bind and secret
-mounts fail closed in portable mode, as they do for `run_commands()`. When
-caching is enabled, a caller `CacheMount` on the same directory replaces the
-derived mount so its `id`, `sharing`, and ownership win without a duplicated
-target.
+keeps the `--store-dir` argument. A literal `ENV XDG_CACHE_HOME` names pnpm's
+metadata cache independently of the home, so that mount is still rendered when
+the owner is known. `uv_sync(no_cache=True)` passes the same `--no-cache` and
+omits the derived mount even when BuildKit and a known home could provide one.
+Bind and secret mounts fail closed in portable mode, as they do for
+`run_commands()`. When caching is enabled, a caller `CacheMount` on either
+derived directory replaces that mount so its `id`, `sharing`, and ownership win
+without a duplicated target.
 
 ## Caching
 
@@ -2082,6 +2141,61 @@ Local development is standardized on [mise](https://mise.jdx.dev/) with Python
 implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
+
+## Upgrading from 0.8.x to 0.9.0
+
+`0.9.0` changes how `pnpm_install_lockfile()` mounts pnpm's caches (see also
+[Upgrading from 0.8.x to 0.9.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-08x-to-090)
+in the README):
+
+- **pnpm metadata cache mount and hash recalculation:** when BuildKit can
+  reserve a cache mount for pnpm's registry metadata cache, the layer now mounts
+  `$XDG_CACHE_HOME/pnpm` (from an active literal `ENV XDG_CACHE_HOME` declared
+  in the spec or an ancestor stage) or `$HOME/.cache/pnpm` beside the store.
+  Registry metadata fetched during the install then stays out of the image layer
+  and is reused across builds. A non-root install also merges the store and
+  metadata parent directories into one deduplicated `mkdir -p`, in
+  store-then-metadata order. Because `render_sha256` hashes the canonical
+  rendered output, specs with a mounted `pnpm_install_lockfile()` layer
+  recalculate their `:sha-...` image tags and rebuild once. `buildkit=False`
+  output and hashes, as well as cases that still render no pnpm cache mount (an
+  unknown non-root user whose mounts cannot be owned, or a `create_home=False`
+  account without `store_dir=` or `XDG_CACHE_HOME`), are unchanged. An empty
+  `ENV XDG_CACHE_HOME` falls back to the home cache as pnpm does, and an
+  expanded or otherwise unsafe value omits the metadata mount rather than
+  guessing. A caller bind or secret mount on the store target now suppresses the
+  derived store cache while keeping `--store-dir` and the global-virtual-store
+  safeguard, avoiding a duplicate mount target.
+- **Mounted `pnpm_install_lockfile()` hash and tag recalculation:** when a
+  BuildKit cache mount is rendered for the pnpm store (either the default
+  home-derived store or an explicit `store_dir=`), `pnpm_install_lockfile()` now
+  appends `--config.enable-global-virtual-store=false` after `--store-dir`
+  (matching `pnpm_install()`). Without it, a workspace setting
+  `enableGlobalVirtualStore: true` on pnpm >= 11 places the virtual store inside
+  the cache mount and leaves dangling `node_modules` symlinks once the mount
+  unmounts after `RUN`. Because `render_sha256` hashes the canonical rendered
+  output, specs with mounted `pnpm_install_lockfile()` layers recalculate their
+  `:sha-...` image tags and rebuild once. `buildkit=False` output and hashes, as
+  well as unmounted BuildKit `pnpm_install_lockfile()` layers (such as an
+  unknown non-root user without a caller cache mount), are unchanged.
+- **Quiet pnpm bootstrap hash and tag recalculation:** the `npm install -g`
+  bootstrap that `pnpm_setup()` and `pnpm_install()` render now always passes
+  `--no-fund --no-audit`, so the build log carries no funding or audit report
+  and the install makes no audit request. Because `render_sha256` hashes the
+  canonical rendered output, specs with either layer recalculate their
+  `:sha-...` image tags and rebuild once. `npm_install()` and `yarn_install()`
+  output and hashes are unchanged.
+- **`pnpm_setup(package_json=...)` derives the release in the build:** the new
+  keyword-only argument reads the `packageManager` field of a `package.json` the
+  image already carries instead of repeating the version in the spec, and it is
+  mutually exclusive with `pnpm_version=`. Explicit `pnpm_version` pins remain
+  supported; the quiet-bootstrap recalculation above still applies. A
+  `packageManager` value may carry Corepack's `+sha256.<64 hex>` or
+  `+sha512.<128 hex>` suffix: the suffix is syntax-checked and stripped, and npm
+  enforces the packument's own SRI integrity when it installs that release. Any
+  other value, such as a range, a dist-tag, another manager, a URL, arbitrary
+  build metadata, or a malformed digest, fails the build with a message naming
+  the manifest rather than installing a floating version.
 
 ## Upgrading from 0.7.x to 0.8.0
 

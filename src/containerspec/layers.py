@@ -461,7 +461,8 @@ class BindMount:
     into an image layer. Host sources are hashed when attached through
     :meth:`ImageSpec.run_commands`, :meth:`ImageSpec.run_script`,
     :meth:`ImageSpec.uv_sync`, or :meth:`ImageSpec.pnpm_install_lockfile`, and
-    :meth:`ImageSpec.build` stages them into an isolated build context.
+    :meth:`ImageSpec.build` stages them into an isolated build context. A spec
+    built with ``hash_copies=False`` records an empty host digest instead.
 
     Args:
         target: Container path where the files appear. Absolute paths and paths
@@ -644,8 +645,8 @@ class BindMount:
                 f"BindMount({self.target!r}) with a host source has no recorded content "
                 "hash. Attach it with ImageSpec.run_commands(mounts=[...]), "
                 "ImageSpec.run_script(mounts=[...]), ImageSpec.uv_sync(mounts=[...]), "
-                "or ImageSpec.pnpm_install_lockfile(mounts=[...]) so its source is "
-                "hashed, or pass content_hash= explicitly."
+                "or ImageSpec.pnpm_install_lockfile(mounts=[...]) so the owning spec "
+                "records its content hash, or pass content_hash= explicitly."
             )
         return self.content_hash
 
@@ -705,8 +706,8 @@ class RunCommands(Layer):
         commands: Non-empty tuple of command strings, chained with ``&&`` in
             caller order. A command may not carry a raw ``--mount`` or
             ``--mount=...`` option in its leading Dockerfile ``RUN`` option
-            region; pass mounts through ``mounts=`` so they are validated,
-            hashed, and staged.
+            region; pass mounts through ``mounts=`` so they are validated and
+            staged, with host sources hashed by default.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values. Caller order is preserved because builders
             parse mount flags from left to right and overlapping targets are
@@ -862,8 +863,9 @@ class UvSync(Layer):
             valid alongside it.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
-            sources are hashed when attached and staged into the build context
-            by :meth:`ImageSpec.build`.
+            sources are hashed when attached unless the owning spec sets
+            ``hash_copies=False``, and staged into the build context by
+            :meth:`ImageSpec.build`.
 
     Raises:
         SpecValidationError: If a flag is not a bool, a group, extra, or
@@ -977,7 +979,22 @@ class PnpmInstallLockfile(Layer):
     or ``create_home=False`` without a home) pnpm keeps its own default store
     location. A caller ``CacheMount`` on that same directory replaces the
     derived mount, so its ``id``, ``sharing``, and ownership win without a
-    duplicate target.
+    duplicate target. An absolute caller bind or secret mount on either cache
+    directory likewise suppresses the derived cache mount.
+
+    pnpm's registry metadata cache is mounted beside the store so cold metadata
+    lookups stay out of the image layer and are reused across builds. It lives
+    at ``$XDG_CACHE_HOME/pnpm`` when a preceding ``ENV XDG_CACHE_HOME`` declared
+    in the spec or an ancestor stage is a literal absolute path, and at
+    ``$HOME/.cache/pnpm`` otherwise; ``PNPM_HOME`` never moves it. An expanded
+    or otherwise unsafe ``XDG_CACHE_HOME`` omits the metadata mount instead of
+    guessing. A caller mount already occupying that directory, or a store
+    mounted on it, suppresses the derived mount. A non-root install prepares
+    every mounted cache's parent inside its home with one deduplicated
+    ``mkdir -p``. A base-image ``ENV XDG_CACHE_HOME``, as well as a custom
+    ``cacheDir`` from ``.npmrc`` or ``PNPM_CONFIG_CACHE_DIR`` resolved by pnpm
+    at runtime, stays outside what the layer can mount statically (pass
+    ``mounts=[CacheMount(...)]`` or declare ``.env({"XDG_CACHE_HOME": ...})``).
 
     ``store_dir`` names the store explicitly instead of deriving it from the
     active user's home. It becomes both the cache mount target and the
@@ -1003,12 +1020,14 @@ class PnpmInstallLockfile(Layer):
             (``--ignore-scripts``).
         store_dir: Absolute container path for the pnpm store, such as
             ``"/pnpm/store"``. ``None`` keeps the home-derived store. The path
-            is canonicalized, and a non-root install creates its parent
-            directory only when the parent lies inside the active user's home.
+            is canonicalized, and a non-root install creates the parent
+            directories of the cache mounts it renders, when those parents lie
+            inside the active user's home, in one deduplicated ``mkdir -p``.
         mounts: Tuple of :class:`CacheMount`, :class:`SecretMount`, or
             :class:`BindMount` values, rendered in caller order. Host bind
-            sources are hashed when attached and staged into the build context
-            by :meth:`ImageSpec.build`.
+            sources are hashed when attached unless the owning spec sets
+            ``hash_copies=False``, and staged into the build context by
+            :meth:`ImageSpec.build`.
 
     Raises:
         SpecValidationError: If a flag is not a bool, ``store_dir`` is not an
@@ -1321,7 +1340,10 @@ class Healthcheck(Layer):
 
 @dataclass(frozen=True)
 class Copy(Layer):
-    """Copy local sources into the image, hashing them unless ``content_hash`` is supplied.
+    """Copy local sources into the image.
+
+    :meth:`ImageSpec.copy` hashes sources unless ``content_hash`` is supplied or
+    the owning spec sets ``hash_copies=False``.
 
     Every field is validated at construction, so an invalid source, destination,
     chown, chmod, ignore pattern, context directory, or boolean flag raises before

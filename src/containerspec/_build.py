@@ -488,10 +488,10 @@ _GLOB_DRIFT_HINT = "Reconstruct the ImageSpec to include the updated files."
 def _missing_copy_source_message(layer: Copy, source: str) -> str:
     """Explain a ``copy()`` source that is missing when the build context is staged.
 
-    An unexpanded glob pattern reaches staging only through an explicit
-    ``content_hash=``, because an auto-hashed ``parents=True`` call expands its
-    globs at construction time, so that case names the two spellings that do stage
-    the intended files.
+    An unexpanded glob pattern reaches staging only when hashing was skipped
+    through an explicit ``content_hash=`` or ``hash_copies=False``, because an
+    auto-hashed ``parents=True`` call expands its globs at construction time. The
+    diagnostic names the spellings that do stage the intended files.
     """
     message = (
         f"copy() source {source!r} does not exist at build time. build() stages "
@@ -501,7 +501,7 @@ def _missing_copy_source_message(layer: Copy, source: str) -> str:
         return (
             f"{message} A glob source expands only for an auto-hashed "
             "copy(..., parents=True), so list the literal paths it should match, or "
-            "drop content_hash= and pass parents=True."
+            "drop content_hash= and pass parents=True (with hash_copies=True)."
         )
     if layer.auto_hashed:
         return (
@@ -605,12 +605,17 @@ def _bind_request(mount: BindMount, *, walked_trees: _WalkedTreeCache) -> _Stagi
         host_path = resolve_copy_host_path(source, mount.context_dir, label="bind mount")
         source_stat = os.lstat(host_path)
     except (FileNotFoundError, NotADirectoryError):
-        raise FileNotFoundError(
+        message = (
             f"BindMount source {source!r} does not exist at build time. build() "
             "stages every host bind source into the build context, so each one "
-            "must exist locally; pass content_hash= to render a Dockerfile "
-            "without local sources."
-        ) from None
+            "must exist locally."
+        )
+        if mount.auto_hashed:
+            message = (
+                f"{message} Pass content_hash= or construct the spec with "
+                "hash_copies=False to render a Dockerfile without local sources."
+            )
+        raise FileNotFoundError(message) from None
     if mount.ignore:
         require_ignore_directory([source_stat], label="bind mount")
     return _staging_request(

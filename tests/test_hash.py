@@ -16,6 +16,7 @@ from containerspec import (
     BindMount,
     CacheMount,
     DockerfileSpec,
+    Env,
     ImageSpec,
     SecretMount,
     SpecValidationError,
@@ -1266,11 +1267,7 @@ class TestQuietPnpmBootstrapHash:
             == "eb7438f98f0a379323a1b815fedf130d4d06c3300ca672839a56d77a81843adb"
         )
 
-    def test_other_javascript_layers_keep_their_identities(self) -> None:
-        assert (
-            self._BASE.pnpm_install_lockfile().content_hash(client=None)
-            == "fa7adc3db23391ad3f94d69c63be221dcf7ed68030562be104a3921091df797b"
-        )
+    def test_npm_and_yarn_layers_keep_their_identities(self) -> None:
         assert (
             self._BASE.npm_install("typescript").content_hash(client=None)
             == "af1a89fefc628e52c239548c58e47e8e17b33e22810af6c871c2a06e213d77e1"
@@ -1308,14 +1305,33 @@ class TestPnpmInstallLockfileHash:
         assert fluent.content_hash(client=None) == direct.content_hash(client=None)
         assert fluent.to_dockerfile() == direct.to_dockerfile()
 
+    def test_an_env_xdg_cache_home_shares_one_identity_with_the_fluent_method(self) -> None:
+        fluent = (
+            ImageSpec.from_registry("node:22-slim", pin_digest=False)
+            .env({"XDG_CACHE_HOME": "/cache/xdg"})
+            .pnpm_install_lockfile(prod=True)
+        )
+        direct = ImageSpec(
+            base="node:22-slim",
+            pin_digest=False,
+            layers=(
+                Env({"XDG_CACHE_HOME": "/cache/xdg"}),
+                PnpmInstallLockfile(prod=True),
+            ),
+        )
+
+        assert fluent.content_hash(client=None) == direct.content_hash(client=None)
+        assert fluent.to_dockerfile() == direct.to_dockerfile()
+
     def test_default_store_hashes_stay_locked_to_the_release(self) -> None:
         spec = ImageSpec.from_registry("node:22-slim", pin_digest=False).pnpm_install_lockfile()
 
-        # BuildKit's rendered command includes --config.enable-global-virtual-store=false
-        # alongside the mounted --store-dir, while portable mode renders no mount and
-        # keeps its prior hash unchanged.
+        # BuildKit's rendered command mounts the store and pnpm's metadata cache
+        # and includes --config.enable-global-virtual-store=false alongside the
+        # mounted --store-dir, while portable mode renders no mount and keeps its
+        # prior hash unchanged.
         assert spec.content_hash(client=None) == (
-            "fa7adc3db23391ad3f94d69c63be221dcf7ed68030562be104a3921091df797b"
+            "639d8019f26e3313906fdbb7b169f6518d69a2ae797798e460442a77af9c6c41"
         )
         assert spec.content_hash(client=None, buildkit=False) == (
             "c15f42c9327c18206dee3857d7c29b12731ed732c335cdc1cefb38681e69c54c"

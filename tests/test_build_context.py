@@ -440,7 +440,9 @@ class TestBindMountStaging:
         lock.unlink()
         before = _leaked_context_dirs()
 
-        with pytest.raises(FileNotFoundError, match=r"BindMount source .* content_hash="):
+        with pytest.raises(
+            FileNotFoundError, match=r"BindMount source .* content_hash=.*hash_copies=False"
+        ):
             spec._prepare_build_context()
 
         assert _leaked_context_dirs() == before
@@ -2736,6 +2738,32 @@ class TestDiskFreeBuildContext:
         with pytest.raises(FileNotFoundError, match="does not exist at build time"):
             spec._prepare_build_context()
 
+        assert _leaked_context_dirs() == before
+
+    @pytest.mark.parametrize(
+        ("hash_copies", "content_hash"),
+        [(False, None), (True, "")],
+        ids=["hash-copies-false", "explicit-content-hash"],
+    )
+    def test_missing_bind_source_omits_disk_free_hint_when_not_auto_hashed(
+        self, tmp_path: Path, hash_copies: bool, content_hash: str | None
+    ) -> None:
+        missing = tmp_path / "uv.lock"
+        spec = ImageSpec.from_registry(
+            "python:3.12", pin_digest=False, hash_copies=hash_copies
+        ).run_commands(
+            "cat /app/uv.lock",
+            mounts=[BindMount("/app/uv.lock", source=str(missing), content_hash=content_hash)],
+        )
+        before = _leaked_context_dirs()
+
+        with pytest.raises(FileNotFoundError) as exc_info:
+            spec._prepare_build_context()
+
+        message = str(exc_info.value)
+        assert message.endswith("must exist locally.")
+        assert "content_hash=" not in message
+        assert "hash_copies=False" not in message
         assert _leaked_context_dirs() == before
 
 

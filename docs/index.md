@@ -206,9 +206,11 @@ reuse the same configuration without rebuilding from scratch.
   default (naming `--cache-dir` / `--store-dir` explicitly so environment
   overrides cannot redirect it into an image layer), and
   `pnpm_install_lockfile()` mounts pnpm's registry metadata cache beside the
-  store (`$XDG_CACHE_HOME/pnpm` from an active literal `ENV XDG_CACHE_HOME`,
-  else `$HOME/.cache/pnpm`) so cold metadata lookups stay out of the image
-  layer too; `uv_sync(no_cache=True)`
+  store (`$XDG_CACHE_HOME/pnpm` from an active literal `ENV XDG_CACHE_HOME`
+  declared in the spec or an ancestor stage, else `$HOME/.cache/pnpm`;
+  base-image environment variables and runtime pnpm config stay outside static
+  scope) so cold metadata lookups stay out of the image layer too;
+  `uv_sync(no_cache=True)`
   opts out on a non-editable sync that installs a local project after its
   source changed, bypassing uv's persistent cache with `--no-cache` so a stale
   cached wheel cannot be reused, and `pnpm_install_lockfile(store_dir=...)`

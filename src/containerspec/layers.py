@@ -984,15 +984,17 @@ class PnpmInstallLockfile(Layer):
 
     pnpm's registry metadata cache is mounted beside the store so cold metadata
     lookups stay out of the image layer and are reused across builds. It lives
-    at ``$XDG_CACHE_HOME/pnpm`` when a preceding ``ENV XDG_CACHE_HOME`` is a
-    literal absolute path, and at ``$HOME/.cache/pnpm`` otherwise; ``PNPM_HOME``
-    never moves it. An expanded or otherwise unsafe ``XDG_CACHE_HOME`` omits the
-    metadata mount instead of guessing. A caller mount already occupying that
-    directory, or a store mounted on it, suppresses the derived mount. A
-    non-root install prepares every mounted cache's parent inside its home with
-    one deduplicated ``mkdir -p``. A custom ``cacheDir`` from ``.npmrc`` or
-    ``PNPM_CONFIG_CACHE_DIR`` is resolved by pnpm at runtime, so it stays
-    outside what the layer can mount statically.
+    at ``$XDG_CACHE_HOME/pnpm`` when a preceding ``ENV XDG_CACHE_HOME`` declared
+    in the spec or an ancestor stage is a literal absolute path, and at
+    ``$HOME/.cache/pnpm`` otherwise; ``PNPM_HOME`` never moves it. An expanded
+    or otherwise unsafe ``XDG_CACHE_HOME`` omits the metadata mount instead of
+    guessing. A caller mount already occupying that directory, or a store
+    mounted on it, suppresses the derived mount. A non-root install prepares
+    every mounted cache's parent inside its home with one deduplicated
+    ``mkdir -p``. A base-image ``ENV XDG_CACHE_HOME``, as well as a custom
+    ``cacheDir`` from ``.npmrc`` or ``PNPM_CONFIG_CACHE_DIR`` resolved by pnpm
+    at runtime, stays outside what the layer can mount statically (pass
+    ``mounts=[CacheMount(...)]`` or declare ``.env({"XDG_CACHE_HOME": ...})``).
 
     ``store_dir`` names the store explicitly instead of deriving it from the
     active user's home. It becomes both the cache mount target and the

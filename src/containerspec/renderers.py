@@ -2847,11 +2847,12 @@ def _render_pnpm_install_lockfile(
     ``node_modules/.modules.yaml`` agree even in portable mode or under an
     unknown user, where only the argument remains.
 
-    pnpm's registry metadata cache (``$XDG_CACHE_HOME/pnpm`` when the layer sets
-    XDG_CACHE_HOME, otherwise ``$HOME/.cache/pnpm``) is mounted beside the store
-    so metadata lookups do not leak into the image layer. A caller mount already
-    occupying that target, or a store mounted on it, suppresses the derived
-    metadata mount so no target renders twice.
+    pnpm's registry metadata cache (``$XDG_CACHE_HOME/pnpm`` when a preceding
+    ``ENV XDG_CACHE_HOME`` is declared in the spec or an ancestor stage,
+    otherwise ``$HOME/.cache/pnpm``) is mounted beside the store so metadata
+    lookups do not leak into the image layer. A caller mount already occupying
+    that target, or a store mounted on it, suppresses the derived metadata mount
+    so no target renders twice.
 
     Whenever the store is mounted, ``--config.enable-global-virtual-store=false``
     follows ``--store-dir`` so a workspace ``enableGlobalVirtualStore: true``
@@ -2913,23 +2914,15 @@ def _render_pnpm_install_lockfile(
 
     # BuildKit creates missing parent directories of a cache mount as root, so a
     # non-root install needs each mounted cache's parent before the RUN. Both
-    # mounts share one deduplicated guard, in store-then-metadata order. Caller-owned
-    # mounts use the known home so create_home=False never asks the user to create
-    # the absent home.
+    # mounts share one deduplicated guard, in store-then-metadata order, bounded
+    # to the active user's known home so create_home=False never asks the user to
+    # create an absent home.
     parent_dirs = list(
         dict.fromkeys(
             parent
             for parent in (
-                _cache_parent_dir(
-                    store.mounted_target,
-                    ctx,
-                    home_derived=layer.store_dir is None and not store.caller_override,
-                ),
-                _cache_parent_dir(
-                    metadata.mounted_target,
-                    ctx,
-                    home_derived=(not ctx.env_xdg_cache_home_set and not metadata.caller_override),
-                ),
+                _cache_parent_dir(store.mounted_target, ctx),
+                _cache_parent_dir(metadata.mounted_target, ctx),
             )
             if parent is not None
         )
@@ -2953,24 +2946,20 @@ def _render_pnpm_install_lockfile(
 def _cache_parent_dir(
     mounted_target: str | None,
     ctx: RenderContext,
-    *,
-    home_derived: bool,
 ) -> str | None:
     """Return ``mounted_target``'s parent when a non-root user should ``mkdir -p`` it.
 
     BuildKit creates a cache mount's missing parent directories as root, so a
     non-root install writing under its own home hits EACCES on the root-owned
-    parent. Only a parent strictly inside the active user's home gets the
+    parent. Only a parent strictly inside the active user's known home gets the
     ``mkdir``. A path outside it relies on the mount's ownership, or on the
     caller preparing it when no mount is rendered; an unknown or ``/``-rooted
     home gives no safe parent to create, and a sibling such as
-    ``/home/app-other`` must not match ``/home/app``. ``home_derived`` selects the
-    effective home for a mount the layer derived and the known home for a path a
-    caller named, matching how that mount was resolved.
+    ``/home/app-other`` must not match ``/home/app``.
     """
     if mounted_target is None or ctx.is_root:
         return None
-    raw_home = ctx.effective_home if home_derived else ctx.known_home
+    raw_home = ctx.known_home
     if raw_home is None:
         return None
     home = normalize_abs_path(raw_home)

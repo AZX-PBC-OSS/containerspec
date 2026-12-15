@@ -1567,7 +1567,8 @@ class ImageSpec:
                 ``pnpm_install_lockfile()`` omits its store cache mount and
                 ``--store-dir`` unless an explicit ``store_dir=`` is passed
                 (which keeps the BuildKit cache mount because the account's
-                numeric identity is known),
+                numeric identity is known, and an active literal
+                ``ENV XDG_CACHE_HOME`` still mounts the metadata cache),
                 ``BuiltImage.hf_home`` stays ``None`` (unless ``ENV HF_HOME`` has a
                 statically known literal value), and installers that
                 render the home path (``add_python()``, ``nvm_install()``,
@@ -2273,15 +2274,18 @@ class ImageSpec:
         pnpm's registry metadata cache is mounted beside the store so cold
         metadata lookups stay out of the image layer and are reused across
         builds. It lives at ``$XDG_CACHE_HOME/pnpm`` when a preceding
-        ``ENV XDG_CACHE_HOME`` is a literal absolute path, and at
-        ``$HOME/.cache/pnpm`` otherwise; ``PNPM_HOME`` never moves it. An
-        expanded or otherwise unsafe ``XDG_CACHE_HOME`` omits the metadata mount
-        instead of guessing. A caller mount already occupying that directory, or
-        a store mounted on it, suppresses the derived mount. A non-root install
-        prepares every mounted cache's parent inside its home with one
-        deduplicated ``mkdir -p``. A custom ``cacheDir`` from ``.npmrc`` or
-        ``PNPM_CONFIG_CACHE_DIR`` is resolved by pnpm at runtime, so it stays
-        outside what the layer can mount statically.
+        ``ENV XDG_CACHE_HOME`` declared in the spec or an ancestor stage is a
+        literal absolute path, and at ``$HOME/.cache/pnpm`` otherwise;
+        ``PNPM_HOME`` never moves it. An expanded or otherwise unsafe
+        ``XDG_CACHE_HOME`` omits the metadata mount instead of guessing. A
+        caller mount already occupying that directory, or a store mounted on it,
+        suppresses the derived mount. A non-root install prepares every mounted
+        cache's parent inside its home with one deduplicated ``mkdir -p``. A
+        base-image ``ENV XDG_CACHE_HOME``, as well as a custom ``cacheDir`` from
+        ``.npmrc`` or ``PNPM_CONFIG_CACHE_DIR`` resolved by pnpm at runtime,
+        stays outside what the layer can mount statically (pass
+        ``mounts=[CacheMount(...)]`` or declare
+        ``.env({"XDG_CACHE_HOME": ...})``).
 
         ``store_dir`` selects the store explicitly instead of deriving it from
         the active user's home. It becomes both the cache mount target and the

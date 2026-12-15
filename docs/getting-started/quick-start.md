@@ -1834,17 +1834,19 @@ and into an image layer, fetched registry responses would otherwise land in a
 layer, and a workspace `enableGlobalVirtualStore: true` setting on pnpm >= 11
 would otherwise leave dangling `node_modules` symlinks into the unmounted cache.
 
-The metadata cache follows pnpm's own precedence: an active literal
-`ENV XDG_CACHE_HOME=/some/cache` mounts `/some/cache/pnpm`, and without one the
-mount is `$HOME/.cache/pnpm`. `PNPM_HOME` never moves it, because it only
-affects the store and global package directories. An empty
-`ENV XDG_CACHE_HOME` falls back to the home cache as pnpm does, while an
-expanded value such as `$CACHE_DIR` or one that is not a plain absolute path
-(relative, containing `..`, whitespace, or a comma) omits the metadata mount
-instead of guessing: the real cache may live somewhere this static render cannot
-see, and a wrong mount would silently move it back into the image layer. A
-pnpm `cacheDir` set in `.npmrc` or `PNPM_CONFIG_CACHE_DIR` is resolved at
-runtime, so pass `mounts=[CacheMount(...)]` yourself when you name one. A caller
+The metadata cache follows pnpm's own precedence within static scope: an active
+literal `ENV XDG_CACHE_HOME=/some/cache` declared in the spec or an ancestor
+stage mounts `/some/cache/pnpm`, and without one the mount is
+`$HOME/.cache/pnpm`. `PNPM_HOME` never moves it, because it only affects the
+store and global package directories. An empty `ENV XDG_CACHE_HOME` falls back
+to the home cache as pnpm does, while an expanded value such as `$CACHE_DIR` or
+one that is not a plain absolute path (relative, containing `..`, whitespace, or
+a comma) omits the metadata mount instead of guessing: the real cache may live
+somewhere this static render cannot see, and a wrong mount would silently move
+it back into the image layer. A base-image `ENV XDG_CACHE_HOME`, as well as a
+pnpm `cacheDir` set in `.npmrc` or `PNPM_CONFIG_CACHE_DIR` resolved at runtime,
+stays outside this static scope, so pass `mounts=[CacheMount(...)]` or declare
+`.env({"XDG_CACHE_HOME": ...})` in the spec when your build uses one. A caller
 `CacheMount`, absolute `BindMount`, or `SecretMount` already occupying either
 directory replaces the derived mount, so no target is rendered twice.
 
@@ -2139,6 +2141,61 @@ Local development is standardized on [mise](https://mise.jdx.dev/) with Python
 implicitly. See
 [CONTRIBUTING](https://github.com/AZX-PBC-OSS/containerspec/blob/main/CONTRIBUTING.md)
 for the full workflow.
+
+## Upgrading from 0.8.x to 0.9.0
+
+`0.9.0` changes how `pnpm_install_lockfile()` mounts pnpm's caches (see also
+[Upgrading from 0.8.x to 0.9.0](https://github.com/AZX-PBC-OSS/containerspec#upgrading-from-08x-to-090)
+in the README):
+
+- **pnpm metadata cache mount and hash recalculation:** when BuildKit can
+  reserve a cache mount for pnpm's registry metadata cache, the layer now mounts
+  `$XDG_CACHE_HOME/pnpm` (from an active literal `ENV XDG_CACHE_HOME` declared
+  in the spec or an ancestor stage) or `$HOME/.cache/pnpm` beside the store.
+  Registry metadata fetched during the install then stays out of the image layer
+  and is reused across builds. A non-root install also merges the store and
+  metadata parent directories into one deduplicated `mkdir -p`, in
+  store-then-metadata order. Because `render_sha256` hashes the canonical
+  rendered output, specs with a mounted `pnpm_install_lockfile()` layer
+  recalculate their `:sha-...` image tags and rebuild once. `buildkit=False`
+  output and hashes, as well as cases that still render no pnpm cache mount (an
+  unknown non-root user whose mounts cannot be owned, or a `create_home=False`
+  account without `store_dir=` or `XDG_CACHE_HOME`), are unchanged. An empty
+  `ENV XDG_CACHE_HOME` falls back to the home cache as pnpm does, and an
+  expanded or otherwise unsafe value omits the metadata mount rather than
+  guessing. A caller bind or secret mount on the store target now suppresses the
+  derived store cache while keeping `--store-dir` and the global-virtual-store
+  safeguard, avoiding a duplicate mount target.
+- **Mounted `pnpm_install_lockfile()` hash and tag recalculation:** when a
+  BuildKit cache mount is rendered for the pnpm store (either the default
+  home-derived store or an explicit `store_dir=`), `pnpm_install_lockfile()` now
+  appends `--config.enable-global-virtual-store=false` after `--store-dir`
+  (matching `pnpm_install()`). Without it, a workspace setting
+  `enableGlobalVirtualStore: true` on pnpm >= 11 places the virtual store inside
+  the cache mount and leaves dangling `node_modules` symlinks once the mount
+  unmounts after `RUN`. Because `render_sha256` hashes the canonical rendered
+  output, specs with mounted `pnpm_install_lockfile()` layers recalculate their
+  `:sha-...` image tags and rebuild once. `buildkit=False` output and hashes, as
+  well as unmounted BuildKit `pnpm_install_lockfile()` layers (such as an
+  unknown non-root user without a caller cache mount), are unchanged.
+- **Quiet pnpm bootstrap hash and tag recalculation:** the `npm install -g`
+  bootstrap that `pnpm_setup()` and `pnpm_install()` render now always passes
+  `--no-fund --no-audit`, so the build log carries no funding or audit report
+  and the install makes no audit request. Because `render_sha256` hashes the
+  canonical rendered output, specs with either layer recalculate their
+  `:sha-...` image tags and rebuild once. `npm_install()` and `yarn_install()`
+  output and hashes are unchanged.
+- **`pnpm_setup(package_json=...)` derives the release in the build:** the new
+  keyword-only argument reads the `packageManager` field of a `package.json` the
+  image already carries instead of repeating the version in the spec, and it is
+  mutually exclusive with `pnpm_version=`. Explicit `pnpm_version` pins remain
+  supported; the quiet-bootstrap recalculation above still applies. A
+  `packageManager` value may carry Corepack's `+sha256.<64 hex>` or
+  `+sha512.<128 hex>` suffix: the suffix is syntax-checked and stripped, and npm
+  enforces the packument's own SRI integrity when it installs that release. Any
+  other value, such as a range, a dist-tag, another manager, a URL, arbitrary
+  build metadata, or a malformed digest, fails the build with a message naming
+  the manifest rather than installing a floating version.
 
 ## Upgrading from 0.7.x to 0.8.0
 

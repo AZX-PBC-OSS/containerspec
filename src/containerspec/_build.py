@@ -605,12 +605,17 @@ def _bind_request(mount: BindMount, *, walked_trees: _WalkedTreeCache) -> _Stagi
         host_path = resolve_copy_host_path(source, mount.context_dir, label="bind mount")
         source_stat = os.lstat(host_path)
     except (FileNotFoundError, NotADirectoryError):
-        raise FileNotFoundError(
+        message = (
             f"BindMount source {source!r} does not exist at build time. build() "
             "stages every host bind source into the build context, so each one "
-            "must exist locally; pass content_hash= to render a Dockerfile "
-            "without local sources."
-        ) from None
+            "must exist locally."
+        )
+        if mount.auto_hashed:
+            message = (
+                f"{message} Pass content_hash= or construct the spec with "
+                "hash_copies=False to render a Dockerfile without local sources."
+            )
+        raise FileNotFoundError(message) from None
     if mount.ignore:
         require_ignore_directory([source_stat], label="bind mount")
     return _staging_request(

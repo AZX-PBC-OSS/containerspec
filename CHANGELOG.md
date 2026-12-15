@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.8.1...v0.9.0) (2026-12-15)
+
+
+### Features
+
+* **layers,pins:** add store_dir to pnpm_install_lockfile() and match_dockerfile_pin() ([#136](https://github.com/AZX-PBC-OSS/containerspec/issues/136)) ([1606dd8](https://github.com/AZX-PBC-OSS/containerspec/commit/1606dd8035b456b913a9b623e6dab5682cffdadf))
+* **layers,renderers:** add SystemUpdate cache controls and named USER switching ([#143](https://github.com/AZX-PBC-OSS/containerspec/issues/143)) ([9bbfa4e](https://github.com/AZX-PBC-OSS/containerspec/commit/9bbfa4eeaf729542a1a94d40e645d2d5b354b4bb))
+* **pnpm,pins:** derive pnpm_setup() version from package.json, quiet npm bootstrap, and add strict pin validation ([#140](https://github.com/AZX-PBC-OSS/containerspec/issues/140)) ([c1f47b3](https://github.com/AZX-PBC-OSS/containerspec/commit/c1f47b3c971443a6ec4b7b2b19e1fc39a0b8df6a))
+* **spec,graph,renderers:** add global pre-FROM ARGs, expandable COPY --from sources, and presentation-only comments ([#144](https://github.com/AZX-PBC-OSS/containerspec/issues/144)) ([0ca64b9](https://github.com/AZX-PBC-OSS/containerspec/commit/0ca64b96b7faebcb2586ed8756e06c99238876d1))
+* **spec,renderers:** add disk-free hash_copies=False mode and pnpm metadata cache mount ([#145](https://github.com/AZX-PBC-OSS/containerspec/issues/145)) ([6b1d3a7](https://github.com/AZX-PBC-OSS/containerspec/commit/6b1d3a7aebde636fe64ad1cd22a6c37b3136392a))
+* **staging,copy:** expand glob sources for auto-hashed copy(..., parents=True) ([#142](https://github.com/AZX-PBC-OSS/containerspec/issues/142)) ([786a3d8](https://github.com/AZX-PBC-OSS/containerspec/commit/786a3d8e906870e6c738703b0aeeab781879c789))
+* **targets,backends:** add extra_tags parity to RegistryTarget ([#139](https://github.com/AZX-PBC-OSS/containerspec/issues/139)) ([481c4d9](https://github.com/AZX-PBC-OSS/containerspec/commit/481c4d949e8c650b49f492168897081a9be980de))
+* **targets,build:** expose PushedImage media_type with single-manifest guard and defer Docker client init ([#138](https://github.com/AZX-PBC-OSS/containerspec/issues/138)) ([2d1b603](https://github.com/AZX-PBC-OSS/containerspec/commit/2d1b6038b720df052e2ccca5752efcecb56aac60))
+
 ## [0.8.1](https://github.com/AZX-PBC-OSS/containerspec/compare/v0.8.0...v0.8.1) (2026-12-13)
 
 

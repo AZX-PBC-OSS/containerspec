@@ -1,10 +1,10 @@
 {
-  "version": "0.13.15",
-  "image_digest": "sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027",
+  "version": "0.14.0",
+  "image_digest": "sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f",
   "tarball_sha256": {
-    "x86_64-unknown-linux-gnu": "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab",
-    "aarch64-unknown-linux-gnu": "9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767",
-    "x86_64-unknown-linux-musl": "9312d81a64fc84137f4dadcd7159dbe5d646abb5d1d409a7f3c5a3ba2f6eed3b",
-    "aarch64-unknown-linux-musl": "eab6756903bfbaf27015064efa62cf673666824af90cae099f5ba309005fd133"
+    "x86_64-unknown-linux-gnu": "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9",
+    "aarch64-unknown-linux-gnu": "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef",
+    "x86_64-unknown-linux-musl": "faea6f7a44be208b108a0356a889cad02491e558920276c8622cf8c9d2caca08",
+    "aarch64-unknown-linux-musl": "b2e6fd5c9810c7a510850c23d53b673c46c38cbdf88c20c20a4e2f2fcc6c699c"
   }
 }

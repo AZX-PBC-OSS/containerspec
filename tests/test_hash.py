@@ -2337,10 +2337,10 @@ class TestGoldenHash:
         '{"gid": null, "path": "/home/warden/.cache/huggingface", "type": "chown", "uid": null}, '
         '{"commands": [], "type": "entrypoint"}'
         '], "pin_digest": false, '
-        '"render_sha256": "7988e3d71fa2efc866470ff5de4459e189dba7393b462f8ba29063c9c023dd0f"}'
+        '"render_sha256": "4582ef0440b99795b8ba682336afe556de7cb476aa6f1613d826131ef9fdd7db"}'
     )
 
-    _GOLDEN_HASH = "0daf420d953c48ff"
+    _GOLDEN_HASH = "171322fabdf9256c"
 
     _MULTISTAGE_TOOLS = (
         ImageSpec.from_registry("alpine:3.20", pin_digest=True)

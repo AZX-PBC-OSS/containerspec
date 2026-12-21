@@ -1979,7 +1979,7 @@ from containerspec import BindMount, ImageSpec
 
 spec = (
     ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-    .copy_from_image("ghcr.io/astral-sh/uv:0.13.15", "/uv", "/usr/local/bin/uv")
+    .copy_from_image("ghcr.io/astral-sh/uv:0.14.0", "/uv", "/usr/local/bin/uv")
     # python:*-slim already carries the interpreter but no uv, so stopping
     # downloads makes uv use the base image's Python instead of fetching its own.
     .env({"UV_PYTHON_DOWNLOADS": "never"})
@@ -2025,7 +2025,7 @@ stale cached wheel for a local package whose manifest did not change:
 ```python
 spec = (
     ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-    .copy_from_image("ghcr.io/astral-sh/uv:0.13.15", "/uv", "/usr/local/bin/uv")
+    .copy_from_image("ghcr.io/astral-sh/uv:0.14.0", "/uv", "/usr/local/bin/uv")
     .env({"UV_PYTHON_DOWNLOADS": "never"})
     .workdir("/app")
     .copy(("pyproject.toml", "uv.lock"), "/app/")
@@ -2051,7 +2051,7 @@ two-stage workspace build:
 ```python
 spec = (
     ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-    .copy_from_image("ghcr.io/astral-sh/uv:0.13.15", "/uv", "/usr/local/bin/uv")
+    .copy_from_image("ghcr.io/astral-sh/uv:0.14.0", "/uv", "/usr/local/bin/uv")
     .env({"UV_PYTHON_DOWNLOADS": "never"})
     .copy(("pyproject.toml", "uv.lock"), "/app/")
     .copy("member-a/pyproject.toml", "/app/member-a/pyproject.toml")

@@ -34,9 +34,9 @@ requires-python = ">=3.12"
 dependencies = ["six==1.17.0"]
 
 [build-system]
-# uv 0.13.15 embeds this backend, so the second sync builds the local package
+# uv 0.14.0 embeds this backend, so the second sync builds the local package
 # without downloading a build backend from the index.
-requires = ["uv_build>=0.13.15,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -263,9 +263,9 @@ version = "0.1.0"
 requires-python = ">=3.12"
 
 [build-system]
-# uv 0.13.15 embeds this backend, so a non-editable workspace install builds
+# uv 0.14.0 embeds this backend, so a non-editable workspace install builds
 # each member without downloading a build backend from the index.
-requires = ["uv_build>=0.13.15,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 """
 
@@ -381,7 +381,7 @@ class TestLockfileDependencyLayers:
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .copy_from_image(
-                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.15"), "/uv", "/usr/local/bin/uv"
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.14.0"), "/uv", "/usr/local/bin/uv"
             )
             .env({"UV_PYTHON_DOWNLOADS": "never"})
             .workdir("/app")
@@ -442,7 +442,7 @@ class TestLockfileDependencyLayers:
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .copy_from_image(
-                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.15"), "/uv", "/usr/local/bin/uv"
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.14.0"), "/uv", "/usr/local/bin/uv"
             )
             .env({"UV_PYTHON_DOWNLOADS": "never", "VIRTUAL_ENV": "/opt/venv"})
             .run_commands("/usr/local/bin/python -m venv /opt/venv")
@@ -486,7 +486,7 @@ class TestLockfileDependencyLayers:
         spec = (
             ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
             .copy_from_image(
-                _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.15"), "/uv", "/usr/local/bin/uv"
+                _pin_e2e_image("ghcr.io/astral-sh/uv:0.14.0"), "/uv", "/usr/local/bin/uv"
             )
             .env(
                 {
@@ -544,7 +544,7 @@ class TestLockfileDependencyLayers:
             return (
                 ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
                 .copy_from_image(
-                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.15"),
+                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.14.0"),
                     "/uv",
                     "/usr/local/bin/uv",
                 )
@@ -632,7 +632,7 @@ class TestLockfileDependencyLayers:
             return (
                 ImageSpec.from_registry(_pin_e2e_image("python:3.12-slim"))
                 .copy_from_image(
-                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.13.15"),
+                    _pin_e2e_image("ghcr.io/astral-sh/uv:0.14.0"),
                     "/uv",
                     "/usr/local/bin/uv",
                 )
